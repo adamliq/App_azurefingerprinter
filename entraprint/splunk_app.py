@@ -157,6 +157,11 @@ python.required = 3.13
 filename = entraprintdetect.py
 chunked = true
 python.required = 3.13
+
+[entraprintstate]
+filename = entraprintstate.py
+chunked = true
+python.required = 3.13
 """
 
 
@@ -177,8 +182,18 @@ usage = public
 example1 = `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
 comment1 = The anomalous sessions that ended in the last hour.
 related = entraprintbaseline
+
+[entraprintstate-command]
+syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|tune|query|set))?
+shortdesc = Reads a saved entraprint baseline: statistics, sessions, tuning, query by example, thresholds.
+description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability.
+usage = public
+example1 = | entraprintstate action=info
+comment1 = Statistics of the baseline "default", as JSON.
+related = entraprintbaseline entraprintdetect
 """
 
+COMMANDS = ("entraprintbaseline", "entraprintdetect", "entraprintstate")
 LAUNCHER = """# entraprint custom search command. The code is in lib/entraprint/splunk_commands.py.
 import os
 import sys
@@ -198,7 +213,7 @@ VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 def code_files() -> dict[str, str]:
     """bin/: the two command launchers, the engine and the Splunk SDK's search command library."""
-    files = {f"bin/{c}.py": LAUNCHER.format(command=c) for c in ("entraprintbaseline", "entraprintdetect")}
+    files = {f"bin/{c}.py": LAUNCHER.format(command=c) for c in COMMANDS}
     pkg = Path(__file__).resolve().parent
     for m in ENGINE_MODULES:
         files[f"bin/lib/entraprint/{m}.py"] = (pkg / f"{m}.py").read_text(encoding="utf-8")

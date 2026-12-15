@@ -93,6 +93,14 @@ def pairs_at_least(V, threshold: float) -> list[tuple[int, int]]:
     return sorted(out)
 
 
+def row_items(V, i: int) -> list[list]:
+    """Row i as sorted [[column, value], ...] of its non-zeros (for JSON)."""
+    if isinstance(V, SparseRows):
+        return [[j, v] for j, v in sorted(V[i].items())]
+    r = V[i]
+    return [[int(j), float(r[j])] for j in np.nonzero(r)[0]]
+
+
 def sim(V, a: int, b: int) -> float:
     if isinstance(V, SparseRows):
         return dot(V[a], V[b])

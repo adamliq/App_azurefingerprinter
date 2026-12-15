@@ -1029,7 +1029,7 @@ def test_splunk_app_saved_searches(tmp_path):
     assert eng["disabled"] == "1" and eng["alert.suppress.fields"] == "session_id"
     assert "| entraprintbaseline baseline=default" in conf["entraprint engine - Baseline"]["search"]
     cmds = _read_conf((root / "default" / "commands.conf").read_text())
-    assert set(cmds) == {"entraprintbaseline", "entraprintdetect"}
+    assert set(cmds) == {"entraprintbaseline", "entraprintdetect", "entraprintstate"}
     for c, v in cmds.items():
         assert v["chunked"] == "true" and (root / "bin" / v["filename"]).is_file()
     for d in dets:
@@ -1177,6 +1177,8 @@ def _chunked(script: Path, args: list[str], raws: list[str], env: dict, chunk: i
         "owner": "admin", "splunk_version": "10.6.2", "splunkd_uri": "https://127.0.0.1:8089",
         "session_key": "x", "earliest_time": "0", "latest_time": str(latest), "search": "t",
         "command": script.stem, "maxresultrows": 50000}})
+    if not raws:  # a generating command gets one empty chunk
+        data += msg({"action": "execute", "finished": True})
     for i in range(0, len(raws), chunk):
         out = io.StringIO()
         w = csv.writer(out, lineterminator="\n")
@@ -1228,3 +1230,30 @@ def test_splunk_commands_match_cli(tmp_path):
     assert {r["session_id"] for r in last_hour} == {a["session_id"] for a in cli if a["end"] > end + 1 - 3600}
     risky = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "min_risk=7"], lraw, env)
     assert {r["session_id"] for r in risky} == {a["session_id"] for a in cli if a["analysis"]["risk_score"] >= 7}
+
+    # output=ui: one _run row, then every session; anomalies carry analysis, prompt and neighbours
+    ui = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ui"], lraw, env)
+    run = json.loads(ui[0]["json"])
+    assert ui[0]["session_id"] == "_run" and run["anomalies"] == len(cli) and run["sessions"] == len(ui) - 1
+    sess = [json.loads(r["json"]) for r in ui[1:]]
+    anom = [x for x in sess if x.get("analysis")]
+    assert sorted(x["session_id"] for x in anom) == sorted(a["session_id"] for a in cli)
+    assert all(x["prompt"] and x["neighbours"]["any"] and x["vector"] for x in anom)
+
+    # entraprintstate: list, info, tune, sessions, query (by session and by vector); set needs admin
+    st = lambda *a: _chunked(bin_ / "entraprintstate.py", ["baseline=t1", *a], [], env)  # noqa: E731
+    assert any(r["baseline"] == "t1" for r in st("action=list"))
+    info = json.loads(st("action=info")[0]["json"])
+    assert info["sessions"] == 710 and info["store"]["rows"] == 710
+    tune = json.loads(st("action=tune")[0]["json"])
+    assert abs(tune["suggested_outlier_threshold"] - float(out[0]["outlier_threshold"])) < 1e-6
+    bsess = st("action=sessions")
+    assert len(bsess) == 710
+    sid = json.loads(bsess[5]["json"])["session_id"]
+    hits = json.loads(st("action=query", f"session_id={sid}", "k=3", "scope=exclude")[0]["json"])["hits"]
+    assert len(hits) == 3 and all(h["meta"]["session_id"] != sid for h in hits)
+    vec = ",".join(f"{j}:{v}" for j, v in anom[0]["vector"])
+    top = json.loads(st("action=query", f"vector={vec}", "k=1")[0]["json"])["hits"][0]
+    assert abs(top["score"] - anom[0]["nn_score"]) < 1e-3
+    with pytest.raises(AssertionError, match="admin_all_objects"):
+        st("action=set", "outlier_threshold=0.5")

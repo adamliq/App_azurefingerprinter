@@ -138,18 +138,21 @@ def _cluster_signals(fp: Fingerprint) -> bool:
     return any(s.severity >= 2 and s.kind != "new_identity" for s in fp.signals)
 
 
-def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
+def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bool = False) -> dict:
+    """OUTLIER / CLUSTER hunt. With detail=True the report also has "results": every session
+    (anomalous or not) with its fingerprint, signals, sparse vector, connections and nearest
+    baseline sessions (any identity, its own history, other identities), for a UI."""
     cfg = state.cfg
     fps = [fingerprint_agg(a, state.profiles, cfg) for a in aggs]
     if not fps:
-        return {"sessions": 0, "anomalies": []}
+        return {"sessions": 0, "anomalies": [], **({"results": []} if detail else {})}
     V = state.embedder.embed(fps)
 
-    nn_any = state.store.search(V, k=3)
+    nn_any = state.store.search(V, k=5 if detail else 3)
     results = []
     for i, fp in enumerate(fps):
         nn = nn_any[i]
-        own = state.store.search(take(V, i), k=1, only_entity=fp.entity)[0]
+        own = state.store.search(take(V, i), k=3 if detail else 1, only_entity=fp.entity)[0]
         results.append({
             "fp": fp,
             "session": aggs[i],
@@ -158,6 +161,9 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
             "own_history_score": own[0][0] if own else None,
             "types": [],
         })
+        if detail:
+            other = state.store.search(take(V, i), k=3, exclude_entity=fp.entity)[0]
+            results[-1]["neighbours"] = {"any": _hits(nn), "same_identity": _hits(own), "other_identities": _hits(other)}
 
     # ---- OUTLIER hunt: nothing in the historical baseline looks like this.
     for r in results:
@@ -236,7 +242,7 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
             fps2 = fingerprint_in_order(clean, state.profiles, cfg)
             state.store.add(state.embedder.embed(fps2), [_meta(fp) for fp in fps2])
 
-    return {
+    out = {
         "sessions": len(fps),
         "thresholds": {"outlier": cfg.outlier_threshold, "cluster": cfg.cluster_threshold},
         "score_distribution": {
@@ -245,6 +251,26 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
         },
         "anomalies": anomalies,
     }
+    if detail:
+        out["results"] = [{
+            "session_id": r["fp"].session_id, "entity": r["fp"].entity, "display": r["fp"].display,
+            "kind": r["fp"].kind, "start": r["fp"].start, "end": r["fp"].end, "types": r["types"],
+            "nn_score": round(r["nn_score"], 4), "nn_session": r["nn_session"],
+            "own_history_score": None if r["own_history_score"] is None else round(r["own_history_score"], 4),
+            "cluster": (r.get("cluster") or {}).get("id"),
+            "signals": [{"pillar": s.pillar, "kind": s.kind, "severity": s.severity, "text": s.text,
+                         "catalogue": list(signal_ids(s.kind, r["fp"].kind, s.refs))} for s in r["fp"].signals],
+            "fingerprint": r["fp"].text,
+            "edges": edge_table(r["session"], limit=25),
+            "neighbours": r["neighbours"],
+            "vector": vectors.row_items(V, i),
+        } for i, r in enumerate(results)]
+    return out
+
+
+def _hits(hits: list[tuple[float, dict]]) -> list[dict]:
+    return [{"score": round(sc, 4), "session_id": m["session_id"], "entity": m["entity"], "start": m.get("start")}
+            for sc, m in hits]
 
 
 def _link_external_apps(anomalies: list[dict], results: list[dict]) -> None:
@@ -276,6 +302,21 @@ def _link_external_apps(anomalies: list[dict], results: list[dict]) -> None:
                                         f"credentials ({agg.display}, registered in tenant {agg.external_owner})"}
 
 
+def tune_scores(state: State) -> tuple[list[float], list[float]]:
+    """Each baseline session's best match elsewhere in the baseline (leave-one-out), and its
+    best match among other identities' sessions."""
+    if isinstance(state.store, SparseStore):
+        return state.store.loo_cross()
+    V = state.store.vectors
+    ents = np.array([m["entity"] for m in state.store.meta])
+    S = V @ V.T
+    np.fill_diagonal(S, -np.inf)
+    loo = S.max(axis=1)
+    cross = np.where(ents[:, None] == ents[None, :], -np.inf, S).max(axis=1)
+    cross = cross[np.isfinite(cross)]  # a one-identity baseline has no cross-identity pairs
+    return [float(x) for x in loo], [float(x) for x in cross]
+
+
 def tune(state: State, outlier_pct: float = 0.5, margin: float = 0.02) -> dict:
     """Auto-tune the outlier threshold from the baseline's own leave-one-out NN scores.
 
@@ -292,16 +333,7 @@ def tune(state: State, outlier_pct: float = 0.5, margin: float = 0.02) -> dict:
     """
     if len(state.store) < 10:
         raise ValueError("need at least 10 baseline sessions to tune")
-    if isinstance(state.store, SparseStore):
-        loo, cross = state.store.loo_cross()
-    else:
-        V = state.store.vectors
-        ents = np.array([m["entity"] for m in state.store.meta])
-        S = V @ V.T
-        np.fill_diagonal(S, -np.inf)
-        loo = S.max(axis=1)
-        cross = np.where(ents[:, None] == ents[None, :], -np.inf, S).max(axis=1)
-        cross = cross[np.isfinite(cross)]  # a one-identity baseline has no cross-identity pairs
+    loo, cross = tune_scores(state)
     return {
         "baseline_sessions": len(state.store),
         "loo_nn": {p: round(percentile(loo, p), 4) for p in (0.5, 1, 5, 50)},
