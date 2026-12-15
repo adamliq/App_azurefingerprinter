@@ -1,0 +1,351 @@
+// The page's engine: answers the same calls as fortiprint's in-browser engine, but
+// the work is done in Splunk, by entraprint's Python search commands on the search
+// head. The baseline (vectors, profiles, thresholds) lives there, in
+// $SPLUNK_HOME/var/lib/entraprint/<baseline>/, shared with the scheduled alert.
+//
+//   status / vdbStats   | entraprintstate action=list, action=info
+//   buildBaseline       `entraprint_base` | fields _raw | entraprintbaseline baseline=<b>
+//   detect              `entraprint_base` | fields _raw | entraprintdetect baseline=<b> output=ui
+//   sessionDetail       the last run (in memory), or | entraprintstate action=session
+//   query / tune        | entraprintstate action=query / action=tune
+//   setConfig (cfg)     | entraprintstate action=set (admin_all_objects)
+//
+// The last run is kept in page memory only. Page preferences (base search,
+// baseline name, time ranges, theme) are kept in localStorage.
+import { SplunkClient, csrfFromCookie } from "../splunk/rest.js";
+import { buildGraph, columnsLayout, forceLayout } from "./graph.js";
+import { pca2, umapLayout, sparseStats } from "./project.js";
+
+const PREFS_KEY = "entraprint:prefs";
+export const DEFAULT_SETTINGS = {
+  baseline: "default",
+  baseSearch: "`entraprint_base`",
+  baselineEarliest: "-30d@d", baselineLatest: "@d",
+  detectEarliest: "-24h@h", detectLatest: "now",
+};
+const NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
+const q = (v) => `"${String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+const jsonRows = (rows) => rows.map((r) => JSON.parse(r.json));
+
+function loadPrefs() {
+  try { return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") }; } catch { return { ...DEFAULT_SETTINGS }; }
+}
+
+/** {fields, columns} pages -> [{field: value}] */
+function rowsOf(pages) {
+  const out = [];
+  for (const p of pages) {
+    const n = p.columns[0]?.length || 0;
+    for (let i = 0; i < n; i++) {
+      const r = {};
+      p.fields.forEach((f, j) => { r[typeof f === "string" ? f : f.name] = p.columns[j][i]; });
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+function csvCell(v) {
+  const s = v === null || v === undefined ? "" : Array.isArray(v) ? v.join("; ") : String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+export class EngineClient {
+  constructor(env) {
+    this.env = env;
+    this.mode = "splunk";
+    this.listeners = new Set();
+    this.settings = loadPrefs();
+    this.run = null;
+    this.info = null;
+    this.baselines = [];
+    this.tuneResult = null;
+    this.vectors = null; // baseline vectors for the map: {key, rows}
+    this.abort = null;
+    this.sid = null;
+  }
+
+  async start() { return this; }
+  on(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
+  _emit(ev) { for (const fn of this.listeners) fn(ev); }
+  _progress(op, done, total, phase) { this._emit({ type: "progress", op, done, total, phase }); }
+  log(level, message) { this._emit({ type: "log", level, message }); }
+
+  get client() {
+    // the CSRF token changes when the user logs in again: read it fresh
+    const csrf = csrfFromCookie(document.cookie, this.env.port) || this.env.csrf;
+    return new SplunkClient({ splunkdPath: this.env.splunkdPath, csrf, app: this.env.app, user: this.env.user });
+  }
+
+  cancel() {
+    this.abort?.abort();
+  }
+
+  /** Run one search and return its rows. */
+  async search(spl, { earliest, latest, op = "search", phase = "Splunk search" } = {}) {
+    if (!this.env.inSplunk) throw new Error("Open this page inside Splunk Web: the engine runs as Splunk search commands.");
+    const ctl = new AbortController();
+    this.abort = ctl;
+    const pages = [];
+    try {
+      const r = await this.client.run(spl, {
+        earliest, latest, signal: ctl.signal, onPage: (p) => pages.push(p),
+        onProgress: (p) => this._progress(op, p.state === "FETCHING" ? p.fetched : Math.round(100 * (p.progress || 0)),
+          p.state === "FETCHING" ? p.results : 100, p.state === "FETCHING" ? "reading results" : `${phase} · ${(p.state || "").toLowerCase()}${p.events ? ` · ${p.events.toLocaleString()} events` : ""}`),
+      });
+      for (const w of r.warnings) this.log("warn", w);
+      return rowsOf(pages);
+    } finally {
+      if (this.abort === ctl) this.abort = null;
+    }
+  }
+
+  state(args, opts) {
+    const b = this.settings.baseline;
+    return this.search(`| entraprintstate baseline=${q(b)} ${args}`, { earliest: "", latest: "", ...opts });
+  }
+
+  async call(name, args = {}) {
+    const fn = this[`m_${name}`];
+    if (!fn) throw new Error(`unknown engine call ${name}`);
+    return fn.call(this, args);
+  }
+
+  // ---- status
+  async m_init() { return {}; }
+
+  async m_status() {
+    if (this.env.inSplunk) {
+      const list = await this.search("| entraprintstate action=list", { phase: "Reading baselines" });
+      this.baselines = list.map((r) => ({ name: r.baseline, sessions: Number(r.sessions), identities: Number(r.identities), saved: Date.parse(r._time) / 1000 }));
+      const have = this.baselines.some((b) => b.name === this.settings.baseline);
+      this.info = have ? JSON.parse((await this.state("action=info", { phase: "Reading the baseline" }))[0].json) : null;
+    }
+    const i = this.info;
+    return {
+      baseline: i ? { name: i.baseline, sessions: i.sessions, identities: i.identities, profiles: i.profiles, kinds: i.kinds,
+                      built_at: i.built * 1000, from: i.from, to: i.to, path: i.path, embedder: i.embedder }
+        : { name: this.settings.baseline, sessions: 0, identities: 0 },
+      baselines: this.baselines,
+      cfg: i?.cfg || null,
+      settings: this.settings,
+      tune: this.tuneResult,
+      run: this.run ? this.run.summary : null,
+    };
+  }
+
+  async m_getRun() { return this.run; }
+
+  m_setConfig({ settings, cfg } = {}) {
+    if (settings) {
+      if (settings.baseline !== undefined && !NAME.test(settings.baseline)) throw new Error("A baseline name is letters, digits, _ . - (up to 64)");
+      const before = this.settings.baseline;
+      this.settings = { ...this.settings, ...settings };
+      try { localStorage.setItem(PREFS_KEY, JSON.stringify(this.settings)); } catch { /* storage blocked */ }
+      if (this.settings.baseline !== before) { this.tuneResult = null; this.vectors = null; }
+    }
+    if (cfg) {
+      const parts = [];
+      if (cfg.outlier_threshold !== undefined) parts.push(`outlier_threshold=${Number(cfg.outlier_threshold)}`);
+      if (cfg.cluster_threshold !== undefined) parts.push(`cluster_threshold=${Number(cfg.cluster_threshold)}`);
+      if (parts.length) return this.state(`action=set ${parts.join(" ")}`, { phase: "Saving thresholds" });
+    }
+    return {};
+  }
+
+  m_resetConfig() {
+    const b = this.settings.baseline;
+    this.settings = { ...DEFAULT_SETTINGS, baseline: b };
+    try { localStorage.setItem(PREFS_KEY, JSON.stringify(this.settings)); } catch { /* storage blocked */ }
+    return {};
+  }
+
+  // ---- SPL
+  spl() {
+    const s = this.settings;
+    // a REST search job needs the leading "search" command unless the search starts with a pipe
+    const base = /^\s*(\||search\b)/.test(s.baseSearch) ? s.baseSearch.trim() : `search ${s.baseSearch.trim()}`;
+    return {
+      baseline: `${base}\n| fields _raw\n| entraprintbaseline baseline=${q(s.baseline)}`,
+      detect: `${base}\n| fields _raw\n| entraprintdetect baseline=${q(s.baseline)} output=ui`,
+      alert: `${base}\n| fields _raw\n| entraprintdetect baseline=${q(s.baseline)} recent=3600 min_risk=3`,
+    };
+  }
+  m_getSpl() { return this.spl(); }
+
+  /** SPL that finds the raw events of one identity's session */
+  rawSpl(entity) {
+    const id = entity.startsWith("sp:") ? entity.slice(3) : entity;
+    return `${this.settings.baseSearch} ${q(id)}`;
+  }
+
+  // ---- baseline
+  async m_buildBaseline({ earliest, latest }) {
+    const rows = await this.search(this.spl().baseline, { earliest, latest, op: "buildBaseline", phase: "Building the baseline in Splunk" });
+    this.tuneResult = null; this.vectors = null;
+    if (!rows.length) throw new Error("The baseline search returned no row");
+    const r = rows[0];
+    if (!Number(r.sessions)) throw new Error(`No sessions in ${earliest} → ${latest}: check that the base search (${this.settings.baseSearch}) returns Entra sign-in and audit events`);
+    return r;
+  }
+
+  m_tune({ outlierPct = 0.5, margin = 0.02 } = {}) {
+    return this.state(`action=tune outlier_pct=${Number(outlierPct)} margin=${Number(margin)}`, { op: "tune", phase: "Tuning on the search head" })
+      .then((rows) => { this.tuneResult = JSON.parse(rows[0].json); this.tuneResult.at *= 1000; return this.tuneResult; });
+  }
+
+  // ---- detection
+  async m_detect({ earliest, latest, outlier, cluster } = {}) {
+    let spl = this.spl().detect;
+    if (outlier !== undefined && outlier !== "" && outlier !== null) spl += ` outlier_threshold=${Number(outlier)}`;
+    if (cluster !== undefined && cluster !== "" && cluster !== null) spl += ` cluster_threshold=${Number(cluster)}`;
+    const rows = await this.search(spl, { earliest, latest, op: "detect", phase: "Detecting in Splunk" });
+    const head = rows.find((r) => r.session_id === "_run");
+    if (!head) throw new Error("entraprintdetect returned no run summary");
+    const meta = JSON.parse(head.json);
+    const results = jsonRows(rows.filter((r) => r !== head)).sort((a, b) => a.start - b.start);
+    for (const r of results) {
+      r.risk = r.analysis?.risk_score ?? 0;
+      r.signal_kinds = r.signals.map((s) => s.kind);
+    }
+    const anomalies = results.filter((r) => r.types.length).sort((a, b) => b.analysis.risk_score - a.analysis.risk_score || a.nn_score - b.nn_score);
+    const clusters = new Set(anomalies.filter((a) => a.cluster).map((a) => a.cluster.id));
+    const hist = { lo: 0, hi: 1, counts: new Array(40).fill(0) };
+    const lo = Math.min(0, ...results.map((r) => r.nn_score));
+    hist.lo = Math.floor(lo * 10) / 10;
+    const w = (hist.hi - hist.lo) / 40;
+    for (const r of results) hist.counts[Math.min(39, Math.max(0, Math.floor((r.nn_score - hist.lo) / w)))]++;
+    const at = meta.at * 1000;
+    this.run = {
+      at, baseline: meta.baseline, results, anomalies, thresholds: meta.thresholds, score_hist: hist,
+      summary: {
+        at, baseline: meta.baseline, records: meta.records, skipped: meta.skipped, sessions: results.length, anomalies: anomalies.length,
+        outliers: anomalies.filter((a) => a.types.includes("OUTLIER")).length, clusters: clusters.size,
+        identities: new Set(anomalies.map((a) => a.entity)).size, thresholds: meta.thresholds,
+        source: { earliest, latest },
+      },
+    };
+    return this.run;
+  }
+
+  m_clear({ what }) { if (what === "run" || what === "all") this.run = null; return {}; }
+
+  // ---- sessions
+  async m_sessionDetail({ sessionId }) {
+    const live = this.run?.results.find((r) => r.session_id === sessionId);
+    if (live) {
+      return { collection: "live", doc: { ...live, text: live.fingerprint }, anomaly: live.types.length ? live : null,
+               neighbours: live.neighbours, spl: this.rawSpl(live.entity) };
+    }
+    const rows = await this.state(`action=session session_id=${q(sessionId)}`, { phase: "Reading the baseline session" });
+    const m = JSON.parse(rows[0].json);
+    const signals = (m.signals || []).map((k) => (typeof k === "string" ? { kind: k } : k));
+    return { collection: "baseline", doc: { ...m, signals, end: m.end || m.start }, anomaly: null, neighbours: null, spl: this.rawSpl(m.entity) };
+  }
+
+  m_prompt({ sessionId }) {
+    const a = this.run?.results.find((r) => r.session_id === sessionId);
+    if (!a?.prompt) throw new Error("No prompt: the session is not an anomaly of the last run");
+    return { prompt: a.prompt };
+  }
+
+  async m_query({ sessionId, collection = "baseline", k = 10, scope = "any", entity, minScore, after, before }) {
+    const live = this.run?.results.find((r) => r.session_id === sessionId);
+    if (collection === "live") {
+      // search the last run in the page (exact cosine over its sparse vectors)
+      const src = live || (await this.m_sessionDetail({ sessionId })).doc;
+      if (!src.vector) throw new Error("No vector for that session");
+      const t0 = performance.now();
+      const qv = new Map(src.vector);
+      const ent = entity || src.entity;
+      const hits = [];
+      for (const r of this.run?.results || []) {
+        if (r.session_id === sessionId) continue;
+        if ((scope === "only" && r.entity !== ent) || (scope === "exclude" && r.entity === ent)) continue;
+        if ((after !== undefined && r.start < after) || (before !== undefined && r.start > before)) continue;
+        let s = 0;
+        for (const [j, v] of r.vector) { const x = qv.get(j); if (x !== undefined) s += x * v; }
+        if (minScore !== undefined && s < minScore) continue;
+        hits.push({ score: Math.round(s * 1e4) / 1e4, meta: { session_id: r.session_id, entity: r.entity, display: r.display, start: r.start }, text: r.fingerprint });
+      }
+      hits.sort((a, b) => b.score - a.score);
+      return { hits: hits.slice(0, k), searched: this.run?.results.length || 0, ms: performance.now() - t0, query: { nnz: qv.size } };
+    }
+    let args = `action=query k=${Number(k)} scope=${scope}`;
+    if (live) args += ` vector=${q(live.vector.map(([j, v]) => `${j}:${v}`).join(","))}`;
+    else args += ` session_id=${q(sessionId)}`;
+    if (entity || (live && scope !== "any")) args += ` entity=${q(entity || live.entity)}`;
+    if (minScore !== undefined) args += ` min_score=${Number(minScore)}`;
+    if (after !== undefined) args += ` after=${Number(after)}`;
+    if (before !== undefined) args += ` before=${Number(before)}`;
+    const rows = await this.state(args, { phase: "Searching the vector store" });
+    return JSON.parse(rows[0].json);
+  }
+
+  async m_vdbStats() {
+    const out = { baseline: this.info?.store || null, files: this.info?.files || null, path: this.info?.path || null };
+    if (this.run) out.live = sparseStats(this.run.results.map((r) => r.vector), this.info?.store?.dim || 2048, new Set(this.run.results.map((r) => r.entity)).size);
+    if (out.baseline) out.baseline = { ...out.baseline, entities: this.info.identities };
+    return out;
+  }
+
+  // ---- graph and map
+  async m_graph({ scope = "anomalies", entity, layout = "force", maxSessions = 1500 }) {
+    if (!this.run) throw new Error("No detection run yet");
+    this._progress("graph", 0, 0, "building graph");
+    await new Promise((r) => setTimeout(r, 0));
+    const data = buildGraph(this.run, { scope, entity, maxSessions });
+    data.pos = layout === "columns" ? columnsLayout(data) : forceLayout(data, { onProgress: (d, t, p) => this._progress("graph", d, t, p) });
+    return data;
+  }
+
+  async baselineVectors() {
+    const key = `${this.settings.baseline}|${this.info?.built}`;
+    if (this.vectors?.key !== key) {
+      const rows = await this.state("action=sessions", { phase: "Reading baseline vectors" });
+      this.vectors = { key, rows: jsonRows(rows) };
+    }
+    return this.vectors.rows;
+  }
+
+  async m_embeddingMap({ method = "pca", maxBaseline = 3000, maxLive = 6000, k = 15 }) {
+    const base = this.info ? await this.baselineVectors() : [];
+    const live = this.run?.results || [];
+    // deterministic sample: every n-th session
+    const sample = (arr, n) => (arr.length <= n ? arr : arr.filter((_, i) => i % Math.ceil(arr.length / n) === 0));
+    const b = sample(base, maxBaseline), l = sample(live, maxLive);
+    const items = [
+      ...b.map((r) => ({ kind: "baseline", session_id: r.session_id, entity: r.entity, types: [], nn_score: null, vector: r.vector })),
+      ...l.map((r) => ({ kind: "live", session_id: r.session_id, entity: r.entity, types: r.types, nn_score: r.nn_score, vector: r.vector })),
+    ];
+    const sparse = items.map((x) => ({ idx: Int32Array.from(x.vector, (p) => p[0]), val: Float32Array.from(x.vector, (p) => p[1]) }));
+    const dim = this.info?.store?.dim || 2048;
+    let xy;
+    this._progress("embeddingMap", 0, 0, method === "umap" ? "UMAP" : "PCA");
+    await new Promise((r) => setTimeout(r, 0));
+    if (method === "umap" && items.length > 5) {
+      const ctl = new AbortController();
+      this.abort = ctl;
+      try {
+        ({ xy } = await umapLayout(sparse, dim, { k, signal: ctl.signal, onProgress: (d, t, p) => this._progress("embeddingMap", d, t, p) }));
+      } finally { if (this.abort === ctl) this.abort = null; }
+    } else ({ xy } = pca2(sparse, dim));
+    const points = items.map((x, i) => ({ ...x, vector: undefined, x: xy[2 * i], y: xy[2 * i + 1] }));
+    return { method: method === "umap" && items.length > 5 ? "umap" : "pca", points, sampled: { baseline: [b.length, base.length], live: [l.length, live.length] } };
+  }
+
+  // ---- export
+  m_exportRun({ format }) {
+    const a = this.run?.anomalies || [];
+    if (format === "json") return { text: JSON.stringify({ summary: this.run?.summary, anomalies: a.map((x) => ({ ...x, vector: undefined })) }, null, 2), mime: "application/json" };
+    const cols = ["session_id", "entity", "display", "kind", "start", "end", "types", "nn_score", "own_history_score", "risk_score", "verdict", "summary", "signals", "catalogue", "attack_techniques"];
+    const lines = [cols.join(",")];
+    for (const x of a) {
+      const v = { ...x, start: new Date(x.start * 1000).toISOString(), end: new Date(x.end * 1000).toISOString(), risk_score: x.analysis.risk_score,
+                  verdict: x.analysis.verdict, summary: x.analysis.summary, signals: x.signals.map((s) => s.text), catalogue: x.analysis.catalogue,
+                  attack_techniques: x.analysis.attack_techniques };
+      lines.push(cols.map((c) => csvCell(v[c])).join(","));
+    }
+    return { text: lines.join("\n"), mime: "text/csv" };
+  }
+}

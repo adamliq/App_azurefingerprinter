@@ -230,9 +230,12 @@ None of them is flagged.
 * `entraprint splunk-app --out splunk/app` packages the same searches as an installable Splunk app,
   [`splunk/app/entraprint-<version>.spl`](splunk/app/README.md). It holds:
   * 120 scheduled alerts, shipped disabled, which run hourly and trigger on rows;
-  * entraprint's own anomaly detection, as two custom search commands, `entraprintbaseline` and
-    `entraprintdetect`. They run the engine in Splunk's Python without NumPy and give the same
-    results as the CLI. A nightly baseline search and an hourly anomaly alert use them;
+  * entraprint's own anomaly detection, as custom search commands, `entraprintbaseline`,
+    `entraprintdetect` and `entraprintstate`. They run the engine in Splunk's Python without NumPy
+    and give the same results as the CLI. A nightly baseline search and an hourly anomaly alert use them;
+  * the app's home page: fortiprint's page (overview, anomalies, identity graph, embedding map,
+    vector store, light and dark) on those commands, so the baseline stays on the search head.
+    Its source is [`splunk/ui/`](splunk/ui/README.md);
   * an `entraprint_base` macro for your index and sourcetype;
   * an overview dashboard.
 

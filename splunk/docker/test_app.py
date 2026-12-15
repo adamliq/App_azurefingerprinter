@@ -148,6 +148,9 @@ def engine_checks(sp: Splunk, a, check, dispatch, nows: list[int]) -> dict:
     want = sorted((x["session_id"], tuple(x["types"]), x["nn_score"], x["analysis"]["risk_score"],
                    x["analysis"]["verdict"], tuple(x["analysis"]["catalogue"])) for x in rep["anomalies"])
     v = Counter(r["verdict"] for r in rows)
+    # for the page check (page.cjs): where the baseline days end, and what the engine finds after
+    Path(a.out).mkdir(parents=True, exist_ok=True)
+    (Path(a.out) / "page_env.json").write_text(json.dumps({"cut": cut, "anomalies": len(rep["anomalies"])}))
     check("entraprintdetect finds what the CLI finds", got == want and len(got) > 0,
           f"{len(got)} anomalous sessions in Splunk, {len(want)} from the CLI engine "
           f"({v['likely_malicious']} likely malicious, {v['suspicious']} suspicious, {v['benign']} benign)")

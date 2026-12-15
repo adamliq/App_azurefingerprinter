@@ -1,8 +1,9 @@
 # entraprint Splunk app
 
 `entraprint-<version>.spl` is an installable Splunk app. It holds the 120 detection-catalogue searches from
-`entraprint spl` as scheduled alerts, and entraprint's own anomaly detection (the PLoB engine) as two
-custom search commands. `entraprint/` is the same app unpacked. Both are generated:
+`entraprint spl` as scheduled alerts, entraprint's own anomaly detection (the PLoB engine) as
+custom search commands, and fortiprint's page on top of them. `entraprint/` is the same app
+unpacked. Both are generated:
 
 ```
 entraprint splunk-app --out splunk/app        # options as for `entraprint spl`: --state, --break-glass, ...
@@ -12,8 +13,9 @@ entraprint splunk-app --out splunk/app        # options as for `entraprint spl`:
 |---|---|
 | 120 alerts, named `entraprint - <ID> <title>` | `default/savedsearches.conf` |
 | The data the searches read | macro `entraprint_base`, by default `index=azure sourcetype="mscs:azure:eventhub"` (`--index`, `--sourcetype`) |
-| Overview dashboard: detections enabled, alerts fired over time and by detection, the engine's anomalous sessions, the detection list | `default/data/ui/views/entraprint_overview.xml` (the app's home page) |
-| The anomaly detection engine: `entraprintbaseline` and `entraprintdetect` | `bin/`, `default/commands.conf`, `default/searchbnf.conf`; the engine's modules and the Splunk SDK's search command library in `bin/lib/` |
+| The entraprint page (the app's home page): fortiprint's UI on the engine's commands | `default/data/ui/views/entraprint.xml`, `appserver/static/pages/entraprint.js` (built from [`../ui/`](../ui/README.md)); `entraprint_classic.xml` and `appserver/static/classic_boot.js` for Splunk before 10.4; `THIRD-PARTY-NOTICES.txt` |
+| Overview dashboard: detections enabled, alerts fired over time and by detection, the engine's anomalous sessions, the detection list | `default/data/ui/views/entraprint_overview.xml` |
+| The anomaly detection engine: `entraprintbaseline`, `entraprintdetect` and `entraprintstate` | `bin/`, `default/commands.conf`, `default/searchbnf.conf`; the engine's modules and the Splunk SDK's search command library in `bin/lib/` |
 | Two engine searches: a nightly baseline and an hourly anomaly alert | `default/savedsearches.conf`, named `entraprint engine - ...` |
 
 ![entraprint overview dashboard after the test run](entraprint_overview.png)
@@ -78,6 +80,44 @@ Notes:
   vendored Splunk SDK for Python (3.0.2, Apache 2.0, in `splunk/vendor/`) requires. That is Splunk 10 or later.
 * **Analyst.** The commands use the offline heuristic analyst. The Claude analyst stays in the CLI.
 
+## The entraprint page
+
+The app opens on a full page with the same tabs, charts and graph as fortiprint's. fortiprint
+runs its engine in the browser; here the engine stays in Python on the search head, and the page
+runs it through Splunk searches as the logged-in user:
+
+| Tab | What it shows | Search behind it |
+|---|---|---|
+| Data & baseline | the baseline in use; build or rebuild it over a time range; auto-tune; detect over a time range, with per-run threshold overrides; the SPL | `entraprintbaseline`, `entraprintdetect output=ui`, `entraprintstate action=tune` |
+| Overview | sessions, anomalies, OUTLIER and CLUSTER counts; sessions over time against the threshold; the similarity histogram; the identities to look at; key signals per identity; the CLUSTER groups | (the last run) |
+| Anomalies | every anomaly (or every session) by risk, with filters and CSV/JSON export; for one session: the triage, ATT&CK and catalogue ids, recommended actions, key signals, the fingerprint, the nearest baseline sessions (any identity, own history, other identities), the sign-ins, the LLM prompt and a link to the raw events | `entraprintstate action=session` for a baseline neighbour |
+| Identity graph | identity → session → IP address and application, with failed sign-ins in red and CLUSTER members linked (sigma.js, ForceAtlas2 or columns) | (the last run) |
+| Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
+| Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
+| Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |
+
+`entraprintdetect output=ui` returns a `_run` summary row and then one row per session, anomalous
+or not, as JSON (fingerprint, signals, top 25 sign-in edges, neighbours, sparse vector; anomalies add
+the triage and the LLM prompt). For the demo's 127 sessions that is about 1.2 MB, in under a second.
+`| entraprintstate` is a generating command that reads a saved baseline:
+
+| `action=` | Returns |
+|---|---|
+| `list` | one row per saved baseline: name, sessions, identities, path |
+| `info` (default) | one row: sessions, identities, kinds, time span, configuration, store statistics, files |
+| `sessions` | one row per baseline session with its sparse vector (`text=t` adds the fingerprint) |
+| `session` | one baseline session (`session_id=`) with its fingerprint |
+| `tune` | the suggested outlier threshold (`outlier_pct=`, `margin=`) and the leave-one-out and cross-identity histograms |
+| `query` | the `k=` nearest baseline sessions to `session_id=` or `vector=<col:value,...>`; `entity=` with `scope=only\|exclude`, `min_score=`, `after=`, `before=` |
+| `set` | writes `outlier_threshold=` and/or `cluster_threshold=` into the baseline; needs `admin_all_objects`. The scheduled alert then uses them |
+
+The browser keeps only the last run, in page memory (gone on reload), and its preferences
+(baseline name, base search, time ranges, theme) in `localStorage`. The page is the
+`pages/splunk_ui_app.html` view type of Splunk 10.4 and later. On older Splunk, open
+*entraprint (classic)*, a Simple XML dashboard that loads the same page.
+
+![The entraprint page: overview of a detection run](entraprint_page.png)
+
 ## Install
 
 1. In Splunk Web, open *Apps → Manage Apps → Install app from file* and upload `entraprint-<version>.spl`.
@@ -132,14 +172,20 @@ limits, only the `azure` index created) and loads the demo tenant. It then check
     exactly what the engine finds in that run's 25-hour window. Each run with anomalies fires an
     alert, and running the same hour again is suppressed;
 * Splunk's own scheduler runs the alerts, the engine's alert included;
-* the overview dashboard renders with data in headless Chromium, the engine's panel included.
+* the overview dashboard renders with data in headless Chromium, the engine's panel included;
+* the page (`splunk/docker/page.cjs`, headless Chromium): it opens as the app's default view and
+  reads the default baseline; it switches to a new baseline, builds it over the baseline days and
+  auto-tunes it; detection over the live day finds exactly the engine's anomalies; every tab
+  renders (charts, anomaly detail and a baseline neighbour, the identity graph, the PCA and UMAP
+  maps, store statistics, query by example, tuning); thresholds save to the baseline; dark mode;
+  the classic dashboard mounts the same page; no page errors.
 
 `tests/test_entraprint.py::test_splunk_commands_match_cli` runs the packaged commands outside
 Splunk, under the chunked search command protocol, in a Python where NumPy cannot be imported.
 It checks them against the CLI.
 
 AppInspect (`splunk-appinspect inspect entraprint-<version>.spl --mode precert`, with and without
-`--included-tags cloud`) reports no errors or failures. It gives three warnings, all about the
+`--included-tags cloud`) reports no errors or failures, with the page's 1.3 MB bundle included. It gives three warnings, all about the
 vendored SDK and all informational: Python files are present, the SDK version is 3.0.2, and the
 SDK's `external_search_command.py` uses `subprocess`. The app does not use that module.
 

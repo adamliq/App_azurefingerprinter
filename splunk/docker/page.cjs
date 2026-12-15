@@ -1,0 +1,170 @@
+// Drive the entraprint page (fortiprint's UI on the engine's search commands) in Splunk Web
+// with headless Chromium: build a baseline, detect, and open every tab. Writes screenshots
+// and page.json to OUT, and exits 1 on any failed check or page error.
+//
+//   CUT=<epoch> BASE=http://localhost:8000 SPLUNK_PASSWORD=... OUT=dir node splunk/docker/page.cjs
+//
+// CUT splits the demo data: the baseline is built from [0, CUT), detection runs on [CUT, +10y).
+// The page builds its own baseline (ui<time>), so the scheduled searches' "default" is untouched.
+const { chromium } = require("playwright");
+const fs = require("fs");
+const path = require("path");
+
+const BASE = process.env.BASE || "http://localhost:8000";
+const OUT = process.env.OUT || "page-results";
+const CUT = process.env.CUT;
+const NAME = `ui${Date.now()}`;
+const EXPECT = process.env.EXPECT_ANOMALIES ? Number(process.env.EXPECT_ANOMALIES) : null;
+if (!CUT) { console.error("set CUT"); process.exit(2); }
+fs.mkdirSync(OUT, { recursive: true });
+
+const checks = [];
+const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail: String(detail) }); console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` - ${detail}` : ""}`); };
+
+(async () => {
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(`page error: ${e.message}`));
+  page.on("console", (m) => { if (m.type() === "error" && /entraprint|fp-|Uncaught/i.test(m.text())) errors.push(`console: ${m.text()}`); });
+  const shot = (name) => page.screenshot({ path: path.join(OUT, `${name}.png`), fullPage: false });
+  const tab = (name) => page.getByRole("tab", { name: new RegExp(`^${name}`) }).click();
+  const idle = async (timeout = 180000) => {
+    await page.waitForTimeout(300);
+    await page.waitForFunction(() => !document.querySelector(".fp-progress"), null, { timeout });
+  };
+  const toastText = () => page.$$eval(".fp-toast", (ts) => ts.map((t) => t.textContent).join(" | "));
+
+  await page.goto(`${BASE}/en-US/account/login`);
+  await page.fill("#username", process.env.SPLUNK_USER || "admin");
+  await page.fill("#password", process.env.SPLUNK_PASSWORD || "Entraprint-test-1");
+  await Promise.all([page.waitForNavigation(), page.click("input[type=submit]")]);
+
+  // the app opens on the page
+  await page.goto(`${BASE}/en-US/app/entraprint/`);
+  await page.waitForURL(/\/app\/entraprint\/entraprint(#.*)?$/, { timeout: 60000 });
+  await page.waitForSelector(".fp-header", { timeout: 60000 });
+  await idle();
+  const pill = await page.textContent(".fp-pills");
+  check("page opens as the app's default view", /baseline\s*default/.test(pill), pill.replace(/\s+/g, " ").trim());
+  check("reads the scheduled searches' baseline", /710\s*sessions/.test(pill), "default: 710 sessions");
+
+  // a baseline of its own
+  await tab("Settings");
+  await page.getByLabel("Baseline name").fill(NAME);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.waitForSelector("text=Saved (in this browser)", { timeout: 60000 });
+  check("settings switch the baseline", new RegExp(`baseline\\s*${NAME}\\s*· not built`).test(await page.textContent(".fp-pills")));
+  await tab("Data & baseline");
+  const ranges = page.locator(".fp-card").first();
+  await ranges.getByLabel("Earliest").fill("0");
+  await ranges.getByLabel("Latest").fill(String(CUT));
+  await ranges.getByLabel("Latest").press("Tab");
+  await page.getByRole("button", { name: /Build baseline/ }).click();
+  await idle(600000);
+  const built = await page.textContent(".fp-pills");
+  check("builds a baseline in Splunk (entraprintbaseline)", new RegExp(`${NAME}\\s*·\\s*710\\s*sessions`).test(built), `${built.replace(/\s+/g, " ").trim()} | ${await toastText()}`);
+  await page.getByRole("button", { name: "Auto-tune from baseline" }).click();
+  await idle();
+  check("auto-tune (entraprintstate action=tune)", /suggested outlier\s*0\.\d+/.test(await page.textContent("main")));
+  await shot("data");
+
+  // detect
+  const det = page.locator(".fp-card").nth(2);
+  await det.getByLabel("Earliest").fill(String(CUT));
+  await det.getByLabel("Latest").fill("+10y");
+  await det.getByLabel("Latest").press("Tab");
+  await page.getByRole("button", { name: "Analyse" }).click();
+  await idle(600000);
+  await page.waitForSelector(".fp-tiles", { timeout: 30000 });
+  const tiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+  const n = Number((tiles["Anomalous sessions"] || "").replace(/,/g, ""));
+  check("detects in Splunk (entraprintdetect output=ui)", n > 20 && (EXPECT === null || n === EXPECT), JSON.stringify(tiles));
+  await page.waitForTimeout(1200);
+  check("overview charts render", (await page.$$("main canvas")).length >= 4, `${(await page.$$("main canvas")).length} canvases`);
+  await shot("overview");
+
+  // anomalies + session panel
+  await tab("Anomalies");
+  await page.locator(".fp-table tbody tr.clickable").first().click();
+  await page.waitForSelector("text=Triage (heuristic)", { timeout: 30000 });
+  const panel = await page.textContent(".fp-grid.split > .fp-card:nth-child(2)");
+  check("anomaly detail: triage, signals, fingerprint, neighbours, sign-ins",
+    /Key signals/.test(panel) && /Fingerprint/.test(panel) && /Same identity/.test(panel) && /Sign-ins \(top/.test(panel), panel.slice(0, 120));
+  await shot("anomalies");
+  const nb = page.locator(".fp-nb .fp-link").first();
+  const nbId = await nb.textContent();
+  await nb.click();
+  await page.waitForSelector(`text=baseline (search head)`, { timeout: 60000 });
+  check("baseline neighbour opens (entraprintstate action=session)", (await page.textContent(".fp-grid.split > .fp-card:nth-child(2)")).includes(nbId), nbId);
+  await page.locator(".fp-table tbody tr.clickable").first().click();
+
+  // graph
+  await tab("Identity graph");
+  await idle();
+  await page.waitForSelector(".fp-graph canvas", { timeout: 60000 });
+  const gstats = await page.textContent(".fp-card .fp-small.fp-muted:last-child");
+  check("identity graph renders (sigma)", /identities · .* sessions · .* IPs · .* apps/.test(gstats), gstats);
+  await page.waitForTimeout(1500);
+  await shot("graph");
+
+  // embedding map
+  await tab("Embedding map");
+  await idle();
+  await page.waitForSelector("main canvas", { timeout: 60000 });
+  let info = await page.textContent("main");
+  check("embedding map PCA (baseline vectors from the search head)", /baseline 710 of 710 · live \d+ of \d+/.test(info), (info.match(/baseline [\d,]+ of [\d,]+ · live [\d,]+ of [\d,]+/) || [""])[0]);
+  await page.getByRole("button", { name: "UMAP" }).click();
+  await idle();
+  await page.waitForTimeout(800);
+  check("embedding map UMAP", (await page.textContent(".fp-seg button[aria-pressed=true]")) === "UMAP");
+  await shot("map");
+
+  // vector DB
+  await tab("Vector DB");
+  await page.waitForSelector("text=Non-zeros / vector", { timeout: 60000 });
+  const vt = await page.$$eval(".fp-tile", (ts) => ts.map((t) => `${t.querySelector(".label").textContent}=${t.querySelector(".value").textContent}`));
+  check("vector store statistics (entraprintstate action=info)", vt.some((x) => x === "Vectors=710"), vt.join(", "));
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  await idle();
+  await page.waitForSelector("text=hits from", { timeout: 60000 });
+  const hits = await page.textContent("text=hits from");
+  check("query by example (entraprintstate action=query)", /^10 hits from 710 vectors/.test(hits.trim()), hits.trim());
+  await page.getByRole("button", { name: "Run tuning" }).click();
+  await idle();
+  check("tuning charts", /Suggested OUTLIER/.test(await page.textContent("main")));
+  await shot("vdb");
+
+  // settings: thresholds need admin_all_objects (admin has it)
+  await tab("Settings");
+  await page.getByLabel("OUTLIER threshold").fill("0.81");
+  await page.getByRole("button", { name: "Save to the baseline" }).click();
+  await idle();
+  const saved = await toastText();
+  check("thresholds saved to the baseline (entraprintstate action=set)", /saved to the baseline/i.test(saved), saved);
+  await shot("settings");
+
+  // dark mode
+  await page.click("button[title='Toggle light/dark']");
+  await tab("Overview");
+  await page.waitForTimeout(1200);
+  check("dark mode", (await page.getAttribute(".fp-root", "data-theme")) === "dark");
+  await shot("overview-dark");
+
+  // the classic dashboard mounts the same page
+  await page.goto(`${BASE}/en-US/app/entraprint/entraprint_classic`);
+  await page.waitForSelector("#entraprint-classic-root .fp-header", { timeout: 60000 });
+  check("classic dashboard mounts the page", true);
+  // and the overview dashboard is still there
+  await page.goto(`${BASE}/en-US/app/entraprint/entraprint_overview`);
+  await page.waitForSelector(".dashboard-panel", { timeout: 60000 });
+  check("overview dashboard still served", true);
+
+  check("no page errors", !errors.length, errors.join(" | "));
+  await browser.close();
+  fs.writeFileSync(path.join(OUT, "page.json"), JSON.stringify({ checks, errors }, null, 1));
+  const failed = checks.filter((c) => !c.ok);
+  console.log(`${checks.length - failed.length} of ${checks.length} page checks passed`);
+  process.exit(failed.length ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(1); });

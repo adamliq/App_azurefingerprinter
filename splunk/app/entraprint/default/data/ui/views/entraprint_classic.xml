@@ -1,0 +1,11 @@
+<dashboard version="1.1" script="classic_boot.js" hideEdit="true" hideTitle="true" hideFilters="true">
+  <label>entraprint (classic)</label>
+  <description>The same page inside a Simple XML dashboard, for Splunk versions without the page template.</description>
+  <row>
+    <panel>
+      <html>
+        <div id="entraprint-classic-root"></div>
+      </html>
+    </panel>
+  </row>
+</dashboard>

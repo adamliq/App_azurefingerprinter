@@ -33,6 +33,16 @@ verdict, signals, catalogue ids and recommended actions.
    once per session (suppressed for 24 hours on session_id).
 3. The overview dashboard lists the anomalous sessions of the chosen time range.
 
+The app opens on the entraprint page (Splunk 10.4 or later; "entraprint (classic)" for older
+versions). It is fortiprint's page on these commands: build a baseline, run detection on any
+time range, and look at the result through an overview, an anomaly list with each session's
+triage, signals, fingerprint, nearest baseline sessions and sign-ins, an identity graph, an
+embedding map and the baseline's vector store. Every analysis runs on the search head; the
+page keeps the last run in memory only. A third command reads a saved baseline for it:
+    | entraprintstate action=list|info|sessions|session|tune|query|set
+(`set` writes the thresholds into the baseline and needs admin_all_objects.)
+THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.
+
 By hand:
     `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
     `entraprint_base` earliest=-24h | fields _raw | entraprintdetect

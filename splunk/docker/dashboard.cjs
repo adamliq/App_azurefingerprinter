@@ -17,9 +17,8 @@ const SHOT = process.env.SHOT || "entraprint_overview.png";
   await page.fill("#password", process.env.SPLUNK_PASSWORD || "Entraprint-test-1");
   await Promise.all([page.waitForNavigation(), page.click("input[type=submit]")]);
 
-  // the app's default view is the overview dashboard
-  await page.goto(`${BASE}/en-US/app/entraprint/`);
-  await page.waitForURL(/entraprint_overview/, { timeout: 60000 });
+  // the overview dashboard (the app opens on the page, which page.cjs checks)
+  await page.goto(`${BASE}/en-US/app/entraprint/entraprint_overview`);
   await page.waitForSelector(".dashboard-panel", { timeout: 60000 });
   // wait until no panel is still searching
   await page.waitForFunction(() => !document.querySelector(".progress-bar, .dashboard-element .msg .icon-loading, .splunk-message-container .waiting"), null, { timeout: 120000 }).catch(() => {});

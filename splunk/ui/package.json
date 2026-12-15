@@ -1,0 +1,23 @@
+{
+  "name": "entraprint-splunk-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "The entraprint Splunk app's page (built from fortiprint's UI); the engine runs in Splunk as Python search commands",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "echarts": "6.1.0",
+    "graphology": "0.26.0",
+    "graphology-layout-forceatlas2": "0.10.1",
+    "graphology-layout-noverlap": "0.4.2",
+    "preact": "11.3.0",
+    "sigma": "4.1.0",
+    "umap-js": "1.4.0"
+  }
+}

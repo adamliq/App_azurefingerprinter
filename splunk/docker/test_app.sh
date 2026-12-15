@@ -44,8 +44,13 @@ status=0
 python3 splunk/docker/test_app.py --plain "$WORK/plain/results.json" --demo "$WORK/demo" --out "$WORK/app-results" || status=$?
 if node -e 'require("playwright")' 2>/dev/null; then
   SHOT="$WORK/app-results/entraprint_overview.png" node splunk/docker/dashboard.cjs || status=1
+  # the page (fortiprint's UI on the engine's commands): build a baseline, detect, open every tab
+  PAGE_ENV="$WORK/app-results/page_env.json"
+  CUT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["cut"])' "$PAGE_ENV") \
+  EXPECT_ANOMALIES=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["anomalies"])' "$PAGE_ENV") \
+  OUT="$WORK/app-results/page" node splunk/docker/page.cjs || status=1
 else
-  echo "playwright not found: dashboard check skipped"
+  echo "playwright not found: dashboard and page checks skipped"
 fi
 echo "results: $WORK/app-results/APP_RESULTS.md"
 [ -n "${KEEP:-}" ] || docker rm -f "$NAME" >/dev/null

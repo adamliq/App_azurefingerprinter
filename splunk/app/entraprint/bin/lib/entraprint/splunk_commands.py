@@ -262,8 +262,8 @@ def _hist(values: list[float], bins: int = 40, lo: float | None = None, hi: floa
     """Pre-binned histogram, as the page's charts take it."""
     if not values:
         return {"lo": 0.0, "hi": 1.0, "counts": []}
-    lo = min(values) if lo is None else lo
-    lo = min(lo, hi - 1e-6)
+    lo = math.floor(min(values) * 100) / 100 if lo is None else lo  # a round axis start
+    lo = min(lo, hi - 0.01)
     w = (hi - lo) / bins
     counts = [0] * bins
     for v in values:

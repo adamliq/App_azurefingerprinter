@@ -1069,6 +1069,26 @@ def test_splunk_app_package(tmp_path):
         xml.dom.minidom.parse(str(f))
 
 
+def test_splunk_app_page(tmp_path):
+    """The app opens on the full-page UI (fortiprint's, built in splunk/ui), with a classic
+    fallback; the bundle is ASCII and its third-party notices ship with it."""
+    root, _ = write_app(tmp_path)
+    nav = (root / "default" / "data" / "ui" / "nav" / "default.xml").read_text()
+    assert '<view name="entraprint" default="true" />' in nav and '<view name="entraprint_overview" />' in nav
+    view = (root / "default" / "data" / "ui" / "views" / "entraprint.xml").read_text()
+    assert 'template="pages/splunk_ui_app.html"' in view
+    classic = (root / "default" / "data" / "ui" / "views" / "entraprint_classic.xml").read_text()
+    assert 'script="classic_boot.js"' in classic and 'id="entraprint-classic-root"' in classic
+    boot = (root / "appserver" / "static" / "classic_boot.js").read_text()
+    assert "pages/entraprint.js" in boot and "window.ENTRAPRINT_MANUAL = true" in boot
+    js = (root / "appserver" / "static" / "pages" / "entraprint.js").read_bytes()
+    assert js.isascii() and b"entraprintdetect baseline=" in js and b"entraprintstate" in js
+    assert b"window.Entraprint=" in js
+    notices = (root / "THIRD-PARTY-NOTICES.txt").read_text()
+    for pkg in ("preact", "echarts", "sigma", "graphology", "umap-js"):
+        assert f"\n{pkg} " in notices
+
+
 def test_splunk_app_in_the_repo_is_current(tmp_path):
     """splunk/app/ is `entraprint splunk-app` with the default configuration."""
     repo = Path(__file__).parent.parent / "splunk" / "app"

@@ -627,6 +627,18 @@ Three changes made the engine portable:
 * **Packaging.** `splunk-app` copies the engine's modules (not the CLI or the generators) and
   the vendored Splunk SDK for Python into `bin/lib/`.
 
+**The page.** The app opens on fortiprint's page (`splunk/ui/`): the same Preact components,
+ECharts charts, sigma.js graph, UMAP map and themes. fortiprint's page runs its engine in the
+browser and keeps its vector database in IndexedDB. entraprint's keeps the engine in one place,
+the Python on the search head, so the page, the scheduled alert and the CLI cannot drift apart.
+The page's `engine.js` answers fortiprint's engine calls with searches: `entraprintdetect
+output=ui` returns every session with its fingerprint, signals, sign-in edges, neighbours and
+sparse vector, and the generating command `entraprintstate` reads a saved baseline (statistics,
+sessions, nearest-neighbour queries, tuning, thresholds). The graph and the embedding map are
+computed on the page from those rows. The browser holds the last run in memory and its
+preferences, never the baseline. Changing a baseline's thresholds from the page needs
+`admin_all_objects`, because the scheduled alert reads them too.
+
 The hourly alert searches 25 hours and reports the sessions that ended in the last hour
 (`recent=3600`). Sessions are therefore rebuilt with their context. A session still running
 at the hour mark is reported again an hour later under the same `session_id`, which the alert's
@@ -724,6 +736,6 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
   untested against a live server.
 * **Data handling.** The default embedder and analyst keep everything local. The `openai` and
   `claude` options send fingerprints, which contain UPNs, IPs and locations, to that provider.
-* **Not ported (yet).** fortiprint's browser-only Splunk app. The entraprint Splunk app instead
-  runs the engine itself as search commands (section 10). The aggregate format
-  (`entraprint export`) is the intended interface for a Sentinel/KQL or browser front end.
+* **Not ported.** fortiprint's in-browser engine and IndexedDB vector database. The entraprint
+  page uses fortiprint's UI, but the engine runs as search commands on the search head (section 10).
+  The aggregate format (`entraprint export`) is the intended interface for a Sentinel/KQL front end.

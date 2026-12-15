@@ -262,15 +262,94 @@ iseval = 0
 
 
 NAV = f"""<nav search_view="search" color="#3C6E91">
-  <view name="{APP}_overview" default="true" />
+  <view name="{APP}" default="true" />
+  <view name="{APP}_overview" />
   <view name="search" />
   <collection label="Detections">
     <a href="/manager/{APP}/saved/searches?app={APP}&amp;count=200&amp;search=entraprint">All detections (enable / disable)</a>
     <view name="alerts" />
   </collection>
   <view name="reports" />
+  <view name="{APP}_classic" />
 </nav>
 """
+
+# The full-page app (fortiprint's UI on the engine's search commands), built by splunk/ui
+# (`npm run build`) into splunk/ui/dist, which is committed so the app builds without Node.
+UI_DIST = Path(__file__).resolve().parents[1] / "splunk" / "ui" / "dist"
+
+PAGE_VIEW = f"""<?xml version="1.0"?>
+<!-- Full-page app. Splunk Web (10.4+) renders it with the built-in
+     pages/splunk_ui_app.html template, which loads
+     appserver/static/pages/{APP}.js. Older Splunk: the {APP}_classic dashboard. -->
+<view template="pages/splunk_ui_app.html" type="html" isDashboard="False" isVisible="true">
+  <label>entraprint</label>
+</view>
+"""
+
+CLASSIC_VIEW = f"""<dashboard version="1.1" script="classic_boot.js" hideEdit="true" hideTitle="true" hideFilters="true">
+  <label>entraprint (classic)</label>
+  <description>The same page inside a Simple XML dashboard, for Splunk versions without the page template.</description>
+  <row>
+    <panel>
+      <html>
+        <div id="{APP}-classic-root"></div>
+      </html>
+    </panel>
+  </row>
+</dashboard>
+"""
+
+CLASSIC_BOOT = r"""// Loads the entraprint page bundle into the classic dashboard's HTML panel.
+// The bundle is loaded from the app's versioned static folder (/static/@<splunk build>-<app build>/
+// app/entraprint/), so browsers fetch the new files after an upgrade.
+(function () {
+  "use strict";
+  window.ENTRAPRINT_MANUAL = true;
+  var C = window.$C || {};
+  var seg = location.pathname.split("/").filter(Boolean);
+  var locale = C.LOCALE || seg[0] || "en-US";
+  var root = C.MRSPARKLE_ROOT_PATH || "";
+  // The versioned app folder, from this script's own URL or, since Simple XML may run this script
+  // without a <script> tag, from the app's dashboard.css link that Splunk adds to every dashboard.
+  var base = "", re = /^(.*\/static\/@[^\/]+\/app\/entraprint\/)/, m;
+  var cands = [document.currentScript && document.currentScript.src];
+  var els = document.querySelectorAll('script[src*="/app/entraprint/"], link[href*="/app/entraprint/"]');
+  for (var i = 0; i < els.length; i++) cands.push(els[i].src || els[i].href);
+  for (var j = 0; j < cands.length && !base; j++) if (cands[j] && (m = re.exec(cands[j]))) base = m[1];
+  if (!base) base = root + "/" + locale + "/static/app/entraprint/";
+  var script = document.createElement("script");
+  script.src = base + "pages/entraprint.js";
+  script.onload = function () {
+    var tries = 0;
+    (function wait() {
+      var el = document.getElementById("entraprint-classic-root");
+      if (el && window.Entraprint) { window.Entraprint.mount(el); return; }
+      if (tries++ < 100) setTimeout(wait, 100);
+      else if (el) el.textContent = "entraprint did not start: its page script loaded but did not initialise.";
+    })();
+  };
+  script.onerror = function () {
+    var el = document.getElementById("entraprint-classic-root");
+    if (el) el.textContent = "entraprint could not load " + script.src + ". Check that the app is installed and enabled.";
+  };
+  document.head.appendChild(script);
+})();
+"""
+
+
+def ui_files() -> dict[str, str]:
+    """The built page and its third-party notices."""
+    js, notices = UI_DIST / f"{APP}.js", UI_DIST / "THIRD-PARTY-NOTICES.txt"
+    if not js.is_file() or not notices.is_file():
+        raise FileNotFoundError(f"{js} is missing: build the page with `npm ci && npm run build` in splunk/ui")
+    return {
+        f"default/data/ui/views/{APP}.xml": PAGE_VIEW,
+        f"default/data/ui/views/{APP}_classic.xml": CLASSIC_VIEW,
+        "appserver/static/classic_boot.js": CLASSIC_BOOT,
+        f"appserver/static/pages/{APP}.js": js.read_text(encoding="ascii"),
+        "THIRD-PARTY-NOTICES.txt": notices.read_text(encoding="utf-8"),
+    }
 
 
 def dashboard(dets: list[Detection]) -> str:
@@ -416,6 +495,16 @@ verdict, signals, catalogue ids and recommended actions.
    once per session (suppressed for 24 hours on session_id).
 3. The overview dashboard lists the anomalous sessions of the chosen time range.
 
+The app opens on the entraprint page (Splunk 10.4 or later; "entraprint (classic)" for older
+versions). It is fortiprint's page on these commands: build a baseline, run detection on any
+time range, and look at the result through an overview, an anomaly list with each session's
+triage, signals, fingerprint, nearest baseline sessions and sign-ins, an identity graph, an
+embedding map and the baseline's vector store. Every analysis runs on the search head; the
+page keeps the last run in memory only. A third command reads a saved baseline for it:
+    | entraprintstate action=list|info|sessions|session|tune|query|set
+(`set` writes the thresholds into the baseline and needs admin_all_objects.)
+THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.
+
 By hand:
     `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
     `entraprint_base` earliest=-24h | fields _raw | entraprintdetect
@@ -454,6 +543,7 @@ def write_app(out_dir, cfg: Config | None = None, index: str = "azure",
         "metadata/default.meta": META,
         "README.md": README,
         **code_files(),
+        **ui_files(),
     }
     out = Path(out_dir)
     root = out / APP
