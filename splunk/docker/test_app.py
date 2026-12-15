@@ -250,7 +250,7 @@ def main() -> None:
                                                      {"count": 0, "search": f"eai:acl.app={APP}"})["entry"]
            if e["name"].startswith(f"{ENGINE} - ")}
     check("engine searches: baseline and anomaly alert, shipped disabled",
-          sorted(eng) == [BASELINE_SS, ALERT_SS] and all(x.get("disabled") in (True, "1", 1) for x in eng.values()),
+          sorted(eng) == sorted([BASELINE_SS, ALERT_SS]) and all(x.get("disabled") in (True, "1", 1) for x in eng.values()),
           ", ".join(sorted(eng)))
     cmds = {e["name"] for e in sp.call("GET", f"/servicesNS/-/{APP}/configs/conf-commands",
                                        {"count": 0, "search": f"eai:acl.app={APP}"})["entry"]}
