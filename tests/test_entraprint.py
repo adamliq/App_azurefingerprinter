@@ -199,6 +199,11 @@ def demo_data(tmp_path_factory):
 SPRAYED = {f"{u}@contoso.com.au" for u in ("olivia.smith", "noah.brown", "jack.taylor", "william.white",
                                            "oliver.anderson", "henry.chen", "lucas.lee", "thomas.robinson")}
 PAYROLL = "sp:9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a"
+RECON_HITS = {f"{u}@contoso.com.au" for u in ("charlotte.williams", "amelia.wilson", "ava.thompson", "leo.walker",
+                                              "chloe.harris", "zoe.ryan")}
+NOTETAKER = "sp:0d9c8b7a-6f5e-4d4c-a3b2-c1d0e9f8a7b6"
+GUEST = "dan.kowalski@fabrikam-supplies.com"
+OUTSIDE = RECON_HITS | {"probe:AS24940", NOTETAKER, "mia.martin@contoso.com.au", GUEST}
 
 
 def test_end_to_end_detects_planted_scenarios(demo_data):
@@ -230,8 +235,57 @@ def test_end_to_end_detects_planted_scenarios(demo_data):
     assert {s["kind"] for s in ben["signals"]} >= {"novel_country"}
     assert ben["analysis"]["risk_score"] < jane["analysis"]["risk_score"]
     # no false positives on ordinary sessions
-    assert set(by) <= SPRAYED | {"jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au",
-                                 "isla.johnson@contoso.com.au", PAYROLL}
+    assert set(by) <= SPRAYED | OUTSIDE | {"jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au",
+                                           "isla.johnson@contoso.com.au", PAYROLL}
+
+
+def test_attacks_from_outside_the_tenant(demo_data):
+    _, _, report, _ = demo_data
+    by = {a["entity"]: a for a in report["anomalies"]}
+    assert OUTSIDE <= set(by)
+    # an agent guessing account names: one probe session for the whole run, keyed on its network
+    probe = by["probe:AS24940"]
+    assert "OUTLIER" in probe["types"] and probe["analysis"]["verdict"] == "likely_malicious"
+    assert {"user_enumeration", "hosting_network", "scripted_client"} <= {s["kind"] for s in probe["signals"]}
+    assert probe["features"]["account_names_tried"] == 34
+    # ...and the real accounts it found form a cluster of their own
+    assert all("CLUSTER" in by[u]["types"] for u in RECON_HITS)
+    assert set(by["zoe.ryan@contoso.com.au"]["cluster"]["identities"]) == RECON_HITS
+    # consent phishing: both halves flagged and linked to each other
+    app, mia = by[NOTETAKER], by["mia.martin@contoso.com.au"]
+    assert "external_app" in {s["kind"] for s in app["signals"]}
+    assert "rare_app" in {s["kind"] for s in mia["signals"]}
+    assert app["related"]["signed_in_to_this_app_first"] == ["mia.martin@contoso.com.au"]
+    assert mia["related"]["app_sessions"] == [app["session_id"]]
+    # compromised supplier: the guest is profiled like a member
+    guest = by[GUEST]
+    assert guest["features"]["guest_home"] and guest["analysis"]["verdict"] == "likely_malicious"
+    assert {"novel_country", "hosting_network", "scripted_client"} <= {s["kind"] for s in guest["signals"]}
+
+
+def test_outside_baseline_noise_is_not_flagged(demo_data):
+    """Typos in user names, the sanctioned third-party app and the guest's normal days."""
+    _, _, report, _ = demo_data
+    ents = {a["entity"] for a in report["anomalies"]}
+    assert not {e for e in ents if e.startswith("probe:") and e != "probe:AS24940"}
+    assert "sp:4e3d2c1b-0a9f-48e7-b6d5-c4b3a2918f7e" not in ents  # Acme Meeting Rooms
+    guest = [a for a in report["anomalies"] if a["entity"] == GUEST]
+    assert len(guest) == 1  # only the night session, not the consultant's working day
+
+
+def test_unknown_account_names_are_keyed_on_the_network():
+    rec = json.loads(USER_FIX.read_text())["records"][0]
+    rec["properties"].update(autonomousSystemNumber=24940, userId="", status={"errorCode": 50034})
+    s = record_to_signin(rec)
+    assert s.kind == "probe" and s.entity == "probe:AS24940" and s.target == "jane.citizen@contoso.com.au"
+
+
+def test_rare_and_external_apps_wait_for_an_established_baseline():
+    from entraprint.baseline import ProfileStore
+    ps = ProfileStore()
+    assert not ps.established(1e9, 3)
+    ps.window_start = 1e9 - 4 * 86400
+    assert ps.established(1e9, 3)
 
 
 def test_quiet_agent_without_legacy_or_ropc_is_still_caught(demo_data):
@@ -273,7 +327,7 @@ def test_supplied_events_are_normal_for_the_demo_tenant(demo_data):
 def test_cluster_needs_no_near_exact_baseline_match(demo_data):
     state, live, report, _ = demo_data
     bots = [a for a in report["anomalies"] if "CLUSTER" in a["types"]]
-    assert len(bots) == 8 and all(a["nn_score"] < state.cfg.cluster_max_nn for a in bots)
+    assert len(bots) == 14 and all(a["nn_score"] < state.cfg.cluster_max_nn for a in bots)
     cfg = state.cfg
     try:
         state.cfg = replace(cfg, cluster_max_nn=min(a["nn_score"] for a in bots) - 0.01)
@@ -320,7 +374,7 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 12
+    assert len(report["anomalies"]) == 22
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too

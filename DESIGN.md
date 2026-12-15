@@ -102,6 +102,14 @@ principals from forming a single endless session.
   redelivered messages.
 * **ASN.** `autonomousSystemNumber` is missing from some records, including the supplied user
   sample. An ASN of 0 means unknown, and unknown is never treated as a new network.
+* **Names that aren't accounts.** A sign-in that fails with 50034 (the account does not exist)
+  is not keyed on the name that was tried. It is keyed on the source network, as
+  `probe:AS<n>`, and the name is kept as the session's target. A run of guesses then becomes one
+  session per network, and made-up names never become identities.
+* **Outside the tenant.** The parser keeps `userType`, `homeTenantId` and
+  `crossTenantAccessType` for users, and `appOwnerTenantId` for workload identities. A user is a
+  guest when the type is `Guest` or the home tenant differs from the tenant. An app is external
+  when its owner tenant is neither this tenant nor Microsoft's.
 
 ## 4. The fingerprint: signals first
 
@@ -138,6 +146,10 @@ User sign-ins from scripted HTTP clients: none/axios | ... Session Summary: User
 | Structure | `ca_failure`          | Conditional Access blocked a sign-in |
 | Structure | `scripted_client`     | User sign-ins from HTTP libraries and AI SDKs (`python-requests`, `python-httpx`, `aiohttp`, `OpenAI/Python`, `axios`, `curl`...) |
 | Structure | `client_switch`       | One IP new for this identity used both a scripted client and a browser/app client: user-agent spoofing after recon |
+| Pace      | `user_enumeration`    | Probe: ≥5 account names that don't exist, tried from one network (severity 3 from 20) |
+| Novelty   | `rare_app`            | User: an app no other identity in the tenant has used (consent phishing starts here) |
+| Structure | `external_app`        | First sign-in of a workload identity whose app is registered in another tenant |
+| Novelty   | `novel_access_path`   | User: a cross-tenant access type (`b2bCollaboration`, `passthrough`, `serviceProvider`...) new for the identity |
 | Structure | `ip_churn`            | User: ≥6 IPs with successful sign-ins in one session |
 | Structure | `high_failure_ratio`  | ≥30 % failed with ≥5 sign-ins (when there was no failure burst) |
 
@@ -159,7 +171,8 @@ Some rules follow from how sign-ins work:
 The hashing embedder weights:
 
 * signal tokens: 2 to 6;
-* identity kind: 2, which keeps users and workload identities apart;
+* identity kind: 2, which keeps users, workload identities and probes apart;
+* guest, and an app registered in another tenant: 1.5 each;
 * apps and resources: about 1 + log(count);
 * clients, countries, platforms, protocols, authentication requirements and error codes:
   about 0.5 to 1;
@@ -209,14 +222,68 @@ mailbox reads); that needs Graph activity logs or Defender for Cloud Apps. And n
 been tested against real ARTEX traffic: the scenario follows published descriptions of how such
 agents behave.
 
-## 6. Detection
+## 6. Attacks from outside the tenant
+
+Three ways in from outside leave a trace in your own tenant's sign-in logs, and each needs
+handling the per-identity model would otherwise get wrong.
+
+**Guessing account names.** An agent working through likely names (from LinkedIn, a breach
+list, or a generated `first.last` list) produces failed sign-ins for names that don't exist
+(50034). Keyed on the name, every guess would be its own identity with one sign-in, and nothing
+would connect them. Keyed on the source network, the run becomes one `probe:` session. It
+carries `user_enumeration`, the scripted client and the hosting network. Probes get no
+per-identity novelty: they never succeed, so they never build a history, and judging novelty
+against an empty history would fire every novelty signal at once. (An early version did exactly
+that. Ordinary username typos then became the nearest neighbour of real attacks, and raised
+their scores by up to 0.23.) The real accounts the agent finds fail with 50126 under their own
+names, and form a cluster.
+
+**Consent phishing.** A user is persuaded to grant an app registered in the attacker's tenant
+(often posing as an AI assistant or note-taker) access to their mail or files. The app then
+signs in with its *own* credentials, from wherever its publisher hosts it. Two halves appear:
+
+* the user signs in to an app nobody in the tenant has used (`rare_app`);
+* a workload identity owned by another tenant signs in for the first time (`external_app`).
+
+Both are flagged, and `detect` links them in the report (`related`): the app lists the users
+who signed in to it before it started on its own, and the user points to the app's session.
+Both deliberately stay at *suspicious* (4/10). Sign-in logs cannot tell a malicious app from a
+sanctioned one being set up, which produces exactly the same two halves. Telling them apart
+needs the consent itself: the permissions granted, the publisher, and whether it is verified.
+These are in AuditLogs, and the recommended actions point there.
+
+Tenant-new apps and identities need an established baseline. At the start of the baseline
+window every app is "new" to the store, although it existed long before. So `rare_app` and
+`external_app` only fire once the store holds `warmup_days` (3) of history. A sanctioned
+third-party app that signs in throughout the baseline is not flagged.
+
+**Partner and guest access.** A breached supplier's guest account is profiled like any member:
+its networks, countries, apps and hours. In the demo, the guest's normal days in Brisbane are
+not flagged, and a night session from OVH in France with `python-requests` is. A change in the
+cross-tenant access path itself (`novel_access_path`) is also a signal, for example a guest
+appearing through `passthrough` or a GDAP `serviceProvider` path.
+
+**What this cannot see:**
+
+* Enumeration through endpoints that don't create sign-ins (`GetCredentialType`, Autodiscover,
+  OneDrive URL probing). Many tools prefer these because they are silent.
+* What an external app does with the permissions it was granted. That needs AuditLogs (the
+  consent) and Microsoft Graph activity logs (the calls).
+
+Across four seeds every outside attack was flagged. The benign baseline traffic (typos, the
+sanctioned app, the guest's normal days) was never flagged. Seed 1 had one false positive: a
+two-sign-in evening mail check from a home network the user hadn't used during the baseline. It
+scored 3/10 on old signals, not on any of the outside-the-tenant ones. The consent-phishing user
+is the weakest detection (NN 0.78 to 0.84), because the rest of her day is normal.
+
+## 7. Detection
 
 The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities:
 
 * **Outlier.** The nearest-neighbour score across the whole baseline is below
-  `outlier_threshold`. The default is 0.90. On the demo tenant every benign live session scores
-  ≥0.90 across four seeds, every planted one scores ≤0.78, and `tune` picks 0.88 to 0.92. Run
-  `tune --apply` on your own baseline.
+  `outlier_threshold`. The default is 0.90. On the demo tenant, across four seeds, every planted
+  session scores ≤0.84, every benign one ≥0.92 apart from the one false positive described in
+  section 6, and `tune` picks 0.84 to 0.90. Run `tune --apply` on your own baseline.
 * **Cluster.** Sessions of **different identities** reach similarity ≥0.97. The cluster needs
   ≥3 identities, each member must carry a signal of severity ≥2, and no member may have a
   near-exact baseline match (≥0.98). This is the password-spray and phishing-campaign pattern.
@@ -225,7 +292,7 @@ The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities
 * **Learning.** `detect --learn` folds unflagged sessions into the baseline, in time order.
   Flagged sessions are never learned automatically.
 
-## 7. AI analyst
+## 8. AI analyst
 
 The analyst is the same as fortiprint's, with an identity-specific system prompt:
 
@@ -245,7 +312,7 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
     find where the password or token was taken from;
   * for workload identities, audit "Add service principal credentials" and rotate secrets.
 
-## 8. Deployment notes and limitations
+## 9. Deployment notes and limitations
 
 * **Licensing and latency.** User sign-in logs need Entra ID P1/P2. Diagnostic settings deliver
   within minutes, but a sign-in can arrive late, so run `detect` on windows that have settled.

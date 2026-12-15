@@ -44,7 +44,7 @@ def _wanted(kind: str, kinds: str) -> bool:
         return True
     if kinds == "sp":
         return kind in ("sp", "mi")
-    return kind == kinds
+    return kind in ("user", "probe")  # kinds == "user"
 
 
 def sessionize(signins: Iterable[SignIn], cfg: Config) -> list[Session]:

@@ -34,7 +34,7 @@ from .sessionize import Session
 
 SEVERITY_WEIGHT = {1: 2.0, 2: 4.0, 3: 6.0}
 _RISK_SEV = {"low": 1, "medium": 2, "high": 3}
-KIND_NAMES = {"user": "User", "sp": "Service principal", "mi": "Managed identity"}
+KIND_NAMES = {"user": "User", "sp": "Service principal", "mi": "Managed identity", "probe": "Probe"}
 
 
 @dataclass
@@ -99,6 +99,8 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     prof = profiles.get(agg.entity)
     has_history = prof is not None and prof.sessions >= cfg.min_history
     is_user = agg.kind == "user"
+    person = agg.kind in ("user", "probe")  # signs in as a person would (or pretends to)
+    established = profiles.established(agg.start, cfg.warmup_days)
     hosting = {**HOSTING_ASNS, **{int(a): "hosting (configured)" for a in cfg.hosting_asns}}
 
     # --------------------------------------------------------------- features
@@ -159,12 +161,17 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         "risk_level": agg.risk_level,
         "error_codes": dict(sorted(errors.items())),
         "identity_history_sessions": prof.sessions if prof else 0,
+        "guest_home": agg.guest_home,
+        "external_owner": agg.external_owner,
+        "account_names_tried": len(agg.targets),
     }
 
     signals: list[Signal] = []
 
     # ------------------------------------------------------------ NOVELTY
-    if not has_history:
+    if agg.kind == "probe":
+        pass  # not an account: it has no history of its own (failed attempts are never learned)
+    elif not has_history:
         signals.append(Signal("novelty", "new_identity", 1,
                               f"Identity has little or no history ({features['identity_history_sessions']} prior sessions)"))
     else:
@@ -226,7 +233,29 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         signals.append(Signal("novelty", "rare_network", sev,
                               f"Networks no other identity in the baseline uses: {_short_list(names, 4)}",
                               names, [f"AS{a}" for a in rare]))
-    if is_user:
+    if has_history and is_user and agg.cross_tenant:
+        new_xt = [x for x in agg.cross_tenant if x not in prof.access_paths]
+        if new_xt:
+            signals.append(Signal("novelty", "novel_access_path", 2,
+                                  f"Cross-tenant access type new for this identity: {_short_list(new_xt)}",
+                                  new_xt, new_xt))
+    if is_user and established:
+        # An app nobody in the tenant has used before: consent phishing ("AI notetaker", "PDF
+        # assistant") starts with one user signing in to an app registered in the attacker's tenant.
+        tenant_new = sorted(app_name[a] for a, _ in top_apps
+                            if profiles.app_popularity(a, exclude=agg.entity) == 0
+                            and not (prof is not None and a in prof.apps))
+        if tenant_new:
+            signals.append(Signal("novelty", "rare_app", 2,
+                                  f"Applications no other identity in the tenant has used: {_short_list(tenant_new, 3)}",
+                                  tenant_new))
+    if agg.external_owner and prof is None and established:
+        res_names = [res_name[r] for r, _ in top_res]
+        signals.append(Signal("structure", "external_app", 3,
+                              f"First sign-in of an application registered in another tenant "
+                              f"({agg.external_owner}), to {_short_list(res_names, 3)}: a new consent?",
+                              [agg.external_owner], ["external_app"]))
+    if person:
         hosted = [a for a in asns if a.isdigit() and int(a) in hosting
                   and not (prof is not None and a in prof.asns)]
         if hosted:
@@ -252,6 +281,11 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         f_ips = sorted({e.ip for e in edges if e.failures})
         signals.append(Signal("pace", "failure_burst", 3,
                               f"Failed sign-in burst: {failures} failures from {len(f_ips)} IPs", f_ips))
+    if agg.kind == "probe" and len(agg.targets) >= cfg.enum_names:
+        names = list(agg.targets)
+        signals.append(Signal("pace", "user_enumeration", 3 if len(names) >= 4 * cfg.enum_names else 2,
+                              f"Sign-in attempts for {len(names)} account names that don't exist in the tenant "
+                              f"(e.g. {_short_list(names, 3)})", names))
     if agg.mfa_failures >= cfg.mfa_failures:
         signals.append(Signal("pace", "mfa_fatigue", 3,
                               f"Repeated MFA denials/failures: {agg.mfa_failures}"))
@@ -293,7 +327,7 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     if agg.ca_failures:
         signals.append(Signal("structure", "ca_failure", 2,
                               f"Conditional Access blocked {agg.ca_failures} sign-ins"))
-    if is_user:
+    if person:
         scripted = sorted(p for p in agg.platforms if is_scripted(p.split("/", 1)[1]))
         if scripted:
             signals.append(Signal("structure", "scripted_client", 2,
@@ -326,6 +360,12 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     err_txt = ", ".join(f"{c} {ERROR_NAMES.get(int(c), '')} x{v}".replace("  ", " ")
                         for c, v in sorted(errors.items(), key=lambda kv: (-kv[1], kv[0]))[:4]) or "none"
     who = agg.display if agg.display == agg.entity else f"{agg.display} ({agg.entity})"
+    if agg.guest_home:
+        who += f", guest from tenant {agg.guest_home}"
+    if agg.external_owner:
+        who += f", app registered in tenant {agg.external_owner}"
+    if agg.kind == "probe":
+        who += f", {len(agg.targets)} account names tried"
     summary = (
         f"{KIND_NAMES.get(agg.kind, agg.kind)} {who} active from {when} for {agg.end - agg.start:.0f}s. "
         f"{n} sign-ins ({interactive} interactive, {successes} succeeded, {failures} failed, "
@@ -352,6 +392,14 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         for tag in sig.tags[:10]:
             tokens[f"sig:{sig.kind}:{tag}"] += w / 2
     tokens[f"kind:{agg.kind}"] += 2.0
+    if agg.guest_home:
+        tokens["guest"] += 1.5
+    if agg.external_owner:
+        tokens["owner:external"] += 1.5
+    for x in agg.cross_tenant:
+        tokens[f"xtenant:{x}"] += 0.5
+    if agg.kind == "probe":
+        tokens[f"b:targets:{_bucket(len(agg.targets))}"] += 1
     for a, c in top_apps:
         tokens[f"app:{a}"] += 1 + math.log1p(c)
     for r, c in top_res:

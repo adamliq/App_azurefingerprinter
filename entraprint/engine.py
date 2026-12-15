@@ -180,6 +180,7 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
             "features": fp.features,
             "edges": edge_table(r["session"]),
         })
+    _link_external_apps(anomalies, results)
 
     if learn:
         clean = [r["session"] for r in results if not r["types"]]
@@ -196,6 +197,35 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
         },
         "anomalies": anomalies,
     }
+
+
+def _link_external_apps(anomalies: list[dict], results: list[dict]) -> None:
+    """Join the two halves of a consent grant: the user who first signed in to a tenant-new app,
+    and the app (registered in another tenant) signing in with its own credentials. Neither half
+    proves malice - a sanctioned app being set up looks the same - but the analyst needs both."""
+    users_by_app: dict[str, list[tuple[float, str]]] = {}
+    for r in results:
+        agg = r["session"]
+        if agg.kind == "user":
+            for e in agg.edges:
+                users_by_app.setdefault(e.app_id, []).append((e.first, agg.entity))
+    flagged = {a["session_id"]: a for a in anomalies}
+    for r in results:
+        agg = r["session"]
+        if not agg.external_owner or agg.session_id not in flagged:
+            continue
+        app_ids = {e.app_id for e in agg.edges}
+        users = sorted({u for a in app_ids for t, u in users_by_app.get(a, []) if t <= agg.start})
+        if users:
+            flagged[agg.session_id]["related"] = {
+                "signed_in_to_this_app_first": users,
+                "note": "users who signed in to this app before it started signing in on its own: "
+                        "likely the consent grant"}
+        for a in anomalies:
+            if a["entity"] in users and any(s["kind"] == "rare_app" for s in a["signals"]):
+                a["related"] = {"app_sessions": [agg.session_id],
+                                "note": f"the app this user signed in to then signed in with its own "
+                                        f"credentials ({agg.display}, registered in tenant {agg.external_owner})"}
 
 
 def tune(state: State, outlier_pct: float = 0.5, margin: float = 0.02) -> dict:

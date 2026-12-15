@@ -24,7 +24,11 @@ Typical malicious explanations include adversary-in-the-middle phishing and sess
 replay, password spraying and brute force, MFA fatigue, device-code phishing, legacy \
 authentication abuse, stolen or newly added service principal credentials, and autonomous \
 AI attack agents (ARTEX and similar), which work at machine speed, retry refused sign-ins \
-with other methods and may switch to a spoofed browser user agent after reconnaissance. Score risk \
+with other methods and may switch to a spoofed browser user agent after reconnaissance. \
+Attacks from outside the tenant show up as sign-in attempts for account names that do not \
+exist (enumeration), applications registered in another tenant signing in for the first time \
+(consent phishing, often disguised as AI assistants or note-takers), and B2B guests or \
+partner access paths behaving unlike their history (a compromised supplier). Score risk \
 from 0 (benign) to 10 (confirmed compromise); risk_score must equal the sum of the \
 risk_factors score_modifiers, clamped to 0-10."""
 
@@ -86,6 +90,10 @@ _TECHNIQUES = {
     "risky_sign_in": "T1078.004 Valid Accounts: Cloud Accounts",
     "client_switch": "T1036 Masquerading (user-agent spoofing)",
     "auth_cycling": "T1550.001 Use Alternate Authentication Material: Application Access Token",
+    "user_enumeration": "T1589.002 Gather Victim Identity Information: Email Addresses",
+    "rare_app": "T1528 Steal Application Access Token (illicit consent grant)",
+    "external_app": "T1528 Steal Application Access Token (illicit consent grant)",
+    "novel_access_path": "T1199 Trusted Relationship",
 }
 _TAKEOVER = {"impossible_travel", "novel_country", "hosting_network", "rare_network", "scripted_client",
              "resource_burst", "risky_protocol", "risky_sign_in", "legacy_auth", "client_switch",
@@ -95,7 +103,7 @@ _TAKEOVER = {"impossible_travel", "novel_country", "hosting_network", "rare_netw
 def build_prompt(anomaly: dict, anomaly_type: str) -> str:
     evidence = {k: anomaly[k] for k in (
         "session_id", "entity", "display", "kind", "types", "nn_score", "own_history_score", "cluster",
-        "signals", "fingerprint", "features", "edges") if k in anomaly}
+        "related", "signals", "fingerprint", "features", "edges") if k in anomaly}
     return (f"{CONTEXT[anomaly_type]}\n\nSESSION EVIDENCE (JSON):\n"
             f"{json.dumps(evidence, indent=1, default=str)}\n\n"
             "Return your assessment in the required JSON format.")
@@ -138,8 +146,21 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
     who = a.get("display") or a["entity"]
     feats = a.get("features") or {}
     acts = []
-    if a.get("kind", "user") == "user":
+    kind = a.get("kind", "user")
+    if kind == "probe":
+        acts.append("Nobody here owns these names: block the source network with a Conditional Access named "
+                    "location or at the edge, and watch for a password spray against the names that do exist")
+        acts.append("Expect follow-up: look for sign-ins to real accounts from the same networks and user agents")
+    elif kind == "user":
         acts.append(f"Confirm the sign-ins with {who} (or their manager) out of band")
+        if "rare_app" in kinds:
+            acts.append("Check Enterprise applications for a consent granted by this user to the new app: who "
+                        "registered it (publisher, owner tenant), which delegated permissions it holds; revoke "
+                        "the grant and disable the service principal if it is not sanctioned, and restrict "
+                        "user consent to verified publishers")
+        if kinds & {"novel_access_path"} or (a.get("features") or {}).get("guest_home"):
+            acts.append("For a guest or cross-tenant path: contact the partner's security team, review cross-tenant "
+                        "access settings (inbound trust of their MFA and device claims), and limit the guest's access")
         if feats.get("successes", 0) and kinds & _TAKEOVER:
             acts.append("If not confirmed: revoke refresh tokens and sessions (revokeSignInSessions), reset the "
                         "password, remove recently registered MFA methods, and review inbox rules, OAuth "
@@ -156,6 +177,15 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
             acts.append("Enable number matching and additional context for Authenticator push notifications")
     else:
         acts.append(f"Ask the owner of {who} whether this activity, network and credential are expected")
+        rel = (a.get("related") or {}).get("signed_in_to_this_app_first")
+        if "external_app" in kinds and rel:
+            acts.append(f"Ask {', '.join(rel)} what they consented to and why; consent phishing usually poses as an "
+                        "AI assistant, note-taker or document tool")
+        if "external_app" in kinds:
+            acts.append("An app registered in another tenant is using its own credentials here: find the consent "
+                        "(AuditLogs 'Consent to application', 'Add app role assignment to service principal'), "
+                        "review its application permissions (Mail.Read, Files.Read.All...), and disable the service "
+                        "principal until the publisher is verified")
         if kinds & {"novel_credential", "novel_network", "novel_ip", "rare_network", "novel_resource"}:
             acts.append("Review AuditLogs for 'Add service principal credentials' and 'Update application' on "
                         "this app; remove unknown secrets or certificates, rotate the rest, and review its API "

@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from .config import INTERRUPT_CODES, SIGNIN_CATEGORIES, ua_family
+from .config import INTERRUPT_CODES, SIGNIN_CATEGORIES, UNKNOWN_ACCOUNT_CODES, ua_family
 
 _FRAC = re.compile(r"(\.\d{1,6})\d*")
 
@@ -37,8 +37,8 @@ class SignIn:
     ts: float
     id: str
     category: str
-    kind: str              # user | sp | mi
-    entity: str            # user: UPN (lower case); sp/mi: "sp:<servicePrincipalId>"
+    kind: str              # user | sp | mi | probe (a name that is not an account in this tenant)
+    entity: str            # user: UPN (lower case); sp/mi: "sp:<servicePrincipalId>"; probe: "probe:AS<n>"
     display: str           # user display name / service principal name
     app_id: str
     app: str
@@ -69,6 +69,11 @@ class SignIn:
     managed: bool = False
     cred_key: str = ""     # servicePrincipalCredentialKeyId / thumbprint / federatedCredentialId
     tenant: str = ""
+    target: str = ""         # probe: the account name that was tried
+    user_type: str = ""      # Member | Guest
+    home_tenant: str = ""    # the identity's home tenant (differs from `tenant` for B2B guests)
+    cross_tenant: str = ""   # crossTenantAccessType: none | b2bCollaboration | passthrough | serviceProvider ...
+    app_owner_tenant: str = ""  # service principals: the tenant that registered the application
 
     @property
     def success(self) -> bool:
@@ -143,12 +148,21 @@ def record_to_signin(rec: dict) -> SignIn | None:
     if ts is None:
         return None
 
+    status = p.get("status") or {}
+    error_code = _int(status.get("errorCode"), _int(rec.get("resultType")))
+    target = ""
     if kind == "user":
         upn = (p.get("userPrincipalName") or "").strip().lower()
         entity = upn or (p.get("userId") or "")
         display = p.get("userDisplayName") or rec.get("identity") or upn
         client = p.get("clientAppUsed") or ""
         cred_key = ""
+        if error_code in UNKNOWN_ACCOUNT_CODES:
+            # Not an account here: key on where the attempt came from, not on the made-up name.
+            asn = _int(p.get("autonomousSystemNumber"))
+            kind, target = "probe", upn
+            entity = f"probe:AS{asn}" if asn else f"probe:{p.get('ipAddress') or rec.get('callerIpAddress') or '?'}"
+            display = f"Unknown account names from {entity[6:]}"
     else:
         spid = p.get("servicePrincipalId") or p.get("appId") or ""
         entity = f"sp:{spid}"
@@ -163,7 +177,6 @@ def record_to_signin(rec: dict) -> SignIn | None:
     if isinstance(loc, str):  # some exports flatten it
         loc = {"countryOrRegion": loc}
     geo = loc.get("geoCoordinates") or {}
-    status = p.get("status") or {}
     dev = p.get("deviceDetail") or {}
     mfa = p.get("mfaDetail") or {}
     mfa_method = mfa.get("authMethod") or ""
@@ -196,7 +209,7 @@ def record_to_signin(rec: dict) -> SignIn | None:
         lat=lat, lon=lon,
         client=client,
         interactive=bool(p.get("isInteractive", rec.get("category") == "SignInLogs")),
-        error_code=_int(status.get("errorCode"), _int(rec.get("resultType"))),
+        error_code=error_code,
         failure_reason=status.get("failureReason") or "",
         auth_requirement=p.get("authenticationRequirement") or "",
         mfa_method=mfa_method,
@@ -213,6 +226,11 @@ def record_to_signin(rec: dict) -> SignIn | None:
         managed=bool(dev.get("isManaged")),
         cred_key=cred_key,
         tenant=rec.get("tenantId") or p.get("resourceTenantId") or "",
+        target=target,
+        user_type=p.get("userType") or "",
+        home_tenant=p.get("homeTenantId") or "",
+        cross_tenant=p.get("crossTenantAccessType") or "",
+        app_owner_tenant=p.get("appOwnerTenantId") or "",
     )
 
 

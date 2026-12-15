@@ -11,9 +11,16 @@ from dataclasses import asdict, dataclass, field
 SIGNIN_CATEGORIES = {
     "SignInLogs": "user",
     "NonInteractiveUserSignInLogs": "user",
-    "ServicePrincipalSignInLogs": "sp",
+    "ServicePrincipalSignInLogs": "sp",  # "probe" (unknown account names) is derived, see parser
     "ManagedIdentitySignInLogs": "mi",
 }
+
+# Sign-ins for account names that don't exist in the tenant. They are keyed on the source network
+# ("probe:AS20473") instead of the made-up name, so an enumeration run becomes one session.
+UNKNOWN_ACCOUNT_CODES = {50034}
+
+# Tenants that own Microsoft's first-party applications.
+MICROSOFT_TENANTS = {"f8cdef31-a31e-4b4a-93e4-5f571e91255a", "72f988bf-86f1-41af-91ab-2d7cd011db47"}
 
 # Error codes that interrupt a sign-in (the user is asked for more) rather than fail it.
 # They are neither a success nor a failure; an attacker who sees 50076 has a valid password.
@@ -132,11 +139,14 @@ class Config:
     travel_min_km: float = 500.0   # ...over more than this distance => impossible travel
     max_ips_user: int = 6          # distinct IPs with successful sign-ins in one user session
     cycling_methods: int = 3       # distinct sign-in methods tried from one new IP, after a failure
+    enum_names: int = 5            # account names that don't exist, tried from one network => enumeration
+    warmup_days: float = 3.0       # identities/apps first seen this early in the baseline already existed
     hosting_asns: list[int] = field(default_factory=list)  # extra hosting/VPS ASNs for your region
 
     # --- detection ------------------------------------------------------------
-    # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1, 2, 3, 7) every benign
-    # live session scores >= 0.90 and every planted one <= 0.78; `tune` picks 0.88-0.92.
+    # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1, 2, 3, 7) every planted
+    # session scores <= 0.84 and every benign one >= 0.92 but one (DESIGN.md, section 6);
+    # `tune` picks 0.84-0.90.
     # Re-run `tune` on your own baseline.
     outlier_threshold: float = 0.90
     cluster_threshold: float = 0.97   # cross-identity similarity above this => CLUSTER member

@@ -13,7 +13,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
-from .config import MFA_FAILURE_CODES, CA_BLOCK_CODES, Config, haversine_km
+from .config import MFA_FAILURE_CODES, CA_BLOCK_CODES, MICROSOFT_TENANTS, Config, haversine_km
 from .parser import SignIn
 from .sessionize import Session
 
@@ -83,6 +83,11 @@ class SessionAgg:
     #   methods:   "client|protocol" sign-in methods tried, with "failed" ones listed separately
     #   success_after_failure: a sign-in succeeded after one from this IP had failed or been interrupted
     ip_detail: dict[str, dict] = field(default_factory=dict)
+    # outside the tenant
+    targets: dict[str, int] = field(default_factory=dict)        # probe: account names tried
+    external_owner: str = ""   # workload identity whose app is registered in another (non-Microsoft) tenant
+    guest_home: str = ""       # B2B guest: the home tenant
+    cross_tenant: dict[str, int] = field(default_factory=dict)   # crossTenantAccessType other than none
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -146,6 +151,8 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
     locs: list[dict] = []
     ok_plats, ok_creds, ok_protos = set(), set(), set()
     ip_detail: dict[str, dict] = {}
+    targets, xt = Counter(), Counter()
+    external_owner = guest_home = ""
     first = s.events[0]
     for e in s.events:
         k = (e.ip, e.app_id, e.resource_id, e.client)
@@ -164,9 +171,18 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         times[k].append(e.ts)
 
         cats[e.category] += 1
+        if e.target:
+            targets[e.target] += 1
+        if e.app_owner_tenant and e.tenant and e.app_owner_tenant != e.tenant \
+                and e.app_owner_tenant not in MICROSOFT_TENANTS:
+            external_owner = e.app_owner_tenant
+        if e.kind == "user" and (e.user_type == "Guest" or (e.home_tenant and e.tenant and e.home_tenant != e.tenant)):
+            guest_home = e.home_tenant or "?"
+        if e.cross_tenant and e.cross_tenant != "none":
+            xt[e.cross_tenant] += 1
         d = ip_detail.setdefault(e.ip, {"platforms": [], "methods": [], "failed": [],
                                         "success_after_failure": False, "_bad": False})
-        if e.kind == "user" and e.platform not in d["platforms"]:
+        if e.kind in ("user", "probe") and e.platform not in d["platforms"]:
             d["platforms"].append(e.platform)
         method = f"{e.client or '?'}|{e.protocol if e.protocol and e.protocol != 'none' else 'standard'}"
         if method not in d["methods"]:
@@ -177,7 +193,7 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
             d["_bad"] = True
         elif d["_bad"]:
             d["success_after_failure"] = True
-        if e.kind == "user":
+        if e.kind in ("user", "probe"):
             plats[e.platform] += 1
             if e.device_id:
                 devs[e.device_id] += 1
@@ -232,4 +248,6 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         first_loc=locs[0] if locs else None, last_loc=locs[-1] if locs else None,
         ok_platforms=sorted(ok_plats), ok_cred_keys=sorted(ok_creds), ok_protocols=sorted(ok_protos),
         ip_detail={ip: {k: v for k, v in d.items() if k != "_bad"} for ip, d in sorted(ip_detail.items())},
+        targets=dict(sorted(targets.items())), external_owner=external_owner, guest_home=guest_home,
+        cross_tenant=dict(sorted(xt.items())),
     )

@@ -120,7 +120,7 @@ class Writer:
     def user(self, ts: float, u: User, app, res, net, *, interactive: bool, client: str, ua: str,
              os_: str, browser: str, error: int = 0, failure: str = "", mfa: str = "", requirement: str = "",
              protocol: str = "none", managed: bool = True, risk: str = "none", risk_events=(),
-             category: str | None = None) -> None:
+             category: str | None = None, guest_home: str | None = None, cross: str = "none") -> None:
         rng = self.rng
         ip, asn, city, state, cc, lat, lon = net
         rid = _uuid(rng)
@@ -128,15 +128,15 @@ class Writer:
         corr = _uuid(rng)
         props = {
             "id": rid, "createdDateTime": _iso(ts) + "+00:00",
-            "userDisplayName": u.display, "userPrincipalName": u.upn, "userId": u.id, "userType": "Member",
+            "userDisplayName": u.display, "userPrincipalName": u.upn, "userId": u.id, "userType": "Guest" if guest_home else "Member",
             "appId": app[0], "appDisplayName": app[1], "resourceId": res[0], "resourceDisplayName": res[1],
-            "resourceTenantId": TENANT, "homeTenantId": TENANT, "ipAddress": ip, "autonomousSystemNumber": asn,
+            "resourceTenantId": TENANT, "homeTenantId": guest_home or TENANT, "ipAddress": ip, "autonomousSystemNumber": asn,
             "clientAppUsed": client, "userAgent": ua, "correlationId": corr, "originalRequestId": _uuid(rng),
             "isInteractive": interactive,
             "authenticationRequirement": requirement or ("multiFactorAuthentication" if interactive
                                                          else "singleFactorAuthentication"),
             "tokenIssuerName": "", "tokenIssuerType": "AzureAD",
-            "processingTimeInMilliseconds": rng.randint(40, 400), "crossTenantAccessType": "none",
+            "processingTimeInMilliseconds": rng.randint(40, 400), "crossTenantAccessType": cross,
             "conditionalAccessStatus": "success" if not error else "notApplied",
             "appliedConditionalAccessPolicies": [],
             "status": ({"errorCode": 0, "additionalDetails": "MFA requirement satisfied by claim in the token"}
@@ -166,7 +166,7 @@ class Writer:
         rid = _uuid(rng)
         props = {
             "id": rid, "createdDateTime": _iso(ts) + "+00:00",
-            "appId": sp["app_id"], "appDisplayName": sp["name"], "appOwnerTenantId": TENANT,
+            "appId": sp["app_id"], "appDisplayName": sp["name"], "appOwnerTenantId": sp.get("owner", TENANT),
             "servicePrincipalId": sp["id"], "servicePrincipalName": sp["name"],
             "servicePrincipalCredentialKeyId": cred_key if cred_key is not None else sp.get("key", ""),
             "servicePrincipalCredentialThumbprint": sp.get("thumbprint", ""),
@@ -436,6 +436,112 @@ def traveller(w: Writer, u: User, day: datetime) -> None:
     work_session(w, u, start, 8, akl)
 
 
+# ------------------------------------------------------------------ outside the tenant
+FABRIKAM = "3d2c1b0a-9f8e-4d7c-b6a5-4f3e2d1c0b9a"      # a supplier whose consultant is a B2B guest
+ACME_TENANT = "6f1e2d3c-4b5a-4c69-8d7e-1f2a3b4c5d6e"   # publisher of a sanctioned third-party app
+EVIL_TENANT = "a9b8c7d6-e5f4-4a3b-9c2d-1e0f9a8b7c6d"   # the attacker's own tenant
+AWS_US = ("54.85.120.17", 16509, "Ashburn", "Virginia", "US", 39.0438, -77.4874)
+ACME = {"name": "Acme Meeting Rooms", "id": "4e3d2c1b-0a9f-48e7-b6d5-c4b3a2918f7e",
+        "app_id": "b7a6c5d4-e3f2-4a1b-8c9d-0e1f2a3b4c5d", "cred": "clientSecret", "owner": ACME_TENANT,
+        "key": "c3b2a1f0-e9d8-47c6-b5a4-938271605f4e"}
+NOTETAKER_APP = ("5b8e1c2a-7d4f-4e3a-9b6c-2f1d0e9a8b7c", "MeetingMind AI Notetaker")
+NOTETAKER = {"name": NOTETAKER_APP[1], "id": "0d9c8b7a-6f5e-4d4c-a3b2-c1d0e9f8a7b6", "app_id": NOTETAKER_APP[0],
+             "cred": "clientSecret", "owner": EVIL_TENANT, "key": "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b"}
+COMMON_FIRST = ["michael", "sarah", "david", "emma", "daniel", "jessica", "matthew", "laura", "andrew", "rachel",
+                "joshua", "hannah", "ryan", "megan", "nathan", "kate", "adam", "lucy", "luke", "anna"]
+COMMON_LAST = ["smith", "jones", "brown", "wilson", "taylor", "nguyen", "lee", "martin", "white", "kelly"]
+
+
+class Ghost:
+    """A name tried against the tenant that isn't an account (or an external guest)."""
+
+    def __init__(self, upn: str, display: str = "", id_: str = ""):
+        self.upn, self.display, self.id, self.device_id, self.name = upn, display, id_, "", upn.split("@")[0]
+        self.mac = False
+
+
+GUEST = Ghost("dan.kowalski@fabrikam-supplies.com", "Dan Kowalski (Fabrikam)", "e2d1c0b9-a8f7-4e6d-9c5b-4a3f2e1d0c9b")
+GUEST_NET = ("198.51.100.120", 4764, "Brisbane", "Queensland", "AU", -27.4698, 153.0251)
+GUEST_UA = dict(ua=UA_CHROME_MAC, os_="MacOs", browser="Chrome 131.0.0", managed=False)
+
+
+def outside_day(w: Writer, day: datetime, users: list[User]) -> None:
+    """Ordinary contact with the outside world: typos in user names, a sanctioned third-party app
+    registered in its publisher's tenant, and a supplier's consultant working as a B2B guest."""
+    rng = w.rng
+    for u in users:
+        if rng.random() < 0.02:  # mistyped user name: 50034 from the user's own network
+            n = u.name
+            i = rng.randrange(1, len(n) - 1)
+            typo = Ghost(f"{n[:i] + n[i + 1:]}@{DOMAIN}")
+            net = OFFICE_NET if u.office else u.home
+            t = (day + timedelta(hours=rng.uniform(8, 17))).timestamp()
+            w.user(t, typo, OFFICEHOME, R_GRAPH, net, interactive=True, client="Browser", error=50034,
+                   failure="The user account does not exist in the directory.", **_desktop(u), managed=False)
+    for h in (9, 15):  # the room-booking app reads calendars twice a day, from its publisher's AWS
+        t = (day + timedelta(hours=h, minutes=rng.uniform(0, 20))).timestamp()
+        for _ in range(rng.randint(2, 4)):
+            w.workload(t, ACME, R_GRAPH, AWS_US)
+            t += rng.uniform(5, 60)
+    if rng.random() < 0.7:  # the guest consultant, most days
+        t = (day + timedelta(hours=9, minutes=rng.uniform(0, 90))).timestamp()
+        w.user(t, GUEST, OFFICEHOME, R_SPO, GUEST_NET, interactive=True, client="Browser",
+               mfa="Mobile app notification", guest_home=FABRIKAM, cross="b2bCollaboration", **GUEST_UA)
+        for _ in range(rng.randint(2, 6)):
+            t += rng.uniform(600, 2400)
+            w.user(t, GUEST, OFFICEHOME, R_SPO, GUEST_NET, interactive=False, client="Browser",
+                   guest_home=FABRIKAM, cross="b2bCollaboration", **GUEST_UA)
+
+
+def external_recon(w: Writer, real: list[User], day: datetime) -> None:
+    """An AI agent outside the tenant guessing account names at machine speed (ROPC, python-httpx).
+    Most guesses aren't accounts here (50034); the real ones it finds get a wrong password (50126)."""
+    rng = w.rng
+    net = ("192.0.2.140", 24940, "Falkenstein", "Saxony", "DE", 50.4779, 12.3713)
+    guesses = [Ghost(f"{f}.{l}@{DOMAIN}") for f in COMMON_FIRST for l in COMMON_LAST]
+    rng.shuffle(guesses)
+    tries = guesses[:34] + real
+    rng.shuffle(tries)
+    t = (day + timedelta(hours=2, minutes=30)).timestamp()
+    httpx = dict(ua="python-httpx/0.27.0", os_="", browser="", managed=False)
+    for u in tries:
+        exists = isinstance(u, User)
+        w.user(t, u, OFFICE, R_EXO, net, interactive=True, client="Mobile Apps and Desktop clients",
+               protocol="ropc", requirement="singleFactorAuthentication", error=50126 if exists else 50034,
+               failure="Invalid username or password or Invalid on-premise username or password." if exists
+               else "The user account does not exist in the directory.", **httpx)
+        t += rng.uniform(1.5, 4)
+
+
+def consent_phishing(w: Writer, u: User, day: datetime) -> None:
+    """Mia consents to an 'AI notetaker' registered in the attacker's tenant. Her sign-in looks normal
+    (office, her laptop, MFA); the app then reads mail with its own secret from a cloud host."""
+    rng = w.rng
+    start = (day + timedelta(hours=8, minutes=35)).timestamp()
+    work_session(w, u, start, 8.5, OFFICE_NET)
+    t = (day + timedelta(hours=10, minutes=5)).timestamp()
+    w.user(t, u, NOTETAKER_APP, R_GRAPH, OFFICE_NET, interactive=True, client="Browser",
+           mfa="Mobile app notification", **_desktop(u))
+    t += 15 * 60
+    for _ in range(24):
+        w.workload(t, NOTETAKER, rng.choice([R_GRAPH, R_GRAPH, R_GRAPH, R_EXO]), AWS_US)
+        t += rng.uniform(240, 360)
+
+
+def compromised_guest(w: Writer, day: datetime) -> None:
+    """The supplier is breached: the guest's account is driven from a VPS at night, pulling SharePoint."""
+    rng = w.rng
+    net = ("192.0.2.88", 16276, "Roubaix", "Hauts-de-France", "FR", 50.6942, 3.1746)
+    t = (day + timedelta(hours=23, minutes=30)).timestamp()
+    req = dict(ua="python-requests/2.32.3", os_="", browser="", managed=False)
+    w.user(t, GUEST, OFFICEHOME, R_SPO, net, interactive=True, client="Browser",
+           mfa="Previously satisfied", guest_home=FABRIKAM, cross="b2bCollaboration", **req)
+    for res in [R_SPO, R_GRAPH, R_SPO, R_SPO, R_GRAPH, R_SPO, R_SPO, R_SPO]:
+        t += rng.uniform(20, 90)
+        w.user(t, GUEST, OFFICE, res, net, interactive=False, client="Mobile Apps and Desktop clients",
+               guest_home=FABRIKAM, cross="b2bCollaboration", **req)
+
+
 def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
     rng = random.Random(seed)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -448,20 +554,26 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
         day = day0 + timedelta(days=d)
         users_day(wb, day, users)
         workloads_day(wb, day)
+        outside_day(wb, day, users)
     base_path = out_dir / "baseline.jsonl"
     wb.write(base_path)
 
     wl = Writer(rng)
     live = day0 + timedelta(days=days)
-    jane, ben, isla = by_name["jane.citizen"], by_name["ben.nguyen"], by_name["isla.johnson"]
-    users_day(wl, live, users, skip={jane.name, ben.name, isla.name})
+    jane, ben, isla, mia = (by_name[n] for n in ("jane.citizen", "ben.nguyen", "isla.johnson", "mia.martin"))
+    users_day(wl, live, users, skip={jane.name, ben.name, isla.name, mia.name})
     workloads_day(wl, live)
+    outside_day(wl, live, users)
     aitm(wl, jane, live)
     victims = [users[i] for i in (2, 5, 7, 9, 11, 13, 17, 19)]  # olivia.smith ... thomas.robinson
     spray(wl, victims, live)
     sp_abuse(wl, live)
     traveller(wl, ben, live)
     agentic(wl, isla, live)
+    # from outside the tenant
+    external_recon(wl, [users[i] for i in (4, 6, 12, 15, 16, 18)], live)  # charlotte.williams ... zoe.ryan
+    consent_phishing(wl, mia, live)
+    compromised_guest(wl, live)
     live_path = out_dir / "live.jsonl"
     wl.write(live_path, duplicate=3)
     return base_path, live_path

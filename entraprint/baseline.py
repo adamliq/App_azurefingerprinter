@@ -20,7 +20,7 @@ from pathlib import Path
 from .aggregate import SessionAgg
 
 _SETS = ("ips", "asns", "countries", "apps", "resources", "clients", "platforms", "cred_keys",
-         "protocols", "hours")
+         "protocols", "hours", "access_paths")
 
 
 @dataclass
@@ -36,6 +36,7 @@ class IdentityProfile:
     cred_keys: set[str] = field(default_factory=set)
     protocols: set[str] = field(default_factory=set)
     hours: set[str] = field(default_factory=set)         # UTC hour of session start, "00".."23"
+    access_paths: set[str] = field(default_factory=set)  # crossTenantAccessType values used
     first_seen: float = 0.0
     last_seen: float = 0.0
     last_loc: dict | None = None
@@ -49,8 +50,17 @@ class ProfileStore:
     def __init__(self) -> None:
         self.identities: dict[str, IdentityProfile] = defaultdict(IdentityProfile)
         self.asn_identities: dict[str, set[str]] = defaultdict(set)  # asn -> identities
+        self.app_identities: dict[str, set[str]] = defaultdict(set)  # app id -> identities (successful)
+        self.window_start: float | None = None  # first session the store has seen
+
+    def established(self, ts: float, warmup_days: float) -> bool:
+        """True once the store has `warmup_days` of history before `ts`. Until then, an identity or
+        app that is new to the store most likely existed before the baseline window began."""
+        return self.window_start is not None and ts - self.window_start >= warmup_days * 86400
 
     def update(self, agg: SessionAgg) -> None:
+        if self.window_start is None or agg.start < self.window_start:
+            self.window_start = agg.start
         h = self.identities[agg.entity]
         h.sessions += 1
         h.first_seen = h.first_seen or agg.start
@@ -67,11 +77,13 @@ class ProfileStore:
             if e.country:
                 h.countries.add(e.country)
             h.apps.add(e.app_id)
+            self.app_identities[e.app_id].add(agg.entity)
             h.resources.add(e.resource_id)
             h.clients.add(e.client)
         h.platforms.update(agg.ok_platforms)
         h.cred_keys.update(agg.ok_cred_keys)
         h.protocols.update(agg.ok_protocols)
+        h.access_paths.update(agg.cross_tenant)
         if agg.last_loc and (h.last_loc is None or agg.last_loc["ts"] >= h.last_loc["ts"]):
             h.last_loc = agg.last_loc
 
@@ -80,6 +92,12 @@ class ProfileStore:
 
     def asn_popularity(self, asn: int | str, exclude: str | None = None) -> int:
         ids = self.asn_identities.get(str(asn))
+        if not ids:
+            return 0
+        return len(ids) - (1 if exclude in ids else 0)
+
+    def app_popularity(self, app_id: str, exclude: str | None = None) -> int:
+        ids = self.app_identities.get(app_id)
         if not ids:
             return 0
         return len(ids) - (1 if exclude in ids else 0)
@@ -94,6 +112,8 @@ class ProfileStore:
                 for k, v in self.identities.items()
             },
             "asn_identities": {k: sorted(v) for k, v in self.asn_identities.items()},
+            "app_identities": {k: sorted(v) for k, v in self.app_identities.items()},
+            "window_start": self.window_start,
         }
         path.write_text(json.dumps(data))
 
@@ -107,4 +127,7 @@ class ProfileStore:
                 last_loc=v.get("last_loc"), **{f: set(v.get(f, [])) for f in _SETS})
         for k, v in data["asn_identities"].items():
             ps.asn_identities[k] = set(v)
+        for k, v in data.get("app_identities", {}).items():
+            ps.app_identities[k] = set(v)
+        ps.window_start = data.get("window_start")
         return ps
