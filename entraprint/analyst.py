@@ -1,0 +1,203 @@
+"""Context-aware AI analyst.
+
+As in PLoB, the instructions depend on *why* a session was flagged: an
+OUTLIER asks "what makes this unique?", a CLUSTER asks "is this a campaign?".
+
+Backends:
+* ``heuristic`` - offline, deterministic scoring from the key signals.
+* ``claude``    - Claude via the Anthropic SDK with a JSON-schema response.
+"""
+from __future__ import annotations
+
+import json
+
+SYSTEM_PROMPT = """You are a senior SOC analyst triaging behavioural anomalies detected in \
+Microsoft Entra ID sign-in logs (interactive and non-interactive user sign-ins, service \
+principal and managed identity sign-ins). You have sign-in metadata only: identity, \
+application, resource, client type, IP, network (ASN), geolocation, device platform, \
+authentication requirement and method, Conditional Access outcome, Entra ID Protection risk \
+and error codes. There are no mailbox, audit or resource-level logs, so reason about what \
+the sign-in pattern implies and be explicit about what cannot be known from sign-ins alone \
+(for example, whether a token was used to read mail). Typical benign explanations include \
+travel, VPNs, new devices, new apps rolled out by IT, and automation owned by the tenant. \
+Typical malicious explanations include adversary-in-the-middle phishing and session-token \
+replay, password spraying and brute force, MFA fatigue, device-code phishing, legacy \
+authentication abuse, and stolen or newly added service principal credentials. Score risk \
+from 0 (benign) to 10 (confirmed compromise); risk_score must equal the sum of the \
+risk_factors score_modifiers, clamped to 0-10."""
+
+CONTEXT = {
+    "OUTLIER": (
+        "CONTEXT FOR THIS ANALYSIS: You are analysing an OUTLIER. This identity session is less "
+        "similar to anything in the historical baseline than the outlier threshold. Your primary "
+        "goal is to determine WHY this session is so unique. Focus on never-before-seen countries, "
+        "networks and hosting providers, impossible travel, scripted clients, new applications and "
+        "sensitive resources (Graph, Azure Resource Manager, Key Vault), new service principal "
+        "credentials, legacy or device-code flows, risk detections and failures."
+    ),
+    "CLUSTER": (
+        "CONTEXT FOR THIS ANALYSIS: You are analysing a session from a CLUSTER of near-identical "
+        "sessions belonging to DIFFERENT identities. Your primary goal is to determine whether this "
+        "is a coordinated attack (password spray, phishing campaign, token-replay kit, a set of "
+        "compromised service principals) versus sanctioned activity (an IT rollout, a migration, "
+        "sibling automation accounts). Focus on shared source networks and clients, the lack of "
+        "variation, the timing and order of attempts, and the error codes returned."
+    ),
+}
+
+RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "verdict": {"type": "string", "enum": ["benign", "suspicious", "likely_malicious"]},
+        "risk_factors": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"score_modifier": {"type": "integer"}, "explanation": {"type": "string"}},
+                "required": ["score_modifier", "explanation"],
+                "additionalProperties": False,
+            },
+        },
+        "risk_score": {"type": "integer"},
+        "attack_techniques": {"type": "array", "items": {"type": "string"},
+                              "description": "MITRE ATT&CK technique IDs and names suggested by the pattern"},
+        "recommended_actions": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["summary", "verdict", "risk_factors", "risk_score", "attack_techniques", "recommended_actions"],
+    "additionalProperties": False,
+}
+
+_TECHNIQUES = {
+    "impossible_travel": "T1550.001 Use Alternate Authentication Material: Application Access Token",
+    "novel_country": "T1078.004 Valid Accounts: Cloud Accounts",
+    "hosting_network": "T1078.004 Valid Accounts: Cloud Accounts",
+    "rare_network": "T1078.004 Valid Accounts: Cloud Accounts",
+    "scripted_client": "T1059.009 Command and Scripting Interpreter: Cloud API",
+    "resource_burst": "T1526 Cloud Service Discovery",
+    "failure_burst": "T1110.001 Brute Force: Password Guessing",
+    "high_failure_ratio": "T1110 Brute Force",
+    "mfa_fatigue": "T1621 Multi-Factor Authentication Request Generation",
+    "legacy_auth": "T1078.004 Valid Accounts: Cloud Accounts (legacy protocol)",
+    "risky_protocol": "T1528 Steal Application Access Token",
+    "novel_credential": "T1098.001 Account Manipulation: Additional Cloud Credentials",
+    "risky_sign_in": "T1078.004 Valid Accounts: Cloud Accounts",
+}
+_TAKEOVER = {"impossible_travel", "novel_country", "hosting_network", "rare_network", "scripted_client",
+             "resource_burst", "risky_protocol", "risky_sign_in", "legacy_auth"}
+
+
+def build_prompt(anomaly: dict, anomaly_type: str) -> str:
+    evidence = {k: anomaly[k] for k in (
+        "session_id", "entity", "display", "kind", "types", "nn_score", "own_history_score", "cluster",
+        "signals", "fingerprint", "features", "edges") if k in anomaly}
+    return (f"{CONTEXT[anomaly_type]}\n\nSESSION EVIDENCE (JSON):\n"
+            f"{json.dumps(evidence, indent=1, default=str)}\n\n"
+            "Return your assessment in the required JSON format.")
+
+
+def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
+    factors = []
+    for s in anomaly["signals"]:
+        if s["kind"] == "new_identity":
+            continue
+        factors.append({"score_modifier": s["severity"], "explanation": s["text"]})
+    if anomaly_type == "CLUSTER" and anomaly.get("cluster"):
+        c = anomaly["cluster"]
+        factors.append({"score_modifier": 2, "explanation":
+                        f"Near-identical behaviour from {len(c['identities'])} identities "
+                        f"(similarity {c['min_similarity']}-{c['max_similarity']}) suggests a coordinated campaign"})
+    if anomaly["nn_score"] < 0.5:
+        factors.append({"score_modifier": 1,
+                        "explanation": f"Very low similarity to any baseline session ({anomaly['nn_score']})"})
+    score = max(0, min(10, sum(f["score_modifier"] for f in factors)))
+    verdict = "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
+    kinds = {s["kind"] for s in anomaly["signals"]}
+    techniques = {_TECHNIQUES[k] for k in kinds if k in _TECHNIQUES}
+    feats = anomaly.get("features") or {}
+    if "CLUSTER" in anomaly["types"] and feats.get("failures"):
+        techniques.add("T1110.003 Brute Force: Password Spraying")
+    who = anomaly.get("display") or anomaly["entity"]
+    return {
+        "summary": f"{anomaly_type} session for {who}: "
+                   + ("; ".join(s["text"] for s in anomaly["signals"][:3]) or "no strong key signals"),
+        "verdict": verdict,
+        "risk_factors": factors,
+        "risk_score": score,
+        "attack_techniques": sorted(techniques),
+        "recommended_actions": _actions(kinds, anomaly),
+    }
+
+
+def _actions(kinds: set[str], a: dict) -> list[str]:
+    who = a.get("display") or a["entity"]
+    feats = a.get("features") or {}
+    acts = []
+    if a.get("kind", "user") == "user":
+        acts.append(f"Confirm the sign-ins with {who} (or their manager) out of band")
+        if feats.get("successes", 0) and kinds & _TAKEOVER:
+            acts.append("If not confirmed: revoke refresh tokens and sessions (revokeSignInSessions), reset the "
+                        "password, remove recently registered MFA methods, and review inbox rules, OAuth "
+                        "consents and app registrations created since the session started")
+        if feats.get("failures", 0) or feats.get("interrupts", 0):
+            acts.append("Block the source networks with a Conditional Access named location, confirm legacy "
+                        "authentication is blocked, and check for attempts that returned 50076/50074 (the "
+                        "password was correct and only MFA stopped the sign-in)")
+        if "mfa_fatigue" in kinds:
+            acts.append("Enable number matching and additional context for Authenticator push notifications")
+    else:
+        acts.append(f"Ask the owner of {who} whether this activity, network and credential are expected")
+        if kinds & {"novel_credential", "novel_network", "novel_ip", "rare_network", "novel_resource"}:
+            acts.append("Review AuditLogs for 'Add service principal credentials' and 'Update application' on "
+                        "this app; remove unknown secrets or certificates, rotate the rest, and review its API "
+                        "permissions and Azure role assignments")
+            acts.append("Restrict the workload identity to its known networks with Conditional Access for "
+                        "workload identities, and review Graph and Azure activity logs for the session window")
+    if "CLUSTER" in a["types"]:
+        acts.append("Pivot on the shared networks, clients and user agents across the clustered identities to "
+                    "scope the campaign and find other targeted identities")
+    return acts
+
+
+class ClaudeAnalyst:
+    def __init__(self, model: str = "claude-opus-5-5", effort: str = "medium"):
+        import anthropic  # optional dependency: pip install anthropic
+        self.client = anthropic.Anthropic()
+        self.model, self.effort = model, effort
+
+    def analyse(self, anomaly: dict, anomaly_type: str) -> dict:
+        resp = self.client.beta.messages.create(
+            model=self.model,
+            max_tokens=16000,
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",  # re-run on a fallback model if the request is declined
+            system=SYSTEM_PROMPT,
+            output_config={"effort": self.effort,
+                           "format": {"type": "json_schema", "schema": RESPONSE_SCHEMA}},
+            messages=[{"role": "user", "content": build_prompt(anomaly, anomaly_type)}],
+        )
+        if resp.stop_reason == "refusal":
+            raise RuntimeError(f"model declined the analysis: {resp.stop_details}")
+        text = next(b.text for b in resp.content if b.type == "text")
+        return json.loads(text)
+
+
+def analyse_all(report: dict, backend: str = "heuristic", model: str | None = None) -> dict:
+    llm = None
+    if backend == "claude":
+        try:
+            llm = ClaudeAnalyst(model=model or "claude-opus-5-5")
+        except Exception as e:  # SDK missing / no credentials: degrade to heuristic
+            report["analyst_error"] = f"Claude analyst unavailable ({e!r}); used heuristic analyst"
+            print(f"warning: {report['analyst_error']}")
+    for a in report["anomalies"]:
+        atype = "CLUSTER" if "CLUSTER" in a["types"] else "OUTLIER"
+        if llm:
+            try:
+                a["analysis"] = {"backend": "claude", **llm.analyse(a, atype)}
+                continue
+            except Exception as e:  # fall back so one failure doesn't lose the report
+                a["analysis_error"] = repr(e)
+        a["analysis"] = {"backend": "heuristic", **heuristic_analysis(a, atype)}
+    report["anomalies"].sort(key=lambda a: -a["analysis"]["risk_score"])
+    return report

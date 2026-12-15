@@ -1,0 +1,354 @@
+"""Signal-amplified identity-session fingerprints.
+
+The lesson from PLoB: a plain summary of activity makes a malicious session
+look like any other session that uses the same common apps. So we first
+compute *Key Signals* along three pillars and put them at the front of the
+fingerprint (and give them heavy weight in the token vector):
+
+* Novelty   - countries, networks (ASNs), IPs, apps, resources, clients,
+              platforms and credentials this identity has never used;
+              networks no other identity in the tenant uses; hosting networks.
+* Pace      - impossible travel; token bursts across many resources;
+              brute-force failure bursts; MFA fatigue.
+* Structure - legacy authentication, device-code / ROPC flows, Entra ID
+              Protection risk, Conditional Access failures, scripted clients,
+              high failure ratios, IP churn.
+
+Fingerprints are computed from ``SessionAgg`` aggregates only, and every
+ordering is explicit, so they are reproducible from exported aggregates.
+"""
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+
+from .aggregate import SessionAgg, aggregate, fastest_hop
+from .baseline import ProfileStore, start_hour
+from .config import (ERROR_NAMES, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
+                     Config, is_scripted)
+from .sessionize import Session
+
+SEVERITY_WEIGHT = {1: 2.0, 2: 4.0, 3: 6.0}
+_RISK_SEV = {"low": 1, "medium": 2, "high": 3}
+KIND_NAMES = {"user": "User", "sp": "Service principal", "mi": "Managed identity"}
+
+
+@dataclass
+class Signal:
+    pillar: str     # novelty | pace | structure
+    kind: str       # machine-readable, e.g. impossible_travel
+    severity: int   # 1 (weak) .. 3 (strong)
+    text: str       # human-readable, goes into the fingerprint
+    details: list[str] = field(default_factory=list)  # display only
+    tags: list[str] = field(default_factory=list)     # become embedding tokens
+
+
+@dataclass
+class Fingerprint:
+    session_id: str
+    entity: str
+    display: str
+    kind: str
+    start: float
+    end: float
+    features: dict
+    signals: list[Signal]
+    text: str
+    tokens: dict[str, float]   # weighted tokens for the local hashing embedder
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _bucket(x: float) -> str:
+    """log2 bucket so counts compare loosely (12 and 14 match, 12 and 200 do not)."""
+    if x <= 0:
+        return "0"
+    return str(int(math.log2(x + 1)))
+
+
+def _short_list(items, n=5) -> str:
+    items = list(items)
+    s = ", ".join(items[:n])
+    return s + (f" (+{len(items) - n} more)" if len(items) > n else "")
+
+
+def _asn_name(asn: int | str, hosting: dict[int, str]) -> str:
+    a = int(asn) if str(asn).isdigit() else 0
+    if not a:
+        return "AS?"
+    return f"AS{a} {hosting[a]}" if a in hosting else f"AS{a}"
+
+
+def _hour_is_new(hour: str, known: set[str]) -> bool:
+    h = int(hour)
+    return not any(f"{(h + d) % 24:02d}" in known for d in (-1, 0, 1))
+
+
+def build_fingerprint(s: Session, profiles: ProfileStore, cfg: Config) -> Fingerprint:
+    return fingerprint_agg(aggregate(s, cfg), profiles, cfg)
+
+
+def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fingerprint:
+    edges = agg.edges
+    n = agg.events
+    prof = profiles.get(agg.entity)
+    has_history = prof is not None and prof.sessions >= cfg.min_history
+    is_user = agg.kind == "user"
+    hosting = {**HOSTING_ASNS, **{int(a): "hosting (configured)" for a in cfg.hosting_asns}}
+
+    # --------------------------------------------------------------- features
+    app_count: dict[str, int] = defaultdict(int)
+    res_count: dict[str, int] = defaultdict(int)
+    client_count: dict[str, int] = defaultdict(int)
+    country_ok: dict[str, bool] = defaultdict(bool)
+    asn_ok: dict[str, bool] = defaultdict(bool)
+    ip_ok: dict[str, bool] = defaultdict(bool)
+    app_name: dict[str, str] = {}
+    res_name: dict[str, str] = {}
+    errors: dict[str, int] = defaultdict(int)
+    for e in edges:
+        app_count[e.app_id] += e.events
+        res_count[e.resource_id] += e.events
+        client_count[e.client] += e.events
+        app_name[e.app_id] = e.app or e.app_id
+        res_name[e.resource_id] = e.resource or e.resource_id
+        for code, c in e.errors.items():
+            errors[code] += c
+    for e in edges:
+        ok = e.successes > 0
+        if e.country:
+            country_ok[e.country] |= ok
+        asn_ok[str(e.asn)] |= ok
+        ip_ok[e.ip] |= ok
+    successes = sum(e.successes for e in edges)
+    failures = sum(e.failures for e in edges)
+    interrupts = sum(e.interrupts for e in edges)
+    interactive = sum(e.interactive for e in edges)
+    ok_ips = sorted(ip for ip, ok in ip_ok.items() if ok)
+    top_apps = sorted(app_count.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_res = sorted(res_count.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_clients = sorted(client_count.items(), key=lambda kv: (-kv[1], kv[0]))
+    countries = sorted(country_ok)
+    asns = sorted(asn_ok, key=lambda a: int(a) if a.isdigit() else 0)
+
+    features = {
+        "sign_ins": n,
+        "sign_ins_after_window": agg.truncated,
+        "successes": successes,
+        "failures": failures,
+        "interrupts": interrupts,
+        "interactive": interactive,
+        "failure_ratio": round(failures / n, 3) if n else 0.0,
+        "distinct_ips": len(ip_ok),
+        "distinct_asns": len(asn_ok),
+        "countries": countries,
+        "distinct_apps": len(app_count),
+        "distinct_resources": len(res_count),
+        "max_resources_per_burst": agg.resource_burst,
+        "duration_s": round(agg.end - agg.start, 1),
+        "top_apps": [[app_name[a], c] for a, c in top_apps[:8]],
+        "top_resources": [[res_name[r], c] for r, c in top_res[:8]],
+        "clients": [list(kv) for kv in top_clients],
+        "platforms": agg.platforms,
+        "auth_requirements": agg.auth_requirements,
+        "risk_level": agg.risk_level,
+        "error_codes": dict(sorted(errors.items())),
+        "identity_history_sessions": prof.sessions if prof else 0,
+    }
+
+    signals: list[Signal] = []
+
+    # ------------------------------------------------------------ NOVELTY
+    if not has_history:
+        signals.append(Signal("novelty", "new_identity", 1,
+                              f"Identity has little or no history ({features['identity_history_sessions']} prior sessions)"))
+    else:
+        new_c = [c for c in countries if c not in prof.countries]
+        if new_c:
+            ok = any(country_ok[c] for c in new_c)
+            signals.append(Signal("novelty", "novel_country", 3 if ok else 2,
+                                  f"First sign-in{'' if ok else ' attempt'} from countries: {_short_list(new_c)}"
+                                  + ("" if ok else " (failed attempts only)"), new_c, new_c))
+        new_a = [a for a in asns if a != "0" and a not in prof.asns]  # 0: ASN not in the log
+        if new_a:
+            names = [_asn_name(a, hosting) for a in new_a]
+            signals.append(Signal("novelty", "novel_network", 2,
+                                  f"Networks new for this identity: {_short_list(names, 4)}", names,
+                                  [f"AS{a}" for a in new_a]))
+        new_ips = [ip for ip in sorted(ip_ok) if ip not in prof.ips]
+        if new_ips and not is_user:
+            signals.append(Signal("novelty", "novel_ip", 2,
+                                  f"Service principal used from new IPs: {_short_list(new_ips, 4)}", new_ips))
+        elif new_ips and is_user and not new_a:
+            signals.append(Signal("novelty", "novel_ip", 1,
+                                  f"New IPs on known networks: {len(new_ips)}", new_ips))
+        new_apps = [a for a, _ in top_apps if a not in prof.apps]
+        if new_apps:
+            names = sorted(app_name[a] for a in new_apps)
+            signals.append(Signal("novelty", "novel_app", 2,
+                                  f"Applications new for this identity: {_short_list(names, 4)}", names, names))
+        new_res = [r for r, _ in top_res if r not in prof.resources]
+        if new_res:
+            names = sorted(res_name[r] for r in new_res)
+            sev = 3 if any(r in SENSITIVE_RESOURCES for r in new_res) else 2
+            signals.append(Signal("novelty", "novel_resource", sev,
+                                  f"Resources new for this identity: {_short_list(names, 4)}", names, names))
+        new_cl = [c for c, _ in top_clients if c and c not in prof.clients]
+        if new_cl:
+            signals.append(Signal("novelty", "novel_client", 2,
+                                  f"Client types new for this identity: {_short_list(new_cl)}", new_cl, new_cl))
+        if is_user:
+            new_p = [p for p in agg.platforms if p not in prof.platforms]
+            if new_p:
+                signals.append(Signal("novelty", "novel_platform", 1,
+                                      f"New device platform/client: {_short_list(new_p, 3)}", new_p))
+        new_k = [k for k in agg.cred_keys if k not in prof.cred_keys]
+        if new_k:
+            signals.append(Signal("novelty", "novel_credential", 3,
+                                  f"Credential never used before by this identity: {_short_list(new_k, 2)}", new_k))
+        hour = start_hour(agg.start)
+        if prof.hours and _hour_is_new(hour, prof.hours):
+            signals.append(Signal("novelty", "unusual_hour", 1,
+                                  f"Activity started at {hour}:00 UTC, outside this identity's usual hours"))
+
+    rare = [a for a in asns if a != "0"
+            and profiles.asn_popularity(a, exclude=agg.entity) < cfg.rare_asn_max_identities
+            and not (prof is not None and a in prof.asns)]
+    if rare:
+        # A user's home ISP is often unique in the tenant: weak on its own unless it is a hosting network.
+        names = [_asn_name(a, hosting) for a in rare]
+        sev = 2 if not is_user or any(int(a) in hosting for a in rare if a.isdigit()) else 1
+        signals.append(Signal("novelty", "rare_network", sev,
+                              f"Networks no other identity in the baseline uses: {_short_list(names, 4)}",
+                              names, [f"AS{a}" for a in rare]))
+    if is_user:
+        hosted = [a for a in asns if a.isdigit() and int(a) in hosting
+                  and not (prof is not None and a in prof.asns)]
+        if hosted:
+            names = sorted({hosting[int(a)] for a in hosted})
+            signals.append(Signal("novelty", "hosting_network", 2,
+                                  f"User sign-ins from hosting/VPS networks: {_short_list(names, 4)}", names, names))
+
+    # --------------------------------------------------------------- PACE
+    hop = agg.travel
+    if prof is not None and prof.last_loc and agg.first_loc and agg.first_loc["ts"] > prof.last_loc["ts"]:
+        prior = fastest_hop([prof.last_loc, agg.first_loc], cfg.travel_min_km)
+        if prior and (hop is None or prior["kmh"] > hop["kmh"]):
+            hop = prior
+    if hop and hop["kmh"] >= cfg.travel_kmh:
+        signals.append(Signal("pace", "impossible_travel", 3,
+                              f"Impossible travel: {hop['from']} to {hop['to']}, {hop['km']} km in "
+                              f"{hop['minutes']:.0f} min ({hop['kmh']} km/h)", [hop["from"], hop["to"]]))
+    if agg.resource_burst >= cfg.resource_burst:
+        signals.append(Signal("pace", "resource_burst", 2,
+                              f"Token burst: {agg.resource_burst} distinct resources within "
+                              f"{cfg.burst_window:.0f}s"))
+    if failures >= cfg.failure_burst:
+        f_ips = sorted({e.ip for e in edges if e.failures})
+        signals.append(Signal("pace", "failure_burst", 3,
+                              f"Failed sign-in burst: {failures} failures from {len(f_ips)} IPs", f_ips))
+    if agg.mfa_failures >= cfg.mfa_failures:
+        signals.append(Signal("pace", "mfa_fatigue", 3,
+                              f"Repeated MFA denials/failures: {agg.mfa_failures}"))
+
+    # ---------------------------------------------------------- STRUCTURE
+    legacy = sorted({e.client for e in edges if e.client in LEGACY_CLIENTS})
+    if legacy:
+        ok = any(e.successes for e in edges if e.client in LEGACY_CLIENTS)
+        signals.append(Signal("structure", "legacy_auth", 3 if ok else 2,
+                              f"Legacy authentication{'' if ok else ' attempts'}: {_short_list(legacy)}",
+                              legacy, legacy))
+    risky = sorted(p for p in agg.protocols if p in RISKY_PROTOCOLS)
+    if risky:
+        signals.append(Signal("structure", "risky_protocol", max(RISKY_PROTOCOLS[p] for p in risky),
+                              f"Phishable/legacy token flows: {', '.join(f'{p} x{agg.protocols[p]}' for p in risky)}",
+                              risky, risky))
+    rsev = _RISK_SEV.get(agg.risk_level, 1 if agg.risk_events else 0)
+    if rsev:
+        signals.append(Signal("structure", "risky_sign_in", rsev,
+                              f"Entra ID Protection risk {agg.risk_level}"
+                              + (f": {_short_list(agg.risk_events, 4)}" if agg.risk_events else ""),
+                              agg.risk_events, agg.risk_events))
+    if agg.ca_failures:
+        signals.append(Signal("structure", "ca_failure", 2,
+                              f"Conditional Access blocked {agg.ca_failures} sign-ins"))
+    if is_user:
+        scripted = sorted(p for p in agg.platforms if is_scripted(p.split("/", 1)[1]))
+        if scripted:
+            signals.append(Signal("structure", "scripted_client", 2,
+                                  f"User sign-ins from scripted HTTP clients: {_short_list(scripted, 3)}",
+                                  scripted, [p.split("/", 1)[1] for p in scripted]))
+        if len(ok_ips) >= cfg.max_ips_user:
+            signals.append(Signal("structure", "ip_churn", 2,
+                                  f"Successful sign-ins from {len(ok_ips)} IPs in one session", ok_ips))
+    if failures < cfg.failure_burst and n >= 5 and failures / n >= cfg.failure_ratio:
+        signals.append(Signal("structure", "high_failure_ratio", 2,
+                              f"High failure ratio: {failures}/{n} ({100 * failures / n:.0f}%)"))
+
+    signals.sort(key=lambda x: -x.severity)  # stable: ties keep pillar order
+
+    # ------------------------------------------------------------ text
+    when = datetime.fromtimestamp(agg.start, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    key = " | ".join(sig.text for sig in signals if sig.kind != "new_identity") or "None"
+    err_txt = ", ".join(f"{c} {ERROR_NAMES.get(int(c), '')} x{v}".replace("  ", " ")
+                        for c, v in sorted(errors.items(), key=lambda kv: (-kv[1], kv[0]))[:4]) or "none"
+    who = agg.display if agg.display == agg.entity else f"{agg.display} ({agg.entity})"
+    summary = (
+        f"{KIND_NAMES.get(agg.kind, agg.kind)} {who} active from {when} for {agg.end - agg.start:.0f}s. "
+        f"{n} sign-ins ({interactive} interactive, {successes} succeeded, {failures} failed, "
+        f"{interrupts} interrupted) from {len(ip_ok)} IPs in {len(asn_ok)} networks "
+        f"({', '.join(_asn_name(a, hosting) for a in asns[:4])}), countries {', '.join(countries) or '?'}. "
+        f"Apps: {', '.join(f'{app_name[a]} x{c}' for a, c in top_apps[:5])}. "
+        f"Resources: {', '.join(f'{res_name[r]} x{c}' for r, c in top_res[:5])}. "
+        f"Clients: {', '.join(f'{c} x{v}' for c, v in top_clients[:4])}. "
+        + (f"Platforms: {', '.join(agg.platforms)}. " if agg.platforms else "")
+        + (f"Auth: {', '.join(f'{k} x{v}' for k, v in agg.auth_requirements.items())}. "
+           if agg.auth_requirements else "")
+        + f"Errors: {err_txt}. Risk {agg.risk_level}."
+    )
+    text = f"Key Signals: {key}. Session Summary: {summary}"
+
+    # ---------------------------------------------------------- tokens
+    # Weighted bag of generalised tokens. Signal tokens dominate - this is the
+    # token-space equivalent of PLoB's "front-loading".
+    tokens: dict[str, float] = defaultdict(float)
+    for sig in signals:
+        w = SEVERITY_WEIGHT[sig.severity]
+        tokens[f"sig:{sig.kind}"] += w
+        tokens[f"pillar:{sig.pillar}"] += w / 2
+        for tag in sig.tags[:10]:
+            tokens[f"sig:{sig.kind}:{tag}"] += w / 2
+    tokens[f"kind:{agg.kind}"] += 2.0
+    for a, c in top_apps:
+        tokens[f"app:{a}"] += 1 + math.log1p(c)
+    for r, c in top_res:
+        tokens[f"res:{r}"] += 1 + math.log1p(c)
+    for cl, c in top_clients:
+        tokens[f"client:{cl}"] += 0.5 + 0.5 * math.log1p(c)
+    for p in agg.platforms:
+        tokens[f"platform:{p}"] += 0.8
+    for c in countries:
+        tokens[f"country:{c}"] += 1.0
+    for a in asns:
+        tokens[f"asn:{a}"] += 0.5
+    for ip in sorted(ip_ok):
+        tokens[f"ip:{ip}"] += 0.15
+    for p in agg.protocols:
+        tokens[f"proto:{p}"] += 0.5
+    for k in agg.auth_requirements:
+        tokens[f"authreq:{k}"] += 0.5
+    for code, c in sorted(errors.items()):
+        tokens[f"err:{code}"] += 0.5 + 0.5 * math.log1p(c)
+    tokens[f"b:events:{_bucket(n)}"] += 1
+    tokens[f"b:fail:{_bucket(failures)}"] += 1
+    tokens[f"b:ips:{_bucket(len(ip_ok))}"] += 1
+    tokens[f"b:res:{_bucket(len(res_count))}"] += 1
+    tokens[f"b:interactive:{_bucket(interactive)}"] += 0.5
+
+    return Fingerprint(
+        session_id=agg.session_id, entity=agg.entity, display=agg.display, kind=agg.kind,
+        start=agg.start, end=agg.end, features=features, signals=signals, text=text, tokens=dict(tokens),
+    )

@@ -1,0 +1,285 @@
+"""Command line interface.
+
+  entraprint synth     --out DIR                       generate a demo tenant's Event Hub stream
+  entraprint consume   --eventhub NAME --out DIR       receive sign-in logs from Event Hub to JSONL files
+  entraprint baseline  LOG... --state DIR              learn normal behaviour
+  entraprint tune      --state DIR [--apply]           suggest thresholds from the baseline
+  entraprint detect    LOG... --state DIR              hunt outliers + clusters, triage them
+  entraprint show      LOG... --state DIR [--entity X] print fingerprints (debugging)
+  entraprint graph     LOG... --out FILE.cypher        export sessions as Neo4j Cypher
+  entraprint export    LOG... --out FILE.json          export session aggregates
+
+LOG files are Event Hub message bodies or records (.json / .jsonl, optionally
+.gz), or session aggregates written by `export` (.json with a "sessions" key).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .aggregate import SessionAgg
+from .analyst import analyse_all
+from .config import Config
+from .engine import State, build_baseline, detect, to_aggs, tune
+from .fingerprint import fingerprint_agg
+from .graph import to_cypher
+from .parser import read_signins
+from .sessionize import sessionize
+
+
+def _cfg_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("sessionization")
+    g.add_argument("--idle-gap", type=float, help="seconds without sign-ins that start a new session (default 7200)")
+    g.add_argument("--window", type=float, help="seconds after session start to analyse, 0 = all (default 0)")
+    g.add_argument("--kinds", choices=["all", "user", "sp"], help="identities to fingerprint (default all)")
+    g.add_argument("--hosting-asn", type=int, action="append",
+                   help="extra hosting/VPS ASN to treat as suspicious for users (repeatable)")
+
+
+def _apply_cfg(cfg: Config, a: argparse.Namespace) -> Config:
+    if getattr(a, "idle_gap", None) is not None:
+        cfg.idle_gap = a.idle_gap
+    if getattr(a, "window", None) is not None:
+        cfg.window = a.window
+    if getattr(a, "kinds", None):
+        cfg.kinds = a.kinds
+    if getattr(a, "hosting_asn", None):
+        cfg.hosting_asns = sorted(set(cfg.hosting_asns) | set(a.hosting_asn))
+    return cfg
+
+
+def _expand(paths: list[str]) -> list[str]:
+    out = []
+    for p in paths:
+        pp = Path(p)
+        if pp.is_dir():  # a `consume` output directory
+            out.extend(str(x) for x in sorted(pp.glob("*.json*")))
+        else:
+            out.append(p)
+    return out
+
+
+def _is_aggregate_file(p: str) -> bool:
+    if not p.endswith(".json"):
+        return False
+    with open(p, encoding="utf-8") as fh:
+        head = fh.read(4096)
+    return '"sessions"' in head and '"records"' not in head
+
+
+def _load_aggs(paths: list[str], cfg: Config) -> list[SessionAgg]:
+    aggs: list[SessionAgg] = []
+    raw = []
+    for p in _expand(paths):
+        if _is_aggregate_file(p):
+            data = json.loads(Path(p).read_text())
+            aggs.extend(SessionAgg.from_dict(d) for d in data["sessions"])
+        else:
+            raw.append(p)
+    if raw:
+        aggs.extend(to_aggs(sessionize(read_signins(raw), cfg), cfg))
+    aggs.sort(key=lambda s: (s.start, s.entity))
+    return aggs
+
+
+def _ts(t: float) -> str:
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def cmd_synth(a):
+    from .synth import generate
+    b, l = generate(Path(a.out), seed=a.seed)
+    print(f"wrote {b} and {l}")
+
+
+def cmd_consume(a):  # pragma: no cover - needs Azure
+    from .eventhub import JsonlSink, consume, make_client
+    client = make_client(eventhub=a.eventhub, consumer_group=a.consumer_group, namespace=a.namespace,
+                         connection_string=a.connection_string,
+                         checkpoint_account_url=a.checkpoint_account_url,
+                         checkpoint_container=a.checkpoint_container,
+                         checkpoint_connection_string=a.checkpoint_connection_string)
+    sink = JsonlSink(a.out)
+    print(f"Receiving from {a.eventhub} ({a.consumer_group}) into {a.out}; Ctrl-C to stop")
+    try:
+        stats = consume(client, sink, starting_position=a.start, max_seconds=a.max_seconds)
+    except KeyboardInterrupt:
+        stats = sink.stats
+    print("done:", dict(stats))
+
+
+def cmd_baseline(a):
+    cfg = _apply_cfg(Config(), a)
+    aggs = _load_aggs(a.logs, cfg)
+    print(f"Sessionized baseline: {len(aggs)} sessions from {len({s.entity for s in aggs})} identities")
+    state = build_baseline(aggs, cfg, a.embedder)
+    state.save(Path(a.state))
+    print(f"Baseline stored in {a.state} ({len(state.store)} vectors, embedder={a.embedder})")
+    if len(state.store) >= 10:
+        t = tune(state)
+        print(f"Suggested outlier threshold: {t['suggested_outlier_threshold']} "
+              f"(apply with: entraprint tune --apply)")
+
+
+def cmd_tune(a):
+    state = State.load(Path(a.state))
+    t = tune(state, a.outlier_pct, a.margin)
+    print(json.dumps(t, indent=2))
+    if a.apply:
+        state.cfg.outlier_threshold = t["suggested_outlier_threshold"]
+        state.save(Path(a.state))
+        print("outlier threshold applied")
+
+
+def cmd_detect(a):
+    state = State.load(Path(a.state))
+    cfg = state.cfg
+    if a.outlier_threshold is not None:
+        cfg.outlier_threshold = a.outlier_threshold
+    if a.cluster_threshold is not None:
+        cfg.cluster_threshold = a.cluster_threshold
+    aggs = _load_aggs(a.logs, cfg)
+    print("--- Running Anomaly Detection and Classification ---")
+    print(f"Searching for nearest neighbours for {len(aggs)} new sessions "
+          f"against {len(state.store)} baseline sessions...")
+    report = detect(aggs, state, learn=a.learn)
+    report = analyse_all(report, a.analyst, a.model)
+    outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
+    clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
+    print(f"Found {len(outl)} potential Outlier anomalies (score < {cfg.outlier_threshold}).")
+    print(f"Found {len(clus)} potential Cluster anomalies (cross-identity score > {cfg.cluster_threshold}).\n")
+    for x in report["anomalies"]:
+        an = x["analysis"]
+        tag = "+".join(x["types"])
+        extra = f" cluster={x['cluster']['id']}({len(x['cluster']['identities'])} identities)" if x.get("cluster") else ""
+        who = x["entity"] if x["kind"] == "user" else f"{x['display']} [{x['entity']}]"
+        print(f"[{tag}] {who} @{_ts(x['start'])}Z  nn={x['nn_score']}{extra}  "
+              f"risk={an['risk_score']}/10 {an['verdict'].upper()}")
+        for s in x["signals"][:5]:
+            print(f"    - [{s['pillar']}] {s['text']}")
+        print(f"    > {an['summary'][:300]}")
+    if a.report:
+        Path(a.report).write_text(json.dumps(report, indent=2, default=str))
+        print(f"\nFull report: {a.report}")
+    if a.learn:
+        state.save(Path(a.state))
+        print("Non-anomalous sessions added to the baseline.")
+    return 0 if not report["anomalies"] else 2
+
+
+def cmd_show(a):
+    if a.state:
+        state = State.load(Path(a.state))
+        cfg, profiles = state.cfg, state.profiles
+    else:
+        from .baseline import ProfileStore
+        cfg, profiles = _apply_cfg(Config(), a), ProfileStore()
+    for s in _load_aggs(a.logs, cfg):
+        if a.entity and a.entity.lower() not in (s.entity.lower(), s.display.lower()):
+            continue
+        fp = fingerprint_agg(s, profiles, cfg)
+        print(f"=== Session {fp.session_id} ({_ts(fp.start)} - {_ts(fp.end)}) ===")
+        print(fp.text)
+        print()
+
+
+def _filter(aggs: list[SessionAgg], entity: str | None) -> list[SessionAgg]:
+    if not entity:
+        return aggs
+    e = entity.lower()
+    return [s for s in aggs if e in (s.entity.lower(), s.display.lower())]
+
+
+def cmd_graph(a):
+    cfg = _apply_cfg(Config(), a)
+    aggs = _filter(_load_aggs(a.logs, cfg), a.entity)
+    Path(a.out).write_text(to_cypher(aggs))
+    print(f"wrote {len(aggs)} sessions to {a.out} (load with: cypher-shell -f {a.out})")
+
+
+def cmd_export(a):
+    cfg = _apply_cfg(Config(), a)
+    aggs = _filter(_load_aggs(a.logs, cfg), a.entity)
+    Path(a.out).write_text(json.dumps({"config": cfg.to_dict(), "sessions": [s.to_dict() for s in aggs]}))
+    print(f"wrote {len(aggs)} session aggregates to {a.out}")
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="entraprint", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("synth", help="generate a synthetic tenant's sign-in logs (Event Hub format)")
+    s.add_argument("--out", default="sample_data")
+    s.add_argument("--seed", type=int, default=7)
+    s.set_defaults(func=cmd_synth)
+
+    s = sub.add_parser("consume", help="receive Entra ID sign-in logs from Event Hub into hourly JSONL files")
+    s.add_argument("--eventhub", required=True, help="event hub name")
+    s.add_argument("--namespace", help="fully qualified namespace (NS.servicebus.windows.net), Entra auth")
+    s.add_argument("--connection-string", help="Listen connection string (default: $EVENTHUB_CONNECTION_STRING)")
+    s.add_argument("--consumer-group", default="$Default")
+    s.add_argument("--out", default="signins", help="output directory")
+    s.add_argument("--from", dest="start", choices=["latest", "earliest"], default="latest",
+                   help="where to start when there is no checkpoint")
+    s.add_argument("--checkpoint-account-url", help="https://ACCOUNT.blob.core.windows.net (Entra auth)")
+    s.add_argument("--checkpoint-connection-string")
+    s.add_argument("--checkpoint-container")
+    s.add_argument("--max-seconds", type=float, help="stop after this many seconds")
+    s.set_defaults(func=cmd_consume)
+
+    s = sub.add_parser("baseline", help="build baseline from historical sign-in logs")
+    s.add_argument("logs", nargs="+")
+    s.add_argument("--state", required=True)
+    s.add_argument("--embedder", default="hashing", choices=["hashing", "sentence-transformers", "openai"])
+    _cfg_args(s)
+    s.set_defaults(func=cmd_baseline)
+
+    s = sub.add_parser("tune", help="suggest thresholds from the baseline score distribution")
+    s.add_argument("--state", required=True)
+    s.add_argument("--outlier-pct", type=float, default=0.5)
+    s.add_argument("--margin", type=float, default=0.02)
+    s.add_argument("--apply", action="store_true")
+    s.set_defaults(func=cmd_tune)
+
+    s = sub.add_parser("detect", help="detect outlier / cluster sessions in new sign-in logs")
+    s.add_argument("logs", nargs="+")
+    s.add_argument("--state", required=True)
+    s.add_argument("--analyst", default="heuristic", choices=["heuristic", "claude"])
+    s.add_argument("--model", help="Claude model for --analyst claude (default claude-opus-5-5)")
+    s.add_argument("--report", help="write full JSON report here")
+    s.add_argument("--learn", action="store_true", help="add non-anomalous sessions to the baseline")
+    s.add_argument("--outlier-threshold", type=float)
+    s.add_argument("--cluster-threshold", type=float)
+    s.set_defaults(func=cmd_detect)
+
+    s = sub.add_parser("show", help="print session fingerprints")
+    s.add_argument("logs", nargs="+")
+    s.add_argument("--state", help="baseline state (enables novelty signals)")
+    s.add_argument("--entity", help="UPN, sp:<servicePrincipalId> or display name")
+    _cfg_args(s)
+    s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("export", help="export session aggregates as JSON")
+    s.add_argument("logs", nargs="+")
+    s.add_argument("--out", required=True)
+    s.add_argument("--entity")
+    _cfg_args(s)
+    s.set_defaults(func=cmd_export)
+
+    s = sub.add_parser("graph", help="export sessions as Neo4j Cypher")
+    s.add_argument("logs", nargs="+")
+    s.add_argument("--out", required=True)
+    s.add_argument("--entity")
+    _cfg_args(s)
+    s.set_defaults(func=cmd_graph)
+
+    a = p.parse_args(argv)
+    return a.func(a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

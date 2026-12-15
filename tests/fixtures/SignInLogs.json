@@ -1,0 +1,97 @@
+{
+  "records": [
+    {
+      "time": "2026-12-15T06:58:12.4471830Z",
+      "resourceId": "/tenants/tenat123456789/providers/Microsoft.aadiam",
+      "operationName": "Sign-in activity",
+      "operationVersion": "1.0",
+      "category": "SignInLogs",
+      "tenantId": "tenat123456789",
+      "resultType": "0",
+      "resultSignature": "None",
+      "resultDescription": "",
+      "durationMs": 0,
+      "callerIpAddress": "203.0.113.45",
+      "correlationId": "3f1c2a7e-9b4d-4e61-8a2f-5c0d9e7b1a34",
+      "identity": "Jane Citizen",
+      "Level": 4,
+      "location": "AU",
+      "properties": {
+        "id": "b7e2d4c1-5a3f-4e8b-9c6d-1f2a3b4c5d6e",
+        "createdDateTime": "2026-12-15T06:58:12.4471830+00:00",
+        "userDisplayName": "Jane Citizen",
+        "userPrincipalName": "jane.citizen@contoso.com.au",
+        "userId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+        "userType": "Member",
+        "appId": "00000002-0000-0ff1-ce00-000000000000",
+        "appDisplayName": "Office 365 Exchange Online",
+        "resourceId": "00000002-0000-0ff1-ce00-000000000000",
+        "resourceDisplayName": "Office 365 Exchange Online",
+        "resourceTenantId": "tenat123456789",
+        "homeTenantId": "tenat123456789",
+        "ipAddress": "203.0.113.45",
+        "clientAppUsed": "Browser",
+        "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+        "correlationId": "3f1c2a7e-9b4d-4e61-8a2f-5c0d9e7b1a34",
+        "originalRequestId": "c9d8e7f6-a5b4-4c3d-2e1f-0a9b8c7d6e5f",
+        "isInteractive": true,
+        "authenticationRequirement": "multiFactorAuthentication",
+        "tokenIssuerName": "",
+        "tokenIssuerType": "AzureAD",
+        "processingTimeInMilliseconds": 142,
+        "crossTenantAccessType": "none",
+        "conditionalAccessStatus": "success",
+        "appliedConditionalAccessPolicies": [
+          {
+            "id": "6c1e8f2a-3b4d-4f5e-9a8b-7c6d5e4f3a2b",
+            "displayName": "CA001 - Require MFA for all users",
+            "enforcedGrantControls": ["Mfa"],
+            "enforcedSessionControls": [],
+            "result": "success"
+          },
+          {
+            "id": "9d8c7b6a-5f4e-4d3c-2b1a-0f9e8d7c6b5a",
+            "displayName": "CA010 - Block legacy authentication",
+            "enforcedGrantControls": ["Block"],
+            "enforcedSessionControls": [],
+            "result": "notApplied"
+          }
+        ],
+        "status": {
+          "errorCode": 0,
+          "additionalDetails": "MFA requirement satisfied by claim in the token"
+        },
+        "deviceDetail": {
+          "deviceId": "",
+          "displayName": "",
+          "operatingSystem": "Windows10",
+          "browser": "Edge 131.0.0",
+          "isCompliant": false,
+          "isManaged": false,
+          "trustType": ""
+        },
+        "location": {
+          "city": "Sydney",
+          "state": "New South Wales",
+          "countryOrRegion": "AU",
+          "geoCoordinates": {
+            "latitude": -33.8688,
+            "longitude": 151.2093
+          }
+        },
+        "mfaDetail": {
+          "authMethod": "Mobile app notification"
+        },
+        "riskDetail": "none",
+        "riskLevelAggregated": "none",
+        "riskLevelDuringSignIn": "none",
+        "riskState": "none",
+        "riskEventTypes": [],
+        "riskEventTypes_v2": [],
+        "networkLocationDetails": [],
+        "authenticationProtocol": "none",
+        "incomingTokenType": "none"
+      }
+    }
+  ]
+}

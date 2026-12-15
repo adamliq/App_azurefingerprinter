@@ -1,0 +1,430 @@
+"""Synthetic Entra ID sign-in logs, shaped exactly like the Event Hub stream.
+
+Every line of the output is one Event Hub message body, ``{"records": [...]}``,
+holding diagnostic-settings records of the categories SignInLogs,
+NonInteractiveUserSignInLogs, ServicePrincipalSignInLogs and
+ManagedIdentitySignInLogs (the same shape as the samples in tests/fixtures).
+
+Tenant: contoso.com.au, an Australian company (AEDT, UTC+11) with 40 users and
+five workload identities.
+
+Baseline: 10 days of ordinary work. Live day: ordinary work plus four planted
+scenarios:
+  * jane.citizen     - adversary-in-the-middle: her session is replayed from a
+                       hosting network in the Netherlands with a scripted client,
+                       then enumerates Graph/ARM/Key Vault             (OUTLIER)
+  * 8 users          - password spray (ROPC, python-requests, Vultr); one
+                       password is right and hits 50076                (CLUSTER)
+  * svc-payroll-sync - a new client secret used from DigitalOcean to reach
+                       Key Vault and ARM                               (OUTLIER)
+  * ben.nguyen       - works a day from Auckland on his usual laptop   (OUTLIER, lower risk)
+"""
+from __future__ import annotations
+
+import json
+import random
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+TENANT = "tenat123456789"
+DOMAIN = "contoso.com.au"
+LOCAL = timezone(timedelta(hours=11))  # AEDT
+
+# (app id, app name)
+OFFICEHOME = ("4765445b-32c6-49b0-83e6-1d93765276ca", "OfficeHome")
+OWA = ("00000002-0000-0ff1-ce00-000000000000", "Office 365 Exchange Online")
+TEAMS = ("1fec8e78-bce4-4aaf-ab1b-5451cc387264", "Microsoft Teams")
+OFFICE = ("d3590ed6-52b3-4102-aeff-aad2292ab01c", "Microsoft Office")
+ONEDRIVE = ("ab9b8c07-8f02-4f72-87fa-80105867a763", "OneDrive SyncEngine")
+OUTLOOK_MOBILE = ("27922004-5251-4030-b22d-91ecd9a37ea4", "Outlook Mobile")
+PORTAL = ("c44b4083-3bb0-49c1-b47d-974e53cbdf3c", "Azure Portal")
+AZ_PS = ("1950a258-227b-4e31-a9cf-717495945fc2", "Microsoft Azure PowerShell")
+AAD_PS = ("1b730954-1685-4b74-9bfa-dec9592fb8fe", "Azure Active Directory PowerShell")
+# (resource id, resource name)
+R_EXO = ("00000002-0000-0ff1-ce00-000000000000", "Office 365 Exchange Online")
+R_SPO = ("00000003-0000-0ff1-ce00-000000000000", "Office 365 SharePoint Online")
+R_GRAPH = ("00000003-0000-0000-c000-000000000000", "Microsoft Graph")
+R_TEAMS = ("cc15fd57-2c6c-4117-a88c-83b1d56b4bbe", "Microsoft Teams Services")
+R_ARM = ("797f4846-ba00-4fd7-ba43-dac1f8f63013", "Azure Resource Manager")
+R_KV = ("cfa8b339-82a2-471a-a3c9-0fc0be7a4093", "Azure Key Vault")
+R_STORAGE = ("e406a681-f3d4-42a8-90b6-c2b029497af1", "Azure Storage")
+R_LA = ("ca7f3f0b-7d91-482c-8e09-c5d840d0eac5", "Log Analytics API")
+R_AADGRAPH = ("00000002-0000-0000-c000-000000000000", "Windows Azure Active Directory")
+
+# (ip, asn, city, state, country, lat, lon)
+OFFICE_NET = ("203.0.113.45", 1221, "Sydney", "New South Wales", "AU", -33.8688, 151.2093)
+CITIES = {
+    "Sydney": ("New South Wales", "AU", -33.8688, 151.2093),
+    "Melbourne": ("Victoria", "AU", -37.8136, 144.9631),
+    "Brisbane": ("Queensland", "AU", -27.4698, 153.0251),
+}
+HOME_ASNS = [1221, 4804, 7545, 4764]  # Telstra, Optus, TPG, Aussie Broadband
+MOBILE_ASN = 1221
+
+UA_EDGE = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+           "Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
+UA_CHROME_MAC = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+                 "Chrome/131.0.0.0 Safari/537.36")
+UA_TEAMS = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Teams/24295.605.3225.8804"
+UA_OUTLOOK_IOS = "Outlook-iOS/4.2449.0"
+
+FIRST = ["jane", "ben", "olivia", "liam", "charlotte", "noah", "amelia", "jack", "isla", "william",
+         "mia", "oliver", "ava", "henry", "grace", "leo", "chloe", "lucas", "zoe", "thomas",
+         "ruby", "james", "sophie", "ethan", "harper", "lachlan", "ella", "samuel", "matilda", "hugo",
+         "evie", "archie", "willow", "harrison", "ivy", "xavier", "lily", "cooper", "sienna", "max"]
+LAST = ["citizen", "nguyen", "smith", "jones", "williams", "brown", "wilson", "taylor", "johnson", "white",
+        "martin", "anderson", "thompson", "chen", "thomas", "walker", "harris", "lee", "ryan", "robinson",
+        "kelly", "king", "davis", "wright", "evans", "roberts", "green", "hall", "wood", "jackson",
+        "clarke", "patel", "khan", "lewis", "young", "mitchell", "campbell", "scott", "baker", "murphy"]
+ADMINS = {"liam.jones", "grace.thomas", "max.murphy"}
+
+
+def _uuid(rng: random.Random) -> str:
+    return str(uuid.UUID(int=rng.getrandbits(128), version=4))
+
+
+def _iso(ts: float, digits: int = 7) -> str:
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    frac = f"{dt.microsecond:06d}{0:0{max(0, digits - 6)}d}"[:digits]
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + frac
+
+
+class User:
+    def __init__(self, i: int, rng: random.Random):
+        self.name = f"{FIRST[i]}.{LAST[i]}"
+        self.upn = f"{self.name}@{DOMAIN}"
+        self.display = f"{FIRST[i].title()} {LAST[i].title()}"
+        self.id = _uuid(rng)
+        self.admin = self.name in ADMINS
+        city = "Sydney" if i < 26 else rng.choice(["Melbourne", "Brisbane"])
+        self.office = city == "Sydney"
+        st, cc, lat, lon = CITIES[city]
+        self.home = (f"198.51.100.{10 + i}", rng.choice(HOME_ASNS), city, st, cc, lat + rng.uniform(-0.1, 0.1),
+                     lon + rng.uniform(-0.1, 0.1))
+        self.mac = i % 4 == 3 and i not in (0, 1)
+        self.device_id = _uuid(rng)
+        self.phone = rng.random() < 0.6
+        self.city = city
+
+
+class Writer:
+    def __init__(self, rng: random.Random):
+        self.rng = rng
+        self.records: list[dict] = []
+
+    # ------------------------------------------------------------- user sign-ins
+    def user(self, ts: float, u: User, app, res, net, *, interactive: bool, client: str, ua: str,
+             os_: str, browser: str, error: int = 0, failure: str = "", mfa: str = "", requirement: str = "",
+             protocol: str = "none", managed: bool = True, risk: str = "none", risk_events=(),
+             category: str | None = None) -> None:
+        rng = self.rng
+        ip, asn, city, state, cc, lat, lon = net
+        rid = _uuid(rng)
+        category = category or ("SignInLogs" if interactive else "NonInteractiveUserSignInLogs")
+        corr = _uuid(rng)
+        props = {
+            "id": rid, "createdDateTime": _iso(ts) + "+00:00",
+            "userDisplayName": u.display, "userPrincipalName": u.upn, "userId": u.id, "userType": "Member",
+            "appId": app[0], "appDisplayName": app[1], "resourceId": res[0], "resourceDisplayName": res[1],
+            "resourceTenantId": TENANT, "homeTenantId": TENANT, "ipAddress": ip, "autonomousSystemNumber": asn,
+            "clientAppUsed": client, "userAgent": ua, "correlationId": corr, "originalRequestId": _uuid(rng),
+            "isInteractive": interactive,
+            "authenticationRequirement": requirement or ("multiFactorAuthentication" if interactive
+                                                         else "singleFactorAuthentication"),
+            "tokenIssuerName": "", "tokenIssuerType": "AzureAD",
+            "processingTimeInMilliseconds": rng.randint(40, 400), "crossTenantAccessType": "none",
+            "conditionalAccessStatus": "success" if not error else "notApplied",
+            "appliedConditionalAccessPolicies": [],
+            "status": ({"errorCode": 0, "additionalDetails": "MFA requirement satisfied by claim in the token"}
+                       if not error else {"errorCode": error, "failureReason": failure}),
+            "deviceDetail": {"deviceId": u.device_id if managed and os_ != "Ios" else "",
+                             "displayName": "", "operatingSystem": os_, "browser": browser,
+                             "isCompliant": managed, "isManaged": managed,
+                             "trustType": "Azure AD joined" if managed and os_ != "Ios" else ""},
+            "location": {"city": city, "state": state, "countryOrRegion": cc,
+                         "geoCoordinates": {"latitude": round(lat, 4), "longitude": round(lon, 4)}},
+            "riskDetail": "none", "riskLevelAggregated": risk, "riskLevelDuringSignIn": risk,
+            "riskState": "none" if risk == "none" else "atRisk",
+            "riskEventTypes": list(risk_events), "riskEventTypes_v2": list(risk_events),
+            "networkLocationDetails": [], "authenticationProtocol": protocol,
+            "incomingTokenType": "none" if interactive else "refreshToken",
+        }
+        if mfa:
+            props["mfaDetail"] = {"authMethod": mfa}
+        self._envelope(ts, category, u.display, ip, cc, error, props, corr)
+
+    # ---------------------------------------------------- workload identity sign-ins
+    def workload(self, ts: float, sp: dict, res, net, *, error: int = 0, cred_key: str | None = None,
+                 category: str = "ServicePrincipalSignInLogs") -> None:
+        rng = self.rng
+        ip, asn, city, state, cc, lat, lon = net
+        corr = _uuid(rng)
+        rid = _uuid(rng)
+        props = {
+            "id": rid, "createdDateTime": _iso(ts) + "+00:00",
+            "appId": sp["app_id"], "appDisplayName": sp["name"], "appOwnerTenantId": TENANT,
+            "servicePrincipalId": sp["id"], "servicePrincipalName": sp["name"],
+            "servicePrincipalCredentialKeyId": cred_key if cred_key is not None else sp.get("key", ""),
+            "servicePrincipalCredentialThumbprint": sp.get("thumbprint", ""),
+            "clientCredentialType": sp["cred"], "federatedCredentialId": sp.get("fic", ""),
+            "ipAddress": ip,
+            "location": {"city": city, "state": state, "countryOrRegion": cc,
+                         "geoCoordinates": {"latitude": lat, "longitude": lon}},
+            "resourceDisplayName": res[1], "resourceId": res[0], "resourceServicePrincipalId": _uuid(rng),
+            "resourceOwnerTenantId": "f8cdef31-a31e-4b4a-93e4-5f571e91255a",
+            "correlationId": corr, "originalRequestId": rid, "uniqueTokenIdentifier": _uuid(rng)[:22],
+            "sessionId": "", "userAgent": "", "status": {"errorCode": error},
+            "conditionalAccessStatus": "notApplied", "appliedConditionalAccessPolicies": [],
+            "conditionalAccessAudiences": [res[0]], "authenticationProcessingDetails": [],
+            "networkLocationDetails": [], "autonomousSystemNumber": asn,
+        }
+        if category == "ManagedIdentitySignInLogs":
+            props["managedIdentityType"] = "SystemAssigned"
+            props["clientCredentialType"] = "managedIdentity"
+        self._envelope(ts, category, sp["name"], ip, cc, error, props, corr)
+
+    def _envelope(self, ts, category, identity, ip, cc, error, props, corr) -> None:
+        self.records.append({
+            "time": _iso(ts) + "Z", "resourceId": f"/tenants/{TENANT}/providers/Microsoft.aadiam",
+            "operationName": "Sign-in activity", "operationVersion": "1.0", "category": category,
+            "tenantId": TENANT, "resultType": str(error), "resultSignature": "None",
+            "resultDescription": props["status"].get("failureReason", ""), "durationMs": 0,
+            "callerIpAddress": ip, "correlationId": corr, "identity": identity, "Level": 4,
+            "location": cc, "properties": props,
+        })
+
+    def write(self, path: Path, duplicate: int = 0) -> None:
+        """Write Event Hub message bodies (one per line), 1-40 records each, in time order."""
+        rng = self.rng
+        recs = sorted(self.records, key=lambda r: r["time"])
+        bodies, i = [], 0
+        while i < len(recs):
+            n = rng.randint(1, 40)
+            bodies.append(json.dumps({"records": recs[i:i + n]}))
+            i += n
+        for _ in range(duplicate):  # Event Hub is at-least-once: replay a few messages
+            j = rng.randrange(len(bodies))
+            bodies.insert(j + 1, bodies[j])
+        path.write_text("\n".join(bodies) + "\n")
+
+
+# ------------------------------------------------------------------ workload identities
+PAYROLL = {"name": "svc-payroll-sync", "id": "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a",
+           "app_id": "3c2b1a09-8f7e-4d6c-b5a4-c3d2e1f0a9b8", "cred": "clientSecret",
+           "key": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+           "net": ("20.53.110.17", 8075, "Sydney", "New South Wales", "AU", -33.8688, 151.2093)}
+HR = {"name": "svc-hr-connector", "id": "5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+      "app_id": "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0", "cred": "clientAssertion",
+      "thumbprint": "8A1F0C3B9D2E7F64A5B8C1D0E9F2A3B4C5D6E7F8",
+      "net": ("203.0.113.10", 1221, "Sydney", "New South Wales", "AU", -33.8688, 151.2093)}
+MONITOR = {"name": "svc-monitoring", "id": "2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091",
+           "app_id": "6d5c4b3a-2918-4706-b5f4-e3d2c1b0a998", "cred": "clientSecret",
+           "key": "7e6d5c4b-3a29-4180-9f7e-6d5c4b3a2918",
+           "net": ("20.53.110.55", 8075, "Sydney", "New South Wales", "AU", -33.8688, 151.2093)}
+BACKUP = {"name": "mi-backup-vm", "id": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+          "app_id": "e5f4d3c2-b1a0-4998-8877-665544332211", "cred": "managedIdentity",
+          "net": ("20.53.110.40", 8075, "Sydney", "New South Wales", "AU", -33.8688, 151.2093)}
+DEPLOY = {"name": "svc-github-deploy", "id": "7a6b5c4d-3e2f-4109-8a7b-6c5d4e3f2a1b",
+          "app_id": "a1b2c3d4-e5f6-4071-8293-a4b5c6d7e8f9", "cred": "federatedIdentityCredential",
+          "fic": "d4c3b2a1-0f9e-4d8c-b7a6-958473625140"}
+
+
+def workloads_day(w: Writer, day: datetime) -> None:
+    """`day` is local midnight. Times below are UTC offsets from it (local = UTC+11)."""
+    rng = w.rng
+    utc0 = day.timestamp()
+    # payroll: nightly batch at ~07:15 UTC, a handful of Graph tokens
+    t = utc0 + (7 + 11) * 3600 + 15 * 60 + rng.uniform(0, 300)
+    for _ in range(rng.randint(3, 6)):
+        w.workload(t, PAYROLL, R_GRAPH, PAYROLL["net"])
+        t += rng.uniform(60, 240)
+    # HR connector: 08:00 local, certificate, from the office
+    t = utc0 + 8 * 3600 + rng.uniform(0, 120)
+    for _ in range(rng.randint(1, 3)):
+        w.workload(t, HR, R_GRAPH, HR["net"])
+        t += rng.uniform(30, 90)
+    # monitoring: every 4 hours, ARM + Log Analytics
+    for h in range(0, 24, 4):
+        t = utc0 + h * 3600 + rng.uniform(0, 300)
+        w.workload(t, MONITOR, R_ARM, MONITOR["net"])
+        w.workload(t + rng.uniform(1, 5), MONITOR, R_LA, MONITOR["net"])
+    # backup VM managed identity: every 6 hours, ARM + Storage
+    for h in range(2, 24, 6):
+        t = utc0 + h * 3600 + rng.uniform(0, 120)
+        w.workload(t, BACKUP, R_ARM, BACKUP["net"], category="ManagedIdentitySignInLogs")
+        w.workload(t + rng.uniform(1, 3), BACKUP, R_STORAGE, BACKUP["net"], category="ManagedIdentitySignInLogs")
+    # deploy pipeline: 0-2 runs a day from GitHub-hosted runners (Azure US, a new IP each time)
+    for _ in range(rng.choice([0, 1, 1, 2])):
+        t = utc0 + rng.uniform(0, 10) * 3600
+        net = (f"20.{rng.randint(1, 120)}.{rng.randint(0, 255)}.{rng.randint(1, 254)}", 8075, "San Antonio",
+               "Texas", "US", 29.4241, -98.4936)
+        w.workload(t, DEPLOY, R_ARM, net)
+
+
+# ------------------------------------------------------------------ users
+def _desktop(u: User):
+    if u.mac:
+        return dict(ua=UA_CHROME_MAC, os_="MacOs", browser="Chrome 131.0.0")
+    return dict(ua=UA_EDGE, os_="Windows10", browser="Edge 131.0.0")
+
+
+def work_session(w: Writer, u: User, start: float, hours: float, net, *, quiet: bool = False) -> float:
+    """A working day: interactive sign-ins at the start, then token refreshes. Returns the end time."""
+    rng = w.rng
+    d = _desktop(u)
+    t = start
+    if rng.random() < 0.04:  # a typo
+        w.user(t, u, OFFICEHOME, R_GRAPH, net, interactive=True, client="Browser", error=50126,
+               failure="Invalid username or password or Invalid on-premise username or password.", **d)
+        t += rng.uniform(5, 20)
+    if rng.random() < 0.3:  # asked for MFA again
+        w.user(t, u, OFFICEHOME, R_GRAPH, net, interactive=True, client="Browser", error=50074,
+               failure="Strong Authentication is required.", **d)
+        t += rng.uniform(5, 25)
+    w.user(t, u, OFFICEHOME, R_GRAPH, net, interactive=True, client="Browser",
+           mfa=rng.choice(["Mobile app notification", "Mobile app notification", "OATH verification code"]), **d)
+    t += rng.uniform(2, 20)
+    w.user(t, u, OWA, R_EXO, net, interactive=True, client="Browser", **d)
+    t += rng.uniform(10, 60)
+    w.user(t, u, TEAMS, R_TEAMS, net, interactive=True, client="Mobile Apps and Desktop clients",
+           ua=UA_TEAMS, os_=d["os_"], browser="Rich Client 5.2.0")
+    end = start + hours * 3600
+    apps = [(TEAMS, R_TEAMS), (TEAMS, R_GRAPH), (OFFICE, R_EXO), (ONEDRIVE, R_SPO), (OFFICE, R_SPO)]
+    if u.admin:
+        apps += [(PORTAL, R_ARM), (PORTAL, R_GRAPH)]
+    while t < end:
+        t += rng.uniform(600, 3000) if not quiet else rng.uniform(1800, 4000)
+        app, res = rng.choice(apps)
+        dd = d if app != TEAMS else dict(ua=UA_TEAMS, os_=d["os_"], browser="Rich Client 5.2.0")
+        w.user(t, u, app, res, net, interactive=False, client="Mobile Apps and Desktop clients"
+               if app != PORTAL else "Browser", **dd)
+        if u.admin and rng.random() < 0.05:
+            w.user(t + 2, u, PORTAL, R_KV, net, interactive=False, client="Browser", **d)
+    return t
+
+
+def phone_session(w: Writer, u: User, start: float) -> None:
+    rng = w.rng
+    net = (f"198.18.{rng.randint(0, 63)}.{rng.randint(1, 254)}", MOBILE_ASN, *u.home[2:])
+    t = start
+    for _ in range(rng.randint(2, 6)):
+        w.user(t, u, OUTLOOK_MOBILE, R_EXO, net, interactive=False, client="Mobile Apps and Desktop clients",
+               ua=UA_OUTLOOK_IOS, os_="Ios", browser="", managed=False)
+        t += rng.uniform(60, 1500)
+
+
+def users_day(w: Writer, day: datetime, users: list[User], skip: set[str] = frozenset()) -> None:
+    rng = w.rng
+    for u in users:
+        if u.name in skip or rng.random() < 0.08:  # leave, sick days
+            continue
+        at_office = u.office and rng.random() < 0.75
+        net = OFFICE_NET if at_office else u.home
+        start = (day + timedelta(hours=7.75, minutes=rng.uniform(0, 100))).timestamp()
+        work_session(w, u, start, rng.uniform(7.5, 9.5), net)
+        if u.phone and rng.random() < 0.5:
+            phone_session(w, u, (day + timedelta(hours=20, minutes=rng.uniform(0, 90))).timestamp())
+        if rng.random() < 0.3:
+            mail_check(w, u, (day + timedelta(hours=rng.uniform(17.5, 22))).timestamp(), net)
+
+
+def mail_check(w: Writer, u: User, start: float, net) -> None:
+    """A quick look at mail in the browser after hours: one to three sign-ins."""
+    rng = w.rng
+    d = _desktop(u)
+    w.user(start, u, OWA, R_EXO, net, interactive=True, client="Browser", mfa="Mobile app notification", **d)
+    for _ in range(rng.randint(0, 2)):
+        start += rng.uniform(60, 900)
+        w.user(start, u, OWA, R_EXO, net, interactive=False, client="Browser", **d)
+
+
+# ------------------------------------------------------------------ planted scenarios
+def aitm(w: Writer, u: User, day: datetime) -> None:
+    """Session cookie stolen by an AiTM proxy, replayed from a hosting network."""
+    rng = w.rng
+    start = (day + timedelta(hours=8, minutes=40)).timestamp()
+    end = work_session(w, u, start, 8.5, OFFICE_NET)
+    evil = ("192.0.2.77", 9009, "Amsterdam", "North Holland", "NL", 52.3676, 4.9041)
+    t = (day + timedelta(hours=11, minutes=5)).timestamp()
+    ua = "axios/1.7.7"
+    w.user(t, u, OFFICEHOME, R_GRAPH, evil, interactive=True, client="Browser", ua=ua, os_="", browser="",
+           managed=False, mfa="Previously satisfied", risk="medium", risk_events=["unfamiliarFeatures"])
+    t += 8
+    for app, res in [(AZ_PS, R_GRAPH), (AZ_PS, R_ARM), (AZ_PS, R_KV), (OFFICE, R_EXO), (OFFICE, R_SPO),
+                     (AAD_PS, R_AADGRAPH)]:
+        w.user(t, u, app, res, evil, interactive=False, client="Mobile Apps and Desktop clients", ua=ua,
+               os_="", browser="", managed=False)
+        t += rng.uniform(3, 8)
+    for _ in range(6):  # then reads mail
+        t += rng.uniform(120, 300)
+        w.user(t, u, OFFICE, R_EXO, evil, interactive=False, client="Mobile Apps and Desktop clients", ua=ua,
+               os_="", browser="", managed=False)
+    assert t < end
+
+
+def spray(w: Writer, victims: list[User], day: datetime) -> None:
+    """Low-and-slow ROPC password spray from a VPS range; one password is right (50076)."""
+    rng = w.rng
+    t = (day + timedelta(hours=3, minutes=10)).timestamp()
+    for i, u in enumerate(victims):
+        net = (f"192.0.2.{10 + i % 3}", 20473, "Dallas", "Texas", "US", 32.7767, -96.797)
+        for attempt in range(2):
+            ok_pw = i == 3 and attempt == 1
+            w.user(t, u, AAD_PS, R_AADGRAPH, net, interactive=True, client="Mobile Apps and Desktop clients",
+                   ua="python-requests/2.31.0", os_="", browser="", managed=False, protocol="ropc",
+                   requirement="singleFactorAuthentication",
+                   error=50076 if ok_pw else 50126,
+                   failure="Due to a configuration change made by your administrator, or because you moved to a "
+                           "new location, you must use multi-factor authentication to access the resource."
+                   if ok_pw else "Invalid username or password or Invalid on-premise username or password.")
+            t += rng.uniform(25, 40)
+
+
+def sp_abuse(w: Writer, day: datetime) -> None:
+    """A secret the attacker added to svc-payroll-sync, used from DigitalOcean."""
+    rng = w.rng
+    evil = ("192.0.2.200", 14061, "North Bergen", "New Jersey", "US", 40.7930, -74.0247)
+    t = (day + timedelta(hours=14, minutes=30)).timestamp()
+    key = "8d7c6b5a-4f3e-4d2c-9b1a-0f9e8d7c6b5a"
+    for res in [R_GRAPH, R_GRAPH, R_KV, R_ARM, R_GRAPH, R_KV, R_ARM, R_GRAPH]:
+        w.workload(t, PAYROLL, res, evil, cred_key=key)
+        t += rng.uniform(20, 120)
+
+
+def traveller(w: Writer, u: User, day: datetime) -> None:
+    rng = w.rng
+    akl = ("192.0.2.150", 9500, "Auckland", "Auckland", "NZ", -36.8485, 174.7633)
+    # Auckland is UTC+13 in December: 08:30 there is 06:30 in Sydney
+    start = (day + timedelta(hours=6, minutes=30 + rng.uniform(0, 20))).timestamp()
+    work_session(w, u, start, 8, akl)
+
+
+def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
+    rng = random.Random(seed)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    users = [User(i, rng) for i in range(40)]
+    by_name = {u.name: u for u in users}
+    day0 = datetime(2026, 12, 15, tzinfo=LOCAL) - timedelta(days=days)
+
+    wb = Writer(rng)
+    for d in range(days):
+        day = day0 + timedelta(days=d)
+        users_day(wb, day, users)
+        workloads_day(wb, day)
+    base_path = out_dir / "baseline.jsonl"
+    wb.write(base_path)
+
+    wl = Writer(rng)
+    live = day0 + timedelta(days=days)
+    jane, ben = by_name["jane.citizen"], by_name["ben.nguyen"]
+    users_day(wl, live, users, skip={jane.name, ben.name})
+    workloads_day(wl, live)
+    aitm(wl, jane, live)
+    victims = [users[i] for i in (2, 5, 7, 9, 11, 13, 17, 19)]  # olivia.smith ... thomas.robinson
+    spray(wl, victims, live)
+    sp_abuse(wl, live)
+    traveller(wl, ben, live)
+    live_path = out_dir / "live.jsonl"
+    wl.write(live_path, duplicate=3)
+    return base_path, live_path

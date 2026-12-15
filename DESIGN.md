@@ -1,0 +1,226 @@
+# entraprint: design
+
+Entraprint applies the PLoB approach (*Post-Logon Behaviour Fingerprinting and Detection*,
+Splunk, Aug 2025) to **Microsoft Entra ID sign-in logs**, as diagnostic settings stream them to
+Azure Event Hubs. It is a sibling of fortiprint, which does the same for FortiGate traffic, and
+it keeps fortiprint's pipeline, detection rules and analyst. What changes is the entity (an
+identity rather than an IP) and the signals.
+
+PLoB looks at Windows 4624/4688 events: who logged on and which processes they ran. Entraprint
+asks the same question of a cloud identity: **once it signs in, from where, with what client,
+to which apps and resources, and how?**
+
+## 1. Pipeline
+
+```
+Event Hub  {"records": [...]}  (SignInLogs, NonInteractiveUserSignInLogs,
+        │                       ServicePrincipalSignInLogs, ManagedIdentitySignInLogs)
+        │  eventhub.py       consumer → hourly JSONL files, write-then-checkpoint (at-least-once)
+        │  parser.py         record → SignIn(ts, identity, app, resource, ip, asn, geo, client,
+        │                    platform, auth requirement, protocol, CA, risk, error, credential…)
+        │                    de-duplicated on sign-in id
+        ▼
+  sessionize.py              per identity: a new session after idle_gap (2 h) without sign-ins,
+        │                    or after max_session (24 h); whole session analysed by default
+        ▼
+  aggregate.py               one edge per (IP, app, resource, client) + session context:
+        │                    platforms, credentials, protocols, risk, CA, MFA, travel, token burst
+        ▼
+  baseline.py                per-identity history (IPs, ASNs, countries, apps, resources, clients,
+        │                    platforms, credentials, hours, last location) + ASN popularity
+        ▼
+  fingerprint.py             Key Signals (novelty / pace / structure) placed first, then the summary
+        │                    → text (for neural embedders) + weighted tokens (for the local embedder)
+        ▼
+  embed.py / store.py        hashing (default, local) | sentence-transformers | OpenAI;  NumPy | Milvus
+        ▼
+  engine.py                  OUTLIER: best baseline match < outlier_threshold
+        │                    CLUSTER: near-identical sessions from ≥3 different identities, carrying signals
+        ▼
+  analyst.py                 context-aware triage: heuristic (offline) | Claude (JSON-schema output)
+```
+
+`embed.py`, `store.py`, the detection rules in `engine.py` and the analyst's structure are
+fortiprint's, unchanged apart from names. The hashing embedder produces the same vectors for the
+same tokens, so a future browser or KQL port can reuse fortiprint's JavaScript hash.
+
+### Why the whole session, not the first 15 minutes
+
+fortiprint fingerprints only the first 15 minutes after a host becomes active, as PLoB does.
+Entraprint analyses whole sessions by default (`window=0`), for two reasons:
+
+* Sign-ins are sparse. A user produces tens of sign-ins a day where a host produces thousands
+  of flows, so a whole day still fits in one readable fingerprint.
+* The "logon" is not where the attacker shows up. A stolen session cookie or refresh token is
+  replayed *during* the victim's working day, from the attacker's network. In the demo,
+  Jane's session starts in Sydney at 08:40, and the replay from Amsterdam arrives at 11:05.
+  A 15-minute window would discard it.
+
+`--window 900` restores the PLoB behaviour. `max_session` (24 h) stops always-on service
+principals from forming a single endless session.
+
+## 2. How PLoB concepts map to sign-in data
+
+| PLoB (Windows)                    | entraprint (Entra ID)                                                        |
+|-----------------------------------|-------------------------------------------------------------------------------|
+| User + host identity              | User (UPN) or workload identity (`sp:<servicePrincipalId>`)                   |
+| Logon event 4624                  | Identity signs in after `idle_gap` without sign-ins                           |
+| Process tree (4688)               | Edges: (IP, application, resource, client), with successes, failures and error codes |
+| Novel command line for this user  | Country, network, app, resource, client, platform or credential this identity has never used |
+| Rapid execution (mean delta)      | Token bursts across many resources; impossible travel; failure bursts; MFA fatigue |
+| Many child processes              | Legacy auth, device-code/ROPC flows, Identity Protection risk, CA blocks, scripted clients |
+| Neo4j graph                       | `graph.py`: Identity → Session → Resource, Session → IP                      |
+| text-embedding-3-large + Milvus   | Pluggable embedder and store; the default runs fully offline                  |
+| Outlier < 0.92 / Cluster > 0.99   | Same two rules (`entraprint tune` for the outlier threshold)                  |
+| Context-aware AI analyst          | Prompt changes with the anomaly type; JSON output with risk score             |
+
+## 3. Parsing Event Hub records
+
+* **Envelope.** Each Event Hub message body is `{"records": [...]}`. Each record carries
+  `time`, `category`, `callerIpAddress`, `identity` and so on, with the sign-in under
+  `properties`. Records of other categories (AuditLogs, ...) are skipped. Records in the Graph
+  `auditLogs/signIns` shape, which has no envelope, are accepted too.
+* **Identity.** For users the key is the UPN in lower case, falling back to `userId`. For
+  service principals and managed identities it is `sp:<servicePrincipalId>`: names are not
+  unique, but the id is. Reports show the display name next to it.
+* **Client.** For users this is `clientAppUsed`. For workload identities it is
+  `clientCredentialType` (`clientSecret`, `clientAssertion`, `federatedIdentityCredential`,
+  `managedIdentity`). The credential key id, thumbprint or federated credential id is kept
+  separately.
+* **Outcome.** Every sign-in is exactly one of these:
+  * *success:* error code 0;
+  * *interrupt:* the user was asked for more, for example 50074/50076 (MFA required) or 50140
+    (keep me signed in);
+  * *failure:* any other error code.
+
+  An interrupt is not a failure. During a spray, 50076 means *the password was right*. The demo
+  plants one such attempt, and the analyst's recommended actions point it out.
+* **Platform.** `deviceDetail.operatingSystem` plus a version-free client family (`Edge`,
+  `Outlook-iOS`, `python-requests`, `axios`, ...), so that browser updates don't look new.
+* **At-least-once delivery.** Event Hub can redeliver a message after a consumer restart. The
+  reader de-duplicates on (category, sign-in id), and the demo's live file contains three
+  redelivered messages.
+* **ASN.** `autonomousSystemNumber` is missing from some records, including the supplied user
+  sample. An ASN of 0 means unknown, and unknown is never treated as a new network.
+
+## 4. The fingerprint: signals first
+
+```
+Key Signals: First sign-in from countries: NL | Resources new for this identity: Azure Key Vault,
+Azure Resource Manager, Windows Azure Active Directory | Impossible travel: Sydney, AU (203.0.113.45)
+to Amsterdam, NL (192.0.2.77), 16643 km in 1 min | Networks new for this identity: AS9009 M247 |
+Applications new for this identity: ... | User sign-ins from hosting/VPS networks: M247 | Token
+burst: 6 distinct resources within 60s | Entra ID Protection risk medium: unfamiliarFeatures |
+User sign-ins from scripted HTTP clients: none/axios | ... Session Summary: User Jane Citizen
+(jane.citizen@contoso.com.au) active from 2026-12-14 21:40 UTC for 31919s. 35 sign-ins ...
+```
+
+| Pillar    | Signal                | Rule (defaults in `config.py`) |
+|-----------|-----------------------|--------------------------------|
+| Novelty   | `novel_country`       | Country this identity never signed in from: severity 3, or 2 if every attempt from it failed |
+| Novelty   | `novel_network`       | ASN never used by this identity |
+| Novelty   | `novel_ip`            | Service principal: any new IP (severity 2). User: new IP on a known network (severity 1) |
+| Novelty   | `novel_app` / `novel_resource` | App or resource never used; severity 3 for Graph, AAD Graph, ARM, Key Vault, Storage, MDE |
+| Novelty   | `novel_client`        | Client or credential type never used (`Exchange ActiveSync`, `clientSecret`...) |
+| Novelty   | `novel_platform`      | User: new OS/client family |
+| Novelty   | `novel_credential`    | Workload identity: a credential key id never used before (T1098.001) |
+| Novelty   | `unusual_hour`        | Session starts more than an hour from any start hour in this identity's history |
+| Novelty   | `rare_network`        | An ASN no *other* baseline identity uses: severity 2, or 1 for a user's non-hosting ISP |
+| Novelty   | `hosting_network`     | User sign-ins from a hosting/VPS ASN (DigitalOcean, Vultr, M247, AWS...) that is new for them |
+| Pace      | `impossible_travel`   | ≥900 km/h over ≥500 km between successful sign-ins, within the session or from the last known location |
+| Pace      | `resource_burst`      | ≥5 distinct resources within 60 s: token enumeration (ROADtools, GraphRunner, AzureHound) |
+| Pace      | `failure_burst`       | ≥10 failed sign-ins in one session |
+| Pace      | `mfa_fatigue`         | ≥3 MFA denials or failures (500121...) |
+| Structure | `legacy_auth`         | IMAP/POP/SMTP/ActiveSync/"Other clients"; severity 3 if one succeeded |
+| Structure | `risky_protocol`      | `deviceCode` (severity 3, device-code phishing) or `ropc` (severity 2) |
+| Structure | `risky_sign_in`       | Entra ID Protection `riskLevelDuringSignIn` low/medium/high, plus risk event types |
+| Structure | `ca_failure`          | Conditional Access blocked a sign-in |
+| Structure | `scripted_client`     | User sign-ins from HTTP libraries (`python-requests`, `axios`, `curl`, `Go-http-client`...) |
+| Structure | `ip_churn`            | User: ≥6 IPs with successful sign-ins in one session |
+| Structure | `high_failure_ratio`  | ≥30 % failed with ≥5 sign-ins (when there was no failure burst) |
+
+Some rules follow from how sign-ins work:
+
+* Novelty is only judged once an identity has `min_history` (3) sessions. Before that it gets a
+  weak `new_identity` signal.
+* **Only successful sign-ins become history.** A spray never makes the attacker's network
+  "normal" for its victims, and an interrupted attempt never teaches a platform.
+* Failed attempts *do* count when looking for novelty, at reduced severity, so a spray's new
+  country still shows.
+* **Baseline sessions are fingerprinted in time order**, each against the history before it,
+  exactly as live sessions are. The baseline therefore contains ordinary novelty, such as a new
+  phone IP or a first visit to the Azure portal, and live sessions with the same kind of novelty
+  find a neighbour. This is the same rule as in fortiprint, for the same reason.
+
+### Tokens
+
+The hashing embedder weights:
+
+* signal tokens: 2 to 6;
+* identity kind: 2, which keeps users and workload identities apart;
+* apps and resources: about 1 + log(count);
+* clients, countries, platforms, protocols, authentication requirements and error codes:
+  about 0.5 to 1;
+* individual IPs: only 0.15.
+
+Signals dominate the vector direction. Everyday churn, such as a new mobile IP, barely moves it.
+
+## 5. Detection
+
+The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities:
+
+* **Outlier.** The nearest-neighbour score across the whole baseline is below
+  `outlier_threshold`. The default is 0.90. On the demo tenant every benign live session scores
+  ≥0.90 across four seeds, every planted one scores ≤0.77, and `tune` picks 0.88 to 0.92. Run
+  `tune --apply` on your own baseline.
+* **Cluster.** Sessions of **different identities** reach similarity ≥0.97. The cluster needs
+  ≥3 identities, each member must carry a signal of severity ≥2, and no member may have a
+  near-exact baseline match (≥0.98). This is the password-spray and phishing-campaign pattern.
+  Identical *benign* days, such as forty people opening Teams and Outlook from the office, carry
+  no signals, and they match the baseline.
+* **Learning.** `detect --learn` folds unflagged sessions into the baseline, in time order.
+  Flagged sessions are never learned automatically.
+
+## 6. AI analyst
+
+The analyst is the same as fortiprint's, with an identity-specific system prompt:
+
+* **Evidence.** The model sees sign-in metadata only, with no mailbox, audit or Azure activity
+  logs, and must say what that leaves unknown.
+* **OUTLIER context.** *"Determine WHY this session is so unique"*: new countries, networks and
+  hosting providers, impossible travel, scripted clients, sensitive resources, new credentials,
+  legacy or device-code flows.
+* **CLUSTER context.** *"Determine whether this is a coordinated attack (spray, phishing
+  campaign, token-replay kit, a set of compromised service principals) or sanctioned activity
+  (an IT rollout, migration, sibling automation accounts)"*.
+* **Heuristic backend.** Scores signals offline, maps them to ATT&CK, and recommends Entra
+  actions:
+  * revoke sessions, reset the password and review MFA methods;
+  * block networks with CA named locations, and look for 50076 among spray attempts;
+  * for workload identities, audit "Add service principal credentials" and rotate secrets.
+
+## 7. Deployment notes and limitations
+
+* **Licensing and latency.** User sign-in logs need Entra ID P1/P2. Diagnostic settings deliver
+  within minutes, but a sign-in can arrive late, so run `detect` on windows that have settled.
+* **Sessions across runs.** Sessions are cut at file boundaries. If `detect` runs every hour on
+  the last hour, a user's day becomes several sessions, and the baseline (built from whole days)
+  stops matching. Run daily, or on windows that end in a quiet period, or use `--idle-gap` and
+  `--window` consistently for both baseline and detection.
+* **Geolocation.** IP geolocation is approximate, and mobile carriers and VPNs move users
+  around. That is why impossible travel needs ≥500 km and floors time gaps at 60 s, and why
+  `novel_country` for a user who travels is expected and triaged as *suspicious*, not
+  *malicious*.
+* **Hosting ASNs.** The built-in list is short and global. Add regional providers and corporate
+  VPN egress networks with `--hosting-asn`. A corporate VPN on a hosting network should become
+  part of each user's history and will then stop firing.
+* **Not a replacement for Identity Protection.** Entraprint reads Identity Protection's risk
+  fields as one signal among many. Its value is in behaviour that is new *for this identity* or
+  shared *across identities*, which per-sign-in risk scoring does not look at.
+* **Scale.** A sign-in session is about 50 tokens, so the exact NumPy store handles hundreds of
+  thousands of sessions. Swap in `MilvusStore` (same interface) beyond that. `MilvusStore` is
+  untested against a live server.
+* **Data handling.** The default embedder and analyst keep everything local. The `openai` and
+  `claude` options send fingerprints, which contain UPNs, IPs and locations, to that provider.
+* **Not ported (yet).** fortiprint's browser-only Splunk app. The aggregate format
+  (`entraprint export`) is the intended interface for a Sentinel/KQL or browser front end.

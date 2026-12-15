@@ -1,0 +1,110 @@
+"""Historical identity profiles used for the *Novelty* pillar.
+
+Per identity we remember the IPs, networks (ASNs), countries, applications,
+resources, clients, platforms, credentials and protocols it has signed in
+with, the UTC hours it usually starts, and where it last signed in. Globally we
+remember how many identities use each ASN, so that "the first identity in the
+tenant to ever sign in from network X" can be detected.
+
+Only *successful* sign-ins become history: failed attempts (a password spray,
+a brute force) never make an attacker's network "normal" for the victim.
+"""
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .aggregate import SessionAgg
+
+_SETS = ("ips", "asns", "countries", "apps", "resources", "clients", "platforms", "cred_keys",
+         "protocols", "hours")
+
+
+@dataclass
+class IdentityProfile:
+    sessions: int = 0
+    ips: set[str] = field(default_factory=set)
+    asns: set[str] = field(default_factory=set)
+    countries: set[str] = field(default_factory=set)
+    apps: set[str] = field(default_factory=set)          # app ids
+    resources: set[str] = field(default_factory=set)     # resource ids
+    clients: set[str] = field(default_factory=set)
+    platforms: set[str] = field(default_factory=set)
+    cred_keys: set[str] = field(default_factory=set)
+    protocols: set[str] = field(default_factory=set)
+    hours: set[str] = field(default_factory=set)         # UTC hour of session start, "00".."23"
+    first_seen: float = 0.0
+    last_seen: float = 0.0
+    last_loc: dict | None = None
+
+
+def start_hour(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%H")
+
+
+class ProfileStore:
+    def __init__(self) -> None:
+        self.identities: dict[str, IdentityProfile] = defaultdict(IdentityProfile)
+        self.asn_identities: dict[str, set[str]] = defaultdict(set)  # asn -> identities
+
+    def update(self, agg: SessionAgg) -> None:
+        h = self.identities[agg.entity]
+        h.sessions += 1
+        h.first_seen = h.first_seen or agg.start
+        h.last_seen = max(h.last_seen, agg.end)
+        ok_edges = [e for e in agg.edges if e.successes]
+        if not ok_edges:
+            return
+        h.hours.add(start_hour(min(e.first for e in ok_edges)))
+        for e in ok_edges:
+            h.ips.add(e.ip)
+            if e.asn:
+                h.asns.add(str(e.asn))
+                self.asn_identities[str(e.asn)].add(agg.entity)
+            if e.country:
+                h.countries.add(e.country)
+            h.apps.add(e.app_id)
+            h.resources.add(e.resource_id)
+            h.clients.add(e.client)
+        h.platforms.update(agg.ok_platforms)
+        h.cred_keys.update(agg.ok_cred_keys)
+        h.protocols.update(agg.ok_protocols)
+        if agg.last_loc and (h.last_loc is None or agg.last_loc["ts"] >= h.last_loc["ts"]):
+            h.last_loc = agg.last_loc
+
+    def get(self, entity: str) -> IdentityProfile | None:
+        return self.identities.get(entity)
+
+    def asn_popularity(self, asn: int | str, exclude: str | None = None) -> int:
+        ids = self.asn_identities.get(str(asn))
+        if not ids:
+            return 0
+        return len(ids) - (1 if exclude in ids else 0)
+
+    # --- persistence ----------------------------------------------------------
+    def save(self, path: Path) -> None:
+        data = {
+            "identities": {
+                k: {**{f: sorted(getattr(v, f)) for f in _SETS},
+                    "sessions": v.sessions, "first_seen": v.first_seen, "last_seen": v.last_seen,
+                    "last_loc": v.last_loc}
+                for k, v in self.identities.items()
+            },
+            "asn_identities": {k: sorted(v) for k, v in self.asn_identities.items()},
+        }
+        path.write_text(json.dumps(data))
+
+    @classmethod
+    def load(cls, path: Path) -> "ProfileStore":
+        ps = cls()
+        data = json.loads(path.read_text())
+        for k, v in data["identities"].items():
+            ps.identities[k] = IdentityProfile(
+                sessions=v["sessions"], first_seen=v["first_seen"], last_seen=v["last_seen"],
+                last_loc=v.get("last_loc"), **{f: set(v.get(f, [])) for f in _SETS})
+        for k, v in data["asn_identities"].items():
+            ps.asn_identities[k] = set(v)
+        return ps

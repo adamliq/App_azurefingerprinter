@@ -1,0 +1,271 @@
+"""Parse Entra ID sign-in logs as diagnostic settings deliver them to Event Hub.
+
+Each Event Hub message body is ``{"records": [ ... ]}``; every record has the
+Azure Monitor envelope (``time``, ``category``, ``callerIpAddress``...) and the
+sign-in itself under ``properties``. Supported categories: SignInLogs,
+NonInteractiveUserSignInLogs, ServicePrincipalSignInLogs and
+ManagedIdentitySignInLogs. Other categories (AuditLogs, ...) are skipped.
+
+Accepted files (optionally ``.gz``):
+
+* ``.json``  - one Event Hub body, a JSON array of records, or one record;
+* ``.jsonl`` / ``.ndjson`` / anything else - one body or one record per line
+  (what ``entraprint consume`` writes, and what a Storage-account archive holds).
+
+Records in the Microsoft Graph ``auditLogs/signIns`` shape (no envelope) are
+accepted too. Event Hub delivers at least once, so records are de-duplicated on
+their sign-in id.
+"""
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable, Iterator
+
+from .config import INTERRUPT_CODES, SIGNIN_CATEGORIES, ua_family
+
+_FRAC = re.compile(r"(\.\d{1,6})\d*")
+
+
+@dataclass(slots=True)
+class SignIn:
+    ts: float
+    id: str
+    category: str
+    kind: str              # user | sp | mi
+    entity: str            # user: UPN (lower case); sp/mi: "sp:<servicePrincipalId>"
+    display: str           # user display name / service principal name
+    app_id: str
+    app: str
+    resource_id: str
+    resource: str
+    ip: str
+    asn: int = 0
+    country: str = ""
+    city: str = ""
+    lat: float | None = None
+    lon: float | None = None
+    client: str = ""       # clientAppUsed (users) or clientCredentialType (service principals)
+    interactive: bool = False
+    error_code: int = 0
+    failure_reason: str = ""
+    auth_requirement: str = ""
+    mfa_method: str = ""
+    protocol: str = ""     # authenticationProtocol: none | deviceCode | ropc | saml20 | ...
+    incoming_token: str = ""
+    ca_status: str = ""
+    risk_level: str = "none"
+    risk_events: tuple[str, ...] = ()
+    user_agent: str = ""
+    os: str = ""
+    browser: str = ""
+    device_id: str = ""
+    compliant: bool = False
+    managed: bool = False
+    cred_key: str = ""     # servicePrincipalCredentialKeyId / thumbprint / federatedCredentialId
+    tenant: str = ""
+
+    @property
+    def success(self) -> bool:
+        return self.error_code == 0
+
+    @property
+    def interrupted(self) -> bool:
+        return self.error_code in INTERRUPT_CODES
+
+    @property
+    def failed(self) -> bool:
+        return not self.success and not self.interrupted
+
+    @property
+    def platform(self) -> str:
+        """'<os>/<client family>', e.g. 'Windows10/Edge', 'none/python-requests'."""
+        os_ = re.sub(r"\s+", "", self.os) or "none"
+        return f"{os_}/{ua_family(self.user_agent, self.browser)}"
+
+
+def parse_time(s: str | None) -> float | None:
+    """ISO-8601 with up to 7 fractional digits ('2026-12-15T07:20:44.8812210+00:00' or ...Z)."""
+    if not s:
+        return None
+    s = _FRAC.sub(r"\1", s.strip()).replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _int(v, default: int = 0) -> int:
+    try:
+        return int(v) if v not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _float(v) -> float | None:
+    try:
+        return float(v) if v not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _kind(rec: dict, p: dict) -> str | None:
+    cat = rec.get("category")
+    if cat:
+        return SIGNIN_CATEGORIES.get(cat)
+    # Graph auditLogs/signIns shape: no envelope.
+    if p.get("userPrincipalName") or p.get("userId"):
+        return "user"
+    if p.get("servicePrincipalId"):
+        return "sp"
+    return None
+
+
+def record_to_signin(rec: dict) -> SignIn | None:
+    """One diagnostic-settings record (or one Graph signIn) -> SignIn. Other records -> None."""
+    if not isinstance(rec, dict):
+        return None
+    p = rec.get("properties")
+    if not isinstance(p, dict):
+        p = rec  # Graph shape
+    kind = _kind(rec, p)
+    if kind is None:
+        return None
+    ts = parse_time(p.get("createdDateTime")) or parse_time(rec.get("time"))
+    if ts is None:
+        return None
+
+    if kind == "user":
+        upn = (p.get("userPrincipalName") or "").strip().lower()
+        entity = upn or (p.get("userId") or "")
+        display = p.get("userDisplayName") or rec.get("identity") or upn
+        client = p.get("clientAppUsed") or ""
+        cred_key = ""
+    else:
+        spid = p.get("servicePrincipalId") or p.get("appId") or ""
+        entity = f"sp:{spid}"
+        display = p.get("servicePrincipalName") or p.get("appDisplayName") or rec.get("identity") or spid
+        client = p.get("clientCredentialType") or ("managedIdentity" if kind == "mi" else "")
+        cred_key = (p.get("servicePrincipalCredentialKeyId") or p.get("servicePrincipalCredentialThumbprint")
+                    or p.get("federatedCredentialId") or "")
+    if not entity or entity == "sp:":
+        return None
+
+    loc = p.get("location") or {}
+    if isinstance(loc, str):  # some exports flatten it
+        loc = {"countryOrRegion": loc}
+    geo = loc.get("geoCoordinates") or {}
+    status = p.get("status") or {}
+    dev = p.get("deviceDetail") or {}
+    mfa = p.get("mfaDetail") or {}
+    mfa_method = mfa.get("authMethod") or ""
+    if not mfa_method:
+        for step in p.get("authenticationDetails") or []:
+            m = step.get("authenticationMethod") or ""
+            if step.get("succeeded") and m and m.lower() not in ("password", "previously satisfied"):
+                mfa_method = m
+                break
+    risk_events = p.get("riskEventTypes_v2") or p.get("riskEventTypes") or []
+    lat, lon = _float(geo.get("latitude")), _float(geo.get("longitude"))
+    if lat == 0.0 and lon == 0.0:
+        lat = lon = None
+
+    return SignIn(
+        ts=ts,
+        id=p.get("id") or p.get("originalRequestId") or "",
+        category=rec.get("category") or ("SignInLogs" if kind == "user" else "ServicePrincipalSignInLogs"),
+        kind=kind,
+        entity=entity,
+        display=display,
+        app_id=p.get("appId") or "",
+        app=p.get("appDisplayName") or p.get("appId") or "",
+        resource_id=p.get("resourceId") or "",
+        resource=p.get("resourceDisplayName") or p.get("resourceId") or "",
+        ip=p.get("ipAddress") or rec.get("callerIpAddress") or "",
+        asn=_int(p.get("autonomousSystemNumber")),
+        country=loc.get("countryOrRegion") or rec.get("location") or "",
+        city=loc.get("city") or "",
+        lat=lat, lon=lon,
+        client=client,
+        interactive=bool(p.get("isInteractive", rec.get("category") == "SignInLogs")),
+        error_code=_int(status.get("errorCode"), _int(rec.get("resultType"))),
+        failure_reason=status.get("failureReason") or "",
+        auth_requirement=p.get("authenticationRequirement") or "",
+        mfa_method=mfa_method,
+        protocol=p.get("authenticationProtocol") or "",
+        incoming_token=p.get("incomingTokenType") or "",
+        ca_status=p.get("conditionalAccessStatus") or "",
+        risk_level=(p.get("riskLevelDuringSignIn") or p.get("riskLevel") or "none"),
+        risk_events=tuple(sorted(str(r) for r in risk_events if r and r != "none")),
+        user_agent=p.get("userAgent") or "",
+        os=dev.get("operatingSystem") or "",
+        browser=dev.get("browser") or "",
+        device_id=dev.get("deviceId") or "",
+        compliant=bool(dev.get("isCompliant")),
+        managed=bool(dev.get("isManaged")),
+        cred_key=cred_key,
+        tenant=rec.get("tenantId") or p.get("resourceTenantId") or "",
+    )
+
+
+def records_from_body(body) -> list[dict]:
+    """An Event Hub message body (str/bytes/dict/list) -> its list of records."""
+    if isinstance(body, (bytes, bytearray)):
+        body = body.decode("utf-8", errors="replace")
+    if isinstance(body, str):
+        body = body.strip()
+        if not body:
+            return []
+        body = json.loads(body)
+    if isinstance(body, dict):
+        recs = body.get("records")
+        if isinstance(recs, list):
+            return recs
+        if "value" in body and isinstance(body["value"], list):  # Graph API page
+            return body["value"]
+        return [body]
+    if isinstance(body, list):
+        return body
+    return []
+
+
+def _open_text(path: Path) -> io.TextIOBase:
+    if path.suffix == ".gz":
+        return io.TextIOWrapper(gzip.open(path, "rb"), encoding="utf-8", errors="replace")
+    return open(path, encoding="utf-8", errors="replace")
+
+
+def iter_records(paths: Iterable[str | Path]) -> Iterator[dict]:
+    for p in paths:
+        path = Path(p)
+        stem_suffix = Path(path.stem).suffix if path.suffix == ".gz" else path.suffix
+        with _open_text(path) as fh:
+            if stem_suffix == ".json":
+                yield from records_from_body(fh.read())
+                continue
+            for line in fh:
+                if line.strip():
+                    yield from records_from_body(line)
+
+
+def read_signins(paths: Iterable[str | Path]) -> Iterator[SignIn]:
+    """Yield sign-ins from Event Hub captures / exports, de-duplicated on sign-in id."""
+    seen: set[tuple[str, str]] = set()
+    for rec in iter_records(paths):
+        s = record_to_signin(rec)
+        if s is None:
+            continue
+        if s.id:
+            k = (s.category, s.id)
+            if k in seen:
+                continue
+            seen.add(k)
+        yield s

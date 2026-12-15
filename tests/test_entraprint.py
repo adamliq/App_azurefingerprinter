@@ -1,0 +1,308 @@
+import gzip
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from entraprint.aggregate import SessionAgg, aggregate, fastest_hop
+from entraprint.analyst import analyse_all
+from entraprint.cli import main
+from entraprint.config import Config, ua_family
+from entraprint.engine import build_baseline, detect, to_aggs, tune
+from entraprint.eventhub import JsonlSink
+from entraprint.fingerprint import fingerprint_agg
+from entraprint.graph import to_cypher
+from entraprint.parser import parse_time, read_signins, record_to_signin, records_from_body
+from entraprint.sessionize import sessionize
+from entraprint.synth import generate
+
+FIX = Path(__file__).parent / "fixtures"
+USER_FIX = FIX / "SignInLogs.json"
+SP_FIX = FIX / "ServicePrincipalSignInLogs.json"
+
+
+# ---------------------------------------------------------------- parsing (the supplied Event Hub samples)
+
+def test_parse_user_signin_fixture():
+    (s,) = list(read_signins([USER_FIX]))
+    assert s.kind == "user" and s.category == "SignInLogs"
+    assert s.entity == "jane.citizen@contoso.com.au" and s.display == "Jane Citizen"
+    assert s.app == "Office 365 Exchange Online" and s.resource_id == "00000002-0000-0ff1-ce00-000000000000"
+    assert s.ip == "203.0.113.45" and s.country == "AU" and s.city == "Sydney"
+    assert s.lat == pytest.approx(-33.8688) and s.lon == pytest.approx(151.2093)
+    assert s.interactive and s.success and not s.failed
+    assert s.client == "Browser" and s.platform == "Windows10/Edge"
+    assert s.auth_requirement == "multiFactorAuthentication" and s.mfa_method == "Mobile app notification"
+    assert s.ca_status == "success" and s.risk_level == "none" and s.asn == 0
+    assert s.ts == pytest.approx(parse_time("2026-12-15T06:58:12.447183Z"))
+
+
+def test_parse_service_principal_fixture():
+    (s,) = list(read_signins([SP_FIX]))
+    assert s.kind == "sp" and s.category == "ServicePrincipalSignInLogs"
+    assert s.entity == "sp:9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a" and s.display == "svc-payroll-sync"
+    assert s.resource == "Microsoft Graph" and s.ip == "20.53.110.17" and s.asn == 8075
+    assert s.client == "clientSecret" and s.cred_key == "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+    assert not s.interactive and s.success
+
+
+def test_parse_time_seven_fraction_digits():
+    assert parse_time("2026-12-15T07:20:44.8812210Z") == pytest.approx(parse_time("2026-12-15T07:20:44.881221+00:00"))
+    assert parse_time("garbage") is None
+
+
+def test_records_from_body_shapes():
+    rec = json.loads(SP_FIX.read_text())["records"][0]
+    assert records_from_body(json.dumps({"records": [rec, rec]}).encode()) == [rec, rec]
+    assert records_from_body([rec]) == [rec]
+    assert records_from_body(json.dumps(rec)) == [rec]
+    assert records_from_body({"value": [rec["properties"]]}) == [rec["properties"]]  # Graph API page
+
+
+def test_graph_api_shape_and_other_categories():
+    props = json.loads(USER_FIX.read_text())["records"][0]["properties"]
+    s = record_to_signin(props)  # Graph auditLogs/signIns has no envelope
+    assert s.kind == "user" and s.entity == "jane.citizen@contoso.com.au"
+    assert record_to_signin({"category": "AuditLogs", "time": "2026-12-15T00:00:00Z", "properties": {}}) is None
+
+
+def test_jsonl_gz_and_dedupe(tmp_path):
+    body = USER_FIX.read_text().replace("\n", "")
+    p = tmp_path / "x.jsonl.gz"
+    with gzip.open(p, "wt") as fh:
+        fh.write(body + "\n" + body + "\n")  # Event Hub redelivery
+    assert len(list(read_signins([p]))) == 1
+
+
+def test_error_classes():
+    rec = json.loads(USER_FIX.read_text())["records"][0]
+    for code, (ok, failed, interrupted) in {0: (1, 0, 0), 50126: (0, 1, 0), 50076: (0, 0, 1),
+                                            500121: (0, 1, 0)}.items():
+        r = json.loads(json.dumps(rec))
+        r["properties"]["status"]["errorCode"] = code
+        s = record_to_signin(r)
+        assert (s.success, s.failed, s.interrupted) == (ok, failed, interrupted), code
+
+
+def test_ua_family():
+    assert ua_family("python-requests/2.31.0") == "python-requests"
+    assert ua_family("axios/1.7.7") == "axios"
+    assert ua_family("Mozilla/5.0 (Windows NT 10.0) Chrome/131.0 Safari/537.36 Edg/131.0") == "Edge"
+    assert ua_family("", "Edge 131.0.0") == "Edge"
+    assert ua_family("Outlook-iOS/4.2449.0") == "Outlook-iOS"
+    assert ua_family("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Teams/24295.605.3225.8804", "Rich Client 5.2") == "Teams"
+    assert ua_family("") == "none"
+
+
+# ---------------------------------------------------------------- sessions and aggregates
+
+def _signin(ts_offset: float, **kw):
+    rec = json.loads(USER_FIX.read_text())["records"][0]
+    s = record_to_signin(rec)
+    s = replace(s, ts=s.ts + ts_offset, id=f"id{ts_offset}")
+    return replace(s, **kw)
+
+
+def test_sessionize_idle_gap_window_and_max_session():
+    cfg = Config(idle_gap=600, window=60)
+    s1, s2 = sessionize([_signin(t) for t in (0, 10, 70, 2000, 2005)], cfg)
+    assert len(s1.events) == 2 and s1.truncated_events == 1 and len(s2.events) == 2
+    cfg = Config(idle_gap=600, max_session=3000)
+    sessions = sessionize([_signin(t) for t in range(0, 7200, 300)], cfg)  # always on
+    assert len(sessions) == 3
+
+
+def test_sessionize_kinds_filter():
+    sp = replace(_signin(0), kind="sp", entity="sp:x")
+    assert [s.entity for s in sessionize([sp, _signin(1)], Config(kinds="sp"))] == ["sp:x"]
+
+
+def test_impossible_travel_hop():
+    syd = {"ts": 0, "lat": -33.87, "lon": 151.21, "country": "AU", "city": "Sydney", "ip": "a"}
+    ams = {"ts": 1800, "lat": 52.37, "lon": 4.90, "country": "NL", "city": "Amsterdam", "ip": "b"}
+    mel = {"ts": 1800, "lat": -37.81, "lon": 144.96, "country": "AU", "city": "Melbourne", "ip": "c"}
+    hop = fastest_hop([syd, ams], 500)
+    assert 16000 < hop["km"] < 17000 and hop["kmh"] > 30000
+    assert fastest_hop([syd, {**mel, "ts": 4 * 3600}], 500)["kmh"] < 900  # a flight
+    assert fastest_hop([syd, {**syd, "ts": 5}], 500) is None
+
+
+def test_failed_attempts_never_become_history():
+    from entraprint.baseline import ProfileStore
+    cfg = Config(min_history=0)
+    bad = [_signin(i, error_code=50126, ip="192.0.2.1", asn=20473, country="US") for i in range(3)]
+    (sess,) = sessionize(bad, cfg)
+    ps = ProfileStore()
+    ps.update(aggregate(sess, cfg))
+    prof = ps.get("jane.citizen@contoso.com.au")
+    assert prof.sessions == 1 and not prof.asns and not prof.countries and not prof.platforms
+
+
+# ---------------------------------------------------------------- end to end on the synthetic tenant
+
+@pytest.fixture(scope="module")
+def demo_data(tmp_path_factory):
+    d = tmp_path_factory.mktemp("demo")
+    base, live = generate(d)
+    cfg = Config()
+    state = build_baseline(to_aggs(sessionize(read_signins([base]), cfg), cfg), cfg)
+    live_aggs = to_aggs(sessionize(read_signins([live]), cfg), cfg)
+    return state, live_aggs, analyse_all(detect(live_aggs, state)), d
+
+
+SPRAYED = {f"{u}@contoso.com.au" for u in ("olivia.smith", "noah.brown", "jack.taylor", "william.white",
+                                           "oliver.anderson", "henry.chen", "lucas.lee", "thomas.robinson")}
+PAYROLL = "sp:9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a"
+
+
+def test_end_to_end_detects_planted_scenarios(demo_data):
+    _, _, report, _ = demo_data
+    by = {a["entity"]: a for a in report["anomalies"]}
+    # AiTM token replay
+    jane = by["jane.citizen@contoso.com.au"]
+    kinds = {s["kind"] for s in jane["signals"]}
+    assert "OUTLIER" in jane["types"] and jane["analysis"]["verdict"] == "likely_malicious"
+    assert {"impossible_travel", "novel_country", "hosting_network", "scripted_client", "resource_burst"} <= kinds
+    # password spray: one cluster of all eight identities
+    assert SPRAYED <= set(by)
+    assert all("CLUSTER" in by[u]["types"] for u in SPRAYED)
+    assert set(by["olivia.smith@contoso.com.au"]["cluster"]["identities"]) == SPRAYED
+    assert "T1110.003 Brute Force: Password Spraying" in by["olivia.smith@contoso.com.au"]["analysis"]["attack_techniques"]
+    # service principal with a new secret from a new network
+    sp = by[PAYROLL]
+    kinds = {s["kind"] for s in sp["signals"]}
+    assert "OUTLIER" in sp["types"] and sp["analysis"]["verdict"] == "likely_malicious"
+    assert {"novel_credential", "novel_resource", "novel_network"} <= kinds
+    # traveller: flagged, but triaged below the attacks
+    ben = by["ben.nguyen@contoso.com.au"]
+    assert {s["kind"] for s in ben["signals"]} >= {"novel_country"}
+    assert ben["analysis"]["risk_score"] < jane["analysis"]["risk_score"]
+    # no false positives on ordinary sessions
+    assert set(by) <= SPRAYED | {"jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au", PAYROLL}
+
+
+def test_supplied_events_are_normal_for_the_demo_tenant(demo_data):
+    state, _, _, _ = demo_data
+    cfg = state.cfg
+    aggs = to_aggs(sessionize(read_signins([USER_FIX, SP_FIX]), cfg), cfg)
+    assert len(aggs) == 2
+    assert detect(aggs, state)["anomalies"] == []
+
+
+def test_cluster_needs_no_near_exact_baseline_match(demo_data):
+    state, live, report, _ = demo_data
+    bots = [a for a in report["anomalies"] if "CLUSTER" in a["types"]]
+    assert len(bots) == 8 and all(a["nn_score"] < state.cfg.cluster_max_nn for a in bots)
+    cfg = state.cfg
+    try:
+        state.cfg = replace(cfg, cluster_max_nn=min(a["nn_score"] for a in bots) - 0.01)
+        assert not [a for a in detect(live, state)["anomalies"] if "CLUSTER" in a["types"]]
+    finally:
+        state.cfg = cfg
+
+
+def test_tune_suggests_sane_thresholds(demo_data):
+    state, _, _, _ = demo_data
+    t = tune(state)
+    assert 0.8 < t["suggested_outlier_threshold"] < 1
+    assert t["suggested_cluster_threshold"] is None
+    assert t["cross_identity_nn"]
+
+
+def test_aggregate_round_trip_gives_identical_fingerprints(demo_data):
+    state, live, _, _ = demo_data
+    for a in live[:20]:
+        b = SessionAgg.from_dict(json.loads(json.dumps(a.to_dict())))
+        fa, fb = fingerprint_agg(a, state.profiles, state.cfg), fingerprint_agg(b, state.profiles, state.cfg)
+        assert fa.text == fb.text and fa.tokens == fb.tokens
+
+
+def test_state_save_load(demo_data, tmp_path):
+    from entraprint.engine import State
+    state, live, report, _ = demo_data
+    state.save(tmp_path / "st")
+    again = detect(live, State.load(tmp_path / "st"))
+    assert [a["session_id"] for a in again["anomalies"]] == [a["session_id"] for a in
+                                                             detect(live, state)["anomalies"]]
+
+
+def test_cypher_export(demo_data):
+    _, live, _, _ = demo_data
+    cy = to_cypher(live[:3])
+    assert "MERGE (i:Identity" in cy and ":SIGNED_IN" in cy and "MERGE (p:IP" in cy
+
+
+def test_cli_end_to_end(demo_data, tmp_path, capsys):
+    _, _, _, d = demo_data
+    st = tmp_path / "state"
+    assert main(["baseline", str(d / "baseline.jsonl"), "--state", str(st)]) == 0
+    rep = tmp_path / "r.json"
+    assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
+    report = json.loads(rep.read_text())
+    assert len(report["anomalies"]) == 11
+    out = tmp_path / "aggs.json"
+    assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
+    assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too
+    assert main(["show", str(SP_FIX), "--state", str(st), "--entity", "svc-payroll-sync"]) == 0
+    assert "Service principal svc-payroll-sync" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- Event Hub sink
+
+def test_jsonl_sink_writes_hourly_files_and_skips_other_categories(tmp_path):
+    sink = JsonlSink(tmp_path / "out")
+    user = json.loads(USER_FIX.read_text())
+    sp = json.loads(SP_FIX.read_text())
+    audit = {"records": [{"category": "AuditLogs", "time": "2026-12-15T07:00:00Z", "properties": {}}]}
+    kept = sink.write_bodies([json.dumps(user).encode(), json.dumps(sp), json.dumps(audit), b"not json"])
+    assert kept == 2
+    assert sink.stats["SignInLogs"] == 1 and sink.stats["ServicePrincipalSignInLogs"] == 1
+    assert sink.stats["skipped_records"] == 1 and sink.stats["bad_messages"] == 1
+    files = sorted(p.name for p in (tmp_path / "out").iterdir())
+    assert files == ["signins-20261215T06.jsonl", "signins-20261215T07.jsonl"]
+    # the CLI reads a consume directory directly
+    from entraprint.cli import _load_aggs
+    aggs = _load_aggs([str(tmp_path / "out")], Config())
+    assert {a.entity for a in aggs} == {"jane.citizen@contoso.com.au", PAYROLL}
+
+
+def test_consume_writes_before_checkpointing(tmp_path):
+    from entraprint.eventhub import consume
+
+    class Event:
+        def __init__(self, body):
+            self.body_text = body
+
+        def body_as_str(self, encoding="utf-8"):
+            return self.body_text
+
+    class Ctx:
+        partition_id = "0"
+
+        def __init__(self, out):
+            self.out, self.checkpoints = out, []
+
+        def update_checkpoint(self, event):
+            # by the time a checkpoint is taken, the batch is on disk
+            assert list(self.out.glob("*.jsonl"))
+            self.checkpoints.append(event)
+
+    class FakeClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def receive_batch(self, on_event_batch, on_error, starting_position, **kw):
+            assert starting_position == "-1"
+            self.ctx = Ctx(tmp_path / "out")
+            on_event_batch(self.ctx, [])  # max_wait_time elapsed with nothing to read
+            on_event_batch(self.ctx, [Event(USER_FIX.read_text()), Event(SP_FIX.read_text())])
+
+    client = FakeClient()
+    stats = consume(client, JsonlSink(tmp_path / "out"), starting_position="earliest", log=lambda *_: None)
+    assert stats["SignInLogs"] == 1 and stats["ServicePrincipalSignInLogs"] == 1
+    assert len(client.ctx.checkpoints) == 1
+    assert len(list(read_signins(sorted((tmp_path / "out").glob("*.jsonl"))))) == 2

@@ -1,0 +1,64 @@
+{
+  "records": [
+    {
+      "time": "2026-12-15T07:20:44.8812210Z",
+      "resourceId": "/tenants/tenat123456789/providers/Microsoft.aadiam",
+      "operationName": "Sign-in activity",
+      "operationVersion": "1.0",
+      "category": "ServicePrincipalSignInLogs",
+      "tenantId": "tenat123456789",
+      "resultType": "0",
+      "resultSignature": "None",
+      "resultDescription": "",
+      "durationMs": 0,
+      "callerIpAddress": "20.53.110.17",
+      "correlationId": "2d1c0b9a-8f7e-4d6c-a5b4-3c2d1e0f9a8b",
+      "identity": "svc-payroll-sync",
+      "Level": 4,
+      "location": "AU",
+      "properties": {
+        "id": "6e5d4c3b-2a19-4087-b6a5-948372615041",
+        "createdDateTime": "2026-12-15T07:20:44.8812210+00:00",
+        "appId": "3c2b1a09-8f7e-4d6c-b5a4-c3d2e1f0a9b8",
+        "appDisplayName": "svc-payroll-sync",
+        "appOwnerTenantId": "tenat123456789",
+        "servicePrincipalId": "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a",
+        "servicePrincipalName": "svc-payroll-sync",
+        "servicePrincipalCredentialKeyId": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+        "servicePrincipalCredentialThumbprint": "",
+        "clientCredentialType": "clientSecret",
+        "federatedCredentialId": "",
+        "ipAddress": "20.53.110.17",
+        "location": {
+          "city": "Sydney",
+          "state": "New South Wales",
+          "countryOrRegion": "AU",
+          "geoCoordinates": {
+            "latitude": -33.8688,
+            "longitude": 151.2093
+          }
+        },
+        "resourceDisplayName": "Microsoft Graph",
+        "resourceId": "00000003-0000-0000-c000-000000000000",
+        "resourceServicePrincipalId": "7b6a5948-3726-4150-9f8e-7d6c5b4a3928",
+        "resourceOwnerTenantId": "f8cdef31-a31e-4b4a-93e4-5f571e91255a",
+        "correlationId": "2d1c0b9a-8f7e-4d6c-a5b4-3c2d1e0f9a8b",
+        "originalRequestId": "6e5d4c3b-2a19-4087-b6a5-948372615041",
+        "uniqueTokenIdentifier": "Qk5x7vR2hE-3mYpL8sTzAA",
+        "sessionId": "",
+        "userAgent": "",
+        "status": {
+          "errorCode": 0
+        },
+        "conditionalAccessStatus": "notApplied",
+        "appliedConditionalAccessPolicies": [],
+        "conditionalAccessAudiences": [
+          "00000003-0000-0000-c000-000000000000"
+        ],
+        "authenticationProcessingDetails": [],
+        "networkLocationDetails": [],
+        "autonomousSystemNumber": 8075
+      }
+    }
+  ]
+}
