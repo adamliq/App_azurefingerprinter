@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "entraprint"
-version = "0.1.0"
+version = "0.2.0"
 description = "Post-sign-in behaviour fingerprinting for Microsoft Entra ID sign-in logs from Event Hub (PLoB-style outlier/cluster hunting)"
 readme = "README.md"
 requires-python = ">=3.10"

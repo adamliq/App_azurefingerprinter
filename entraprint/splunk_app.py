@@ -23,7 +23,6 @@ import gzip
 import hashlib
 import io
 import tarfile
-from importlib import metadata
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -40,10 +39,8 @@ SEVERITY = {"low": 3, "medium": 4, "high": 5}
 
 
 def version() -> str:
-    try:
-        return metadata.version("entraprint")
-    except metadata.PackageNotFoundError:
-        return "0.1.0"
+    from . import __version__  # the one version: pyproject.toml and splunk/ui/build.mjs follow it
+    return __version__
 
 
 def search_name(d: Detection) -> str:
