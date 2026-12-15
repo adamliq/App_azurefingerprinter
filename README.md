@@ -44,7 +44,8 @@ entraprint detect sample_data/live.jsonl --state state --report live.report.json
 
 The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly the shape of the
 sign-in samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
-The AuditLogs records follow the AuditLogs sample there.
+The demo's AuditLogs records use the same envelope as the AuditLogs sample there, but simpler
+targets (a real record often has `displayName: null` and names things in `modifiedProperties`).
 Expected result after `tune --apply` (103 live sessions, no false positives; one line per
 finding kind, signals trimmed):
 
