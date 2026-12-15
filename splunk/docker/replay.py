@@ -50,19 +50,18 @@ def main() -> None:
 
     def run(spl: str, now: int):
         query = spl if spl.lstrip().startswith("|") else "search " + spl
-        data = urllib.parse.urlencode({"search": query, "output_mode": "json", "now": now}).encode()
-        req = urllib.request.Request(a.url + "/services/search/jobs/export", data, {"Authorization": auth})
+        # a oneshot job, not /export: export answers a fatally failed search with an empty 200
+        data = urllib.parse.urlencode({"search": query, "output_mode": "json", "now": now,
+                                       "exec_mode": "oneshot", "count": 0}).encode()
+        req = urllib.request.Request(a.url + "/services/search/jobs", data, {"Authorization": auth})
         rows, msgs = [], []
         try:
             with urllib.request.urlopen(req, context=ctx, timeout=600) as resp:
-                for line in resp:
-                    if not line.strip():
-                        continue
-                    d = json.loads(line)
-                    if d.get("result") is not None and not d.get("preview"):
-                        rows.append(d["result"])
-                    msgs += [f"{m['type']}: {m['text']}" for m in d.get("messages") or []
-                             if m.get("type") in ("ERROR", "FATAL", "WARN")]
+                body = resp.read()
+            d = json.loads(body) if body.strip() else {}
+            rows = d.get("results", [])
+            msgs = [f"{m['type']}: {m['text']}" for m in d.get("messages") or []
+                    if m.get("type") in ("ERROR", "FATAL", "WARN")]
         except urllib.error.HTTPError as e:
             msgs.append(f"ERROR: HTTP {e.code} {e.read().decode(errors='replace')[:500]}")
         return rows, msgs

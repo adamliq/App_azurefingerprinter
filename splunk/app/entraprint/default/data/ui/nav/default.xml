@@ -1,0 +1,9 @@
+<nav search_view="search" color="#3C6E91">
+  <view name="entraprint_overview" default="true" />
+  <view name="search" />
+  <collection label="Detections">
+    <a href="/manager/entraprint/saved/searches?app=entraprint&amp;count=200&amp;search=entraprint">All detections (enable / disable)</a>
+    <view name="alerts" />
+  </collection>
+  <view name="reports" />
+</nav>

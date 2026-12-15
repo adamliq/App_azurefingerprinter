@@ -597,6 +597,31 @@ entraprint also reports them, but only as suspicious, which is the point of its 
 splunk/docker README has the details and the config a production Splunk needs (`KV_MODE = json`
 and higher `[kv]`/`[spath]` limits).
 
+**Splunk app.** `entraprint splunk-app` (`splunk_app.py`) packages the same searches as an
+installable app, `splunk/app/entraprint-<version>.spl`. It holds three things:
+* 120 alerts, disabled by default. Each runs hourly, with the minutes spread over the hour, and
+  triggers on rows, at the catalogue's severity.
+* An `entraprint_base` macro in place of the index and sourcetype.
+* An overview dashboard.
+
+The app holds no code, lookups, indexes or `limits.conf`, and the package is reproducible.
+It passes AppInspect, including the Splunk Cloud checks.
+
+`splunk/docker/test_app.sh` installs it in a fresh Splunk 10.6.2 with default limits and checks
+that:
+* every regex compiles in Splunk;
+* each alert, replayed hourly, returns exactly the rows of its plain search;
+* every run with rows fires a triggered alert;
+* the scheduler runs the alerts;
+* the dashboard renders.
+
+Testing found three more problems:
+* AUD-042's URL regex, broken after SPL's unescaping, was hidden because Splunk compiles a `rex`
+  pattern only when an event reaches it.
+* The `/export` endpoint reports a fatally failed search as an empty result.
+* Under the default `[kv] maxchars` of 10,240, a large sign-in loses its later fields, including
+  the status.
+
 **Caveats.** Fifteen activity names, marked in the table, come from Microsoft's documentation and
 should be checked against your own AuditLogs: prefix matching misses a differently worded
 activity without warning. The CA policy JSON keys are matched case-insensitively. Excluded users

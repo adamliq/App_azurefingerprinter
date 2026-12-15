@@ -227,6 +227,14 @@ None of them is flagged.
   run in Splunk 10.6 against the demo tenant, with no errors. [`splunk/docker/`](splunk/docker/README.md)
   repeats that in a throwaway container (`splunk/docker/run.sh`). It names 50 of the 52 planted
   identities. Still check the searches against your own data before you enable them.
+* `entraprint splunk-app --out splunk/app` packages the same searches as an installable Splunk app,
+  [`splunk/app/entraprint-<version>.spl`](splunk/app/README.md). It holds:
+  * 120 scheduled alerts, shipped disabled, which run hourly and trigger on rows;
+  * an `entraprint_base` macro for your index and sourcetype;
+  * an overview dashboard.
+
+  It passes AppInspect, including the Splunk Cloud checks. `splunk/docker/test_app.sh` installs it in
+  a fresh Splunk and tests it end to end ([results](splunk/docker/APP_RESULTS.md)).
 * `entraprint catalogue` prints how each of the 120 scenarios of the Entra ID detection catalogue
   is covered (see [`docs/CATALOGUE.md`](docs/CATALOGUE.md); the catalogue itself is
   [`docs/Entra-ID-Detection-Catalogue.md`](docs/Entra-ID-Detection-Catalogue.md)). Each finding in a report lists the

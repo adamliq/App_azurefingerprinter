@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Install the entraprint Splunk app in a fresh Splunk container and test it end to end.
+#
+#   splunk/docker/test_app.sh          # about 15 minutes; removes the container at the end
+#   KEEP=1 splunk/docker/test_app.sh   # keep it: http://localhost:8000, admin / $SPLUNK_PASSWORD
+#
+# The container keeps Splunk's default limits. Nothing is configured but the `azure`
+# index, so the test sees what a stock Splunk sees. Needs docker and python3; the
+# dashboard check also needs node with playwright (skipped otherwise).
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+NAME=${NAME:-entraprint-app-test}
+IMAGE=${IMAGE:-splunk/splunk:latest}
+export SPLUNK_PASSWORD=${SPLUNK_PASSWORD:-Entraprint-test-1}
+export SPLUNK_HEC_TOKEN=${SPLUNK_HEC_TOKEN:-00000000-0000-0000-0000-000000000001}
+WORK=${WORK:-$(mktemp -d)}
+API=https://localhost:8089
+rest() { curl -sk -u "admin:$SPLUNK_PASSWORD" "$@"; }
+
+python3 -m entraprint.cli splunk-app --out "$WORK/app"
+PKG=$(ls "$WORK"/app/entraprint-*.spl)
+
+docker run -d --name "$NAME" -p 8000:8000 -p 8088:8088 -p 8089:8089 \
+  -e SPLUNK_GENERAL_TERMS=--accept-sgt-current-at-splunk-com -e SPLUNK_START_ARGS=--accept-license \
+  -e SPLUNK_PASSWORD -e SPLUNK_HEC_TOKEN "$IMAGE" >/dev/null
+echo "waiting for Splunk to start..."
+for _ in $(seq 1 90); do
+  [ "$(docker inspect -f '{{.State.Health.Status}}' "$NAME")" = healthy ] && break
+  sleep 10
+done
+[ "$(docker inspect -f '{{.State.Health.Status}}' "$NAME")" = healthy ] || { docker logs --tail 30 "$NAME"; exit 1; }
+
+# the index the searches default to, then the app, installed from its package as an admin would
+rest "$API/services/data/indexes" -d name=azure -o /dev/null
+docker cp "$PKG" "$NAME:/tmp/entraprint.spl"
+docker exec -u root "$NAME" chmod 644 /tmp/entraprint.spl
+rest "$API/services/apps/local" -d name=/tmp/entraprint.spl -d filename=true -d update=true -o /dev/null -w "app install: HTTP %{http_code}\n"
+
+python3 -m entraprint.cli synth --out "$WORK/demo"
+python3 splunk/docker/load.py "$WORK/demo/baseline.jsonl" "$WORK/demo/live.jsonl"
+sleep 20
+python3 splunk/docker/replay.py --spl splunk/spl --out "$WORK/plain" || true
+status=0
+python3 splunk/docker/test_app.py --plain "$WORK/plain/results.json" --out "$WORK/app-results" || status=$?
+if node -e 'require("playwright")' 2>/dev/null; then
+  SHOT="$WORK/app-results/entraprint_overview.png" node splunk/docker/dashboard.cjs || status=1
+else
+  echo "playwright not found: dashboard check skipped"
+fi
+echo "results: $WORK/app-results/APP_RESULTS.md"
+[ -n "${KEEP:-}" ] || docker rm -f "$NAME" >/dev/null
+exit "$status"

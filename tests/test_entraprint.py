@@ -986,3 +986,105 @@ def test_spl_files_in_the_repo_are_current(tmp_path):
     assert (tmp_path / "DETECTIONS.md").read_text() == (repo / "DETECTIONS.md").read_text()
     for f in (tmp_path / "spl").iterdir():
         assert f.read_text() == (repo / "spl" / f.name).read_text(), f.name
+
+
+# ---------------------------------------------------------------------- Splunk app
+from entraprint.splunk_app import MACRO, search_name, write_app  # noqa: E402
+
+
+def _read_conf(text: str) -> dict:
+    """Read a .conf file the way Splunk does: [stanza], key = value, backslash continuation."""
+    out, stanza, key, buf = {}, None, None, None
+    for line in text.splitlines():
+        if buf is not None:
+            buf.append(line[:-1] if line.endswith("\\") else line)
+            if not line.endswith("\\"):
+                out[stanza][key], buf = "\n".join(buf), None
+            continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line.startswith("["):
+            stanza = line.strip()[1:-1]
+            assert stanza not in out, f"duplicate stanza {stanza}"
+            out[stanza] = {}
+            continue
+        key, _, value = (x.strip() if i != 2 else x for i, x in enumerate(line.partition("=")))
+        value = value.lstrip()
+        if value.endswith("\\"):
+            buf = [value[:-1]]
+        else:
+            out[stanza][key] = value
+    assert buf is None, "file ends inside a continued value"
+    return out
+
+
+def test_splunk_app_saved_searches(tmp_path):
+    root, pkg = write_app(tmp_path)
+    conf = _read_conf((root / "default" / "savedsearches.conf").read_text())
+    dets = build_spl(base=f"`{MACRO}`")
+    assert list(conf) == [search_name(d) for d in dets]
+    for d in dets:
+        s = conf[search_name(d)]
+        # the search survives the .conf round trip (trailing spaces aside) and reads through the macro
+        assert s["search"].replace(" \n", "\n") == "\n".join(x.rstrip() for x in d.spl.strip().splitlines())
+        assert "index=" not in s["search"] and f"`{MACRO}`" in s["search"]
+        assert s["disabled"] == "1" and s["enableSched"] == "1" and s["quantity"] == "0"
+        assert re.fullmatch(r"\d{1,2} \* \* \* \*", s["cron_schedule"])
+        assert s["alert.severity"] == {"low": "3", "medium": "4", "high": "5"}[d.severity]
+        assert d.id in s["description"] and "\n" not in s["description"]
+    macros = _read_conf((root / "default" / "macros.conf").read_text())
+    assert macros[MACRO]["definition"] == 'index=azure sourcetype="mscs:azure:eventhub"'
+    app = _read_conf((root / "default" / "app.conf").read_text())
+    assert app["id"]["name"] == app["package"]["id"] == "entraprint"
+    assert app["id"]["version"] == app["launcher"]["version"]
+    assert "is_configured" not in app["install"]
+
+
+def test_splunk_app_package(tmp_path):
+    import hashlib
+    import tarfile
+    import xml.dom.minidom
+    root, pkg = write_app(tmp_path / "a", index="entra", sourcetype="custom:entra")
+    _, again = write_app(tmp_path / "b", index="entra", sourcetype="custom:entra")
+    assert pkg.read_bytes() == again.read_bytes()  # reproducible
+    assert (pkg.parent / f"{pkg.name}.sha256").read_text().split()[0] == hashlib.sha256(pkg.read_bytes()).hexdigest()
+    with tarfile.open(pkg) as t:
+        names = t.getnames()
+        assert all(n == "entraprint" or n.startswith("entraprint/") for n in names)
+        for m in t.getmembers():
+            assert m.uid == 0 and m.mode in (0o644, 0o755)
+            if m.isfile():
+                assert t.extractfile(m).read().decode() == (tmp_path / "a" / m.name).read_text()
+    assert 'index=entra sourcetype="custom:entra"' in (root / "default" / "macros.conf").read_text()
+    for f in (root / "default" / "data" / "ui").rglob("*.xml"):
+        xml.dom.minidom.parse(str(f))
+
+
+def test_splunk_app_in_the_repo_is_current(tmp_path):
+    """splunk/app/ is `entraprint splunk-app` with the default configuration."""
+    repo = Path(__file__).parent.parent / "splunk" / "app"
+    assert main(["splunk-app", "--out", str(tmp_path)]) == 0
+    for f in tmp_path.rglob("*"):
+        if f.is_file():
+            assert f.read_bytes() == (repo / f.relative_to(tmp_path)).read_bytes(), f.name
+
+
+def test_spl_regexes_compile():
+    """Every regex in every search compiles once Splunk has unescaped it. Splunk itself only
+    compiles a rex pattern when an event reaches it, so an empty result hides a broken one."""
+    from entraprint.spl import regex_literals, spl_unescape
+    seen = 0
+    for d in build_spl():
+        for kind, raw in regex_literals(d.spl):
+            seen += 1
+            py = re.sub(r"\(\?<(?=[A-Za-z_])", "(?P<", spl_unescape(raw))  # PCRE named groups
+            try:
+                re.compile(py)
+            except re.error as e:
+                pytest.fail(f"{d.id} {kind} {spl_unescape(raw)!r}: {e}")
+    assert seen > 150
+    # the redirect-URI search pulls each URL out of the JSON array Entra logs
+    raw = dict(regex_literals(next(d for d in build_spl() if d.id == "AUD-042").spl))["rex"]
+    url = re.compile(re.sub(r"\(\?<", "(?P<", spl_unescape(raw)))
+    assert [m.group(1) for m in url.finditer('["https://app.contoso.com/cb","https://evil.example/x?a=1"]')] == [
+        "https://app.contoso.com/cb", "https://evil.example/x?a=1"]

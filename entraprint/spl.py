@@ -17,6 +17,7 @@ Conventions
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from .catalogue import AUDIT_RULES, BULK_ACTIVITIES, COVERAGE, PRIVILEGED_ROLES, TITLES, VERIFY
@@ -69,9 +70,10 @@ def _title(prefix: str) -> str:
 
 
 class Builder:
-    def __init__(self, cfg: Config, index: str = "azure", sourcetype: str = "mscs:azure:eventhub"):
+    def __init__(self, cfg: Config, index: str = "azure", sourcetype: str = "mscs:azure:eventhub",
+                 base: str | None = None):
         self.cfg = cfg
-        self.base = f'index={index} sourcetype="{sourcetype}"'
+        self.base = base or f'index={index} sourcetype="{sourcetype}"'
         self.hosting = _q(sorted(str(a) for a in {*HOSTING_ASNS, *cfg.hosting_asns}))
         self.legacy = _q(sorted(LEGACY_CLIENTS))
 
@@ -319,9 +321,11 @@ class Builder:
                 "| table app changes change_time first_use minutes_after src_ips catalogue")
 
 
-def build(cfg: Config | None = None, index: str = "azure", sourcetype: str = "mscs:azure:eventhub") -> list[Detection]:
+def build(cfg: Config | None = None, index: str = "azure", sourcetype: str = "mscs:azure:eventhub",
+          base: str | None = None) -> list[Detection]:
+    """The 120 searches. `base` replaces `index=... sourcetype=...`, e.g. with a macro."""
     cfg = cfg or Config()
-    b = Builder(cfg, index, sourcetype)
+    b = Builder(cfg, index, sourcetype, base)
     D: list[Detection] = []
 
     def add(cid, sev, mitre, spl, window="hourly, last 65 minutes", fp="", inv="", tel=""):
@@ -538,8 +542,8 @@ def build(cfg: Config | None = None, index: str = "azure", sourcetype: str = "ms
     add("AUD-042", "medium", "T1098 Account Manipulation",
         b.audit('"Update application"') + "\n" + b.props() + "\n"
         '| where prop="AppAddress"\n'
-        '| rex field=new max_match=50 "(?<n_url>https?://[^\\s\\"\\\'\\],\\\\]+)"\n'
-        '| rex field=old max_match=50 "(?<o_url>https?://[^\\s\\"\\\'\\],\\\\]+)"\n'
+        '| rex field=new max_match=50 "(?<n_url>https?://[^\\s\\"\',\\]]+)"\n'
+        '| rex field=old max_match=50 "(?<o_url>https?://[^\\s\\"\',\\]]+)"\n'
         '| eval o_all=" ".mvjoin(o_url, " ")." ", added=mvmap(n_url, if(like(o_all, "% ".n_url." %"), null(), n_url))\n'
         "| where isnotnull(added)\n| table _time actor actor_ip t added",
         fp="New environments.", inv="A redirect URI on an attacker's domain sends authorisation codes there.")
@@ -989,6 +993,52 @@ def build(cfg: Config | None = None, index: str = "azure", sourcetype: str = "ms
 
 # ------------------------------------------------------------------ output
 
+# ---------------------------------------------------------------------- regex literals
+def _literal(s: str, i: int) -> tuple[str, int]:
+    """The SPL string literal starting at s[i] == '"': its raw text and the index after it."""
+    j = i + 1
+    while s[j] != '"':
+        j += 2 if s[j] == "\\" else 1
+    return s[i + 1:j], j + 1
+
+
+def spl_unescape(raw: str) -> str:
+    """What Splunk makes of a quoted string: \\" is a quote and \\\\ a backslash; other escapes stay."""
+    return re.sub(r'\\([\\"])', r"\1", raw)
+
+
+def regex_literals(spl: str) -> list[tuple[str, str]]:
+    """(kind, raw literal) for each regex in a search: rex/regex patterns and the pattern argument
+    of match(), replace() and mvfind() when it is a plain string literal. Splunk compiles a rex
+    pattern only when an event reaches it, so a broken one can hide behind empty results."""
+    out = []
+    for m in re.finditer(r'\|\s*(?:rex|regex)\b[^"|]*', spl):
+        if m.end() < len(spl) and spl[m.end()] == '"':
+            out.append((m.group(0).split()[1], _literal(spl, m.end())[0]))
+    for m in re.finditer(r"\b(match|replace|mvfind)\(", spl):
+        depth, i = 0, m.end()
+        while True:  # skip the first argument
+            c = spl[i]
+            if c == '"':
+                i = _literal(spl, i)[1]
+                continue
+            depth += c in "(["
+            depth -= c in ")]"
+            if c == "," and depth == 0:
+                break
+            i += 1
+        i += 1
+        while spl[i] == " ":
+            i += 1
+        if spl[i] == '"':
+            raw, k = _literal(spl, i)
+            while spl[k] == " ":
+                k += 1
+            if spl[k] in ",)":  # the whole argument, not part of a concatenation
+                out.append((m.group(1), raw))
+    return out
+
+
 def _telemetry(d: Detection) -> str:
     cats = [c for c in ("AuditLogs", "NonInteractiveUserSignInLogs", "ServicePrincipalSignInLogs", "SignInLogs")
             if f"category={c}" in d.spl]
@@ -1032,8 +1082,11 @@ def markdown(dets: list[Detection], cfg: Config, index: str, sourcetype: str) ->
            "## Assurance", "",
            "These are detection hypotheses, like the catalogue's. The field paths are checked against the "
            "Event Hub samples in `tests/fixtures/` and entraprint's synthetic tenant, and every search is "
-           "checked for balanced quotes and brackets. **None has been run in Splunk.** Validate each against "
-           "your data before enabling it, starting with the activity names marked for checking.", ""]
+           "checked for balanced quotes and brackets and for regexes that compile. All 120 have been run in "
+           "Splunk 10.6.2 against the demo tenant, as plain searches and as the scheduled alerts of the "
+           "entraprint Splunk app (`entraprint splunk-app`; see `splunk/docker/`). They are still hypotheses for "
+           "your tenant: validate each against your data before enabling it, starting with the activity names "
+           "marked for checking.", ""]
     sev = {"high": "High", "medium": "Medium", "low": "Low"}
     for d in dets:
         st, how = COVERAGE[d.id]
@@ -1043,7 +1096,7 @@ def markdown(dets: list[Detection], cfg: Config, index: str, sourcetype: str) ->
                 f"**Logic.** Schedule: {d.window}. entraprint equivalent: {how}.", "",
                 "```spl", d.spl, "```", "",
                 f"**Triage.** False positives: {d.false_positives} Investigation: {d.investigate}", "",
-                f"**Assurance.** Not run in Splunk; field paths checked against sample events. "
+                f"**Assurance.** Run in Splunk 10.6.2 against the demo tenant; field paths checked against sample events. "
                 f"entraprint coverage: {'yes' if st == 'yes' else 'partly'}.", ""]
     return "\n".join(out)
 

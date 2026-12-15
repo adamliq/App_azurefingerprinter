@@ -1,0 +1,71 @@
+<form version="1.1" theme="light">
+  <label>entraprint overview</label>
+  <description>The Entra ID detection catalogue as scheduled alerts. Alerts ship disabled: enable them under Detections. Data: the entraprint_base macro.</description>
+  <fieldset submitButton="false">
+    <input type="time" token="t">
+      <label>Fired in</label>
+      <default><earliest>-7d@d</earliest><latest>now</latest></default>
+    </input>
+  </fieldset>
+  <row>
+    <panel>
+      <single>
+        <title>Detections enabled</title>
+        <search><query>| rest /servicesNS/-/entraprint/saved/searches splunk_server=local count=0 | search eai:acl.app=entraprint title="entraprint - *" | where disabled=0 | stats count</query></search>
+        <option name="underLabel">of 120</option>
+      </single>
+    </panel>
+    <panel>
+      <single>
+        <title>Alerts fired</title>
+        <search><query>index=_audit action=alert_fired ss_app=entraprint | stats count</query><earliest>$t.earliest$</earliest><latest>$t.latest$</latest></search>
+      </single>
+    </panel>
+    <panel>
+      <single>
+        <title>Events in the last 24 hours</title>
+        <search><query>| tstats count where `entraprint_base` earliest=-24h latest=now</query></search>
+        <option name="underLabel">from the entraprint_base macro</option>
+      </single>
+    </panel>
+    <panel>
+      <single>
+        <title>Records over 10 KB (24 hours)</title>
+        <search><query>`entraprint_base` earliest=-24h latest=now | eval big=if(len(_raw)&gt;10240, 1, 0) | stats sum(big) as count</query></search>
+        <option name="underLabel">fields past [kv] maxchars are lost: raise it if not 0</option>
+        <option name="colorBy">value</option>
+        <option name="useColors">1</option>
+        <option name="rangeValues">[0]</option>
+        <option name="rangeColors">["0x53a051","0xf8be34"]</option>
+      </single>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Alerts fired over time</title>
+      <chart>
+        <search><query>index=_audit action=alert_fired ss_app=entraprint | eval detection=replace(ss_name, "^entraprint - (\S+) .*", "\1") | timechart count by detection limit=15</query><earliest>$t.earliest$</earliest><latest>$t.latest$</latest></search>
+        <option name="charting.chart">column</option>
+        <option name="charting.chart.stackMode">stacked</option>
+      </chart>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Fired alerts by detection</title>
+      <table>
+        <search><query>index=_audit action=alert_fired ss_app=entraprint | eval severity=case(severity=5, "high", severity=4, "medium", severity=3, "low", true(), severity) | stats count as fired latest(_time) as last by ss_name severity | sort - last | convert ctime(last) | rename ss_name as detection</query><earliest>$t.earliest$</earliest><latest>$t.latest$</latest></search>
+        <drilldown><link target="_blank">/app/entraprint/alert?s=%2FservicesNS%2Fnobody%2Fentraprint%2Fsaved%2Fsearches%2F$row.detection|u$</link></drilldown>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Detections</title>
+      <table>
+        <search><query>| rest /servicesNS/-/entraprint/saved/searches splunk_server=local count=0 | search eai:acl.app=entraprint title="entraprint - *" | eval id=replace(title, "^entraprint - (\S+) .*", "\1"), name=replace(title, "^entraprint - \S+ ", ""), status=if(disabled=0, "enabled", "disabled"), severity=case('alert.severity'=5, "high", 'alert.severity'=4, "medium", 'alert.severity'=3, "low") | table id name severity status cron_schedule | sort id</query></search>
+        <option name="count">20</option>
+      </table>
+    </panel>
+  </row>
+</form>

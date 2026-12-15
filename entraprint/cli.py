@@ -169,6 +169,16 @@ def cmd_spl(a):
     return 0
 
 
+def cmd_splunk_app(a):
+    from .splunk_app import write_app
+    cfg = _apply_cfg(Config(), a)
+    if a.state:
+        cfg = _apply_cfg(State.load(Path(a.state)).cfg, a)
+    root, pkg = write_app(a.out, cfg, a.index, a.sourcetype)
+    print(f"wrote {root}/ and {pkg}")
+    return 0
+
+
 def cmd_tune(a):
     state = State.load(Path(a.state))
     t = tune(state, a.outlier_pct, a.margin)
@@ -305,6 +315,14 @@ def main(argv=None) -> int:
     s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
     _cfg_args(s)
     s.set_defaults(func=cmd_spl)
+
+    s = sub.add_parser("splunk-app", help="package the 120 searches as an installable Splunk app (.spl)")
+    s.add_argument("--out", default="splunk/app", help="output directory (default splunk/app)")
+    s.add_argument("--index", default="azure", help="default of the entraprint_base macro")
+    s.add_argument("--sourcetype", default="mscs:azure:eventhub", help="default of the entraprint_base macro")
+    s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
+    _cfg_args(s)
+    s.set_defaults(func=cmd_splunk_app)
 
     s = sub.add_parser("detect", help="detect outlier / cluster sessions in new sign-in logs")
     s.add_argument("logs", nargs="+")

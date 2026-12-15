@@ -111,7 +111,7 @@
 | SIN-017 | Authentication from a non-compliant device | 4 | james.king@contoso.com.au, sophie.davis@contoso.com.au |  |
 | SIN-018 | Suspicious legacy authentication | 65 | adam.kelly@contoso.com.au, adam.lee@contoso.com.au, adam.nguyen@contoso.com.au, amelia.wilson@contoso.com.au, andrew.martin@contoso.com.au … |  |
 | SIN-019 | MFA fatigue | 0 |  |  |
-| SIN-020 | Suspicious session or token use | 33 | archie.patel@contoso.com.au, cooper.scott@contoso.com.au, ella.green@contoso.com.au, ethan.wright@contoso.com.au, evie.clarke@contoso.com.au … |  |
+| SIN-020 | Suspicious session or token use | 30 | archie.patel@contoso.com.au, cooper.scott@contoso.com.au, ella.green@contoso.com.au, ethan.wright@contoso.com.au, evie.clarke@contoso.com.au … |  |
 | SPI-001 | Compromised client secret | 2 | Acme Meeting Rooms, svc-payroll-sync |  |
 | SPI-002 | Compromised application certificate | 0 |  |  |
 | SPI-003 | Service principal authentication brute force | 1 | 192.0.2.222 |  |
@@ -119,6 +119,6 @@
 | SPI-005 | Authentication from a new country | 3 | Acme Meeting Rooms, svc-hr-connector, svc-payroll-sync |  |
 | SPI-006 | Authentication from an unexpected ASN | 3 | Acme Meeting Rooms, svc-hr-connector, svc-payroll-sync |  |
 | SPI-007 | Dormant service principal authentication | 0 |  |  |
-| SPI-008 | Service principal accessing a new resource | 6 | Acme Meeting Rooms, svc-monitoring, svc-payroll-sync |  |
+| SPI-008 | Service principal accessing a new resource | 7 | Acme Meeting Rooms, svc-monitoring, svc-payroll-sync |  |
 | SPI-009 | Newly added application credential used | 1 | svc-payroll-sync |  |
 | SPI-010 | Abnormal authentication volume | 0 |  |  |
