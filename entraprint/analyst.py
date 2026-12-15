@@ -75,6 +75,14 @@ RESPONSE_SCHEMA = {
 }
 
 _TECHNIQUES = {
+    "config_weakening": "T1556.009 Modify Authentication Process: Conditional Access Policies",
+    "bulk_change": "T1531 Account Access Removal",
+    "changed_then_used": "T1098 Account Manipulation",
+    "disabled_account": "T1078.004 Valid Accounts: Cloud Accounts",
+    "break_glass_use": "T1078.004 Valid Accounts: Cloud Accounts",
+    "threat_intel_ip": "T1078.004 Valid Accounts: Cloud Accounts",
+    "dormant_identity": "T1078.004 Valid Accounts: Cloud Accounts",
+    "volume_spike": "T1530 Data from Cloud Storage",
     "impossible_travel": "T1550.001 Use Alternate Authentication Material: Application Access Token",
     "novel_country": "T1078.004 Valid Accounts: Cloud Accounts",
     "hosting_network": "T1078.004 Valid Accounts: Cloud Accounts",
@@ -143,6 +151,8 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
         factors.append({"score_modifier": 2, "explanation":
                         f"Near-identical behaviour from {len(c['identities'])} identities "
                         f"(similarity {c['min_similarity']}-{c['max_similarity']}) suggests a coordinated campaign"})
+    if anomaly.get("privileged") and any(s["severity"] >= 2 for s in anomaly["signals"]):
+        factors.append({"score_modifier": 1, "explanation": "A privileged identity (Config.privileged)"})
     if anomaly["nn_score"] < 0.5:
         factors.append({"score_modifier": 1,
                         "explanation": f"Very low similarity to any baseline session ({anomaly['nn_score']})"})
@@ -170,6 +180,7 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
         "risk_factors": factors,
         "risk_score": score,
         "attack_techniques": sorted(techniques),
+        "catalogue": sorted({i for s in anomaly["signals"] for i in s.get("catalogue", ())}),
         "recommended_actions": _actions(kinds, anomaly),
     }
 
@@ -273,6 +284,19 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
     if "CLUSTER" in a["types"]:
         acts.append("Pivot on the shared networks, clients and user agents across the clustered identities to "
                     "scope the campaign and find other targeted identities")
+    if "config_weakening" in kinds:
+        acts.append("Revert the weakened settings (Conditional Access, app exposure, user type) from the audit "
+                    "record's old values, then check what signed in while they were weak")
+    if "changed_then_used" in kinds:
+        acts.append("Ask whoever made the change (password reset, new secret, role, new account) who requested "
+                    "it: help-desk resets and new credentials followed by unusual sign-ins are the takeover pattern")
+    if "bulk_change" in kinds:
+        acts.append("Stop the deletions or resets: revoke this identity's sessions, restore deleted users from the "
+                    "recycle bin within 30 days")
+    if "break_glass_use" in kinds:
+        acts.append("Confirm the emergency with whoever holds the break-glass credentials; if none, rotate them")
+    if "threat_intel_ip" in kinds:
+        acts.append("Block the listed IPs and review everything else signed in from them")
     return acts
 
 

@@ -37,6 +37,27 @@ def _cfg_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--kinds", choices=["all", "user", "sp"], help="identities to fingerprint (default all)")
     g.add_argument("--hosting-asn", type=int, action="append",
                    help="extra hosting/VPS ASN to treat as suspicious for users (repeatable)")
+    _watch_args(p)
+
+
+def _watch_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("watch lists (detection catalogue SIN-005, SIN-009, SIN-010)")
+    g.add_argument("--break-glass", action="append", metavar="UPN",
+                   help="emergency-access account: every sign-in is flagged (repeatable)")
+    g.add_argument("--privileged", action="append", metavar="UPN|sp:ID",
+                   help="privileged identity: its signals weigh more (repeatable)")
+    g.add_argument("--threat-ips", metavar="FILE", help="file of threat-intelligence IPs or CIDRs, one per line")
+
+
+def _apply_watch(cfg: Config, a: argparse.Namespace) -> Config:
+    if getattr(a, "break_glass", None):
+        cfg.break_glass = sorted(set(cfg.break_glass) | {x.lower() for x in a.break_glass})
+    if getattr(a, "privileged", None):
+        cfg.privileged = sorted(set(cfg.privileged) | {x.lower() for x in a.privileged})
+    if getattr(a, "threat_ips", None):
+        lines = Path(a.threat_ips).read_text(encoding="utf-8").splitlines()
+        cfg.threat_ips = sorted({x.split("#", 1)[0].strip() for x in lines} - {""})
+    return cfg
 
 
 def _apply_cfg(cfg: Config, a: argparse.Namespace) -> Config:
@@ -48,7 +69,7 @@ def _apply_cfg(cfg: Config, a: argparse.Namespace) -> Config:
         cfg.kinds = a.kinds
     if getattr(a, "hosting_asn", None):
         cfg.hosting_asns = sorted(set(cfg.hosting_asns) | set(a.hosting_asn))
-    return cfg
+    return _apply_watch(cfg, a)
 
 
 def _expand(paths: list[str]) -> list[str]:
@@ -125,6 +146,16 @@ def cmd_baseline(a):
               f"(apply with: entraprint tune --apply)")
 
 
+def cmd_catalogue(a):
+    from .catalogue import coverage_markdown
+    md = coverage_markdown()
+    if a.out:
+        Path(a.out).write_text(md, encoding="utf-8")
+        print(f"wrote {a.out}")
+    else:
+        print(md)
+
+
 def cmd_tune(a):
     state = State.load(Path(a.state))
     t = tune(state, a.outlier_pct, a.margin)
@@ -142,6 +173,7 @@ def cmd_detect(a):
         cfg.outlier_threshold = a.outlier_threshold
     if a.cluster_threshold is not None:
         cfg.cluster_threshold = a.cluster_threshold
+    _apply_watch(cfg, a)
     aggs = _load_aggs(a.logs, cfg)
     print("--- Running Anomaly Detection and Classification ---")
     print(f"Searching for nearest neighbours for {len(aggs)} new sessions "
@@ -162,6 +194,8 @@ def cmd_detect(a):
         for s in x["signals"][:5]:
             print(f"    - [{s['pillar']}] {s['text']}")
         print(f"    > {an['summary'][:300]}")
+        if an.get("catalogue"):
+            print(f"    catalogue: {', '.join(an['catalogue'])}")
     if a.report:
         Path(a.report).write_text(json.dumps(report, indent=2, default=str))
         print(f"\nFull report: {a.report}")
@@ -246,6 +280,10 @@ def main(argv=None) -> int:
     s.add_argument("--apply", action="store_true")
     s.set_defaults(func=cmd_tune)
 
+    s = sub.add_parser("catalogue", help="coverage of the Entra ID detection catalogue (AUD/SIN/SPI/COR ids)")
+    s.add_argument("--out", help="write the markdown table here")
+    s.set_defaults(func=cmd_catalogue)
+
     s = sub.add_parser("detect", help="detect outlier / cluster sessions in new sign-in logs")
     s.add_argument("logs", nargs="+")
     s.add_argument("--state", required=True)
@@ -255,6 +293,7 @@ def main(argv=None) -> int:
     s.add_argument("--learn", action="store_true", help="add non-anomalous sessions to the baseline")
     s.add_argument("--outlier-threshold", type=float)
     s.add_argument("--cluster-threshold", type=float)
+    _watch_args(s)
     s.set_defaults(func=cmd_detect)
 
     s = sub.add_parser("show", help="print session fingerprints")

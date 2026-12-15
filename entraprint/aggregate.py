@@ -18,7 +18,7 @@ from .config import (CA_BLOCK_CODES, CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, DEVICE_RE
 from .parser import SignIn
 from .sessionize import Session
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _RISK_ORDER = {"none": 0, "hidden": 0, "unknownFutureValue": 0, "low": 1, "medium": 2, "high": 3}
 
 
@@ -115,6 +115,8 @@ class SessionAgg:
     agent_types: list[str] = field(default_factory=list)
     audits: list[dict] = field(default_factory=list)             # AuditLogs changes made by/after this session
     spray: dict = field(default_factory=dict)  # probe: one of many networks spraying a few accounts each
+    changed_before: list[dict] = field(default_factory=list)     # changes made *to* this identity before it
+    disabled_attempts: int = 0                                    # sign-ins refused: account disabled (50057)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -173,8 +175,54 @@ def attach_audits(aggs: list[SessionAgg], audits, cfg: Config) -> None:
             best.audits.append(ev.to_dict())
 
 
+def link_targets(aggs: list[SessionAgg], audits, cfg: Config) -> None:
+    """Changes made *to* an identity (a password reset, a new secret, a role) join that identity's
+    sessions that were running or began up to cfg.link_window after the change
+    (catalogue.LINK_ACTIVITIES; the COR rows of the detection catalogue)."""
+    from .catalogue import link_rule
+    by_key: dict[str, list[SessionAgg]] = defaultdict(list)
+    for a in aggs:
+        if a.kind == "probe":
+            continue
+        by_key[a.entity].append(a)
+        if a.kind == "sp" and a.display:
+            by_key[f"app:{a.display.lower()}"].append(a)
+    for ev in audits:
+        ids = link_rule(ev.activity)
+        if not ids or (ev.result and ev.result.lower() not in ("success", "0")):
+            continue
+        seen = set()
+        for key in ev.target_keys:
+            for a in by_key.get(key, ()):
+                if a.entity == ev.actor or a.session_id in seen or not (a.end >= ev.ts and
+                                                                        a.start <= ev.ts + cfg.link_window):
+                    continue
+                seen.add(a.session_id)
+                a.changed_before.append({"ts": ev.ts, "activity": ev.activity, "actor": ev.actor_display or ev.actor,
+                                         "ids": list(ids)})
+
+
 def _probe_asn(entity: str) -> int | None:
     return int(entity[8:]) if entity.startswith("probe:AS") and entity[8:].isdigit() else None
+
+
+def _ok_pairs(aggs: list[SessionAgg]) -> set[tuple[str, int]]:
+    return {(a.entity, asn) for a in aggs if a.kind == "user" for asn in a.ok_asns}
+
+
+def drop_typos(aggs: list[SessionAgg], cfg: Config) -> list[SessionAgg]:
+    """Source sessions that hold nothing but users' own typos: wrong passwords for at most
+    cfg.spray_max_accounts accounts, each of which then signed in from that same network. The
+    user's session already has the failure; as a source of attack it is noise."""
+    ok = _ok_pairs(aggs)
+    out = []
+    for a in aggs:
+        asn = _probe_asn(a.entity)
+        if (asn is not None and a.outcomes and len(a.outcomes) <= cfg.spray_max_accounts
+                and all(v == "wrong" and (t, asn) in ok for t, v in a.outcomes.items())):
+            continue
+        out.append(a)
+    return out
 
 
 def mark_spray(aggs: list[SessionAgg], cfg: Config) -> None:
@@ -186,7 +234,7 @@ def mark_spray(aggs: list[SessionAgg], cfg: Config) -> None:
     within cfg.spray_window are a distributed spray; each source session is marked."""
     if not cfg.spray_sources:
         return
-    ok = {(a.entity, asn) for a in aggs if a.kind == "user" for asn in a.ok_asns}
+    ok = _ok_pairs(aggs)
     stray = []
     for a in aggs:
         asn = _probe_asn(a.entity)
@@ -231,7 +279,7 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
     edges: dict[tuple[str, str, str, str], Edge] = {}
     times: dict[tuple[str, str, str, str], list[float]] = defaultdict(list)
     cats, plats, devs, creds, protos, reqs, mfas, toks = (Counter() for _ in range(8))
-    risk, risk_events, ca_fail, mfa_fail, unmanaged = "none", set(), 0, 0, 0
+    risk, risk_events, ca_fail, mfa_fail, unmanaged, disabled = "none", set(), 0, 0, 0, 0
     locs: list[dict] = []
     ok_plats, ok_creds, ok_protos, ok_asns = set(), set(), set(), set()
     ip_detail: dict[str, dict] = {}
@@ -385,6 +433,8 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
                 if e.app_id in CA_GAP_CLIENTS and ((not e.compliant and not e.managed)
                                                    or e.protocol in ("ropc", "deviceCode")):
                     gap.add(e.app_id)
+        if e.error_code == 50057:
+            disabled += 1
         if e.error_code in MFA_FAILURE_CODES:
             mfa_fail += 1
         if e.success and e.lat is not None and e.lon is not None:
@@ -410,6 +460,7 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         protocols=dict(sorted(protos.items())), auth_requirements=dict(sorted(reqs.items())),
         mfa_methods=dict(sorted(mfas.items())), incoming_tokens=dict(sorted(toks.items())),
         risk_level=risk, risk_events=sorted(risk_events), ca_failures=ca_fail, mfa_failures=mfa_fail,
+        disabled_attempts=disabled,
         resource_burst=burst, travel=fastest_hop(locs, cfg.travel_min_km),
         first_loc=locs[0] if locs else None, last_loc=locs[-1] if locs else None,
         ok_platforms=sorted(ok_plats), ok_asns=sorted(ok_asns), ok_cred_keys=sorted(ok_creds), ok_protocols=sorted(ok_protos),

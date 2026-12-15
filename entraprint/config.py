@@ -85,34 +85,10 @@ DEVICE_REGISTRATION_RESOURCES = {
 # on activityDisplayName, case-insensitively, as a prefix. Severity of a first occurrence for an
 # identity.
 AUDIT_CATEGORIES = {"AuditLogs"}
-# Changes people make for themselves. From a network the person normally uses they are weak
-# evidence (severity 1); from anywhere else they keep their full severity.
-SELF_SERVICE_AUDIT = ("register device", "add registered owner to device", "user registered security info",
-                      "user registered all required security info")
-RISKY_AUDIT_ACTIVITIES = {
-    "consent to application": 3,
-    "add app role assignment to service principal": 3,
-    "add delegated permission grant": 3,
-    "add service principal credentials": 3,
-    "update application – certificates and secrets management": 3,
-    "update application - certificates and secrets management": 3,
-    "add owner to application": 2,
-    "add owner to service principal": 2,
-    "register device": 3,
-    "add registered owner to device": 2,
-    "user registered security info": 2,
-    "user registered all required security info": 2,
-    "admin registered security info": 2,
-    "add member to role": 3,
-    "add member to group": 1,  # routine for admins (learned); weak, but groups carry access
-    "add eligible member to role": 3,
-    "add user": 2,
-    "update conditional access policy": 3,
-    "delete conditional access policy": 3,
-    "add named location": 3,
-    "update named location": 3,
-    "set federation settings on domain": 3,
-}
+# The AuditLogs activities watched, their severities and the catalogue ids: see catalogue.py.
+from .catalogue import AUDIT_RULES, SELF_SERVICE_AUDIT  # noqa: E402
+
+RISKY_AUDIT_ACTIVITIES = {k: v[0] for k, v in AUDIT_RULES.items()}
 ERROR_NAMES = {
     50126: "invalid username or password", 50053: "account locked (smart lockout)",
     50034: "user does not exist", 50057: "account disabled", 50076: "MFA required",
@@ -240,14 +216,22 @@ class Config:
     spray_sources: int = 6         # stray wrong-password sources (each few accounts) within spray_window
     spray_max_accounts: int = 2    #   ... a stray source tries at most this many accounts
     spray_window: float = 86400.0  #   = distributed (residential proxy) spray; 0 sources turns it off
+    link_window: float = 86400.0   # a change made *to* an identity links to its sign-ins this long after
+    bulk_changes: int = 5          # one identity deleting / resetting this many accounts in a session
+    dormant_days: float = 30.0     # an identity not seen for this long is dormant (needs a long baseline)
+    volume_factor: float = 5.0     # a service principal session with this many times its largest
+    volume_min: int = 50           #   baseline session's sign-ins (and at least volume_min) is a spike
+    break_glass: list[str] = field(default_factory=list)  # emergency-access UPNs: every sign-in is flagged
+    privileged: list[str] = field(default_factory=list)   # UPNs / sp:<id> whose signals weigh more
+    threat_ips: list[str] = field(default_factory=list)   # IPs or CIDRs from threat intelligence
     audit_after: float = 7200.0    # AuditLogs changes up to this long after a session belong to it
     warmup_days: float = 3.0       # identities/apps first seen this early in the baseline already existed
     hosting_asns: list[int] = field(default_factory=list)  # extra hosting/VPS ASNs for your region
 
     # --- detection ------------------------------------------------------------
     # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1-5, 7) every planted
-    # attack scores <= 0.84 and every ordinary benign session >= 0.96 (DESIGN.md, section 10);
-    # `tune` picks 0.83-0.89.
+    # attack scores <= 0.84 and every ordinary benign session >= 0.96 (DESIGN.md, section 11);
+    # `tune` picks 0.82-0.89.
     # Re-run `tune` on your own baseline.
     outlier_threshold: float = 0.90
     cluster_threshold: float = 0.97   # cross-identity similarity above this => CLUSTER member

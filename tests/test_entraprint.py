@@ -222,6 +222,8 @@ RESIDENTIAL_SPRAYED = {f"{u}@contoso.com.au" for u in (
     "evie.clarke", "archie.patel", "willow.khan", "harrison.lewis", "ivy.young")}
 ROUND3_ATTACKS = {GRACE, COOPER, GHOST, ACME, DEPLOY, HR, "probe:AS51167", "probe:AS62240"}
 ROUND3_LOOKALIKES = {f"{u}@contoso.com.au" for u in ("sienna.baker", "max.murphy", "liam.jones")}
+# from the detection catalogue
+EMILY, JACOB, DESK = (f"{u}@contoso.com.au" for u in ("emily.ross", "jacob.ford", "chris.walsh"))
 
 
 def test_end_to_end_detects_planted_scenarios(demo_data):
@@ -257,7 +259,7 @@ def test_end_to_end_detects_planted_scenarios(demo_data):
     # (source sessions are checked in test_outside_baseline_noise_is_not_flagged)
     assert {e for e in by if not e.startswith("probe:")} <= SPRAYED | OUTSIDE | CA_ATTACKS | CLIENT_ID_SPRAYED | {
         "jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au", "isla.johnson@contoso.com.au", PAYROLL, RUBY} | (
-        ROUND3_ATTACKS | ROUND3_LOOKALIKES)
+        ROUND3_ATTACKS | ROUND3_LOOKALIKES | {EMILY})
 
 
 def test_attacks_from_outside_the_tenant(demo_data):
@@ -297,9 +299,10 @@ def test_outside_baseline_noise_is_not_flagged(demo_data):
         "isla.johnson@contoso.com.au", "svc-monitoring", "svc-payroll-sync", "svc-github-deploy", GHOST}
     for an in report["anomalies"]:
         if an["entity"].startswith("probe:"):
+            # attackers' residential proxies share ISPs with staff, so a source session can also hold a
+            # user's typo; but none is flagged for typos alone
             outcomes = aggs[an["session_id"]].outcomes
-            assert {t for t, v in outcomes.items() if v != "unknown"} <= attacked, an["entity"]
-            assert an["entity"] == "probe:AS24940" or "unknown" not in outcomes.values()
+            assert {t for t, v in outcomes.items() if v != "unknown"} & attacked, an["entity"]
     # Acme Meeting Rooms, the sanctioned third-party app: only the session with its leaked secret
     acme = [a for a in report["anomalies"] if a["entity"] == ACME]
     assert len(acme) == 1 and "Contabo" in json.dumps(acme[0]["signals"])
@@ -408,7 +411,7 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 73
+    assert len(report["anomalies"]) == 71
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too
@@ -628,12 +631,13 @@ def test_audit_changes_join_the_session_that_made_them(demo_data):
     assert "Register device" in change(RUBY)["text"]
     # consent phishing is no longer only "suspicious": the consent itself is in the evidence
     assert by["mia.martin@contoso.com.au"]["analysis"]["verdict"] == "likely_malicious"
-    # admins' routine changes, learned in the baseline, are not flagged (the three admins are flagged
-    # for other things in round 3, never for a change)
-    admins = {f"{u}@contoso.com.au" for u in ("liam.jones", "grace.thomas", "max.murphy")}
+    # admins' routine changes, learned in the baseline, are not flagged (liam and max are flagged for
+    # other things in round 3, never for a change; grace's attacker deletes users)
+    admins = {f"{u}@contoso.com.au" for u in ("liam.jones", "max.murphy")} | {DESK}
     assert not any(s["kind"] == "risky_change" for a in report["anomalies"] if a["entity"] in admins
                    for s in a["signals"])
     assert all(state.profiles.get(a).audits for a in admins)  # their changes are in the baseline
+    assert DESK not in set(by)
 
 
 AUDIT_FIX = FIX / "AuditLogs.json"
@@ -761,3 +765,130 @@ def test_round3_benign_lookalikes_stay_below_likely(demo_data):
             assert a["analysis"]["verdict"] != "likely_malicious", (e, _sig_kinds(a))
     sienna = _flagged(report, "sienna.baker@contoso.com.au")
     assert not sienna or not {"device_registration", "new_device_prt"} & _sig_kinds(sienna[0])
+
+
+# ---------------------------------------------------------------- the Entra ID detection catalogue
+
+from entraprint.catalogue import (COVERAGE, TITLES, audit_findings, audit_rule, coverage_markdown,  # noqa: E402
+                                  target_keys)
+
+
+def test_catalogue_maps_all_120_scenarios():
+    assert len(TITLES) == 120 and set(COVERAGE) == set(TITLES)
+    assert all(st in ("yes", "partial", "no") and how for st, how in COVERAGE.values())
+    doc = Path(__file__).parent.parent / "docs" / "CATALOGUE.md"
+    assert doc.read_text(encoding="utf-8") == coverage_markdown()  # regenerate: entraprint catalogue --out
+
+
+def test_audit_rules_longest_prefix_wins():
+    assert audit_rule("Add service principal credentials")[1] == ("AUD-037", "AUD-038")
+    assert audit_rule("Add service principal")[1] == ("AUD-036",)
+    assert audit_rule("Add member to role completed (PIM activation)")[1] == ("AUD-056",)
+    assert audit_rule("Sign-in activity") is None
+
+
+def _ca(**kw):
+    p = {"displayName": "CA001", "state": "enabled",
+         "conditions": {"users": {"includeUsers": ["All"], "excludeUsers": []}, "signInRiskLevels": ["high", "medium"]},
+         "grantControls": {"operator": "OR", "builtInControls": ["mfa", "compliantDevice"]}}
+    for k, v in kw.items():
+        p[k] = v
+    return p
+
+
+def _ca_change(old, new):
+    return audit_findings("Update conditional access policy", [{"type": "Policy", "displayName": "CA001",
+        "modifiedProperties": [{"displayName": "ConditionalAccessPolicy",
+                                "oldValue": json.dumps(old), "newValue": json.dumps(new)}]}])
+
+
+def test_conditional_access_weakening_from_modified_properties():
+    ids = lambda f: {i for x in f for i in x["ids"]}
+    assert ids(_ca_change(_ca(), _ca(state="enabledForReportingButNotEnforced"))) == {"AUD-025"}
+    assert ids(_ca_change(_ca(), _ca(state="disabled"))) == {"AUD-024"}
+    assert ids(_ca_change(_ca(), _ca(grantControls={"operator": "OR", "builtInControls": ["compliantDevice"]}))) \
+        == {"AUD-030"}
+    assert ids(_ca_change(_ca(), _ca(grantControls={"operator": "OR", "builtInControls": ["mfa"]}))) == {"AUD-031"}
+    excl = _ca(conditions={"users": {"includeUsers": ["All"], "excludeUsers": ["u1"]},
+                           "signInRiskLevels": ["high"]})
+    assert ids(_ca_change(_ca(), excl)) == {"AUD-026", "AUD-033"}
+    # tightening is not a finding: an include added, MFA added
+    tighter = _ca(grantControls={"operator": "AND", "builtInControls": ["mfa", "compliantDevice"]})
+    assert _ca_change(_ca(), tighter) == []
+    assert _ca_change(_ca(state="disabled"), _ca()) == []
+
+
+def test_other_modified_property_findings():
+    def one(activity, typ, name, key, old, new):
+        return audit_findings(activity, [{"type": typ, "displayName": name, "modifiedProperties": [
+            {"displayName": key, "oldValue": old, "newValue": new}]}])
+    assert one("Update user", "User", "dan", "UserType", '["Guest"]', '["Member"]')[0]["ids"] == ("AUD-004",)
+    assert one("Update user", "User", "dan", "AccountEnabled", "[false]", "[true]")[0]["ids"] == ("AUD-005",)
+    assert one("Update application", "Application", "app", "AvailableToOtherTenants", "[false]", "[true]")[0][
+        "ids"] == ("AUD-044",)
+    f = one("Update application", "Application", "app", "AppAddress",
+            '[{"Address": "https://app.contoso.com/cb"}]',
+            '[{"Address": "https://app.contoso.com/cb"}, {"Address": "https://evil.example/cb"}]')
+    assert f[0]["ids"] == ("AUD-042",) and "evil.example" in f[0]["text"]
+    assert one("Consent to application", "ServicePrincipal", "app", "ConsentContext.IsAdminConsent", '"False"',
+               '"True"')[0]["ids"] == ("AUD-046",)
+    assert one("Update user", "User", "dan", "AccountEnabled", "[true]", "[false]") == []  # disabling is fine
+
+
+def test_audit_fixture_has_link_keys_but_no_findings():
+    (ev,) = read_audits([AUDIT_FIX])
+    assert ev.findings == () and "jane.citizen@contoso.com.au" in ev.target_keys
+    assert target_keys([{"type": "ServicePrincipal", "id": "x", "displayName": "App"}]) == ("sp:x", "app:app")
+
+
+def test_catalogue_scenarios_in_the_demo(demo_data):
+    _, _, report, _ = demo_data
+    def sig(entity, kind, pick=min):
+        a = pick((a for a in report["anomalies"] if a["entity"] == entity), key=lambda a: a["start"])
+        return next((s for s in a["signals"] if s["kind"] == kind), None)
+    # Jane's replayed session takes her out of the MFA policy (AUD-026, COR-007)
+    w = sig("jane.citizen@contoso.com.au", "config_weakening")
+    assert w and "excluded" in w["text"] and "AUD-026" in w["catalogue"]
+    # Grace's attacker deletes six accounts (AUD-007)
+    b = sig(GRACE, "bulk_change")
+    assert b and "6 accounts" in b["text"] and "AUD-007" in b["catalogue"]
+    # the disposable account: created then used (COR-003), retried once disabled (SIN-008)
+    assert "COR-003" in sig(GHOST, "changed_then_used")["catalogue"]
+    assert "SIN-008" in sig(GHOST, "disabled_account")["catalogue"]
+    # the secret Jane's attacker added is used by svc-payroll-sync (COR-012 / SPI-009)
+    c = sig(PAYROLL, "changed_then_used", max)
+    assert c and "Jane Citizen" in c["text"] and "COR-012" in c["catalogue"]
+    # vishing the help desk: reset + Temporary Access Pass, then a VPN sign-in (COR-002)
+    e = [a for a in report["anomalies"] if a["entity"] == EMILY]
+    assert e and e[0]["analysis"]["verdict"] == "likely_malicious"
+    assert "COR-002" in sig(EMILY, "changed_then_used")["catalogue"] and "COR-002" in e[0]["analysis"]["catalogue"]
+    # ...while the same reset for Jacob, who signs in from where he works, and the help desk's own
+    # routine resets, are not flagged
+    flagged = {a["entity"] for a in report["anomalies"]}
+    assert JACOB not in flagged and DESK not in flagged
+
+
+def test_watch_lists_and_history_rules():
+    from entraprint.baseline import IdentityProfile, ProfileStore
+    (s,) = list(read_signins([USER_FIX]))
+    agg = aggregate(sessionize([s], Config(sources=False))[0], Config())
+    cfg = Config(break_glass=["jane.citizen@contoso.com.au"], threat_ips=["203.0.113.0/24"])
+    kinds = {x.kind for x in fingerprint_agg(agg, ProfileStore(), cfg).signals}
+    assert {"break_glass_use", "threat_intel_ip"} <= kinds
+    store = ProfileStore()
+    store.identities[agg.entity] = IdentityProfile(sessions=5, last_seen=agg.start - 45 * 86400)
+    assert "dormant_identity" in {x.kind for x in fingerprint_agg(agg, store, Config()).signals}
+    (sp,) = list(read_signins([SP_FIX]))
+    spagg = aggregate(sessionize([sp], Config(sources=False))[0], Config())
+    spagg.events = 400
+    store.identities[spagg.entity] = IdentityProfile(sessions=9, max_events=20, last_seen=spagg.start - 3600)
+    assert "volume_spike" in {x.kind for x in fingerprint_agg(spagg, store, Config()).signals}
+
+
+def test_typo_only_sources_are_dropped():
+    from entraprint.aggregate import SessionAgg, drop_typos
+    probe = SessionAgg("p", "probe:AS1221", "", "probe", 0.0, 1.0, 1, 0, outcomes={"u": "wrong"})
+    user = SessionAgg("s", "u", "", "user", 0.0, 60.0, 2, 0, ok_asns=[1221])
+    assert drop_typos([probe, user], Config()) == [user]
+    other = SessionAgg("p2", "probe:AS9", "", "probe", 0.0, 1.0, 1, 0, outcomes={"u": "wrong"})
+    assert other in drop_typos([other, user], Config())

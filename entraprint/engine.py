@@ -7,10 +7,11 @@ from pathlib import Path
 
 import numpy as np
 
-from .aggregate import SessionAgg, aggregate, attach_audits, mark_spray
+from .aggregate import SessionAgg, aggregate, attach_audits, drop_typos, link_targets, mark_spray
 from .baseline import ProfileStore
 from .config import Config
 from .embed import Embedder, get_embedder
+from .catalogue import signal_ids
 from .fingerprint import Fingerprint, fingerprint_agg
 from .graph import edge_table
 from .sessionize import Session
@@ -23,6 +24,8 @@ def to_aggs(sessions: list[Session], cfg: Config, audits=None) -> list[SessionAg
     aggs = [aggregate(s, cfg) for s in sessions]
     if audits:
         attach_audits(aggs, audits, cfg)
+        link_targets(aggs, audits, cfg)
+    aggs = drop_typos(aggs, cfg) if cfg.sources else aggs
     mark_spray(aggs, cfg)
     return aggs
 
@@ -179,8 +182,10 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
             "nn_session": r["nn_session"],
             "own_history_score": None if r["own_history_score"] is None else round(r["own_history_score"], 4),
             "cluster": r.get("cluster"),
+            "privileged": fp.entity in {x.lower() for x in cfg.privileged} or fp.display in cfg.privileged,
             "cluster_score": round(r["cluster_score"], 4) if "cluster_score" in r else None,
-            "signals": [{"pillar": s.pillar, "kind": s.kind, "severity": s.severity, "text": s.text}
+            "signals": [{"pillar": s.pillar, "kind": s.kind, "severity": s.severity, "text": s.text,
+                         "catalogue": list(signal_ids(s.kind, fp.kind, s.refs))}
                         for s in fp.signals],
             "fingerprint": fp.text,
             "features": fp.features,

@@ -82,6 +82,7 @@ LOCAL = timezone(timedelta(hours=11))  # AEDT
 # (app id, app name)
 OFFICEHOME = ("4765445b-32c6-49b0-83e6-1d93765276ca", "OfficeHome")
 OWA = ("00000002-0000-0ff1-ce00-000000000000", "Office 365 Exchange Online")
+MY_SIGNINS = ("19db86c3-b2b9-44cc-b339-36da233a3be2", "My Signins")
 TEAMS = ("1fec8e78-bce4-4aaf-ab1b-5451cc387264", "Microsoft Teams")
 OFFICE = ("d3590ed6-52b3-4102-aeff-aad2292ab01c", "Microsoft Office")
 ONEDRIVE = ("ab9b8c07-8f02-4f72-87fa-80105867a763", "OneDrive SyncEngine")
@@ -157,12 +158,14 @@ def _ca_policies(*, app_id: str, os_: str, cc: str, trusted: bool, single_factor
 FIRST = ["jane", "ben", "olivia", "liam", "charlotte", "noah", "amelia", "jack", "isla", "william",
          "mia", "oliver", "ava", "henry", "grace", "leo", "chloe", "lucas", "zoe", "thomas",
          "ruby", "james", "sophie", "ethan", "harper", "lachlan", "ella", "samuel", "matilda", "hugo",
-         "evie", "archie", "willow", "harrison", "ivy", "xavier", "lily", "cooper", "sienna", "max"]
+         "evie", "archie", "willow", "harrison", "ivy", "xavier", "lily", "cooper", "sienna", "max",
+         "chris", "emily", "jacob"]
 LAST = ["citizen", "nguyen", "smith", "jones", "williams", "brown", "wilson", "taylor", "johnson", "white",
         "martin", "anderson", "thompson", "chen", "thomas", "walker", "harris", "lee", "ryan", "robinson",
         "kelly", "king", "davis", "wright", "evans", "roberts", "green", "hall", "wood", "jackson",
-        "clarke", "patel", "khan", "lewis", "young", "mitchell", "campbell", "scott", "baker", "murphy"]
-ADMINS = {"liam.jones", "grace.thomas", "max.murphy"}
+        "clarke", "patel", "khan", "lewis", "young", "mitchell", "campbell", "scott", "baker", "murphy",
+        "walsh", "ross", "ford"]
+ADMINS = {"liam.jones", "grace.thomas", "max.murphy", "chris.walsh"}  # chris.walsh: the help desk
 
 
 def _uuid(rng: random.Random) -> str:
@@ -197,6 +200,15 @@ class User:
         self.device_id = _uuid(rng)
         self.phone = rng.random() < 0.6
         self.city = city
+
+
+def _target(rng, name: str, typ: str, props=()) -> dict:
+    """An AuditLogs targetResource; props are (name, old, new) modifiedProperties."""
+    t = {"id": _uuid(rng), "displayName": name, "type": typ,
+         "modifiedProperties": [{"displayName": k, "oldValue": o, "newValue": n} for k, o, n in props]}
+    if typ == "User" and "@" in name:
+        t["userPrincipalName"], t["displayName"] = name, None
+    return t
 
 
 class Writer:
@@ -317,10 +329,10 @@ class Writer:
                 "id": rid, "category": category_, "correlationId": _uuid(rng), "result": "success",
                 "resultReason": "", "activityDisplayName": activity, "activityDateTime": _iso(ts) + "+00:00",
                 "loggedByService": "Core Directory", "operationType": "Add", "initiatedBy": by,
-                "targetResources": [{"id": _uuid(rng), "displayName": n, "type": t} for n, t in targets],
+                "targetResources": [_target(rng, *t) for t in targets],
                 "additionalDetails": []}})
 
-    def _envelope(self, ts, category, identity, ip, cc, error, props, corr) -> None:
+    def _envelope(self, ts, category, identity, ip, cc, error, props, corr) -> None:  # noqa: D401
         self.records.append({
             "time": _iso(ts) + "Z", "resourceId": f"/tenants/{TENANT}/providers/Microsoft.aadiam",
             "operationName": "Sign-in activity", "operationVersion": "1.0", "category": category,
@@ -451,9 +463,12 @@ def phone_session(w: Writer, u: User, start: float) -> None:
 
 
 ADMIN_CHANGES = {
-    "liam.jones": ("Update application – Certificates and secrets management", ("svc-monitoring", "Application")),
-    "grace.thomas": ("Add user", ("New starter", "User")),
-    "max.murphy": ("Add member to group", ("Finance Team", "Group")),
+    "liam.jones": [("Update application – Certificates and secrets management", ("svc-monitoring", "Application"))],
+    "grace.thomas": [("Add user", ("New starter", "User"))],
+    "max.murphy": [("Add member to group", ("Finance Team", "Group"))],
+    # the help desk resets passwords and issues Temporary Access Passes for colleagues who lost a phone
+    "chris.walsh": [("Reset user password", None),
+                    ("Admin registered temporary access pass method for user", None)],
 }
 
 
@@ -470,8 +485,10 @@ def users_day(w: Writer, day: datetime, users: list[User], skip: set[str] = froz
         start = (day + timedelta(hours=7.75, minutes=rng.uniform(0, 100))).timestamp()
         work_session(w, u, start, rng.uniform(7.5, 9.5), net)
         if u.admin and rng.random() < 0.4:  # each admin's routine change
-            act, tgt = ADMIN_CHANGES[u.name]
-            w.audit(start + rng.uniform(1800, 5 * 3600), act, u, net[0], [tgt])
+            for act, tgt in ADMIN_CHANGES[u.name]:
+                tgt = tgt or (rng.choice(users).upn, "User")
+                w.audit(start + rng.uniform(1800, 5 * 3600), act, u, net[0], [tgt],
+                        "ApplicationManagement" if tgt[1] == "Application" else "UserManagement")
         if routine and rng.random() < 0.01:  # a new phone, a new authenticator
             w.audit(start + rng.uniform(60, 1800), "User registered security info", u, net[0],
                     [(u.display, "User")], "UserManagement")
@@ -492,6 +509,16 @@ def mail_check(w: Writer, u: User, start: float, net) -> None:
 
 
 # ------------------------------------------------------------------ planted scenarios
+def _ca_json(name: str, exclude_users: list[str], state: str = "enabled") -> dict:
+    """The ConditionalAccessPolicy value an AuditLogs record carries (old and new)."""
+    return {"id": "b3c1a5e2-0f4d-4c1e-9a77-3b2d1e0c9f11", "displayName": name, "state": state,
+            "conditions": {"applications": {"includeApplications": ["All"]},
+                           "users": {"includeUsers": ["All"], "excludeUsers": exclude_users,
+                                     "excludeGroups": ["4f1e2d3c-break-glass"]},
+                           "clientAppTypes": ["all"]},
+            "grantControls": {"operator": "OR", "builtInControls": ["mfa"]}}
+
+
 def aitm(w: Writer, u: User, day: datetime) -> None:
     """Session cookie stolen by an AiTM proxy, replayed from a hosting network."""
     rng = w.rng
@@ -513,6 +540,10 @@ def aitm(w: Writer, u: User, day: datetime) -> None:
     # persistence: a new secret on the payroll app (used from DigitalOcean this afternoon, see sp_abuse)
     w.audit(t + 20, "Update application – Certificates and secrets management", u, evil[0],
             [("svc-payroll-sync", "Application")])
+    # ...and takes herself out of the MFA policy (Jane is a Conditional Access administrator)
+    w.audit(t + 45, "Update conditional access policy", u, evil[0],
+            [(CA001, "Policy", [("ConditionalAccessPolicy", json.dumps(_ca_json(CA001, [])),
+                                 json.dumps(_ca_json(CA001, [u.id])))])], "Policy")
     for _ in range(6):  # then reads mail
         t += rng.uniform(120, 300)
         w.user(t, u, OFFICE, R_EXO, evil, interactive=False, client="Mobile Apps and Desktop clients", ua=ua,
@@ -733,6 +764,10 @@ def consentfix(w: Writer, u: User, day: datetime) -> None:
     for res in (R_ARM, R_GRAPH, R_ARM, R_KV, R_GRAPH, R_KV):
         t += rng.uniform(20, 90)
         w.user(t, u, AZ_CLI, res, workflow, interactive=False, client="Mobile Apps and Desktop clients", **node)
+    # then deletes six accounts through Graph (az ad user delete): destruction or cover
+    for name in ("noah.brown", "jack.taylor", "henry.chen", "lucas.lee", "ava.thompson", "leo.walker"):
+        t += rng.uniform(4, 12)
+        w.audit(t, "Delete user", u, workflow[0], [(f"{name}@{DOMAIN}", "User")], "UserManagement")
     assert t < end
 
 
@@ -773,6 +808,46 @@ def disposable_user(w: Writer, day: datetime) -> None:
         w.user(t, tmp, app, res, vps, interactive=True, client="Mobile Apps and Desktop clients", **curl)
     w.workload(t + 290, HR, R_GRAPH, vps)
     w.audit(t + 300, "Disable account", HR, vps[0], [(tmp.upn, "User")], "UserManagement")
+    for app, res in [(GRAPH_CLI, R_GRAPH), (GRAPH_CLI, R_GRAPH)]:  # the agent didn't get the memo
+        t += rng.uniform(310, 330)
+        w.user(t, tmp, app, res, vps, interactive=True, client="Mobile Apps and Desktop clients", error=50057,
+               failure="User account is disabled.", **curl)
+
+
+def helpdesk_vishing(w: Writer, desk: User, u: User, day: datetime) -> None:
+    """A cloned-voice call to the help desk as Emily, who is on leave: "I lost my phone". The
+    help desk resets her password and issues a Temporary Access Pass, as it does most weeks; the
+    caller signs in from a VPN, registers an authenticator of their own and reads her mail."""
+    rng = w.rng
+    t = (day + timedelta(hours=10, minutes=5)).timestamp()
+    w.audit(t, "Reset user password", desk, OFFICE_NET[0], [(u.upn, "User")], "UserManagement")
+    w.audit(t + 40, "Admin registered temporary access pass method for user", desk, OFFICE_NET[0],
+            [(u.upn, "User")], "UserManagement")
+    vpn = ("192.0.2.150", 60068, "Sydney", "New South Wales", "AU", -33.8688, 151.2093)
+    d = dict(ua=UA_EDGE, os_="Windows10", browser="Edge 131.0.0", managed=False)
+    t += rng.uniform(600, 900)
+    w.user(t, u, OFFICEHOME, R_GRAPH, vpn, interactive=True, client="Browser", mfa="Temporary Access Pass", **d)
+    t += rng.uniform(60, 120)
+    w.user(t, u, MY_SIGNINS, R_GRAPH, vpn, interactive=True, client="Browser", mfa="Previously satisfied", **d)
+    w.audit(t + 30, "User registered security info", u, vpn[0], [(u.upn, "User")], "UserManagement")
+    for app, res in [(OWA, R_EXO), (OWA, R_EXO), (OFFICE, R_SPO), (OWA, R_EXO)]:
+        t += rng.uniform(60, 400)
+        w.user(t, u, app, res, vpn, interactive=False, client="Browser", **d)
+
+
+def helpdesk_genuine(w: Writer, desk: User, u: User, day: datetime) -> None:
+    """Benign: Jacob really did lose his phone. The same reset and Temporary Access Pass, then he
+    signs in from where he always works and sets up his new phone."""
+    rng = w.rng
+    net = OFFICE_NET if u.office else u.home
+    t = (day + timedelta(hours=8, minutes=30)).timestamp()
+    w.audit(t, "Reset user password", desk, OFFICE_NET[0], [(u.upn, "User")], "UserManagement")
+    w.audit(t + 40, "Admin registered temporary access pass method for user", desk, OFFICE_NET[0],
+            [(u.upn, "User")], "UserManagement")
+    t += rng.uniform(300, 600)
+    end = work_session(w, u, t, 8.0, net)
+    w.audit(t + 120, "User registered security info", u, net[0], [(u.upn, "User")], "UserManagement")
+    assert end > t
 
 
 def quiet_replay(w: Writer, u: User, day: datetime) -> None:
@@ -978,7 +1053,7 @@ def compromised_guest(w: Writer, day: datetime) -> None:
 def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
     rng = random.Random(seed)
     out_dir.mkdir(parents=True, exist_ok=True)
-    users = [User(i, rng) for i in range(40)]
+    users = [User(i, rng) for i in range(len(FIRST))]
     by_name = {u.name: u for u in users}
     day0 = datetime(2026, 12, 15, tzinfo=LOCAL) - timedelta(days=days)
 
@@ -996,8 +1071,9 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
     jane, ben, isla, mia, james, sophie, ruby, grace, cooper, sienna, maxm, liam = (by_name[n] for n in (
         "jane.citizen", "ben.nguyen", "isla.johnson", "mia.martin", "james.king", "sophie.davis", "ruby.kelly",
         "grace.thomas", "cooper.scott", "sienna.baker", "max.murphy", "liam.jones"))
+    desk, emily, jacob = (by_name[n] for n in ("chris.walsh", "emily.ross", "jacob.ford"))
     users_day(wl, live, users, skip={x.name for x in (jane, ben, isla, mia, james, sophie, ruby, grace, cooper,
-                                                      sienna, maxm, liam)}, routine=False)
+                                                      sienna, maxm, liam, emily, jacob, desk)}, routine=False)
     workloads_day(wl, live)
     outside_day(wl, live, users)
     aitm(wl, jane, live)
@@ -1026,6 +1102,10 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
     new_laptop(wl, sienna, live)
     admin_first_cli(wl, maxm, live)
     cafe(wl, liam, live)
+    # from the detection catalogue
+    work_session(wl, desk, (live + timedelta(hours=7, minutes=55)).timestamp(), 8.5, OFFICE_NET)
+    helpdesk_vishing(wl, desk, emily, live)
+    helpdesk_genuine(wl, desk, jacob, live)
     live_path = out_dir / "live.jsonl"
     wl.write(live_path, duplicate=3)
     return base_path, live_path

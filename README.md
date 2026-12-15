@@ -35,7 +35,7 @@ design.
 
 ```bash
 pip install -e .                    # numpy only; add [eventhub] for the consumer, [claude] for the Claude analyst
-entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 21 planted scenarios
+entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 23 planted scenarios
 
 entraprint baseline sample_data/baseline.jsonl --state state
 entraprint tune --state state --apply           # optional: threshold from the baseline's own distribution
@@ -46,7 +46,7 @@ The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly t
 sign-in samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
 The demo's AuditLogs records use the same envelope as the AuditLogs sample there, but simpler
 targets (a real record often has `displayName: null` and names things in `modifiedProperties`).
-Expected result after `tune --apply` (118 live sessions, 72 flagged, no ordinary session
+Expected result after `tune --apply` (127 live sessions, 70 flagged, no ordinary session
 flagged; one line per finding kind, signals trimmed):
 
 ```
@@ -147,7 +147,17 @@ The planted scenarios are:
     different Australian ISP. No single source stands out; `distributed_spray` looks across them;
 * and three benign look-alikes: Sienna's new laptop (device registration), Max's first Azure
   CLI sign-in, and Liam's browser session continuing on café Wi-Fi. They are flagged
-  *suspicious* at most, never *likely malicious*.
+  *suspicious* at most, never *likely malicious*;
+* scenarios from the **Entra ID detection catalogue** (DESIGN.md, section 10):
+  * **help-desk vishing**: a cloned voice calls as Emily, who is on leave. The help desk resets
+    her password and issues a Temporary Access Pass, as it does most weeks. The caller signs in
+    from a VPN and registers an authenticator (COR-002);
+  * its benign twin: Jacob really lost his phone. He gets the same reset and pass, then signs in
+    from where he works. This is not flagged;
+  * changes to the attacks above: Jane's attacker excludes her from the MFA policy (AUD-026,
+    COR-007). Grace's attacker deletes six accounts (AUD-007). The disposable account is tried
+    again after it is disabled (SIN-008). The secret added to `svc-payroll-sync` is linked to its
+    first use (COR-012).
 
 The baseline also contains the ordinary versions of these: mistyped user names, a sanctioned
 third-party app registered in its publisher's tenant, the supplier's guest working normally, and
@@ -203,6 +213,14 @@ None of them is flagged.
   identities. `--idle-gap` and `--window` control sessionization (see DESIGN.md, section 1).
 * `--hosting-asn 12345` (repeatable) adds hosting or VPN networks that matter in your region to
   the built-in list.
+* Watch lists, for `baseline` or `detect`:
+  * `--break-glass UPN` flags every sign-in of an emergency-access account (SIN-009);
+  * `--privileged UPN` makes an identity's signals weigh more in triage (SIN-005);
+  * `--threat-ips FILE` takes one IP or CIDR per line (SIN-010).
+* `entraprint catalogue` prints how each of the 120 scenarios of the Entra ID detection catalogue
+  is covered (see [`docs/CATALOGUE.md`](docs/CATALOGUE.md); the catalogue itself is
+  [`docs/Entra-ID-Detection-Catalogue.md`](docs/Entra-ID-Detection-Catalogue.md)). Each finding in a report lists the
+  catalogue ids of its signals.
 * `--analyst claude` runs the triage on Claude (`pip install -e .[claude]`, then `ant auth login`
   or set `ANTHROPIC_API_KEY`). This sends the fingerprints, which include UPNs, IPs and
   locations, to the API.

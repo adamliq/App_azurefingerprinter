@@ -505,13 +505,78 @@ What this round shows about the limits:
   4 to 5, next to Cooper's 5. A bigger gap would need to know whether the user's device was
   on that network: Intune or Defender device data, which entraprint doesn't read.
 
-## 10. Detection
+## 10. The Entra ID detection catalogue
+
+The *Microsoft Entra ID detection catalogue for Splunk* lists 120 scenarios: 70 on AuditLogs,
+20 on SignInLogs, 10 on ServicePrincipalSignInLogs and 20 that correlate sources. They are
+written as Splunk rules: one event, a condition, an alert. entraprint covers them its own way:
+
+* **The change is judged against the person who made it.** A risky AuditLogs activity is reported
+  when the identity making it has never made it before (`risky_change`). It joins the sign-in
+  session it came from, so "a suspicious sign-in followed by a CA change" (COR-007) is one
+  finding, not two. A help desk resetting passwords is routine; a sales manager resetting
+  one is not. `catalogue.AUDIT_RULES` holds every activity the catalogue names, with its
+  severity and catalogue ids. It replaces the earlier short list.
+* **What got weaker is read from `modifiedProperties`.** Activity names hide what matters:
+  "Update conditional access policy" covers both tightening and switching a policy off.
+  `audit_findings` compares the old and new values:
+  * Conditional Access policies: disabled, switched to report-only, users, groups, roles, apps or
+    locations excluded, MFA or device compliance removed, AND changed to OR, sign-in frequency
+    removed or lengthened, risk levels dropped, workload scope changed;
+  * users: guest made member, re-enabled, UPN changed;
+  * apps: multitenant, a new redirect URI or identifier URI, a federated credential, SSO mode;
+  * admin consent; dynamic membership rules; role-assignable groups.
+
+  These are `config_weakening`. They are reported even for an admin who edits policies daily,
+  one step weaker then, because the change itself is the risk.
+* **Bulk changes.** `bulk_change` fires when one session deletes or resets at least
+  `bulk_changes` (5) accounts (AUD-007, AUD-011).
+* **Changes made *to* an identity, then its sign-in.** Most COR rows have this shape: a password
+  reset, a Temporary Access Pass, a new account, a role, a new secret, then a sign-in.
+  `link_targets` joins each change to the target identity's sessions in the next `link_window`
+  (24 h). `changed_then_used` then fires on one of two conditions:
+  * for a credential change (COR-012 to COR-014), the sign-in uses a credential the identity
+    never used before;
+  * for anything else, the session is already unusual (another signal of severity ≥2).
+
+  A help desk reset followed by an ordinary sign-in is not reported. That is the difference
+  between Jacob and Emily in the demo.
+* **Sign-in facts that need no history:**
+  * `disabled_account` (50057, SIN-008);
+  * `break_glass_use` (SIN-009);
+  * `threat_intel_ip` (SIN-010);
+  * `dormant_identity` (SIN-007, SPI-007, after `dormant_days`, 30);
+  * `volume_spike` for service principals (SPI-010: five times their largest baseline session,
+    at least 50 sign-ins).
+
+  `--privileged` adds one point of risk to any finding with real signals on those identities
+  (SIN-005).
+* **Typos are dropped from source sessions.** A source network holding only wrong passwords
+  for one or two accounts, each of which then signs in from that network, is a user's own typo.
+  In this round Ben's typo in Auckland was flagged as a source. `drop_typos` now removes such
+  sessions before detection.
+
+Every signal in a report carries the catalogue ids it covers, and so does the analysis.
+`entraprint catalogue` prints the coverage table ([`docs/CATALOGUE.md`](docs/CATALOGUE.md)):
+102 scenarios covered, 18 partly, none uncovered. "Partly" mostly means one of these:
+
+* entraprint sees the activity but not the setting the scenario is about, such as password
+  policy values or PIM durations;
+* it lacks the directory inventory to know which groups are privileged.
+
+**Caveats.** Fifteen activity names, marked in the table, come from Microsoft's documentation and
+should be checked against your own AuditLogs: prefix matching misses a differently worded
+activity without warning. The CA policy JSON keys are matched case-insensitively. Excluded users
+appear as object ids, because AuditLogs does not name them. `dormant_identity` needs a baseline
+longer than `dormant_days`, which the 10-day demo doesn't have; it is tested directly instead.
+
+## 11. Detection
 
 The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities:
 
 * **Outlier.** The nearest-neighbour score across the whole baseline is below
   `outlier_threshold`. The default is 0.90. On the demo tenant, across six seeds, every planted
-  attack scores ≤0.84, every ordinary benign session ≥0.96, and `tune` picks 0.83 to 0.89. The
+  attack scores ≤0.84, every ordinary benign session ≥0.96, and `tune` picks 0.82 to 0.89. The
   three benign look-alikes of section 9 score 0.62 to 0.87 on purpose. Run `tune --apply` on your own baseline.
 * **Cluster.** Sessions of **different identities** reach similarity ≥0.97. The cluster needs
   ≥3 identities, each member must carry a signal of severity ≥2, and no member may have a
@@ -521,7 +586,7 @@ The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities
 * **Learning.** `detect --learn` folds unflagged sessions into the baseline, in time order.
   Flagged sessions are never learned automatically.
 
-## 11. AI analyst
+## 12. AI analyst
 
 The analyst is the same as fortiprint's, with an identity-specific system prompt:
 
@@ -548,7 +613,7 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
     session revocation) and block the device-code flow;
   * for a `risky_change`, undo the consent, credential, device or MFA method first.
 
-## 12. Deployment notes and limitations
+## 13. Deployment notes and limitations
 
 * **Licensing and latency.** User sign-in logs need Entra ID P1/P2. Diagnostic settings deliver
   within minutes, but a sign-in can arrive late, so run `detect` on windows that have settled.

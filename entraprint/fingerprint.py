@@ -33,12 +33,14 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+import ipaddress
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
 from .aggregate import SessionAgg, aggregate, fastest_hop
 from .baseline import ProfileStore, start_hour
-from .config import (CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, ERROR_NAMES, RISKY_AUDIT_ACTIVITIES, SELF_SERVICE_AUDIT, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
+from .catalogue import BULK_ACTIVITIES, CREDENTIAL_LINKS, audit_rule, role_ids
+from .config import (CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, ERROR_NAMES, SELF_SERVICE_AUDIT, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
                      Config, is_scripted)
 from .sessionize import Session
 
@@ -55,6 +57,7 @@ class Signal:
     text: str       # human-readable, goes into the fingerprint
     details: list[str] = field(default_factory=list)  # display only
     tags: list[str] = field(default_factory=list)     # become embedding tokens
+    refs: list[str] = field(default_factory=list)     # detection-catalogue ids beyond catalogue.SIGNAL_IDS
 
 
 @dataclass
@@ -79,6 +82,24 @@ def _bucket(x: float) -> str:
     if x <= 0:
         return "0"
     return str(int(math.log2(x + 1)))
+
+
+def _threat_hits(ips, entries) -> list[str]:
+    nets = []
+    for x in entries:
+        try:
+            nets.append(ipaddress.ip_network(x.strip(), strict=False))
+        except ValueError:
+            continue
+    out = []
+    for ip in ips:
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if any(a.version == nt.version and a in nt for nt in nets):
+            out.append(ip)
+    return sorted(out)
 
 
 def _short_list(items, n=5) -> str:
@@ -466,19 +487,46 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
                                   f"Admin/developer tools this user never used: {_short_list(names, 3)}"
                                   + (f" (via {', '.join(flows)})" if flows else ""), names, names))
     if agg.audits:
-        new_acts = []
+        new_acts, weaker, by_act = [], [], defaultdict(set)
         for a in agg.audits:
             act = a["activity"].lower()
-            sev = next((v for k, v in RISKY_AUDIT_ACTIVITIES.items() if act.startswith(k)), 0)
+            routine = prof is not None and act in prof.audits
+            rule = audit_rule(act)
+            sev, ids = rule if rule else (0, ())
+            if act.startswith("add member to role"):
+                ids = role_ids(a["targets"]) or ids
             if sev and act.startswith(SELF_SERVICE_AUDIT) and a.get("ip") in known_ips:
                 sev = 1  # a new device or authenticator, set up from where this person always works
-            if sev and (prof is None or act not in prof.audits):
-                new_acts.append((sev, f"{a['activity']} ({_short_list(a['targets'], 2)})"
-                                 if a["targets"] else a["activity"], act))
+            if sev and not routine:
+                new_acts.append((sev, a["activity"], act, ids, a["targets"]))
+            # what modifiedProperties show got weaker: reported even for an actor who makes this kind
+            # of change routinely (one step weaker then), because the change itself is the risk
+            for f in a.get("findings", ()):
+                weaker.append((max(1, f["sev"] - (1 if routine else 0)), f["text"], tuple(f["ids"])))
+            for k in BULK_ACTIVITIES:
+                if act.startswith(k):
+                    by_act[k].update(a["targets"])
         if new_acts:
-            signals.append(Signal("structure", "risky_change", max(x[0] for x in new_acts),
-                                  f"Changes this identity never made before: {_short_list([x[1] for x in new_acts], 3)}",
-                                  [x[1] for x in new_acts], sorted({x[2] for x in new_acts})))
+            grouped: dict[str, list] = {}
+            for sev, name, act, ids, tg in new_acts:  # one entry per activity, its targets merged
+                g = grouped.setdefault(name, [0, set(), []])
+                g[0] = max(g[0], sev)
+                g[1].update(ids)
+                g[2] += [x for x in tg if x not in g[2]]
+            texts = [f"{k} ({_short_list(v[2], 2)})" if v[2] else k for k, v in grouped.items()]
+            signals.append(Signal("structure", "risky_change", max(v[0] for v in grouped.values()),
+                                  f"Changes this identity never made before: {_short_list(texts, 3)}",
+                                  texts, sorted({x[2] for x in new_acts}),
+                                  sorted({i for v in grouped.values() for i in v[1]})))
+        if weaker:
+            signals.append(Signal("structure", "config_weakening", max(x[0] for x in weaker),
+                                  f"Security settings weakened: {_short_list([x[1] for x in weaker], 3)}",
+                                  [x[1] for x in weaker], ["weakened"], sorted({i for x in weaker for i in x[2]})))
+        for k, tg in by_act.items():
+            if len(tg) >= cfg.bulk_changes:
+                signals.append(Signal("pace", "bulk_change", 3,
+                                      f"{k.capitalize()}: {len(tg)} accounts in one session ({_short_list(sorted(tg), 3)})",
+                                      sorted(tg), [k.replace(" ", "_")], [BULK_ACTIVITIES[k]]))
     if is_user and has_history:
         t_new = [ip for ip in agg.trusted_single_factor if ip not in prof.ips]
         if t_new:
@@ -510,6 +558,43 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         signals.append(Signal("structure", "high_failure_ratio", 2,
                               f"High failure ratio: {failures}/{n} ({100 * failures / n:.0f}%)"))
 
+    # ---- detection-catalogue rules (catalogue.py): sign-in facts that need no history
+    if agg.disabled_attempts:
+        signals.append(Signal("pace", "disabled_account", 2,
+                              f"{agg.disabled_attempts} sign-in attempts to a disabled account (50057)"))
+    if agg.entity in {x.lower() for x in cfg.break_glass} or agg.display.lower() in {x.lower() for x in cfg.break_glass}:
+        signals.append(Signal("structure", "break_glass_use", 3,
+                              "Emergency-access (break-glass) account signed in: confirm it was an emergency"))
+    if cfg.threat_ips:
+        bad = _threat_hits({e.ip for e in edges}, cfg.threat_ips)
+        if bad:
+            signals.append(Signal("novelty", "threat_intel_ip", 3,
+                                  f"Sign-ins from IPs on the threat-intelligence list: {_short_list(bad, 3)}", bad))
+    if prof is not None and prof.last_seen and agg.start - prof.last_seen > cfg.dormant_days * 86400:
+        days = (agg.start - prof.last_seen) / 86400
+        signals.append(Signal("novelty", "dormant_identity", 2,
+                              f"First activity in {days:.0f} days (dormant identity)"))
+    if (agg.kind == "sp" and has_history and prof.max_events
+            and n >= max(cfg.volume_factor * prof.max_events, cfg.volume_min)):
+        signals.append(Signal("pace", "volume_spike", 2,
+                              f"{n} sign-ins in one session, {n / prof.max_events:.0f}x this identity's largest "
+                              f"baseline session ({prof.max_events})"))
+    # ---- a change made *to* this identity, then an unusual sign-in (catalogue COR rows)
+    if agg.changed_before:
+        strong = [x for x in signals if x.severity >= 2 and x.kind != "new_identity"]
+        kinds_now = {x.kind for x in signals}
+        hits = []
+        for c in agg.changed_before:
+            cred = set(c["ids"]) & set(CREDENTIAL_LINKS)
+            if (cred and "novel_credential" in kinds_now) or (not cred and strong):
+                mins = max(0, (agg.start - c["ts"]) / 60)
+                hits.append((f"{c['activity']} by {c['actor']} "
+                             + (f"{mins:.0f} min before" if agg.start >= c["ts"] else "during the session"), c["ids"]))
+        if hits:
+            signals.append(Signal("structure", "changed_then_used", 3,
+                                  f"Unusual sign-in right after a change made to this identity: "
+                                  f"{_short_list([h[0] for h in hits], 2)}",
+                                  [h[0] for h in hits], [], sorted({i for h in hits for i in h[1]})))
     signals.sort(key=lambda x: -x.severity)  # stable: ties keep pillar order
 
     # ------------------------------------------------------------ text

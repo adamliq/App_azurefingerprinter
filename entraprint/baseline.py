@@ -45,6 +45,7 @@ class IdentityProfile:
     sids: dict[str, list[str]] = field(default_factory=dict)  # sessionId -> ASNs it was used from
     first_seen: float = 0.0
     last_seen: float = 0.0
+    max_events: int = 0                                  # most sign-ins in one session
     last_loc: dict | None = None
 
 
@@ -71,6 +72,7 @@ class ProfileStore:
         h.sessions += 1
         h.first_seen = h.first_seen or agg.start
         h.last_seen = max(h.last_seen, agg.end)
+        h.max_events = max(h.max_events, agg.events)
         h.audits.update(a["activity"].lower() for a in agg.audits)
         ok_edges = [e for e in agg.edges if e.successes]
         if not ok_edges:
@@ -122,7 +124,7 @@ class ProfileStore:
         data = {
             "identities": {
                 k: {**{f: sorted(getattr(v, f)) for f in _SETS},
-                    "sessions": v.sessions, "first_seen": v.first_seen, "last_seen": v.last_seen,
+                    "sessions": v.sessions, "first_seen": v.first_seen, "last_seen": v.last_seen, "max_events": v.max_events,
                     "last_loc": v.last_loc, "sids": v.sids}
                 for k, v in self.identities.items()
             },
@@ -138,7 +140,7 @@ class ProfileStore:
         data = json.loads(path.read_text())
         for k, v in data["identities"].items():
             ps.identities[k] = IdentityProfile(
-                sessions=v["sessions"], first_seen=v["first_seen"], last_seen=v["last_seen"],
+                sessions=v["sessions"], first_seen=v["first_seen"], last_seen=v["last_seen"], max_events=v.get("max_events", 0),
                 last_loc=v.get("last_loc"), sids=v.get("sids", {}), **{f: set(v.get(f, [])) for f in _SETS})
         for k, v in data["asn_identities"].items():
             ps.asn_identities[k] = set(v)

@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator
 
+from .catalogue import audit_findings, target_keys
 from .config import (AUDIT_CATEGORIES, CA_REPORT_ONLY_HITS, INTERRUPT_CODES, MFA_INTERRUPT_CODES,
                      SIGNIN_CATEGORIES, TRUSTED_NETWORK_TYPES, UNKNOWN_ACCOUNT_CODES, VALIDATION_CODES,
                      ua_family)
@@ -345,10 +346,13 @@ class AuditEvent:
     targets: tuple[str, ...]
     result: str
     user_agent: str = ""
+    findings: tuple = ()        # catalogue.audit_findings: what modifiedProperties show got weaker
+    target_keys: tuple = ()     # catalogue.target_keys: identities changed, to link with their sign-ins
 
     def to_dict(self) -> dict:
         return {"ts": self.ts, "activity": self.activity, "targets": list(self.targets), "ip": self.ip,
-                "result": self.result, "user_agent": self.user_agent}
+                "result": self.result, "user_agent": self.user_agent, "actor": self.actor,
+                "findings": [dict(f, ids=list(f["ids"])) for f in self.findings]}
 
 
 def _audit_targets(resources) -> tuple[str, ...]:
@@ -401,7 +405,9 @@ def record_to_audit(rec: dict) -> AuditEvent | None:
     else:
         return None
     targets = _audit_targets(p.get("targetResources"))
-    return AuditEvent(ts=ts, id=p.get("id") or rec.get("correlationId") or "", activity=activity, actor=actor,
+    res = p.get("targetResources")
+    return AuditEvent(findings=tuple(audit_findings(activity, res)), target_keys=target_keys(res),
+                      ts=ts, id=p.get("id") or rec.get("correlationId") or "", activity=activity, actor=actor,
                       actor_display=display, ip=ip or rec.get("callerIpAddress") or "", targets=targets,
                       result=str(p.get("result") or rec.get("resultType") or ""),
                       user_agent=p.get("userAgent") or "")
