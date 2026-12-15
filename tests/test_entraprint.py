@@ -13,7 +13,7 @@ from entraprint.engine import build_baseline, detect, to_aggs, tune
 from entraprint.eventhub import JsonlSink
 from entraprint.fingerprint import fingerprint_agg
 from entraprint.graph import to_cypher
-from entraprint.parser import parse_time, read_signins, record_to_signin, records_from_body
+from entraprint.parser import parse_time, read_audits, read_signins, record_to_audit, record_to_signin, records_from_body
 from entraprint.sessionize import sessionize
 from entraprint.synth import generate
 
@@ -146,7 +146,7 @@ def test_impossible_travel_hop():
 
 def test_failed_attempts_never_become_history():
     from entraprint.baseline import ProfileStore
-    cfg = Config(min_history=0)
+    cfg = Config(min_history=0, sources=False)
     bad = [_signin(i, error_code=50126, ip="192.0.2.1", asn=20473, country="US") for i in range(3)]
     (sess,) = sessionize(bad, cfg)
     ps = ProfileStore()
@@ -157,7 +157,7 @@ def test_failed_attempts_never_become_history():
 
 def _kinds(events, profiles=None):
     from entraprint.baseline import ProfileStore
-    cfg = Config()
+    cfg = Config(sources=False)
     (sess,) = sessionize(events, cfg)
     return {s.kind for s in fingerprint_agg(aggregate(sess, cfg), profiles or ProfileStore(), cfg).signals}
 
@@ -191,8 +191,8 @@ def demo_data(tmp_path_factory):
     d = tmp_path_factory.mktemp("demo")
     base, live = generate(d)
     cfg = Config()
-    state = build_baseline(to_aggs(sessionize(read_signins([base]), cfg), cfg), cfg)
-    live_aggs = to_aggs(sessionize(read_signins([live]), cfg), cfg)
+    state = build_baseline(to_aggs(sessionize(read_signins([base]), cfg), cfg, read_audits([base])), cfg)
+    live_aggs = to_aggs(sessionize(read_signins([live]), cfg), cfg, read_audits([live]))
     return state, live_aggs, analyse_all(detect(live_aggs, state)), d
 
 
@@ -205,6 +205,11 @@ NOTETAKER = "sp:0d9c8b7a-6f5e-4d4c-a3b2-c1d0e9f8a7b6"
 GUEST = "dan.kowalski@fabrikam-supplies.com"
 OUTSIDE = RECON_HITS | {"probe:AS24940", NOTETAKER, "mia.martin@contoso.com.au", GUEST}
 MONITOR = "sp:2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091"
+CLIENT_ID_SPRAYED = {f"{u}@contoso.com.au" for u in (
+    "ethan.wright", "harper.evans", "lachlan.roberts", "ella.green", "samuel.hall", "matilda.wood", "hugo.jackson",
+    "evie.clarke", "archie.patel", "willow.khan", "harrison.lewis", "ivy.young", "xavier.mitchell", "lily.campbell")}
+RUBY = "ruby.kelly@contoso.com.au"
+SOURCES = {"probe:AS24940", "probe:AS20473", "probe:AS13335", "probe:AS63949"}
 CA_ATTACKS = {"james.king@contoso.com.au", "sophie.davis@contoso.com.au", MONITOR}
 
 
@@ -237,8 +242,9 @@ def test_end_to_end_detects_planted_scenarios(demo_data):
     assert {s["kind"] for s in ben["signals"]} >= {"novel_country"}
     assert ben["analysis"]["risk_score"] < jane["analysis"]["risk_score"]
     # no false positives on ordinary sessions
-    assert set(by) <= SPRAYED | OUTSIDE | CA_ATTACKS | {"jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au",
-                                                        "isla.johnson@contoso.com.au", PAYROLL}
+    # (source sessions are checked in test_outside_baseline_noise_is_not_flagged)
+    assert {e for e in by if not e.startswith("probe:")} <= SPRAYED | OUTSIDE | CA_ATTACKS | CLIENT_ID_SPRAYED | {
+        "jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au", "isla.johnson@contoso.com.au", PAYROLL, RUBY}
 
 
 def test_attacks_from_outside_the_tenant(demo_data):
@@ -249,7 +255,9 @@ def test_attacks_from_outside_the_tenant(demo_data):
     probe = by["probe:AS24940"]
     assert "OUTLIER" in probe["types"] and probe["analysis"]["verdict"] == "likely_malicious"
     assert {"user_enumeration", "hosting_network", "scripted_client"} <= {s["kind"] for s in probe["signals"]}
-    assert probe["features"]["account_names_tried"] == 34
+    assert probe["features"]["unknown_account_names"] == 34
+    # the real accounts it found are tested from the same network: the same source session
+    assert probe["features"]["accounts_tested"] == 6
     # ...and the real accounts it found form a cluster of their own
     assert all("CLUSTER" in by[u]["types"] for u in RECON_HITS)
     assert set(by["zoe.ryan@contoso.com.au"]["cluster"]["identities"]) == RECON_HITS
@@ -267,9 +275,18 @@ def test_attacks_from_outside_the_tenant(demo_data):
 
 def test_outside_baseline_noise_is_not_flagged(demo_data):
     """Typos in user names, the sanctioned third-party app and the guest's normal days."""
-    _, _, report, _ = demo_data
+    _, live, report, _ = demo_data
     ents = {a["entity"] for a in report["anomalies"]}
-    assert not {e for e in ents if e.startswith("probe:") and e != "probe:AS24940"}
+    # flagged source sessions hold attack traffic only: the made-up names of the enumeration run and
+    # the accounts the attacks tried (never a user's own typo from the office)
+    aggs = {a.session_id: a for a in live}
+    attacked = SPRAYED | RECON_HITS | CLIENT_ID_SPRAYED | CA_ATTACKS | {"isla.johnson@contoso.com.au",
+                                                                       "svc-monitoring"}
+    for an in report["anomalies"]:
+        if an["entity"].startswith("probe:"):
+            outcomes = aggs[an["session_id"]].outcomes
+            assert {t for t, v in outcomes.items() if v != "unknown"} <= attacked, an["entity"]
+            assert an["entity"] == "probe:AS24940" or "unknown" not in outcomes.values()
     assert "sp:4e3d2c1b-0a9f-48e7-b6d5-c4b3a2918f7e" not in ents  # Acme Meeting Rooms
     guest = [a for a in report["anomalies"] if a["entity"] == GUEST]
     assert len(guest) == 1  # only the night session, not the consultant's working day
@@ -329,7 +346,7 @@ def test_supplied_events_are_normal_for_the_demo_tenant(demo_data):
 def test_cluster_needs_no_near_exact_baseline_match(demo_data):
     state, live, report, _ = demo_data
     bots = [a for a in report["anomalies"] if "CLUSTER" in a["types"]]
-    assert len(bots) == 14 and all(a["nn_score"] < state.cfg.cluster_max_nn for a in bots)
+    assert len(bots) == 28 and all(a["nn_score"] < state.cfg.cluster_max_nn for a in bots)
     cfg = state.cfg
     try:
         state.cfg = replace(cfg, cluster_max_nn=min(a["nn_score"] for a in bots) - 0.01)
@@ -376,7 +393,7 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 25
+    assert len(report["anomalies"]) == 45
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too
@@ -390,7 +407,7 @@ def test_jsonl_sink_writes_hourly_files_and_skips_other_categories(tmp_path):
     sink = JsonlSink(tmp_path / "out")
     user = json.loads(USER_FIX.read_text())
     sp = json.loads(SP_FIX.read_text())
-    audit = {"records": [{"category": "AuditLogs", "time": "2026-12-15T07:00:00Z", "properties": {}}]}
+    audit = {"records": [{"category": "ProvisioningLogs", "time": "2026-12-15T07:00:00Z", "properties": {}}]}
     kept = sink.write_bodies([json.dumps(user).encode(), json.dumps(sp), json.dumps(audit), b"not json"])
     assert kept == 2
     assert sink.stats["SignInLogs"] == 1 and sink.stats["ServicePrincipalSignInLogs"] == 1
@@ -496,5 +513,107 @@ def test_ca_signals_quiet_on_baseline_users(demo_data):
     flagged = {a["entity"] for a in report["anomalies"]}
     ca_kinds = {"ca_evasion", "ca_probing", "ca_not_applied", "ca_gap_client", "trusted_location_mfa_skip"}
     for a in report["anomalies"]:
-        if a["entity"] not in CA_ATTACKS | {"isla.johnson@contoso.com.au"}:
+        if a["entity"] not in CA_ATTACKS | {"isla.johnson@contoso.com.au", RUBY} and not a["entity"].startswith("probe:"):
             assert not ca_kinds & {s["kind"] for s in a["signals"]}, a["entity"]
+
+
+# ---------------------------------------------------------------- from the research report
+
+def test_parse_lineage_policy_and_agent_fields():
+    rec = json.loads(USER_FIX.read_text())["records"][0]
+    p = rec["properties"]
+    p.update(sessionId="s-1", uniqueTokenIdentifier="tok", originalTransferMethod="deviceCodeFlow",
+             agent={"agentType": "agentIdUser"})
+    p["appliedConditionalAccessPolicies"] = [
+        {"displayName": "MFA all", "enforcedGrantControls": ["Mfa"], "result": "notApplied"},
+        {"displayName": "MFA strength", "enforcedGrantControls": ["AuthenticationStrength"],
+         "result": "notAppliedAllAppsExclusion"},
+        {"displayName": "Block legacy", "enforcedGrantControls": ["Block"], "result": "notApplied"},
+        {"displayName": "MFA admins", "enforcedGrantControls": ["Mfa"], "result": "success"}]
+    s = record_to_signin(rec)
+    assert (s.sid, s.token_id, s.transfer, s.agent_type) == ("s-1", "tok", "deviceCodeFlow", "agentIdUser")
+    assert s.mfa_skipped == ("MFA all", "MFA strength")
+
+
+def test_validation_outcomes():
+    rec = json.loads(USER_FIX.read_text())["records"][0]
+    def outcome(code, protocol="none"):
+        r = json.loads(json.dumps(rec))
+        r["properties"].update(status={"errorCode": code}, authenticationProtocol=protocol)
+        return record_to_signin(r).validation
+    assert outcome(50126) == "wrong" and outcome(53003) == "correct" and outcome(700016) == "correct"
+    assert outcome(50076) == "" and outcome(50076, "ropc") == "correct"  # people hit 50076 every day
+    assert outcome(0) == ""
+
+
+def test_scripted_and_tool_user_agents():
+    assert ua_family("artex-enrich/1.2.0") == "artex-enrich" and ua_family("norma/0.3") == "norma"
+    assert ua_family("node") == "node"
+    # Entra's browser field says Chrome for HeadlessChrome: the user agent wins
+    headless = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0"
+    assert ua_family(headless, "Chrome 131.0.0") == "headlesschrome"
+    tf = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Teams/1.3.00.30866 "
+          "Chrome/80.0.3987.165 Electron/8.5.1 Safari/537.36")
+    assert ua_family(tf) == "teamfiltration"
+    assert ua_family("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Teams/24295.605.3225.8804") == "Teams"
+
+
+def test_parse_audit_record():
+    rec = {"category": "AuditLogs", "time": "2026-12-14T23:15:00Z", "operationName": "Consent to application",
+           "properties": {"id": "Directory_1", "activityDisplayName": "Consent to application",
+                          "activityDateTime": "2026-12-14T23:15:00.1234567+00:00", "result": "success",
+                          "initiatedBy": {"user": {"userPrincipalName": "Mia.Martin@contoso.com.au",
+                                                   "ipAddress": "203.0.113.45"}},
+                          "targetResources": [{"displayName": "MeetingMind AI Notetaker"}]}}
+    a = record_to_audit(rec)
+    assert (a.actor, a.activity, a.targets, a.ip) == ("mia.martin@contoso.com.au", "Consent to application",
+                                                       ("MeetingMind AI Notetaker",), "203.0.113.45")
+    assert record_to_audit({"category": "SignInLogs", "properties": {}}) is None
+
+
+def test_thin_spray_is_one_source_session(demo_data):
+    """One attempt per account, each with a random client id: invisible per account."""
+    _, _, report, _ = demo_data
+    by = {a["entity"]: a for a in report["anomalies"]}
+    src = by["probe:AS13335"]
+    kinds = {s["kind"] for s in src["signals"]}
+    assert {"credential_validation", "client_id_spoofing", "hosting_network", "scripted_client"} <= kinds
+    assert src["features"]["accounts_tested"] == 14 and src["features"]["passwords_confirmed"] == 2
+    assert src["analysis"]["verdict"] == "likely_malicious"
+    assert any("reset those passwords" in x for x in src["analysis"]["recommended_actions"])
+    # the classic spray's source session finds the one right password (50076 via ROPC)
+    assert by["probe:AS20473"]["features"]["passwords_confirmed"] == 1
+    # the enumeration run: made-up names and real accounts, at machine speed
+    assert "machine_tempo" in {s["kind"] for s in by["probe:AS24940"]["signals"]}
+
+
+def test_device_code_phishing_to_prt(demo_data):
+    _, _, report, _ = demo_data
+    ruby = next(a for a in report["anomalies"] if a["entity"] == RUBY)
+    kinds = {s["kind"] for s in ruby["signals"]}
+    assert {"risky_protocol", "device_code_lineage", "device_registration", "new_device_prt", "ca_gap_client",
+            "session_multi_network", "risky_change"} <= kinds
+    assert ruby["analysis"]["verdict"] == "likely_malicious"
+    assert "T1098.005 Account Manipulation: Device Registration" in ruby["analysis"]["attack_techniques"]
+
+
+def test_stolen_sessions_seen_from_two_networks(demo_data):
+    _, _, report, _ = demo_data
+    by = {a["entity"]: a for a in report["anomalies"]}
+    for u in ("jane.citizen", "isla.johnson", "james.king"):
+        assert "session_multi_network" in {s["kind"] for s in by[f"{u}@contoso.com.au"]["signals"]}, u
+
+
+def test_audit_changes_join_the_session_that_made_them(demo_data):
+    _, live, report, _ = demo_data
+    by = {a["entity"]: a for a in report["anomalies"]}
+    change = lambda e: next(s for s in by[e]["signals"] if s["kind"] == "risky_change")
+    assert "svc-payroll-sync" in change("jane.citizen@contoso.com.au")["text"]
+    assert "Consent to application" in change("mia.martin@contoso.com.au")["text"]
+    assert "Register device" in change(RUBY)["text"]
+    # consent phishing is no longer only "suspicious": the consent itself is in the evidence
+    assert by["mia.martin@contoso.com.au"]["analysis"]["verdict"] == "likely_malicious"
+    # admins' routine changes, learned in the baseline, are not flagged
+    admins = {f"{u}@contoso.com.au" for u in ("liam.jones", "grace.thomas", "max.murphy")}
+    assert not admins & set(by)
+    assert any(a.audits for a in live if a.entity in admins)

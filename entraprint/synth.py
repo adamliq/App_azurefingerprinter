@@ -39,6 +39,19 @@ appliedConditionalAccessPolicies) are:
                        network, where MFA is skipped                          (OUTLIER)
   * svc-monitoring   - its secret, leaked on GitHub, tried by an agent from Linode
                        (blocked by CA-W01), then from an Azure VM in Australia (OUTLIER)
+
+From the research report (reports/AI attacks on Entra from outside.md):
+  * ruby.kelly       - AI-personalised device-code phishing (EvilTokens / Storm-2372 style):
+                       she enters the attacker's code; a Node.js poller on AWS redeems it
+                       for the Authentication Broker, registers a device and signs in with
+                       its Primary Refresh Token                              (OUTLIER)
+  * 14 users         - client-id spoofing spray from Cloudflare: one ROPC attempt per
+                       account, each with a random app id; two passwords are right (700016).
+                       Invisible per account, one source session              (OUTLIER)
+Every user sign-in carries a sessionId (one per device per day); stolen sessions and
+tokens are replayed under the victim's sessionId. AuditLogs records are written too:
+admins' routine changes in the baseline, and the attackers' consents, new credentials,
+device registrations and MFA methods on the live day.
 """
 from __future__ import annotations
 
@@ -142,6 +155,12 @@ def _uuid(rng: random.Random) -> str:
     return str(uuid.UUID(int=rng.getrandbits(128), version=4))
 
 
+def sid_for(u, os_: str, browser: str, ts: float) -> str:
+    """One sign-in session per user, device and local day (deterministic, so attacks can reuse it)."""
+    day = datetime.fromtimestamp(ts, tz=LOCAL).date().isoformat()
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{u.upn}|{os_}|{browser}|{day}"))
+
+
 def _iso(ts: float, digits: int = 7) -> str:
     dt = datetime.fromtimestamp(ts, tz=timezone.utc)
     frac = f"{dt.microsecond:06d}{0:0{max(0, digits - 6)}d}"[:digits]
@@ -176,7 +195,8 @@ class Writer:
              os_: str, browser: str, error: int = 0, failure: str = "", mfa: str = "", requirement: str = "",
              protocol: str = "none", managed: bool = True, risk: str = "none", risk_events=(),
              category: str | None = None, guest_home: str | None = None, cross: str = "none",
-             ca_block: str | None = None) -> None:
+             ca_block: str | None = None, sid: str | None = None, transfer: str = "none",
+             incoming: str | None = None, device_id: str | None = None) -> None:
         rng = self.rng
         ip, asn, city, state, cc, lat, lon = net
         trusted = TRUSTED.get(ip)
@@ -215,8 +235,14 @@ class Writer:
             "networkLocationDetails": ([{"networkType": "trustedNamedLocation", "networkNames": [trusted]}]
                                        if trusted else []),
             "authenticationProtocol": protocol,
-            "incomingTokenType": "none" if interactive else "refreshToken",
+            "incomingTokenType": incoming or ("none" if interactive else "refreshToken"),
+            "originalTransferMethod": transfer,
+            "sessionId": sid if sid is not None else (sid_for(u, os_, browser, ts) if u.upn else ""),
+            "uniqueTokenIdentifier": _uuid(rng)[:22],
         }
+        if device_id is not None:
+            props["deviceDetail"]["deviceId"] = device_id
+            props["deviceDetail"]["trustType"] = "Azure AD registered"
         if mfa:
             props["mfaDetail"] = {"authMethod": mfa}
         self._envelope(ts, category, u.display, ip, cc, error, props, corr)
@@ -257,6 +283,28 @@ class Writer:
             props["managedIdentityType"] = "SystemAssigned"
             props["clientCredentialType"] = "managedIdentity"
         self._envelope(ts, category, sp["name"], ip, cc, error, props, corr)
+
+    def audit(self, ts: float, activity: str, actor, ip: str, targets=(), category_: str = "ApplicationManagement"):
+        """An AuditLogs record. `actor` is a User/Ghost or a workload dict; targets are (name, type) pairs."""
+        rng = self.rng
+        if isinstance(actor, dict):
+            by = {"app": {"servicePrincipalId": actor["id"], "displayName": actor["name"], "appId": actor["app_id"]}}
+            name = actor["name"]
+        else:
+            by = {"user": {"id": actor.id, "userPrincipalName": actor.upn, "displayName": actor.display,
+                           "ipAddress": ip}}
+            name = actor.display
+        rid = "Directory_" + _uuid(rng)
+        self.records.append({
+            "time": _iso(ts) + "Z", "resourceId": f"/tenants/{TENANT}/providers/Microsoft.aadiam",
+            "operationName": activity, "operationVersion": "1.0", "category": "AuditLogs", "tenantId": TENANT,
+            "resultSignature": "None", "durationMs": 0, "callerIpAddress": ip, "correlationId": _uuid(rng),
+            "identity": name, "Level": 4, "properties": {
+                "id": rid, "category": category_, "correlationId": _uuid(rng), "result": "success",
+                "resultReason": "", "activityDisplayName": activity, "activityDateTime": _iso(ts) + "+00:00",
+                "loggedByService": "Core Directory", "operationType": "Add", "initiatedBy": by,
+                "targetResources": [{"id": _uuid(rng), "displayName": n, "type": t} for n, t in targets],
+                "additionalDetails": []}})
 
     def _envelope(self, ts, category, identity, ip, cc, error, props, corr) -> None:
         self.records.append({
@@ -388,7 +436,15 @@ def phone_session(w: Writer, u: User, start: float) -> None:
         t += rng.uniform(60, 1500)
 
 
-def users_day(w: Writer, day: datetime, users: list[User], skip: set[str] = frozenset()) -> None:
+ADMIN_CHANGES = {
+    "liam.jones": ("Update application – Certificates and secrets management", ("svc-monitoring", "Application")),
+    "grace.thomas": ("Add user", ("New starter", "User")),
+    "max.murphy": ("Add member to group", ("Finance Team", "Group")),
+}
+
+
+def users_day(w: Writer, day: datetime, users: list[User], skip: set[str] = frozenset(),
+              routine: bool = True) -> None:
     rng = w.rng
     for u in users:
         if u.name in skip or rng.random() < 0.08:  # leave, sick days
@@ -399,6 +455,12 @@ def users_day(w: Writer, day: datetime, users: list[User], skip: set[str] = froz
             net = BRANCH_NET
         start = (day + timedelta(hours=7.75, minutes=rng.uniform(0, 100))).timestamp()
         work_session(w, u, start, rng.uniform(7.5, 9.5), net)
+        if u.admin and rng.random() < 0.4:  # each admin's routine change
+            act, tgt = ADMIN_CHANGES[u.name]
+            w.audit(start + rng.uniform(1800, 5 * 3600), act, u, net[0], [tgt])
+        if routine and rng.random() < 0.01:  # a new phone, a new authenticator
+            w.audit(start + rng.uniform(60, 1800), "User registered security info", u, net[0],
+                    [(u.display, "User")], "UserManagement")
         if u.phone and rng.random() < 0.5:
             phone_session(w, u, (day + timedelta(hours=20, minutes=rng.uniform(0, 90))).timestamp())
         if rng.random() < 0.3:
@@ -424,18 +486,23 @@ def aitm(w: Writer, u: User, day: datetime) -> None:
     evil = ("192.0.2.77", 9009, "Amsterdam", "North Holland", "NL", 52.3676, 4.9041)
     t = (day + timedelta(hours=11, minutes=5)).timestamp()
     ua = "axios/1.7.7"
+    d = _desktop(u)
+    stolen = dict(sid=sid_for(u, d["os_"], d["browser"], t))  # the session cookie the kit relayed
     w.user(t, u, OFFICEHOME, R_GRAPH, evil, interactive=True, client="Browser", ua=ua, os_="", browser="",
-           managed=False, mfa="Previously satisfied", risk="medium", risk_events=["unfamiliarFeatures"])
+           managed=False, mfa="Previously satisfied", risk="medium", risk_events=["unfamiliarFeatures"], **stolen)
     t += 8
     for app, res in [(AZ_PS, R_GRAPH), (AZ_PS, R_ARM), (AZ_PS, R_KV), (OFFICE, R_EXO), (OFFICE, R_SPO),
                      (AAD_PS, R_AADGRAPH)]:
         w.user(t, u, app, res, evil, interactive=False, client="Mobile Apps and Desktop clients", ua=ua,
-               os_="", browser="", managed=False)
+               os_="", browser="", managed=False, **stolen)
         t += rng.uniform(3, 8)
+    # persistence: a new secret on the payroll app (used from DigitalOcean this afternoon, see sp_abuse)
+    w.audit(t + 20, "Update application – Certificates and secrets management", u, evil[0],
+            [("svc-payroll-sync", "Application")])
     for _ in range(6):  # then reads mail
         t += rng.uniform(120, 300)
         w.user(t, u, OFFICE, R_EXO, evil, interactive=False, client="Mobile Apps and Desktop clients", ua=ua,
-               os_="", browser="", managed=False)
+               os_="", browser="", managed=False, **stolen)
     assert t < end
 
 
@@ -493,11 +560,15 @@ def agentic(w: Writer, u: User, day: datetime) -> None:
            failure="Access has been blocked by Conditional Access policies.", **httpx)
     t += rng.uniform(2, 5)
     # 3. adapts again: redeems the refresh token stolen from her laptop, now with her browser's user agent
+    laptop = dict(sid=sid_for(u, "Windows10", "Edge 131.0.0", t))
     for app, res in [(OFFICE, R_EXO), (OFFICE, R_GRAPH), (OFFICE, R_EXO), (ONEDRIVE, R_SPO), (OFFICE, R_EXO),
                      (OFFICE, R_EXO), (ONEDRIVE, R_SPO), (OFFICE, R_EXO), (OFFICE, R_GRAPH), (OFFICE, R_EXO)]:
         t += rng.uniform(15, 45)
         w.user(t, u, app, res, proxy, interactive=False, client="Mobile Apps and Desktop clients",
-               ua=UA_EDGE, os_="Windows10", browser="Edge 131.0.0", managed=False)
+               ua=UA_EDGE, os_="Windows10", browser="Edge 131.0.0", managed=False, **laptop)
+    # 4. persistence: its own authenticator on her account
+    w.audit(t + rng.uniform(10, 30), "User registered security info", u, proxy[0], [(u.display, "User")],
+            "UserManagement")
     assert t < end
 
 
@@ -520,8 +591,10 @@ def ca_gap_hunt(w: Writer, u: User, day: datetime) -> None:
     end = work_session(w, u, start, 8.5, OFFICE_NET if u.office else u.home)
     asn = next(a for a in HOME_ASNS if a not in (u.home[1], OFFICE_NET[1]))
     proxy = ("198.51.100.244", asn, "Sydney", "New South Wales", "AU", -33.87, 151.21)
-    unmanaged = dict(managed=False, mfa="Previously satisfied")
     t = (day + timedelta(hours=13, minutes=10)).timestamp()
+    d = _desktop(u)
+    stolen = sid_for(u, d["os_"], d["browser"], t)
+    unmanaged = dict(managed=False, mfa="Previously satisfied", sid=stolen)
     w.user(t, u, OFFICEHOME, R_GRAPH, proxy, interactive=True, client="Browser", ua=UA_EDGE, os_="Windows10",
            browser="Edge 131.0.0", error=53000, failure="Device is not in required device state: compliant.",
            ca_block=CA030, **unmanaged)
@@ -530,7 +603,7 @@ def ca_gap_hunt(w: Writer, u: User, day: datetime) -> None:
            ua=UA_CHROME_MAC, os_="MacOs", browser="Chrome 131.0.0", error=53000,
            failure="Device is not in required device state: compliant.", ca_block=CA030, **unmanaged)
     t += rng.uniform(20, 40)
-    linux = dict(ua=UA_CHROME_LINUX, os_="Linux", browser="Chrome 131.0.0", managed=False)
+    linux = dict(ua=UA_CHROME_LINUX, os_="Linux", browser="Chrome 131.0.0", managed=False, sid=stolen)
     w.user(t, u, COMPANY_PORTAL, R_GRAPH, proxy, interactive=True, client="Mobile Apps and Desktop clients",
            mfa="Previously satisfied", **linux)
     for app, res in [(OFFICE, R_EXO), (OFFICE, R_SPO), (OFFICE, R_GRAPH), (OFFICE, R_EXO), (ONEDRIVE, R_SPO),
@@ -571,6 +644,60 @@ def leaked_secret(w: Writer, day: datetime) -> None:
     for res in (R_KV, R_KV, R_STORAGE, R_ARM, R_KV, R_GRAPH, R_STORAGE):
         w.workload(t, MONITOR, res, azure)
         t += rng.uniform(2, 10)
+
+
+# ------------------------------------------------------------------ from the research report
+BROKER = ("29d9ed98-a469-4536-ade2-f981bc1d605e", "Microsoft Authentication Broker")
+R_DRS = ("01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9", "Device Registration Service")
+
+
+def device_code_phish(w: Writer, u: User, day: datetime) -> None:
+    """AI-personalised device-code phishing, as in Microsoft's April 2026 campaign and EvilTokens: the
+    code is generated when Ruby opens the lure, she enters it on the real Microsoft page and approves
+    MFA. A short-lived Node.js poller on AWS redeems it for the Authentication Broker, registers a
+    device within minutes, and then uses that device's Primary Refresh Token (which survives a
+    session revocation)."""
+    rng = w.rng
+    start = (day + timedelta(hours=8, minutes=20)).timestamp()
+    net = OFFICE_NET if u.office else u.home
+    end = work_session(w, u, start, 8.5, net)
+    poller = ("192.0.2.30", 14618, "Ashburn", "Virginia", "US", 39.0438, -77.4874)
+    node = dict(ua="node", os_="", browser="", managed=False)
+    t = (day + timedelta(hours=10, minutes=15)).timestamp()
+    code = dict(sid=_uuid(rng), transfer="deviceCodeFlow")
+    # 1. Ruby enters the code, from her own laptop
+    w.user(t, u, BROKER, R_GRAPH, net, interactive=True, client="Mobile Apps and Desktop clients",
+           protocol="deviceCode", mfa="Mobile app notification", **_desktop(u), **code)
+    # 2. the poller redeems it and asks for a device-registration token
+    t += rng.uniform(3, 8)
+    w.user(t, u, BROKER, R_DRS, poller, interactive=False, client="Mobile Apps and Desktop clients", **node, **code)
+    t += rng.uniform(20, 60)
+    device = _uuid(rng)
+    w.audit(t, "Register device", u, poller[0], [("DESKTOP-7Q2M4XK", "Device")], "Device")
+    # 3. the new device's PRT: Office, mail, files, Graph
+    for app, res in [(OFFICE, R_EXO), (OFFICE, R_GRAPH), (OFFICE, R_EXO), (ONEDRIVE, R_SPO), (OFFICE, R_SPO),
+                     (OFFICE, R_EXO), (OFFICE, R_GRAPH), (OFFICE, R_EXO)]:
+        t += rng.uniform(30, 240)
+        w.user(t, u, app, res, poller, interactive=False, client="Mobile Apps and Desktop clients",
+               incoming="primaryRefreshToken", device_id=device, **node, **code)
+    assert t < end
+
+
+def client_id_spray(w: Writer, victims: list[User], day: datetime) -> None:
+    """Proofpoint's UNK_OutFlareAZ pattern: ROPC from Cloudflare, one attempt per account, each with a
+    random client id the tenant doesn't know. A right password fails with 700016 (unknown client)
+    instead of 50126, and app-scoped Conditional Access never applies to an app that doesn't exist."""
+    rng = w.rng
+    t = (day + timedelta(hours=1, minutes=40)).timestamp()
+    for i, u in enumerate(victims):
+        net = (f"192.0.2.{160 + i % 4}", 13335, "Los Angeles", "California", "US", 34.0522, -118.2437)
+        right = i in (3, 9)
+        w.user(t, u, (_uuid(rng), ""), R_GRAPH, net, interactive=True, client="Mobile Apps and Desktop clients",
+               ua="python-requests/2.32.3", os_="", browser="", managed=False, protocol="ropc",
+               requirement="singleFactorAuthentication", error=700016 if right else 50126,
+               failure="Application with identifier was not found in the directory." if right
+               else "Invalid username or password or Invalid on-premise username or password.")
+        t += rng.uniform(150, 420)
 
 
 # ------------------------------------------------------------------ outside the tenant
@@ -659,6 +786,7 @@ def consent_phishing(w: Writer, u: User, day: datetime) -> None:
     t = (day + timedelta(hours=10, minutes=5)).timestamp()
     w.user(t, u, NOTETAKER_APP, R_GRAPH, OFFICE_NET, interactive=True, client="Browser",
            mfa="Mobile app notification", **_desktop(u))
+    w.audit(t + 25, "Consent to application", u, OFFICE_NET[0], [(NOTETAKER_APP[1], "ServicePrincipal")])
     t += 15 * 60
     for _ in range(24):
         w.workload(t, NOTETAKER, rng.choice([R_GRAPH, R_GRAPH, R_GRAPH, R_EXO]), AWS_US)
@@ -697,9 +825,9 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
 
     wl = Writer(rng)
     live = day0 + timedelta(days=days)
-    jane, ben, isla, mia, james, sophie = (by_name[n] for n in ("jane.citizen", "ben.nguyen", "isla.johnson",
-                                                                 "mia.martin", "james.king", "sophie.davis"))
-    users_day(wl, live, users, skip={x.name for x in (jane, ben, isla, mia, james, sophie)})
+    jane, ben, isla, mia, james, sophie, ruby = (by_name[n] for n in (
+        "jane.citizen", "ben.nguyen", "isla.johnson", "mia.martin", "james.king", "sophie.davis", "ruby.kelly"))
+    users_day(wl, live, users, skip={x.name for x in (jane, ben, isla, mia, james, sophie, ruby)}, routine=False)
     workloads_day(wl, live)
     outside_day(wl, live, users)
     aitm(wl, jane, live)
@@ -716,6 +844,9 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
     ca_gap_hunt(wl, james, live)
     trusted_branch(wl, sophie, live)
     leaked_secret(wl, live)
+    # from the research report
+    device_code_phish(wl, ruby, live)
+    client_id_spray(wl, users[23:37], live)  # ethan.wright ... (14 accounts)
     live_path = out_dir / "live.jsonl"
     wl.write(live_path, duplicate=3)
     return base_path, live_path

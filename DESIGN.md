@@ -78,8 +78,9 @@ principals from forming a single endless session.
 
 * **Envelope.** Each Event Hub message body is `{"records": [...]}`. Each record carries
   `time`, `category`, `callerIpAddress`, `identity` and so on, with the sign-in under
-  `properties`. Records of other categories (AuditLogs, ...) are skipped. Records in the Graph
-  `auditLogs/signIns` shape, which has no envelope, are accepted too.
+  `properties`. AuditLogs records are read separately (see section 8); other categories are
+  skipped. Records in the Graph `auditLogs/signIns` shape, which has no envelope, are accepted
+  too.
 * **Identity.** For users the key is the UPN in lower case, falling back to `userId`. For
   service principals and managed identities it is `sp:<servicePrincipalId>`: names are not
   unique, but the id is. Reports show the display name next to it.
@@ -106,6 +107,15 @@ principals from forming a single endless session.
   is not keyed on the name that was tried. It is keyed on the source network, as
   `probe:AS<n>`, and the name is kept as the session's target. A run of guesses then becomes one
   session per network, and made-up names never become identities.
+* **Source copies.** A sign-in that tells its sender something about a credential is also
+  copied into its network's `probe:AS<n>` session. That covers a wrong password (50126,
+  50053), a right password stopped by Conditional Access (53000 to 53004, 530032) or by an
+  unknown client id (700016), MFA demanded of an ROPC sign-in (50076/50079/50074; ROPC can't do
+  MFA, so only a script gets there), and a bad client secret (7000215/7000222). The identity
+  keeps its own copy (section 6).
+* **Lineage and policy detail.** The parser also keeps `sessionId`, `uniqueTokenIdentifier`,
+  `originalTransferMethod`, the `agent` property of Entra Agent ID sign-ins, and per policy
+  which MFA-granting policies did not apply (`notApplied`, `notAppliedAllAppsExclusion`).
 * **Outside the tenant.** The parser keeps `userType`, `homeTenantId` and
   `crossTenantAccessType` for users, and `appOwnerTenantId` for workload identities. A user is a
   guest when the type is `Guest` or the home tenant differs from the tenant. An app is external
@@ -146,9 +156,18 @@ User sign-ins from scripted HTTP clients: none/axios | ... Session Summary: User
 | Structure | `ca_failure`          | Conditional Access blocked a sign-in; names the policies that failed |
 | Structure | `ca_evasion`          | After a CA refusal, a success with a different app/platform (users) or resource (workload identities), from an IP new for the identity. Severity 3 (section 7) |
 | Structure | `ca_probing`          | ≥3 different sign-in combinations refused by CA, none got in: policy-gap hunting |
-| Structure | `ca_not_applied`      | User: a successful sign-in no CA policy evaluated, for an identity whose successes always had CA applied |
+| Structure | `ca_not_applied`      | User: a successful sign-in no CA policy evaluated, or a password-only one an MFA policy skipped (Elastic's rule), new for the identity |
 | Structure | `ca_gap_client`       | User: first sign-in to Microsoft Authentication Broker or Intune Company Portal from an unmanaged device. Severity 3 |
 | Structure | `ca_report_only`      | A report-only policy would have blocked or challenged the sign-in, new for the identity. Severity 1 (corroboration) |
+| Pace      | `credential_validation` | Probe: ≥5 real accounts tested from one network, or ≥2 with a password confirmed right. Severity 3 if any was right |
+| Structure | `client_id_spoofing`  | Probe: ≥10 client ids the tenant doesn't know (unnamed, or 700016) |
+| Pace      | `machine_tempo`       | Person or probe: ≥8 interactive or failed sign-ins within 30 s |
+| Structure | `session_multi_network` | User: one `sessionId` used from ≥2 networks, one of them new for the identity. Severity 3 for a hosting network or a client change |
+| Structure | `device_code_lineage` | User: non-interactive tokens from a device-code sign-in (`originalTransferMethod`), redeemed from an IP new for the identity |
+| Structure | `device_registration` | User: a token for Device Registration Service or Intune Enrollment from an IP new for the identity |
+| Structure | `new_device_prt`      | User: a Primary Refresh Token from a device never seen for the identity |
+| Novelty   | `dev_tool_client`     | User: Azure CLI, Azure/AAD/Graph PowerShell, VS Code, Bing Search or ADIbizaUX never used before. Severity 3 via ROPC or device code |
+| Structure | `risky_change`        | AuditLogs: a consent, app credential, device, MFA method, role or CA change this identity never made before |
 | Structure | `trusted_location_mfa_skip` | User: password-only interactive sign-in allowed by a trusted named location, from an IP the identity never used |
 | Structure | `scripted_client`     | User sign-ins from HTTP libraries and AI SDKs (`python-requests`, `python-httpx`, `aiohttp`, `OpenAI/Python`, `axios`, `curl`...) |
 | Structure | `client_switch`       | One IP new for this identity used both a scripted client and a browser/app client: user-agent spoofing after recon |
@@ -237,12 +256,21 @@ handling the per-identity model would otherwise get wrong.
 list, or a generated `first.last` list) produces failed sign-ins for names that don't exist
 (50034). Keyed on the name, every guess would be its own identity with one sign-in, and nothing
 would connect them. Keyed on the source network, the run becomes one `probe:` session. It
-carries `user_enumeration`, the scripted client and the hosting network. Probes get no
+carries `user_enumeration`, the scripted client and the hosting network.
+
+The research behind section 8 found that Entra has most likely not written 50034 rows to the
+tenant's log since 2022 (see "What this cannot see" below). So the probe session is built mainly
+from codes that *are* logged: every credential-validating failure is also copied into its
+source network's session (section 3). An agent spreading one attempt per account across
+hundreds of accounts never makes any single account look attacked, but its source session
+carries `credential_validation`, severity 3 as soon as one password turned out to be right
+(53003, 700016, or 50076 on ROPC). The recommended actions then name the accounts whose
+passwords to reset. Probes get no
 per-identity novelty: they never succeed, so they never build a history, and judging novelty
 against an empty history would fire every novelty signal at once. (An early version did exactly
 that. Ordinary username typos then became the nearest neighbour of real attacks, and raised
 their scores by up to 0.23.) The real accounts the agent finds fail with 50126 under their own
-names, and form a cluster.
+names and form a cluster, and they also join the source session.
 
 **Consent phishing.** A user is persuaded to grant an app registered in the attacker's tenant
 (often posing as an AI assistant or note-taker) access to their mail or files. The app then
@@ -253,10 +281,11 @@ signs in with its *own* credentials, from wherever its publisher hosts it. Two h
 
 Both are flagged, and `detect` links them in the report (`related`): the app lists the users
 who signed in to it before it started on its own, and the user points to the app's session.
-Both deliberately stay at *suspicious* (4/10). Sign-in logs cannot tell a malicious app from a
-sanctioned one being set up, which produces exactly the same two halves. Telling them apart
-needs the consent itself: the permissions granted, the publisher, and whether it is verified.
-These are in AuditLogs, and the recommended actions point there.
+From sign-in logs alone both deliberately stay at *suspicious* (4/10). Sign-in logs cannot tell
+a malicious app from a sanctioned one being set up, which produces exactly the same two halves.
+Telling them apart needs the consent itself: the permissions granted, the publisher, and whether
+it is verified. These are in AuditLogs. When AuditLogs is streamed too, the user's "Consent to
+application" joins her session as `risky_change` (section 8), and she becomes *likely malicious*.
 
 Tenant-new apps and identities need an established baseline. At the start of the baseline
 window every app is "new" to the store, although it existed long before. So `rare_app` and
@@ -275,21 +304,22 @@ appearing through `passthrough` or a GDAP `serviceProvider` path.
   names that don't exist (50034) reach the tenant's sign-in log. The evidence collected so far
   says they mostly don't. A Microsoft Q&A thread reports that they stopped appearing around
   April 2022, Netwrix (2026) says they are not written, and a Sentinel rule description says
-  Entra logs only requests that match existing accounts. If your tenant doesn't log them, `probe:`
-  sessions never appear. The real accounts an agent finds still fail with 50126 under their own
-  names and still form a cluster, as in the demo. Check your own logs: try a made-up name against
-  your tenant and see whether a 50034 row arrives on the Event Hub.
+  Entra logs only requests that match existing accounts. If your tenant doesn't log them,
+  `user_enumeration` stays silent. The source sessions still form from the attempts against
+  real accounts, which are logged. Check your own logs: try a made-up name against your tenant
+  and see whether a 50034 row arrives on the Event Hub.
 * Enumeration through endpoints that don't create sign-ins (`GetCredentialType`, Autodiscover,
   OneDrive URL probing). Many tools prefer these because they are silent.
 * What an external app does with the permissions it was granted. That needs AuditLogs (the
   consent) and Microsoft Graph activity logs (the calls).
 
-Across six seeds (7, 1 to 5) every outside attack was flagged. The benign baseline traffic
-(typos, the sanctioned app, the guest's normal days) was never flagged. Seed 3 has two false
-positives: users signing in from their home ISP for the first time, having been in the office
-throughout the baseline. Each scored 2/10 *benign* on `novel_network` alone, not on any of the
-outside-the-tenant or Conditional Access signals. The consent-phishing user
-is among the weakest detections (NN about 0.78), because the rest of her day is normal.
+Across six seeds (7, 1 to 5) every outside attack was flagged, and the benign baseline traffic
+(typos, the sanctioned app, the guest's normal days) was never flagged. There were no false
+positives on any seed. (An earlier version had two on seed 3: users on their home ISP for the
+first time. They went away when the synthetic data changed, not because of a fix, so expect
+cases like them.) The consent-phishing user is the weakest user detection (NN about 0.78),
+because the rest of her day is normal. With AuditLogs joined (section 8), her consent is now
+part of the evidence and she is triaged *likely malicious*.
 
 ## 7. Conditional Access
 
@@ -348,14 +378,85 @@ only visible once someone uses it; continuous access evaluation decisions at the
 token replay that stays inside the conditions CA checked at issue time (same platform, same
 city). That last case is what the novelty and pace signals are for.
 
-## 8. Detection
+## 8. Following the research report: AI-speed attacks
+
+[`reports/AI attacks on Entra from outside.md`](<reports/AI attacks on Entra from outside.md>)
+found that agentic attackers mostly use the old techniques, but much faster and at much larger
+scale. Its recommendations are implemented as follows.
+
+**Thin credential validation (source sessions).** Spraying from residential proxies and
+rotating clouds keeps every account and IP under per-account and per-IP thresholds. Grouping
+the logged failures by source network (sections 3 and 6) puts them back together. Two refinements:
+
+* *Spoofed client ids.* Proofpoint's UNK_pyreq2323 and UNK_OutFlareAZ test passwords with
+  random client ids, which never match an app-scoped CA policy. A right password then fails
+  with 700016 instead of succeeding, and the other rows carry an app id with no name.
+  `client_id_spoofing` counts these per source.
+* *Machine tempo.* `machine_tempo` counts interactive or failed sign-ins only, because Office
+  clients burst silent token refreshes at start-up.
+
+**Session and token lineage.** Elastic, Wiz and others call the same session seen from two
+networks the strongest single AiTM and replay indicator. `session_multi_network` keeps each
+identity's recent `sessionId`s and the networks they were used from. In the demo it catches the
+AiTM replay, the agent replaying Isla's refresh token, and James's stolen session. Device-code
+phishing, the dominant 2026 technique (Storm-2372, EvilTokens, the April 2026 AI-personalised
+campaign), leaves a chain:
+
+1. a `deviceCode` sign-in (`risky_protocol`);
+2. tokens redeemed elsewhere that still carry `originalTransferMethod=deviceCodeFlow`
+   (`device_code_lineage`);
+3. a token for Device Registration Service (`device_registration`);
+4. sign-ins with a Primary Refresh Token from a device the user never had (`new_device_prt`).
+
+The registered device and its PRT survive a session revocation, so the recommended actions say
+to delete the device.
+
+**Borrowed Microsoft clients.** Attack tooling uses Microsoft's own public clients, because
+they are trusted and consented everywhere. `dev_tool_client` flags Azure CLI, Azure/AAD/Graph
+PowerShell, VS Code, Bing Search and ADIbizaUX for users who never used them, at severity 3
+when used through ROPC or device code. `ca_gap_client` now also fires for the Authentication
+Broker and Company Portal used through those flows. The client ids are in `config.py`; check
+the less common ones against your tenant.
+
+**AuditLogs.** The persistence and access an attacker sets up don't appear in sign-in logs: a
+consent, a new secret on an app, a registered device, a new MFA method, a role. When AuditLogs
+is streamed to the same Event Hub, `read_audits` reads it. Each change joins the session of the
+identity that made it, if that session started before the change and ended at most
+`audit_after` (2 h) before it. Each identity learns its own changes, so admins' routine work is
+not flagged. A change an identity never made before is `risky_change`. In the demo:
+
+* Jane's replayed session adds a secret to `svc-payroll-sync`. The secret is used from
+  DigitalOcean that afternoon.
+* Mia's consent to the "AI notetaker" is now evidence, not an inference.
+* Isla's agent registers its own authenticator.
+* Ruby's attacker registers a device.
+
+**Smaller changes.** `scripted_client` also recognises:
+
+* the ARTEX user agents (`artex-*`, `norma`);
+* `node`, HeadlessChrome, Playwright and Puppeteer;
+* TeamFiltration's fixed Teams/Electron user agent.
+
+A tool token in the user agent now wins over Entra's own browser field, which reads "Chrome"
+for HeadlessChrome. The `agent` property of Entra Agent ID sign-ins is kept, so sanctioned
+agents fingerprint apart from people.
+
+**Not done (yet):**
+
+* MicrosoftGraphActivityLogs: joining on `uniqueTokenIdentifier` to see the API calls a
+  token made.
+* Back-filling sessions with Identity Protection's offline detections (UserRiskEvents).
+* A check of `conditionalAccessAudiences` for the retained baseline-scope gap.
+
+The parser already keeps `uniqueTokenIdentifier` for the first of these.
+
+## 9. Detection
 
 The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities:
 
 * **Outlier.** The nearest-neighbour score across the whole baseline is below
   `outlier_threshold`. The default is 0.90. On the demo tenant, across six seeds, every planted
-  attack scores ≤0.80, every benign session ≥0.93 apart from the two false positives described
-  in section 6 (0.73 and 0.89), and `tune` picks 0.86 to 0.90. Run `tune --apply` on your own baseline.
+  attack scores ≤0.81, every benign session ≥0.96, and `tune` picks 0.83 to 0.89. Run `tune --apply` on your own baseline.
 * **Cluster.** Sessions of **different identities** reach similarity ≥0.97. The cluster needs
   ≥3 identities, each member must carry a signal of severity ≥2, and no member may have a
   near-exact baseline match (≥0.98). This is the password-spray and phishing-campaign pattern.
@@ -364,7 +465,7 @@ The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities
 * **Learning.** `detect --learn` folds unflagged sessions into the baseline, in time order.
   Flagged sessions are never learned automatically.
 
-## 9. AI analyst
+## 10. AI analyst
 
 The analyst is the same as fortiprint's, with an identity-specific system prompt:
 
@@ -385,9 +486,13 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
   * for workload identities, audit "Add service principal credentials" and rotate secrets;
   * for a Conditional Access gap, replay the sign-in in the What If tool, block unknown
     platforms, remove app exclusions from MFA policies, and stop skipping MFA on trusted
-    locations. If a workload secret got past CA, rotate it now.
+    locations. If a workload secret got past CA, rotate it now;
+  * for a source session with a confirmed password, reset those passwords now;
+  * for device-code phishing, delete the attacker's registered device (its PRT survives a
+    session revocation) and block the device-code flow;
+  * for a `risky_change`, undo the consent, credential, device or MFA method first.
 
-## 10. Deployment notes and limitations
+## 11. Deployment notes and limitations
 
 * **Licensing and latency.** User sign-in logs need Entra ID P1/P2. Diagnostic settings deliver
   within minutes, but a sign-in can arrive late, so run `detect` on windows that have settled.

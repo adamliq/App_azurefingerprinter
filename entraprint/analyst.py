@@ -99,10 +99,20 @@ _TECHNIQUES = {
     "ca_gap_client": "T1550.001 Use Alternate Authentication Material: Application Access Token",
     "ca_not_applied": "T1078.004 Valid Accounts: Cloud Accounts",
     "trusted_location_mfa_skip": "T1078.004 Valid Accounts: Cloud Accounts",
+    "credential_validation": "T1110.003 Brute Force: Password Spraying",
+    "client_id_spoofing": "T1110.003 Brute Force: Password Spraying (spoofed client ids)",
+    "machine_tempo": "T1110 Brute Force",
+    "session_multi_network": "T1550.004 Use Alternate Authentication Material: Web Session Cookie",
+    "device_code_lineage": "T1528 Steal Application Access Token (device-code phishing)",
+    "device_registration": "T1098.005 Account Manipulation: Device Registration",
+    "new_device_prt": "T1550.001 Use Alternate Authentication Material: Application Access Token",
+    "dev_tool_client": "T1059.009 Command and Scripting Interpreter: Cloud API",
+    "risky_change": "T1098 Account Manipulation",
 }
 _TAKEOVER = {"impossible_travel", "novel_country", "hosting_network", "rare_network", "scripted_client",
              "resource_burst", "risky_protocol", "risky_sign_in", "legacy_auth", "client_switch",
-             "auth_cycling", "ca_evasion", "ca_gap_client", "trusted_location_mfa_skip"}
+             "auth_cycling", "ca_evasion", "ca_gap_client", "trusted_location_mfa_skip", "session_multi_network",
+             "device_code_lineage", "device_registration", "new_device_prt", "risky_change"}
 
 
 def build_prompt(anomaly: dict, anomaly_type: str) -> str:
@@ -156,8 +166,19 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
     acts = []
     kind = a.get("kind", "user")
     if kind == "probe":
-        acts.append("Nobody here owns these names: block the source network with a Conditional Access named "
-                    "location or at the edge, and watch for a password spray against the names that do exist")
+        if feats.get("unknown_account_names"):
+            acts.append("Nobody here owns the made-up names: block the source network with a Conditional Access "
+                        "named location or at the edge")
+        if feats.get("passwords_confirmed"):
+            acts.append(f"The password was right for {feats['passwords_confirmed']} account(s) (refused only by MFA, "
+                        "Conditional Access or an unknown client id): reset those passwords now and check each "
+                        "account for sign-ins from other networks")
+        if feats.get("accounts_tested"):
+            acts.append("Tell the tested users their password is being sprayed; enforce phishing-resistant MFA and "
+                        "block legacy authentication and ROPC for them first")
+        if "client_id_spoofing" in kinds:
+            acts.append("Random client ids get past app-scoped Conditional Access: make sure an 'All resources' "
+                        "policy covers every sign-in")
         acts.append("Expect follow-up: look for sign-ins to real accounts from the same networks and user agents")
     elif kind == "user":
         acts.append(f"Confirm the sign-ins with {who} (or their manager) out of band")
@@ -181,6 +202,21 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
             acts.append("Treat as a possible autonomous/agentic intrusion: the source adapted after being refused. "
                         "Revoke the identity's refresh tokens now rather than after confirmation, and look for "
                         "where its password or token was taken from (developer machines, scripts, config files)")
+        if kinds & {"device_code_lineage", "device_registration", "new_device_prt"}:
+            acts.append("Device-code phishing / device registration: revoking sessions is not enough. Delete the "
+                        "device registered from the attacker's network (it holds a Primary Refresh Token), revoke "
+                        "refresh tokens, and block the device-code flow with Conditional Access (authentication "
+                        "flows) for everyone who doesn't need it")
+        if "session_multi_network" in kinds:
+            acts.append("The same sign-in session was used from another network: treat the session cookie or "
+                        "refresh token as stolen (AiTM proxy or infostealer). Revoke sessions, and consider Token "
+                        "Protection for Exchange, SharePoint and Teams on Windows")
+        if "risky_change" in kinds:
+            acts.append("Review the changes listed (AuditLogs) and undo them before anything else: consents, new "
+                        "app credentials, registered devices and MFA methods outlive a password reset")
+        if "dev_tool_client" in kinds:
+            acts.append("Restrict who can use Azure CLI, Azure/Graph PowerShell and other developer clients "
+                        "(assignment required, or Conditional Access on those apps)")
         if "mfa_fatigue" in kinds:
             acts.append("Enable number matching and additional context for Authenticator push notifications")
         if kinds & {"ca_evasion", "ca_probing", "ca_not_applied", "ca_gap_client"}:

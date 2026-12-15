@@ -20,7 +20,8 @@ from pathlib import Path
 from .aggregate import SessionAgg
 
 _SETS = ("ips", "asns", "countries", "apps", "resources", "clients", "platforms", "cred_keys",
-         "protocols", "hours", "access_paths", "ca_statuses", "report_only")
+         "protocols", "hours", "access_paths", "ca_statuses", "report_only", "devices", "audits")
+_MAX_SIDS = 200  # sign-in sessions remembered per identity (newest kept)
 
 
 @dataclass
@@ -39,6 +40,9 @@ class IdentityProfile:
     access_paths: set[str] = field(default_factory=set)  # crossTenantAccessType values used
     ca_statuses: set[str] = field(default_factory=set)   # conditionalAccessStatus of successful sign-ins
     report_only: set[str] = field(default_factory=set)   # report-only policies that hit this identity
+    devices: set[str] = field(default_factory=set)       # device ids of successful sign-ins
+    audits: set[str] = field(default_factory=set)        # AuditLogs activities (lower case) it performed
+    sids: dict[str, list[str]] = field(default_factory=dict)  # sessionId -> ASNs it was used from
     first_seen: float = 0.0
     last_seen: float = 0.0
     last_loc: dict | None = None
@@ -67,6 +71,7 @@ class ProfileStore:
         h.sessions += 1
         h.first_seen = h.first_seen or agg.start
         h.last_seen = max(h.last_seen, agg.end)
+        h.audits.update(a["activity"].lower() for a in agg.audits)
         ok_edges = [e for e in agg.edges if e.successes]
         if not ok_edges:
             return
@@ -88,6 +93,12 @@ class ProfileStore:
         h.access_paths.update(agg.cross_tenant)
         h.ca_statuses.update(agg.ok_ca_status)
         h.report_only.update(agg.report_only)
+        h.devices.update(agg.ok_devices)
+        for sid, d in agg.sids.items():
+            h.sids[sid] = sorted(set(h.sids.get(sid, [])) | set(d["asns"]))
+            h.sids[sid] = h.sids.pop(sid)  # newest last
+        while len(h.sids) > _MAX_SIDS:
+            h.sids.pop(next(iter(h.sids)))
         if agg.last_loc and (h.last_loc is None or agg.last_loc["ts"] >= h.last_loc["ts"]):
             h.last_loc = agg.last_loc
 
@@ -112,7 +123,7 @@ class ProfileStore:
             "identities": {
                 k: {**{f: sorted(getattr(v, f)) for f in _SETS},
                     "sessions": v.sessions, "first_seen": v.first_seen, "last_seen": v.last_seen,
-                    "last_loc": v.last_loc}
+                    "last_loc": v.last_loc, "sids": v.sids}
                 for k, v in self.identities.items()
             },
             "asn_identities": {k: sorted(v) for k, v in self.asn_identities.items()},
@@ -128,7 +139,7 @@ class ProfileStore:
         for k, v in data["identities"].items():
             ps.identities[k] = IdentityProfile(
                 sessions=v["sessions"], first_seen=v["first_seen"], last_seen=v["last_seen"],
-                last_loc=v.get("last_loc"), **{f: set(v.get(f, [])) for f in _SETS})
+                last_loc=v.get("last_loc"), sids=v.get("sids", {}), **{f: set(v.get(f, [])) for f in _SETS})
         for k, v in data["asn_identities"].items():
             ps.asn_identities[k] = set(v)
         for k, v in data.get("app_identities", {}).items():

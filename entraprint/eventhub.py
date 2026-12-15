@@ -36,14 +36,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from .config import SIGNIN_CATEGORIES
+from .config import AUDIT_CATEGORIES, SIGNIN_CATEGORIES
 from .parser import parse_time, records_from_body
 
 
 class JsonlSink:
     """Appends sign-in records to hourly JSONL files. Thread-safe (one consumer, many partitions)."""
 
-    def __init__(self, out_dir: str | Path, categories: Iterable[str] = SIGNIN_CATEGORIES):
+    def __init__(self, out_dir: str | Path,
+                 categories: Iterable[str] = (*SIGNIN_CATEGORIES, *AUDIT_CATEGORIES)):
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
         self.categories = set(categories)

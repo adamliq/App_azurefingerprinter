@@ -17,7 +17,25 @@ SIGNIN_CATEGORIES = {
 
 # Sign-ins for account names that don't exist in the tenant. They are keyed on the source network
 # ("probe:AS20473") instead of the made-up name, so an enumeration run becomes one session.
+# NB: the evidence (reports/AI attacks on Entra from outside.md) says Entra has not written these
+# rows to the tenant's log since about April 2022. They are handled if they arrive, but the probe
+# view is built mainly from the codes below, which *are* logged.
 UNKNOWN_ACCOUNT_CODES = {50034}
+
+# Failures that say something about a credential, whoever owns the account. Besides its own
+# identity session, each such sign-in is also put in the "probe:AS<n>" session of its source
+# network, so credential validation spread thinly over many accounts (one attempt per account)
+# is seen as one run. Value: what the attacker learned.
+VALIDATION_CODES = {
+    50126: "wrong", 50053: "wrong",            # wrong password / locked out (or malicious-IP block)
+    53000: "correct", 53001: "correct", 53002: "correct", 53003: "correct", 530032: "correct",
+    700016: "correct",                         # unknown client id: checked *after* the password
+    7000215: "wrong", 7000222: "wrong",        # invalid / expired client secret (service principals)
+    50034: "unknown",
+}
+# MFA-required interrupts mean "password correct" too, but people hit them every day. They only
+# count when ROPC asked for them (ROPC can't do MFA: only a script sends a password that way).
+MFA_INTERRUPT_CODES = {50074, 50076, 50079}
 
 # Tenants that own Microsoft's first-party applications.
 MICROSOFT_TENANTS = {"f8cdef31-a31e-4b4a-93e4-5f571e91255a", "72f988bf-86f1-41af-91ab-2d7cd011db47"}
@@ -42,6 +60,53 @@ TRUSTED_NETWORK_TYPES = {"trustedNamedLocation", "trusted"}
 CA_GAP_CLIENTS = {
     "29d9ed98-a469-4536-ade2-f981bc1d605e": "Microsoft Authentication Broker",
     "9ba1a5c7-f17a-4de9-a1f1-6178c8d51223": "Microsoft Intune Company Portal",
+}
+# Microsoft first-party public clients that attack tooling borrows (ROADtools, TokenTactics,
+# GraphRunner, ConsentFix, AiTM relays): trusted everywhere, consented everywhere, FOCI members.
+# Ordinary staff rarely use them. Check the ids against your tenant's sign-ins before relying
+# on the less common ones.
+DEV_TOOL_CLIENTS = {
+    "04b07795-8ddb-461a-bbee-02f9e1bf7b46": "Microsoft Azure CLI",
+    "1950a258-227b-4e31-a9cf-717495945fc2": "Microsoft Azure PowerShell",
+    "1b730954-1685-4b74-9bfa-dec9592fb8fe": "Azure Active Directory PowerShell",
+    "14d82eec-204b-4c2f-b7e8-296a70dab67e": "Microsoft Graph Command Line Tools",
+    "aebc6443-996d-45c2-90f0-388ff96faa56": "Visual Studio Code",
+    "cf36b471-5b44-428c-9ce7-313bf84528de": "Microsoft Bing Search",
+    "74658136-14ec-4630-ad9b-26e160ff0fc6": "ADIbizaUX (Azure portal)",
+}
+# Resources whose tokens create persistence: a registered device (and with it a Primary Refresh
+# Token that survives session revocation), or an Intune enrollment.
+DEVICE_REGISTRATION_RESOURCES = {
+    "01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9": "Device Registration Service",
+    "d4ebce55-015a-49b5-a083-c84d1797ae8c": "Microsoft Intune Enrollment",
+}
+
+# AuditLogs activities that turn a sign-in into persistence or access for someone else. Matched
+# on activityDisplayName, case-insensitively, as a prefix. Severity of a first occurrence for an
+# identity.
+AUDIT_CATEGORIES = {"AuditLogs"}
+RISKY_AUDIT_ACTIVITIES = {
+    "consent to application": 3,
+    "add app role assignment to service principal": 3,
+    "add delegated permission grant": 3,
+    "add service principal credentials": 3,
+    "update application – certificates and secrets management": 3,
+    "update application - certificates and secrets management": 3,
+    "add owner to application": 2,
+    "add owner to service principal": 2,
+    "register device": 3,
+    "add registered owner to device": 2,
+    "user registered security info": 2,
+    "user registered all required security info": 2,
+    "admin registered security info": 2,
+    "add member to role": 3,
+    "add eligible member to role": 3,
+    "add user": 2,
+    "update conditional access policy": 3,
+    "delete conditional access policy": 3,
+    "add named location": 3,
+    "update named location": 3,
+    "set federation settings on domain": 3,
 }
 ERROR_NAMES = {
     50126: "invalid username or password", 50053: "account locked (smart lockout)",
@@ -94,7 +159,8 @@ SCRIPTED_UA = re.compile(
     r"axios|node-fetch|undici|got|okhttp|go-http-client|reqwest|curl|wget|libwww-perl|"
     r"java-http-client|apache-httpclient|powershell|windowspowershell|"
     r"openai|anthropic|langchain|llamaindex|"
-    r"roadtools|roadrecon|aadinternals|graphrunner|tokentactics|msal-python|bav2ropc"
+    r"roadtools|roadrecon|aadinternals|graphrunner|tokentactics|msal-python|bav2ropc|"
+    r"node|headlesschrome|playwright|puppeteer|teamfiltration|artex(?:-[\w-]+)?|norma"
     r")(?=[/\s;)]|$)", re.I)
 
 _BROWSERS = [("Teams", "Teams"), ("Edg", "Edge"), ("OPR", "Opera"), ("Firefox", "Firefox"), ("Chrome", "Chrome"),
@@ -102,17 +168,22 @@ _BROWSERS = [("Teams", "Teams"), ("Edg", "Edge"), ("OPR", "Opera"), ("Firefox", 
 
 
 def ua_family(ua: str, browser: str = "") -> str:
-    """A version-free client family: 'Edge', 'python-requests', 'Outlook-iOS', ..."""
+    """A version-free client family: 'Edge', 'python-requests', 'Outlook-iOS', ...
+
+    A tool token in the user agent wins over Entra's own browser field, which reads
+    'Chrome 131' for HeadlessChrome and Playwright."""
+    ua = (ua or "").strip()
+    if "Teams/1.3.00.30866" in ua and "Electron/8.5.1" in ua:
+        return "teamfiltration"  # TeamFiltration's hard-coded (years-old) Teams desktop user agent
+    m = SCRIPTED_UA.search(ua)
+    if m:
+        return m.group(1).lower()
     if browser:
         b = re.sub(r"[\s/]*[\d.]+$", "", browser.strip())
         if b and b.lower() not in ("unknown", "rich client"):
             return b
-    ua = (ua or "").strip()
     if not ua:
         return "none"
-    m = SCRIPTED_UA.search(ua)
-    if m:
-        return m.group(1).lower()
     if ua.startswith("Mozilla/"):
         for marker, name in _BROWSERS:
             if f"{marker}/" in ua:
@@ -155,13 +226,19 @@ class Config:
     cycling_methods: int = 3       # distinct sign-in methods tried from one new IP, after a failure
     enum_names: int = 5            # account names that don't exist, tried from one network => enumeration
     ca_probe_attempts: int = 3     # distinct sign-in combinations CA refused = gap hunting
+    sources: bool = True           # also group credential-validating failures per source network
+    validation_accounts: int = 5   # accounts tested from one network = credential validation
+    spoofed_client_ids: int = 10   # distinct unknown client ids (700016) from one network
+    tempo_window: float = 30.0     # seconds
+    tempo_events: int = 8          # interactive/failed sign-ins within tempo_window = machine speed
+    audit_after: float = 7200.0    # AuditLogs changes up to this long after a session belong to it
     warmup_days: float = 3.0       # identities/apps first seen this early in the baseline already existed
     hosting_asns: list[int] = field(default_factory=list)  # extra hosting/VPS ASNs for your region
 
     # --- detection ------------------------------------------------------------
     # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1-5, 7) every planted
-    # attack scores <= 0.80 and every benign session >= 0.93 but two (DESIGN.md, sections 6 and 8);
-    # `tune` picks 0.86-0.90.
+    # attack scores <= 0.81 and every benign session >= 0.96 (DESIGN.md, section 9);
+    # `tune` picks 0.83-0.89.
     # Re-run `tune` on your own baseline.
     outlier_threshold: float = 0.90
     cluster_threshold: float = 0.97   # cross-identity similarity above this => CLUSTER member

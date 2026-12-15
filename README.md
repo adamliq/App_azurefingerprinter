@@ -21,7 +21,12 @@ It also follows attacks from **outside the tenant**: account-name enumeration, a
 registered in another tenant (consent phishing), and B2B guests. It also follows attacks on
 **Conditional Access**: hunting for a policy gap after a refusal, sign-ins no policy evaluated,
 compliance-bypass clients, MFA skipped from a trusted location, and report-only policies that
-would have stopped a session.
+would have stopped a session. And it follows what the
+[research report](<reports/AI attacks on Entra from outside.md>) found AI-driven attackers doing:
+credential checks spread one per account across many accounts (grouped per source network),
+spoofed client ids, device-code phishing that ends in a registered device, one sign-in session
+replayed from a second network, and changes in AuditLogs (consents, new app credentials, new MFA
+methods) joined to the session that made them.
 
 Each finding then gets a context-aware AI triage. See **[DESIGN.md](DESIGN.md)** for the full
 design.
@@ -30,7 +35,7 @@ design.
 
 ```bash
 pip install -e .                    # numpy only; add [eventhub] for the consumer, [claude] for the Claude analyst
-entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 11 planted scenarios
+entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 13 planted scenarios
 
 entraprint baseline sample_data/baseline.jsonl --state state
 entraprint tune --state state --apply           # optional: threshold from the baseline's own distribution
@@ -39,43 +44,41 @@ entraprint detect sample_data/live.jsonl --state state --report live.report.json
 
 The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly the shape of the
 two samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
-Expected result after `tune --apply` (82 live sessions, no false positives; signals trimmed):
+Expected result after `tune --apply` (103 live sessions, no false positives; one line per
+finding kind, signals trimmed):
 
 ```
-[OUTLIER] Unknown account names from AS24940 [probe:AS24940] @2026-12-14 15:30:00Z  nn=0.2996  risk=10/10 LIKELY_MALICIOUS
-    - [pace] Sign-in attempts for 34 account names that don't exist in the tenant (e.g. adam.lee@..., +31 more)
-    - [novelty] User sign-ins from hosting/VPS networks: Hetzner
-[OUTLIER+CLUSTER] zoe.ryan@contoso.com.au @2026-12-14 15:31:08Z  nn=0.4807 cluster=C1(6 identities)  risk=10/10 LIKELY_MALICIOUS
-    - [novelty] First sign-in attempt from countries: DE (failed attempts only)
-    ...                                     (+5 more real accounts the same agent found)
-[OUTLIER+CLUSTER] olivia.smith@contoso.com.au @2026-12-14 16:10:00Z  nn=0.5402 cluster=C2(8 identities)  risk=10/10 LIKELY_MALICIOUS
-    - [novelty] Networks new for this identity: AS20473 Vultr
-    ...                                     (+7 more identities in the same password-spray cluster)
-[OUTLIER] james.king@contoso.com.au @2026-12-14 21:25:00Z  nn=0.5784  risk=10/10 LIKELY_MALICIOUS
+[OUTLIER] Sign-in attempts from AS13335 [probe:AS13335] @2026-12-14 14:40:00Z  nn=0.2633  risk=10/10 LIKELY_MALICIOUS
+    - [pace] Credentials tested against 14 accounts from one network; the password was right for 2 (...), stopped only by MFA, Conditional Access or the client id
+    - [structure] 14 client ids the tenant doesn't know (unnamed, or 700016): random app ids to test passwords past app-scoped Conditional Access
+[OUTLIER+CLUSTER] ethan.wright@contoso.com.au @2026-12-14 14:40:00Z  nn=0.5962 cluster=C1(14 identities)  risk=10/10 LIKELY_MALICIOUS
+    ...                                     (+13 more accounts of the same thin spray)
+[OUTLIER] Sign-in attempts from AS24940 [probe:AS24940] @2026-12-14 15:30:00Z  nn=0.2962  risk=10/10 LIKELY_MALICIOUS
+    - [pace] Sign-in attempts for 34 account names that don't exist in the tenant (...)
+    - [pace] 11 sign-ins within 30s: machine speed
+[OUTLIER+CLUSTER] zoe.ryan@contoso.com.au @2026-12-14 15:30:05Z  nn=0.5386 cluster=C2(6 identities)  risk=10/10 LIKELY_MALICIOUS
+[OUTLIER] Sign-in attempts from AS20473 [probe:AS20473] @2026-12-14 16:10:00Z  nn=0.2369  risk=10/10 LIKELY_MALICIOUS
+[OUTLIER+CLUSTER] olivia.smith@contoso.com.au @2026-12-14 16:10:00Z  nn=0.5673 cluster=C3(8 identities)  risk=10/10 LIKELY_MALICIOUS
+[OUTLIER] ruby.kelly@contoso.com.au @2026-12-14 21:20:00Z  nn=0.458  risk=10/10 LIKELY_MALICIOUS
+    - [structure] Tokens from a device-code sign-in redeemed from 192.0.2.30, an IP this identity never used (device-code phishing)
+    - [structure] Token for device registration: Device Registration Service from 192.0.2.30. A registered device gets a Primary Refresh Token that survives session revocation
+    - [structure] Changes this identity never made before: Register device (DESKTOP-7Q2M4XK)
+[OUTLIER] james.king@contoso.com.au @2026-12-14 21:25:00Z  nn=0.5746  risk=10/10 LIKELY_MALICIOUS
     - [structure] Got past Conditional Access by changing the sign-in: OfficeHome on Windows10/Edge refused, then Microsoft Intune Company Portal on Linux/Chrome got in from the same IP 198.51.100.244 (+2 more)
-    - [structure] First sign-in to Microsoft Intune Company Portal from an unmanaged device (device-compliance bypass / device registration for a PRT)
-[OUTLIER] jane.citizen@contoso.com.au @2026-12-14 21:40:00Z  nn=0.5405  risk=10/10 LIKELY_MALICIOUS
-    - [pace] Impossible travel: Sydney, AU (203.0.113.45) to Amsterdam, NL (192.0.2.77), 16643 km in 2 min ...
-[OUTLIER] isla.johnson@contoso.com.au @2026-12-14 21:50:00Z  nn=0.5292  risk=10/10 LIKELY_MALICIOUS
+[OUTLIER] jane.citizen@contoso.com.au @2026-12-14 21:40:00Z  nn=0.4864  risk=10/10 LIKELY_MALICIOUS
+    - [structure] One sign-in session used from 2 networks (AS1221, AS9009 M247), AS9009 M247 new for this identity: session or token replay
+    - [structure] Changes this identity never made before: Update application – Certificates and secrets management (svc-payroll-sync)
+[OUTLIER] isla.johnson@contoso.com.au @2026-12-14 21:50:00Z  nn=0.5091  risk=10/10 LIKELY_MALICIOUS
     - [pace] Sign-in method cycling from 198.51.100.231: 3 methods tried (...), then one succeeded
-    - [structure] Client changed mid-session on a new IP (user-agent spoofing): 198.51.100.231: none/python-httpx -> Windows10/Edge
-[OUTLIER] svc-payroll-sync [sp:9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a] @2026-12-15 03:30:00Z  nn=0.5314  risk=10/10 LIKELY_MALICIOUS
-    - [novelty] Credential never used before by this identity: 8d7c6b5a-4f3e-4d2c-9b1a-0f9e8d7c6b5a
-[OUTLIER] svc-monitoring [sp:2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091] @2026-12-15 05:00:01Z  nn=0.4813  risk=10/10 LIKELY_MALICIOUS
-    - [structure] Got past Conditional Access by changing the sign-in: Microsoft Graph via clientSecret refused from 192.0.2.60, then Azure Key Vault via clientSecret got in from 20.70.14.9 (+3 more)
-[OUTLIER] dan.kowalski@fabrikam-supplies.com @2026-12-15 12:30:00Z  nn=0.546  risk=10/10 LIKELY_MALICIOUS
-    - [novelty] First sign-in from countries: FR
-    - [novelty] Networks new for this identity: AS16276 OVH
-[OUTLIER] sophie.davis@contoso.com.au @2026-12-14 15:30:00Z  nn=0.8003  risk=7/10 LIKELY_MALICIOUS
-    - [structure] Signed in without any Conditional Access policy applying, which this identity never did before: ...
-    - [structure] Password-only sign-in allowed because the IP is in a trusted location, from an IP this identity never used: 203.0.113.90
-[OUTLIER] ben.nguyen@contoso.com.au @2026-12-14 19:48:53Z  nn=0.7575  risk=6/10 SUSPICIOUS
-    - [novelty] First sign-in from countries: NZ
-    - [structure] Report-only Conditional Access policies would have stopped this: CA040 - Block sign-ins outside Australia (report-only)
-[OUTLIER] mia.martin@contoso.com.au @2026-12-14 21:35:00Z  nn=0.7848  risk=4/10 SUSPICIOUS
-    - [novelty] Applications no other identity in the tenant has used: MeetingMind AI Notetaker
-[OUTLIER] MeetingMind AI Notetaker [sp:0d9c8b7a-6f5e-4d4c-a3b2-c1d0e9f8a7b6] @2026-12-14 23:20:00Z  nn=0.4766  risk=4/10 SUSPICIOUS
-    - [structure] First sign-in of an application registered in another tenant (a9b8c7d6-...), to Microsoft Graph, ...: a new consent?
+[OUTLIER] svc-payroll-sync [sp:9f8e7d6c-...] @2026-12-15 03:30:00Z  nn=0.4686  risk=10/10 LIKELY_MALICIOUS
+[OUTLIER] svc-monitoring [sp:2b3c4d5e-...] @2026-12-15 05:04:47Z  nn=0.4813  risk=10/10 LIKELY_MALICIOUS
+[OUTLIER] dan.kowalski@fabrikam-supplies.com @2026-12-15 12:30:00Z  nn=0.5748  risk=10/10 LIKELY_MALICIOUS
+[OUTLIER] sophie.davis@contoso.com.au @2026-12-14 15:30:00Z  nn=0.7961  risk=7/10 LIKELY_MALICIOUS
+[OUTLIER] mia.martin@contoso.com.au @2026-12-14 21:35:00Z  nn=0.7801  risk=7/10 LIKELY_MALICIOUS
+    - [structure] Changes this identity never made before: Consent to application (MeetingMind AI Notetaker)
+[OUTLIER] ben.nguyen@contoso.com.au @2026-12-14 19:41:41Z  nn=0.7533  risk=6/10 SUSPICIOUS
+[OUTLIER] MeetingMind AI Notetaker [sp:0d9c8b7a-...] @2026-12-14 23:20:00Z  nn=0.4766  risk=4/10 SUSPICIOUS
+    ...  (+ the source sessions of the agent's and the leaked secret's refused attempts)
 ```
 
 The planted scenarios are:
@@ -89,8 +92,8 @@ The planted scenarios are:
   apps she uses. It is caught by how it behaves: it switches sign-in methods after each refusal,
   and changes from `python-httpx` to a spoofed browser user agent. See DESIGN.md, section 5;
 * three attacks **from outside the tenant** (DESIGN.md, section 6):
-  * an agent on a hosting network guessing 40 account names at machine speed. The 34 that
-    don't exist become one `probe:` session for the network; the 6 real ones form a cluster;
+  * an agent on a hosting network guessing 40 account names at machine speed. All 40 attempts
+    become one `probe:` session for the network; the 6 real accounts also form a cluster;
   * consent phishing: Mia signs in to a "MeetingMind AI Notetaker" registered in the attacker's
     tenant, and the app then reads mail with its own secret. Both halves are flagged and linked;
   * a supplier's breached B2B guest account, driven from a VPS at night;
@@ -105,12 +108,20 @@ The planted scenarios are:
   * `svc-monitoring`'s secret, leaked on GitHub, is tried by an agent from Linode. Conditional
     Access for workload identities blocks it, so the agent moves to an Azure VM in Australia
     and gets in to Key Vault;
+* two attacks taken from the research report (DESIGN.md, section 8):
+  * AI-personalised **device-code phishing** (Storm-2372 / EvilTokens style). Ruby enters the
+    attacker's code; a Node.js poller on AWS redeems it for the Authentication Broker,
+    registers a device, and uses that device's Primary Refresh Token;
+  * a **thin client-id spoofing spray** from Cloudflare: one ROPC attempt per account for 14
+    accounts, each with a random app id. Two passwords are right (700016). No single account
+    looks attacked; the source network's session does;
 * a user who works a day from Auckland on his usual laptop. This is a benign case, and it stays
   *suspicious* even though a report-only location policy also hits it.
 
 The baseline also contains the ordinary versions of these: mistyped user names, a sanctioned
 third-party app registered in its publisher's tenant, the supplier's guest working normally, and
-Melbourne staff signing in without MFA at the trusted branch office.
+Melbourne staff signing in without MFA at the trusted branch office, and admins' routine
+directory changes (app credentials, new users, group membership) in AuditLogs.
 None of them is flagged.
 
 `detect` exits with status 2 when it finds anomalies, so scripts can act on the result.
@@ -119,8 +130,9 @@ None of them is flagged.
 
 1. **Stream the logs.** In the Entra admin center, open *Monitoring & health > Diagnostic
    settings > Add diagnostic setting*. Tick `SignInLogs`, `NonInteractiveUserSignInLogs`,
-   `ServicePrincipalSignInLogs` and `ManagedIdentitySignInLogs`, and choose *Stream to an event
-   hub*. The user sign-in categories need Entra ID P1 or P2. Non-interactive logs are high
+   `ServicePrincipalSignInLogs`, `ManagedIdentitySignInLogs` and `AuditLogs`, and choose
+   *Stream to an event hub*. AuditLogs is optional but recommended: consents, new app
+   credentials, registered devices and new MFA methods then join the sessions that made them. The user sign-in categories need Entra ID P1 or P2. Non-interactive logs are high
    volume, so size the event hub's throughput units for them.
 2. **Give entraprint its own consumer group** on the event hub, for example `entraprint`.
 3. **Grant read access.** Give the identity that runs entraprint the *Azure Event Hubs Data

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .aggregate import SessionAgg, aggregate
+from .aggregate import SessionAgg, aggregate, attach_audits
 from .baseline import ProfileStore
 from .config import Config
 from .embed import Embedder, get_embedder
@@ -17,8 +17,13 @@ from .sessionize import Session
 from .store import NumpyStore
 
 
-def to_aggs(sessions: list[Session], cfg: Config) -> list[SessionAgg]:
-    return [aggregate(s, cfg) for s in sessions]
+def to_aggs(sessions: list[Session], cfg: Config, audits=None) -> list[SessionAgg]:
+    """Aggregate sessions; AuditLogs events (parser.read_audits), if given, join the session of
+    the identity that made each change."""
+    aggs = [aggregate(s, cfg) for s in sessions]
+    if audits:
+        attach_audits(aggs, audits, cfg)
+    return aggs
 
 
 @dataclass

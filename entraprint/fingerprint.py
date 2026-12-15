@@ -19,6 +19,12 @@ fingerprint (and give them heavy weight in the token vector):
               platform, client or network (policy gap hunting); sign-ins no
               policy evaluated; compliance-gap clients; report-only policies
               that would have hit; MFA skipped thanks to a trusted location.
+* Sources   - credential checks from one network across many accounts (one
+              attempt each), spoofed client ids, machine tempo.
+* Lineage   - one sign-in session used from two networks; device-code tokens
+              redeemed elsewhere; device registration; a new device's PRT;
+              Microsoft developer clients a user never used; AuditLogs changes
+              the identity never made before.
 
 Fingerprints are computed from ``SessionAgg`` aggregates only, and every
 ordering is explicit, so they are reproducible from exported aggregates.
@@ -32,7 +38,7 @@ from datetime import datetime, timezone
 
 from .aggregate import SessionAgg, aggregate, fastest_hop
 from .baseline import ProfileStore, start_hour
-from .config import (CA_GAP_CLIENTS, ERROR_NAMES, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
+from .config import (CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, ERROR_NAMES, RISKY_AUDIT_ACTIVITIES, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
                      Config, is_scripted)
 from .sessionize import Session
 
@@ -168,6 +174,12 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         "guest_home": agg.guest_home,
         "external_owner": agg.external_owner,
         "account_names_tried": len(agg.targets),
+        "unknown_account_names": sum(v == "unknown" for v in agg.outcomes.values()),
+        "accounts_tested": sum(v in ("correct", "wrong") for v in agg.outcomes.values()),
+        "passwords_confirmed": sum(v == "correct" for v in agg.outcomes.values()),
+        "max_sign_ins_per_window": agg.tempo,
+        "agent_types": agg.agent_types,
+        "changes": [a["activity"] for a in agg.audits],
     }
 
     signals: list[Signal] = []
@@ -285,11 +297,29 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         f_ips = sorted({e.ip for e in edges if e.failures})
         signals.append(Signal("pace", "failure_burst", 3,
                               f"Failed sign-in burst: {failures} failures from {len(f_ips)} IPs", f_ips))
-    if agg.kind == "probe" and len(agg.targets) >= cfg.enum_names:
-        names = list(agg.targets)
-        signals.append(Signal("pace", "user_enumeration", 3 if len(names) >= 4 * cfg.enum_names else 2,
-                              f"Sign-in attempts for {len(names)} account names that don't exist in the tenant "
-                              f"(e.g. {_short_list(names, 3)})", names))
+    unknown = [t for t, v in agg.outcomes.items() if v == "unknown"]
+    if agg.kind == "probe" and len(unknown) >= cfg.enum_names:
+        signals.append(Signal("pace", "user_enumeration", 3 if len(unknown) >= 4 * cfg.enum_names else 2,
+                              f"Sign-in attempts for {len(unknown)} account names that don't exist in the tenant "
+                              f"(e.g. {_short_list(unknown, 3)})", unknown))
+    tested = [t for t, v in agg.outcomes.items() if v in ("correct", "wrong")]
+    confirmed = [t for t, v in agg.outcomes.items() if v == "correct"]
+    if agg.kind == "probe" and (len(tested) >= cfg.validation_accounts or (confirmed and len(tested) >= 2)):
+        # Spread thin on purpose (one attempt per account), invisible per identity: one network, many
+        # accounts. A refusal by CA, MFA or an unknown client id comes *after* the password check.
+        signals.append(Signal("pace", "credential_validation",
+                              3 if confirmed or len(tested) >= 4 * cfg.validation_accounts else 2,
+                              f"Credentials tested against {len(tested)} accounts from one network"
+                              + (f"; the password was right for {len(confirmed)} ({_short_list(confirmed, 3)}), "
+                                 f"stopped only by MFA, Conditional Access or the client id" if confirmed else ""),
+                              tested, ["confirmed"] if confirmed else []))
+    if len(agg.spoofed_apps) >= cfg.spoofed_client_ids:
+        signals.append(Signal("structure", "client_id_spoofing", 3,
+                              f"{len(agg.spoofed_apps)} client ids the tenant doesn't know (unnamed, or 700016): random "
+                              f"app ids to test passwords past app-scoped Conditional Access", agg.spoofed_apps))
+    if person and agg.tempo >= cfg.tempo_events:
+        signals.append(Signal("pace", "machine_tempo", 2,
+                              f"{agg.tempo} sign-ins within {cfg.tempo_window:.0f}s: machine speed"))
     if agg.mfa_failures >= cfg.mfa_failures:
         signals.append(Signal("pace", "mfa_fatigue", 3,
                               f"Repeated MFA denials/failures: {agg.mfa_failures}"))
@@ -353,9 +383,14 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         signals.append(Signal("structure", "ca_probing", 2,
                               f"Conditional Access refused {len(tries)} different sign-in combinations "
                               f"(policy gap hunting?): {_short_list(tries, 3)}", tries))
-    if has_history and is_user and agg.unenforced_apps and "notApplied" not in prof.ca_statuses \
-            and "success" in prof.ca_statuses:
-        apps = list(agg.unenforced_apps)
+    skipped = []
+    if has_history and is_user and "success" in prof.ca_statuses:
+        if "notApplied" not in prof.ca_statuses:
+            skipped += list(agg.unenforced_apps)
+        if "mfaSkipped" not in prof.ca_statuses:  # Elastic's rule: password only, an MFA policy notApplied
+            skipped += [a for a in agg.mfa_skip_apps if a not in skipped]
+    if skipped:
+        apps = skipped
         signals.append(Signal("structure", "ca_not_applied", 2,
                               f"Signed in without any Conditional Access policy applying, which this identity "
                               f"never did before: {_short_list(apps, 3)}", apps, apps))
@@ -373,6 +408,61 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         signals.append(Signal("structure", "ca_report_only", 1,
                               f"Report-only Conditional Access policies would have stopped this: "
                               f"{_short_list(new_ro, 3)}", new_ro, new_ro))
+    # ------------------------------------------------- SESSION AND TOKEN LINEAGE
+    if is_user and prof is not None:
+        # One sign-in session (sessionId) used from a network this identity never used, next to the
+        # networks it normally comes from: a stolen session cookie or refresh token being replayed.
+        multi = []
+        for sid, d in agg.sids.items():
+            nets = set(d["asns"]) | set(prof.sids.get(sid, []))
+            new = [a for a in d["asns"] if a not in prof.asns]
+            if len(nets) >= 2 and new:
+                multi.append((sid, sorted(nets, key=int), new, d["uas"]))
+        if multi:
+            sid, nets, new, uas = multi[0]
+            hosted = any(int(a) in hosting for a in new)
+            fams = {u.split("/", 1)[1] for u in uas}
+            signals.append(Signal("structure", "session_multi_network", 3 if hosted or len(fams) > 1 or
+                                  any(is_scripted(f) for f in fams) else 2,
+                                  f"One sign-in session used from {len(nets)} networks "
+                                  f"({', '.join(_asn_name(a, hosting) for a in nets)}), "
+                                  f"{_short_list([_asn_name(a, hosting) for a in new], 2)} new for this identity: "
+                                  f"session or token replay", [m[0] for m in multi]))
+    if is_user:
+        dc_new = [ip for ip in agg.devcode_ips if ip not in known_ips]
+        if dc_new:
+            signals.append(Signal("structure", "device_code_lineage", 3,
+                                  f"Tokens from a device-code sign-in redeemed from {_short_list(dc_new, 3)}, "
+                                  f"an IP this identity never used (device-code phishing)", dc_new))
+        if agg.devreg and (prof is None or any(x.rsplit(" from ", 1)[1] not in prof.ips for x in agg.devreg)):
+            signals.append(Signal("structure", "device_registration", 3,
+                                  f"Token for device registration: {_short_list(agg.devreg, 2)}. A registered "
+                                  f"device gets a Primary Refresh Token that survives session revocation",
+                                  agg.devreg))
+        new_prt = [d for d in agg.prt_devices if prof is None or d not in prof.devices]
+        if new_prt:
+            signals.append(Signal("structure", "new_device_prt", 3,
+                                  f"Primary Refresh Token presented by a device never seen for this identity: "
+                                  f"{_short_list(new_prt, 2)}", new_prt))
+        tools = [t for t in agg.dev_tools if prof is None or t not in prof.apps]
+        if tools and (has_history or any(p in ("ropc", "deviceCode") for t in tools for p in agg.dev_tools[t])):
+            names = [DEV_TOOL_CLIENTS[t] for t in tools]
+            flows = sorted({p for t in tools for p in agg.dev_tools[t]} - {"standard"})
+            signals.append(Signal("novelty", "dev_tool_client", 3 if flows else 2,
+                                  f"Admin/developer tools this user never used: {_short_list(names, 3)}"
+                                  + (f" (via {', '.join(flows)})" if flows else ""), names, names))
+    if agg.audits:
+        new_acts = []
+        for a in agg.audits:
+            act = a["activity"].lower()
+            sev = next((v for k, v in RISKY_AUDIT_ACTIVITIES.items() if act.startswith(k)), 0)
+            if sev and (prof is None or act not in prof.audits):
+                new_acts.append((sev, f"{a['activity']} ({_short_list(a['targets'], 2)})"
+                                 if a["targets"] else a["activity"], act))
+        if new_acts:
+            signals.append(Signal("structure", "risky_change", max(x[0] for x in new_acts),
+                                  f"Changes this identity never made before: {_short_list([x[1] for x in new_acts], 3)}",
+                                  [x[1] for x in new_acts], sorted({x[2] for x in new_acts})))
     if is_user and has_history:
         t_new = [ip for ip in agg.trusted_single_factor if ip not in prof.ips]
         if t_new:
@@ -418,6 +508,8 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         who += f", app registered in tenant {agg.external_owner}"
     if agg.kind == "probe":
         who += f", {len(agg.targets)} account names tried"
+    if agg.agent_types:
+        who += f", AI agent ({', '.join(agg.agent_types)})"
     summary = (
         f"{KIND_NAMES.get(agg.kind, agg.kind)} {who} active from {when} for {agg.end - agg.start:.0f}s. "
         f"{n} sign-ins ({interactive} interactive, {successes} succeeded, {failures} failed, "
@@ -452,6 +544,9 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         tokens[f"xtenant:{x}"] += 0.5
     if agg.kind == "probe":
         tokens[f"b:targets:{_bucket(len(agg.targets))}"] += 1
+        tokens[f"b:confirmed:{_bucket(features['passwords_confirmed'])}"] += 1
+    for t in agg.agent_types:
+        tokens[f"agent:{t}"] += 1.5
     for a, c in top_apps:
         tokens[f"app:{a}"] += 1 + math.log1p(c)
     for r, c in top_res:

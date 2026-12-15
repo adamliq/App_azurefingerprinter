@@ -26,7 +26,7 @@ from .config import Config
 from .engine import State, build_baseline, detect, to_aggs, tune
 from .fingerprint import fingerprint_agg
 from .graph import to_cypher
-from .parser import read_signins
+from .parser import read_audits, read_signins
 from .sessionize import sessionize
 
 
@@ -80,7 +80,8 @@ def _load_aggs(paths: list[str], cfg: Config) -> list[SessionAgg]:
         else:
             raw.append(p)
     if raw:
-        aggs.extend(to_aggs(sessionize(read_signins(raw), cfg), cfg))
+        # AuditLogs streamed to the same Event Hub join the sessions of the identities that made them.
+        aggs.extend(to_aggs(sessionize(read_signins(raw), cfg), cfg, read_audits(raw)))
     aggs.sort(key=lambda s: (s.start, s.entity))
     return aggs
 

@@ -13,12 +13,12 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
-from .config import (CA_BLOCK_CODES, CA_GAP_CLIENTS, MFA_FAILURE_CODES, MICROSOFT_TENANTS, Config,
-                     haversine_km)
+from .config import (CA_BLOCK_CODES, CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, DEVICE_REGISTRATION_RESOURCES,
+                     MFA_FAILURE_CODES, MICROSOFT_TENANTS, Config, haversine_km)
 from .parser import SignIn
 from .sessionize import Session
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _RISK_ORDER = {"none": 0, "hidden": 0, "unknownFutureValue": 0, "low": 1, "medium": 2, "high": 3}
 
 
@@ -98,6 +98,20 @@ class SessionAgg:
     unenforced_apps: dict[str, int] = field(default_factory=dict)  # successes CA did not evaluate
     trusted_single_factor: list[str] = field(default_factory=list)  # IPs: password-only thanks to location
     gap_clients: list[str] = field(default_factory=list)         # CA_GAP_CLIENTS used from unmanaged devices
+    mfa_skip_apps: dict[str, int] = field(default_factory=dict)  # password-only successes an MFA policy skipped
+    # sources (probe sessions): what each account tried taught the sender
+    outcomes: dict[str, str] = field(default_factory=dict)       # target -> correct | wrong | unknown
+    spoofed_apps: list[str] = field(default_factory=list)        # unknown client ids (700016 / no app name)
+    tempo: int = 0                                                # most sign-ins within cfg.tempo_window
+    # session and token lineage
+    sids: dict[str, dict] = field(default_factory=dict)          # sessionId -> {"asns": [...], "uas": [...]}
+    devcode_ips: list[str] = field(default_factory=list)         # IPs redeeming tokens from a device-code flow
+    prt_devices: list[str] = field(default_factory=list)         # devices presenting a Primary Refresh Token
+    ok_devices: list[str] = field(default_factory=list)
+    devreg: list[str] = field(default_factory=list)              # "<resource> from <ip>": device registration
+    dev_tools: dict[str, list[str]] = field(default_factory=dict)  # dev-tool client id -> protocols used
+    agent_types: list[str] = field(default_factory=list)
+    audits: list[dict] = field(default_factory=list)             # AuditLogs changes made by/after this session
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -127,6 +141,33 @@ def max_distinct_in_window(times_keys: list[tuple[float, str]], window: float) -
             lo += 1
         best = max(best, len(counts))
     return best
+
+
+def max_count_in_window(times: list[float], window: float) -> int:
+    """The largest number of events within any `window` seconds (times sorted)."""
+    best, lo = 0, 0
+    for hi, t in enumerate(times):
+        while t - times[lo] > window:
+            lo += 1
+        best = max(best, hi - lo + 1)
+    return best
+
+
+def attach_audits(aggs: list[SessionAgg], audits, cfg: Config) -> None:
+    """Give each AuditLogs change to the session of the identity that made it: the latest session
+    that started before the change and ended at most cfg.audit_after before it."""
+    by_entity: dict[str, list[SessionAgg]] = defaultdict(list)
+    for a in aggs:
+        by_entity[a.entity].append(a)
+    for lst in by_entity.values():
+        lst.sort(key=lambda a: a.start)
+    for ev in audits:
+        best = None
+        for a in by_entity.get(ev.actor, ()):
+            if a.start <= ev.ts <= a.end + cfg.audit_after:
+                best = a
+        if best is not None:
+            best.audits.append(ev.to_dict())
 
 
 def _loc(e: SignIn) -> dict:
@@ -167,6 +208,14 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
     ca_blocks: list[dict] = []
     ca_evasions: list[dict] = []
     ok_ca, trusted_sf, gap = set(), [], set()
+    mfa_skip = Counter()
+    outcomes: dict[str, str] = {}
+    spoofed: list[str] = []
+    sids: dict[str, dict] = {}
+    devcode, prts, okdev, devreg = [], [], set(), []
+    dev_tools: dict[str, set] = {}
+    agents = set()
+    rank = {"correct": 3, "wrong": 2, "unknown": 1, "": 0}
     first = s.events[0]
     for e in s.events:
         k = (e.ip, e.app_id, e.resource_id, e.client)
@@ -248,7 +297,40 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
                     and not any(v["try"] == attempt and v["ip"] == e.ip for v in ca_evasions)):
                 ca_evasions.append({"ip": e.ip, "asn": e.asn, "try": attempt, "ts": e.ts,
                                     "same_ip": any(b["ip"] == e.ip for b in ca_blocks)})
+        if e.kind == "probe" and e.target:
+            v = e.validation
+            if rank[v] > rank[outcomes.get(e.target, "")]:
+                outcomes[e.target] = v
+        # client ids the tenant doesn't know: 700016, or an app id Entra couldn't name
+        if (e.error_code == 700016 or (e.app_id and e.app == e.app_id)) and e.failed and e.app_id not in spoofed:
+            spoofed.append(e.app_id)
+        if e.agent_type:
+            agents.add(e.agent_type)
+        if e.kind == "user":
+            if e.app_id in DEV_TOOL_CLIENTS:
+                dev_tools.setdefault(e.app_id, set()).add(e.protocol if e.protocol not in ("", "none") else "standard")
+            if not e.failed:
+                if e.sid:
+                    d2 = sids.setdefault(e.sid, {"asns": [], "uas": []})
+                    if e.asn and str(e.asn) not in d2["asns"]:
+                        d2["asns"].append(str(e.asn))
+                    if e.platform not in d2["uas"]:
+                        d2["uas"].append(e.platform)
+                if e.transfer == "deviceCodeFlow" and not e.interactive and e.ip not in devcode:
+                    devcode.append(e.ip)
+                if e.incoming_token == "primaryRefreshToken" and e.device_id and e.device_id not in prts:
+                    prts.append(e.device_id)
         if e.success:
+            if e.device_id:
+                okdev.add(e.device_id)
+            if e.resource_id in DEVICE_REGISTRATION_RESOURCES:
+                x = f"{DEVICE_REGISTRATION_RESOURCES[e.resource_id]} from {e.ip}"
+                if x not in devreg:
+                    devreg.append(x)
+            if (e.kind == "user" and e.mfa_skipped and e.interactive
+                    and e.auth_requirement == "singleFactorAuthentication"):
+                mfa_skip[e.app or e.app_id] += 1
+                ok_ca.add("mfaSkipped")
             ro_pols.update(e.ca_report_only)
             if e.kind == "user":
                 if e.ca_status:
@@ -258,7 +340,8 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
                 if (e.trusted_location and e.interactive and e.auth_requirement == "singleFactorAuthentication"
                         and e.ip not in trusted_sf):
                     trusted_sf.append(e.ip)
-                if e.app_id in CA_GAP_CLIENTS and not e.compliant and not e.managed:
+                if e.app_id in CA_GAP_CLIENTS and ((not e.compliant and not e.managed)
+                                                   or e.protocol in ("ropc", "deviceCode")):
                     gap.add(e.app_id)
         if e.error_code in MFA_FAILURE_CODES:
             mfa_fail += 1
@@ -272,6 +355,8 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
             ed.iv_mean = statistics.fmean(iv)
             ed.iv_cv = statistics.pstdev(iv) / ed.iv_mean if ed.iv_mean > 0 else None
 
+    # Office clients burst silent token refreshes at start-up; people don't submit credentials at that pace.
+    tempo = max_count_in_window([e.ts for e in s.events if e.interactive or e.failed], cfg.tempo_window)
     burst = max_distinct_in_window([(e.ts, e.resource_id or e.resource) for e in s.events if not e.failed],
                                    cfg.burst_window)
     ordered = sorted(edges.values(), key=lambda x: (x.first, x.ip, x.app_id, x.resource_id, x.client))
@@ -292,5 +377,9 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         ca_policies=dict(sorted(ca_pols.items())), report_only=dict(sorted(ro_pols.items())),
         ca_blocks=ca_blocks, ca_evasions=ca_evasions, ok_ca_status=sorted(ok_ca),
         unenforced_apps=dict(sorted(unenforced.items())), trusted_single_factor=trusted_sf,
-        gap_clients=sorted(gap),
+        gap_clients=sorted(gap), mfa_skip_apps=dict(sorted(mfa_skip.items())),
+        outcomes=dict(sorted(outcomes.items())), spoofed_apps=spoofed, tempo=tempo,
+        sids=dict(sorted(sids.items())), devcode_ips=devcode, prt_devices=prts, ok_devices=sorted(okdev),
+        devreg=devreg, dev_tools={k: sorted(v) for k, v in sorted(dev_tools.items())},
+        agent_types=sorted(agents),
     )

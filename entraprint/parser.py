@@ -27,8 +27,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from .config import (CA_REPORT_ONLY_HITS, INTERRUPT_CODES, SIGNIN_CATEGORIES, TRUSTED_NETWORK_TYPES,
-                     UNKNOWN_ACCOUNT_CODES, ua_family)
+from .config import (AUDIT_CATEGORIES, CA_REPORT_ONLY_HITS, INTERRUPT_CODES, MFA_INTERRUPT_CODES,
+                     SIGNIN_CATEGORIES, TRUSTED_NETWORK_TYPES, UNKNOWN_ACCOUNT_CODES, VALIDATION_CODES,
+                     ua_family)
 
 _FRAC = re.compile(r"(\.\d{1,6})\d*")
 
@@ -78,6 +79,22 @@ class SignIn:
     ca_failed: tuple[str, ...] = ()       # enforced Conditional Access policies with result failure
     ca_report_only: tuple[str, ...] = ()  # report-only policies that would have blocked / challenged
     trusted_location: str = ""            # name of the trusted named location the IP belongs to
+    mfa_skipped: tuple[str, ...] = ()     # policies granting MFA that did not apply (notApplied*)
+    # session and token lineage
+    sid: str = ""            # sessionId: one sign-in session, across all the tokens refreshed from it
+    token_id: str = ""       # uniqueTokenIdentifier (joins Graph activity logs' SignInActivityId)
+    transfer: str = ""       # originalTransferMethod: deviceCodeFlow | authenticationTransfer | none
+    agent_type: str = ""     # agent.agentType for Entra Agent ID sign-ins
+
+    @property
+    def validation(self) -> str:
+        """What this sign-in told whoever sent it about the credential: correct | wrong | unknown | ''."""
+        v = VALIDATION_CODES.get(self.error_code)
+        if v:
+            return v
+        if self.error_code in MFA_INTERRUPT_CODES and self.protocol == "ropc":
+            return "correct"
+        return ""
 
     @property
     def success(self) -> bool:
@@ -166,7 +183,7 @@ def record_to_signin(rec: dict) -> SignIn | None:
             asn = _int(p.get("autonomousSystemNumber"))
             kind, target = "probe", upn
             entity = f"probe:AS{asn}" if asn else f"probe:{p.get('ipAddress') or rec.get('callerIpAddress') or '?'}"
-            display = f"Unknown account names from {entity[6:]}"
+            display = f"Sign-in attempts from {entity[6:]}"
     else:
         spid = p.get("servicePrincipalId") or p.get("appId") or ""
         entity = f"sp:{spid}"
@@ -200,6 +217,12 @@ def record_to_signin(rec: dict) -> SignIn | None:
                               if x.get("result") == "failure"}))
     ca_report_only = tuple(sorted({x.get("displayName") or x.get("id") or "?" for x in pols
                                    if x.get("result") in CA_REPORT_ONLY_HITS}))
+    mfa_skipped = tuple(sorted({
+        x.get("displayName") or x.get("id") or "?" for x in pols
+        if str(x.get("result", "")).startswith("notApplied")
+        and any(str(g).lower() in ("mfa", "requiremultifactorauthentication", "authenticationstrength")
+                for g in (x.get("enforcedGrantControls") or []))}))
+    agent = p.get("agent") if isinstance(p.get("agent"), dict) else {}
     trusted = ""
     for nl in p.get("networkLocationDetails") or []:
         if isinstance(nl, dict) and nl.get("networkType") in TRUSTED_NETWORK_TYPES:
@@ -247,6 +270,9 @@ def record_to_signin(rec: dict) -> SignIn | None:
         cross_tenant=p.get("crossTenantAccessType") or "",
         app_owner_tenant=p.get("appOwnerTenantId") or "",
         ca_failed=ca_failed, ca_report_only=ca_report_only, trusted_location=trusted,
+        mfa_skipped=mfa_skipped, sid=p.get("sessionId") or "", token_id=p.get("uniqueTokenIdentifier") or "",
+        transfer=p.get("originalTransferMethod") or "",
+        agent_type=(agent.get("agentType") or "") if agent.get("agentType") not in (None, "notAgentic") else "",
     )
 
 
@@ -303,3 +329,67 @@ def read_signins(paths: Iterable[str | Path]) -> Iterator[SignIn]:
                 continue
             seen.add(k)
         yield s
+
+
+# ------------------------------------------------------------------ AuditLogs
+
+@dataclass
+class AuditEvent:
+    """One directory change from AuditLogs, attributed to the identity that made it."""
+    ts: float
+    id: str
+    activity: str
+    actor: str              # entity key, as for sign-ins: UPN (lower case) or "sp:<servicePrincipalId>"
+    actor_display: str
+    ip: str
+    targets: tuple[str, ...]
+    result: str
+
+    def to_dict(self) -> dict:
+        return {"ts": self.ts, "activity": self.activity, "targets": list(self.targets), "ip": self.ip,
+                "result": self.result}
+
+
+def record_to_audit(rec: dict) -> AuditEvent | None:
+    """A diagnostic-settings AuditLogs record (or a Graph directoryAudit) -> AuditEvent."""
+    if not isinstance(rec, dict):
+        return None
+    if rec.get("category") and rec["category"] not in AUDIT_CATEGORIES:
+        return None
+    p = rec.get("properties") if isinstance(rec.get("properties"), dict) else rec
+    activity = p.get("activityDisplayName") or rec.get("operationName") or ""
+    ts = parse_time(p.get("activityDateTime") or rec.get("time"))
+    if not activity or ts is None or not (rec.get("category") or "initiatedBy" in p):
+        return None
+    by = p.get("initiatedBy") or {}
+    user, app = by.get("user") or {}, by.get("app") or {}
+    if user.get("userPrincipalName") or user.get("id"):
+        actor = (user.get("userPrincipalName") or user.get("id")).lower()
+        display, ip = user.get("displayName") or actor, user.get("ipAddress") or ""
+    elif app.get("servicePrincipalId"):
+        actor = f"sp:{app['servicePrincipalId']}"
+        display, ip = app.get("displayName") or actor, ""
+    else:
+        return None
+    targets = tuple(t.get("displayName") or t.get("userPrincipalName") or t.get("id") or "?"
+                    for t in (p.get("targetResources") or []) if isinstance(t, dict))
+    return AuditEvent(ts=ts, id=p.get("id") or rec.get("correlationId") or "", activity=activity, actor=actor,
+                      actor_display=display, ip=ip or rec.get("callerIpAddress") or "", targets=targets,
+                      result=str(p.get("result") or rec.get("resultType") or ""))
+
+
+def read_audits(paths: Iterable[str | Path]) -> list[AuditEvent]:
+    """AuditLogs records from the same Event Hub captures as the sign-ins, de-duplicated on id."""
+    seen: set[str] = set()
+    out = []
+    for rec in iter_records(paths):
+        a = record_to_audit(rec)
+        if a is None:
+            continue
+        if a.id:
+            if a.id in seen:
+                continue
+            seen.add(a.id)
+        out.append(a)
+    out.sort(key=lambda a: (a.ts, a.id))
+    return out
