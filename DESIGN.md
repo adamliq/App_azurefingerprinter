@@ -423,7 +423,10 @@ consent, a new secret on an app, a registered device, a new MFA method, a role. 
 is streamed to the same Event Hub, `read_audits` reads it. Each change joins the session of the
 identity that made it, if that session started before the change and ended at most
 `audit_after` (2 h) before it. Each identity learns its own changes, so admins' routine work is
-not flagged. A change an identity never made before is `risky_change`. In the demo:
+not flagged. In real records `displayName` is often null (see the sample in `tests/fixtures/`),
+so targets are named by UPN, and a group, role or app is named from the `Group.DisplayName`,
+`Role.DisplayName`... entries in `modifiedProperties`. "Add member to group" is watched at
+severity 1 only: it is routine admin work, but groups carry access. A change an identity never made before is `risky_change`. In the demo:
 
 * Jane's replayed session adds a secret to `svc-payroll-sync`. The secret is used from
   DigitalOcean that afternoon.

@@ -344,10 +344,39 @@ class AuditEvent:
     ip: str
     targets: tuple[str, ...]
     result: str
+    user_agent: str = ""
 
     def to_dict(self) -> dict:
         return {"ts": self.ts, "activity": self.activity, "targets": list(self.targets), "ip": self.ip,
-                "result": self.result}
+                "result": self.result, "user_agent": self.user_agent}
+
+
+def _audit_targets(resources) -> tuple[str, ...]:
+    """Readable names of what a change touched. displayName is often null in AuditLogs: fall back
+    to the UPN, and take group/role/app names from modifiedProperties ("Group.DisplayName" on the
+    user who was added). An id is only used when nothing better names the target."""
+    names: list[str] = []
+    named_by_props: set[str] = set()
+    for t in resources or []:
+        if not isinstance(t, dict):
+            continue
+        for mp in t.get("modifiedProperties") or []:
+            k = (mp or {}).get("displayName") or ""
+            if k.endswith(".DisplayName") and mp.get("newValue"):
+                v = str(mp["newValue"]).strip().strip('"')
+                if v:
+                    kind = k.split(".", 1)[0]
+                    names.append(f"{kind.lower()} {v}")
+                    named_by_props.add(kind.lower())
+    out: list[str] = []
+    for t in resources or []:
+        if not isinstance(t, dict):
+            continue
+        n = t.get("displayName") or t.get("userPrincipalName")
+        if not n and str(t.get("type", "")).lower() in named_by_props:
+            continue  # named above, from the other target's modifiedProperties
+        out.append(n or t.get("id") or "?")
+    return tuple(dict.fromkeys(out + names))
 
 
 def record_to_audit(rec: dict) -> AuditEvent | None:
@@ -371,11 +400,11 @@ def record_to_audit(rec: dict) -> AuditEvent | None:
         display, ip = app.get("displayName") or actor, ""
     else:
         return None
-    targets = tuple(t.get("displayName") or t.get("userPrincipalName") or t.get("id") or "?"
-                    for t in (p.get("targetResources") or []) if isinstance(t, dict))
+    targets = _audit_targets(p.get("targetResources"))
     return AuditEvent(ts=ts, id=p.get("id") or rec.get("correlationId") or "", activity=activity, actor=actor,
                       actor_display=display, ip=ip or rec.get("callerIpAddress") or "", targets=targets,
-                      result=str(p.get("result") or rec.get("resultType") or ""))
+                      result=str(p.get("result") or rec.get("resultType") or ""),
+                      user_agent=p.get("userAgent") or "")
 
 
 def read_audits(paths: Iterable[str | Path]) -> list[AuditEvent]:

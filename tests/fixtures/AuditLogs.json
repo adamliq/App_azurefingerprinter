@@ -1,0 +1,68 @@
+{
+  "records": [
+    {
+      "time": "2026-12-15T07:02:41.1180342Z",
+      "resourceId": "/tenants/tenat123456789/providers/Microsoft.aadiam",
+      "operationName": "Add member to group",
+      "operationVersion": "1.0",
+      "category": "AuditLogs",
+      "tenantId": "tenat123456789",
+      "resultSignature": "None",
+      "durationMs": 0,
+      "callerIpAddress": "203.0.113.45",
+      "correlationId": "7e5d4c3b-2a19-4f08-8e7d-6c5b4a392817",
+      "Level": 4,
+      "properties": {
+        "id": "Directory_7e5d4c3b-2a19-4f08-8e7d-6c5b4a392817_K9QX2_118402331",
+        "category": "GroupManagement",
+        "correlationId": "7e5d4c3b-2a19-4f08-8e7d-6c5b4a392817",
+        "result": "success",
+        "resultReason": "",
+        "activityDisplayName": "Add member to group",
+        "activityDateTime": "2026-12-15T07:02:41.1180342+00:00",
+        "loggedByService": "Core Directory",
+        "operationType": "Assign",
+        "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+        "initiatedBy": {
+          "user": {
+            "id": "f0e1d2c3-b4a5-4968-8776-655443322110",
+            "displayName": null,
+            "userPrincipalName": "it.admin@contoso.com.au",
+            "ipAddress": "203.0.113.45",
+            "roles": []
+          }
+        },
+        "targetResources": [
+          {
+            "id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "displayName": null,
+            "type": "User",
+            "userPrincipalName": "jane.citizen@contoso.com.au",
+            "modifiedProperties": [
+              {
+                "displayName": "Group.ObjectID",
+                "oldValue": null,
+                "newValue": "\"5b4a3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d\""
+              },
+              {
+                "displayName": "Group.DisplayName",
+                "oldValue": null,
+                "newValue": "\"SG-Finance-Users\""
+              }
+            ],
+            "administrativeUnits": []
+          },
+          {
+            "id": "5b4a3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+            "displayName": null,
+            "type": "Group",
+            "modifiedProperties": [],
+            "groupType": "unifiedGroups",
+            "administrativeUnits": []
+          }
+        ],
+        "additionalDetails": []
+      }
+    }
+  ]
+}

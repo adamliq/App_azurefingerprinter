@@ -617,3 +617,33 @@ def test_audit_changes_join_the_session_that_made_them(demo_data):
     admins = {f"{u}@contoso.com.au" for u in ("liam.jones", "grace.thomas", "max.murphy")}
     assert not admins & set(by)
     assert any(a.audits for a in live if a.entity in admins)
+
+
+AUDIT_FIX = FIX / "AuditLogs.json"
+
+
+def test_parse_audit_fixture():
+    """The supplied AuditLogs sample: displayName is null, the group's name is only in modifiedProperties."""
+    (a,) = read_audits([AUDIT_FIX])
+    assert a.activity == "Add member to group" and a.actor == "it.admin@contoso.com.au"
+    assert a.ip == "203.0.113.45" and a.result == "success" and a.user_agent.startswith("Mozilla/5.0")
+    assert a.targets == ("jane.citizen@contoso.com.au", "group SG-Finance-Users")
+    assert not list(read_signins([AUDIT_FIX]))  # never mistaken for a sign-in
+
+
+def test_audit_fixture_through_sink_and_join(tmp_path):
+    sink = JsonlSink(tmp_path / "out")
+    assert sink.write_bodies([AUDIT_FIX.read_bytes()]) == 1 and sink.stats["AuditLogs"] == 1
+    # the admin signed in from the office a few minutes before making the change
+    rec = json.loads(USER_FIX.read_text())["records"][0]
+    p = rec["properties"]
+    p.update(userPrincipalName="it.admin@contoso.com.au", createdDateTime="2026-12-15T06:55:00Z")
+    rec["time"] = "2026-12-15T06:55:00Z"
+    cfg = Config()
+    aggs = to_aggs(sessionize([record_to_signin(rec)], cfg), cfg, read_audits([AUDIT_FIX]))
+    (agg,) = [a for a in aggs if a.entity == "it.admin@contoso.com.au"]
+    assert [x["activity"] for x in agg.audits] == ["Add member to group"]
+    from entraprint.baseline import ProfileStore
+    fp = fingerprint_agg(agg, ProfileStore(), cfg)  # an identity with no history of group changes
+    change = next(s for s in fp.signals if s.kind == "risky_change")
+    assert change.severity == 1 and "SG-Finance-Users" in change.text

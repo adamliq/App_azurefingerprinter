@@ -100,6 +100,7 @@ RISKY_AUDIT_ACTIVITIES = {
     "user registered all required security info": 2,
     "admin registered security info": 2,
     "add member to role": 3,
+    "add member to group": 1,  # routine for admins (learned); weak, but groups carry access
     "add eligible member to role": 3,
     "add user": 2,
     "update conditional access policy": 3,
