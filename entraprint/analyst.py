@@ -100,6 +100,7 @@ _TECHNIQUES = {
     "ca_not_applied": "T1078.004 Valid Accounts: Cloud Accounts",
     "trusted_location_mfa_skip": "T1078.004 Valid Accounts: Cloud Accounts",
     "credential_validation": "T1110.003 Brute Force: Password Spraying",
+    "distributed_spray": "T1110.003 Brute Force: Password Spraying",
     "client_id_spoofing": "T1110.003 Brute Force: Password Spraying (spoofed client ids)",
     "machine_tempo": "T1110 Brute Force",
     "session_multi_network": "T1550.004 Use Alternate Authentication Material: Web Session Cookie",
@@ -124,6 +125,10 @@ def build_prompt(anomaly: dict, anomaly_type: str) -> str:
             "Return your assessment in the required JSON format.")
 
 
+_CHURN = {"novel_app", "novel_resource", "rare_app", "novel_client", "novel_platform", "dev_tool_client",
+          "unusual_hour", "risky_change", "new_identity"}
+
+
 def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
     factors = []
     present = {s["kind"] for s in anomaly["signals"]}
@@ -142,6 +147,15 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
         factors.append({"score_modifier": 1,
                         "explanation": f"Very low similarity to any baseline session ({anomaly['nn_score']})"})
     score = max(0, min(10, sum(f["score_modifier"] for f in factors)))
+    # New apps, resources and devices from a known network are everyday churn (a new laptop, a first
+    # Azure CLI login): on their own they can make a session suspicious but never likely malicious.
+    if anomaly_type != "CLUSTER" and anomaly["signals"] and all(
+            s["kind"] in _CHURN and (s["kind"] != "risky_change" or s["severity"] <= 1)
+            for s in anomaly["signals"]):
+        if score > 6:
+            factors.append({"score_modifier": 6 - score, "explanation":
+                            "Only new apps, resources or self-service changes from known networks: capped at suspicious"})
+            score = 6
     verdict = "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
     kinds = {s["kind"] for s in anomaly["signals"]}
     techniques = {_TECHNIQUES[k] for k in kinds if k in _TECHNIQUES}
@@ -176,6 +190,10 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
         if feats.get("accounts_tested"):
             acts.append("Tell the tested users their password is being sprayed; enforce phishing-resistant MFA and "
                         "block legacy authentication and ROPC for them first")
+        if "distributed_spray" in kinds:
+            acts.append("One source of a spray spread over many residential networks: blocking networks won't help. "
+                        "List every account the spray tried (the other sources), reset any that later sign in from "
+                        "an unusual network, and require phishing-resistant MFA for them")
         if "client_id_spoofing" in kinds:
             acts.append("Random client ids get past app-scoped Conditional Access: make sure an 'All resources' "
                         "policy covers every sign-in")

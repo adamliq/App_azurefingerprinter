@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .aggregate import SessionAgg, aggregate, attach_audits
+from .aggregate import SessionAgg, aggregate, attach_audits, mark_spray
 from .baseline import ProfileStore
 from .config import Config
 from .embed import Embedder, get_embedder
@@ -23,6 +23,7 @@ def to_aggs(sessions: list[Session], cfg: Config, audits=None) -> list[SessionAg
     aggs = [aggregate(s, cfg) for s in sessions]
     if audits:
         attach_audits(aggs, audits, cfg)
+    mark_spray(aggs, cfg)
     return aggs
 
 

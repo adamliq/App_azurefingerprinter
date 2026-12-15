@@ -48,6 +48,20 @@ From the research report (reports/AI attacks on Entra from outside.md):
   * 14 users         - client-id spoofing spray from Cloudflare: one ROPC attempt per
                        account, each with a random app id; two passwords are right (700016).
                        Invisible per account, one source session              (OUTLIER)
+Round 3 (attacks the report describes, and benign look-alikes of the new signals):
+  * grace.thomas     - ConsentFix: she pastes an Azure CLI sign-in URL; the code is redeemed
+                       from a cloud workflow                                  (OUTLIER)
+  * leaked secrets   - an agent tries GitHub-leaked secrets for three tenant apps from Contabo
+                       (7000215), then the Acme vendor app's secret works      (OUTLIER x2)
+  * svc-hr-connector - its certificate stolen: it creates a throwaway user, which signs in by
+                       ROPC with curl seconds later, cycling clients (AntiFox) (OUTLIER x2)
+  * cooper.scott     - quiet session replay: same city, residential ISP, his own browser user
+                       agent; only the sessionId ties it to his laptop        (OUTLIER)
+  * 12 users         - low-and-slow residential spray, one browser attempt per account from
+                       a different Australian ISP each: a KNOWN GAP, expected to be missed
+  * benign: sienna.baker joins a new laptop at the office; max.murphy (admin) uses Azure
+    CLI for the first time; liam.jones (admin) moves from the office to a cafe mid-session.
+
 Every user sign-in carries a sessionId (one per device per day); stolen sessions and
 tokens are replayed under the victim's sessionId. AuditLogs records are written too:
 admins' routine changes in the baseline, and the attackers' consents, new credentials,
@@ -648,6 +662,8 @@ def leaked_secret(w: Writer, day: datetime) -> None:
 
 # ------------------------------------------------------------------ from the research report
 BROKER = ("29d9ed98-a469-4536-ade2-f981bc1d605e", "Microsoft Authentication Broker")
+AZ_CLI = ("04b07795-8ddb-461a-bbee-02f9e1bf7b46", "Microsoft Azure CLI")
+GRAPH_CLI = ("14d82eec-204b-4c2f-b7e8-296a70dab67e", "Microsoft Graph Command Line Tools")
 R_DRS = ("01cb2876-7ebd-4aa4-9cc9-d28bd4d359a9", "Device Registration Service")
 
 
@@ -698,6 +714,158 @@ def client_id_spray(w: Writer, victims: list[User], day: datetime) -> None:
                failure="Application with identifier was not found in the directory." if right
                else "Invalid username or password or Invalid on-premise username or password.")
         t += rng.uniform(150, 420)
+
+
+# ------------------------------------------------------------------ round 3
+def consentfix(w: Writer, u: User, day: datetime) -> None:
+    """ConsentFix: Grace is talked into signing in to Azure CLI and pasting the localhost URL (with
+    its authorization code) into a page; a Node.js workflow on AWS redeems the code at once."""
+    rng = w.rng
+    start = (day + timedelta(hours=8, minutes=10)).timestamp()
+    end = work_session(w, u, start, 8.5, OFFICE_NET)
+    d = _desktop(u)
+    t = (day + timedelta(hours=10, minutes=40)).timestamp()
+    sid = sid_for(u, d["os_"], d["browser"], t)
+    w.user(t, u, AZ_CLI, R_ARM, OFFICE_NET, interactive=True, client="Mobile Apps and Desktop clients",
+           mfa="Previously satisfied", sid=sid, **d)
+    workflow = ("192.0.2.40", 16509, "Ashburn", "Virginia", "US", 39.0438, -77.4874)
+    node = dict(ua="node", os_="", browser="", managed=False, sid=sid)
+    for res in (R_ARM, R_GRAPH, R_ARM, R_KV, R_GRAPH, R_KV):
+        t += rng.uniform(20, 90)
+        w.user(t, u, AZ_CLI, res, workflow, interactive=False, client="Mobile Apps and Desktop clients", **node)
+    assert t < end
+
+
+def leaked_secrets(w: Writer, day: datetime) -> None:
+    """An agent with client secrets scraped from GitHub: three tenant apps reject theirs (7000215);
+    the multi-tenant vendor app's secret works, and it reads mail through Graph."""
+    rng = w.rng
+    contabo = ("192.0.2.222", 51167, "Nuremberg", "Bavaria", "DE", 49.4521, 11.0767)
+    t = (day + timedelta(hours=3, minutes=5)).timestamp()
+    for sp in (PAYROLL, MONITOR, DEPLOY):
+        w.workload(t, {**sp, "cred": "clientSecret", "ca": None}, R_GRAPH, contabo, error=7000215,
+                   cred_key="")
+        t += rng.uniform(2, 6)
+    for res in (R_GRAPH, R_GRAPH, R_EXO, R_GRAPH, R_EXO, R_GRAPH):
+        t += rng.uniform(5, 30)
+        w.workload(t, ACME, res, contabo)
+
+
+def disposable_user(w: Writer, day: datetime) -> None:
+    """AntiFox (Abnormal, attributed with moderate confidence to ARTEX): the HR connector's stolen
+    certificate is used to create a user, which signs in by ROPC seconds later, cycling client apps
+    until one works, and is disabled five minutes after."""
+    rng = w.rng
+    vps = ("192.0.2.90", 62240, "London", "England", "GB", 51.5072, -0.1276)
+    t = (day + timedelta(hours=4, minutes=15)).timestamp()
+    w.workload(t, HR, R_GRAPH, vps)
+    w.workload(t + 2, HR, R_GRAPH, vps)
+    t += rng.uniform(3, 6)
+    tmp = Ghost(f"svc-sync-7f3a@{DOMAIN}", "svc-sync-7f3a", _uuid(rng))
+    w.audit(t, "Add user", HR, vps[0], [(tmp.upn, "User")], "UserManagement")
+    curl = dict(ua="curl/7.88.1", os_="", browser="", managed=False, protocol="ropc",
+                requirement="singleFactorAuthentication")
+    t += rng.uniform(6, 9)
+    w.user(t, tmp, AZ_PS, R_ARM, vps, interactive=True, client="Mobile Apps and Desktop clients", error=53003,
+           failure="Access has been blocked by Conditional Access policies.", ca_block=CA001, **curl)
+    for app, res in [(GRAPH_CLI, R_GRAPH), (TEAMS, R_TEAMS), (GRAPH_CLI, R_GRAPH)]:
+        t += rng.uniform(2, 5)
+        w.user(t, tmp, app, res, vps, interactive=True, client="Mobile Apps and Desktop clients", **curl)
+    w.workload(t + 290, HR, R_GRAPH, vps)
+    w.audit(t + 300, "Disable account", HR, vps[0], [(tmp.upn, "User")], "UserManagement")
+
+
+def quiet_replay(w: Writer, u: User, day: datetime) -> None:
+    """A stolen refresh token replayed through a residential proxy in Cooper's own city, with his
+    own browser's user agent, touching only what he uses. Only the sessionId gives it away."""
+    rng = w.rng
+    start = (day + timedelta(hours=8, minutes=5)).timestamp()
+    net = OFFICE_NET if u.office else u.home
+    end = work_session(w, u, start, 8.5, net)
+    d = _desktop(u)
+    asn = next(a for a in HOME_ASNS if a not in (u.home[1], OFFICE_NET[1]))
+    proxy = ("198.51.100.250", asn, *u.home[2:])
+    t = (day + timedelta(hours=12, minutes=30)).timestamp()
+    for app, res in [(OFFICE, R_EXO), (ONEDRIVE, R_SPO), (OFFICE, R_EXO), (TEAMS, R_TEAMS), (OFFICE, R_EXO)]:
+        t += rng.uniform(300, 900)
+        dd = d if app != TEAMS else dict(ua=UA_TEAMS, os_=d["os_"], browser="Rich Client 5.2.0")
+        w.user(t, u, app, res, proxy, interactive=False, client="Mobile Apps and Desktop clients",
+               managed=False, sid=sid_for(u, d["os_"], d["browser"], t), **dd)
+    assert t < end
+
+
+def residential_spray(w: Writer, victims: list[User], day: datetime) -> None:
+    """CovertNetwork-1658 style: one browser sign-in attempt per account, each from a different
+    residential ISP, spread over the day. Nothing about any one attempt, IP or network stands out;
+    only distributed_spray, which looks across sources, catches it (DESIGN.md, section 9)."""
+    rng = w.rng
+    isps = [(38285, "Sydney"), (9443, "Melbourne"), (135887, "Brisbane"), (4739, "Adelaide"), (24093, "Perth"),
+            (10143, "Sydney"), (133612, "Melbourne"), (17746, "Sydney"), (45671, "Brisbane"), (55803, "Perth"),
+            (4826, "Melbourne"), (18200, "Sydney")]
+    geo = {"Sydney": (-33.87, 151.21), "Melbourne": (-37.81, 144.96), "Brisbane": (-27.47, 153.03),
+           "Adelaide": (-34.93, 138.6), "Perth": (-31.95, 115.86)}
+    t = (day + timedelta(hours=7)).timestamp()
+    for i, u in enumerate(victims):
+        asn, city = isps[i % len(isps)]
+        net = (f"198.51.100.{120 + i}", asn, city, "", "AU", *geo[city])
+        w.user(t, u, OFFICEHOME, R_GRAPH, net, interactive=True, client="Browser", error=50126,
+               failure="Invalid username or password or Invalid on-premise username or password.",
+               managed=False, **_desktop(u))
+        t += rng.uniform(1800, 3000)
+
+
+def new_laptop(w: Writer, u: User, day: datetime) -> None:
+    """Benign: Sienna's new laptop is joined at the office: a device-registration token, a "Register
+    device" audit, then her day on the new device with its Primary Refresh Token."""
+    rng = w.rng
+    net = OFFICE_NET if u.office else u.home  # joined where she works
+    t = (day + timedelta(hours=8, minutes=15)).timestamp()
+    dev = _uuid(rng)
+    d = _desktop(u)
+    w.user(t, u, BROKER, R_DRS, net, interactive=True, client="Mobile Apps and Desktop clients",
+           mfa="Mobile app notification", **d)
+    w.audit(t + 20, "Register device", u, net[0], [(f"LT-{u.name.split('.')[0].upper()}-02", "Device")], "Device")
+    for app, res in [(OFFICEHOME, R_GRAPH), (OWA, R_EXO), (TEAMS, R_TEAMS), (OFFICE, R_SPO), (TEAMS, R_GRAPH),
+                     (OFFICE, R_EXO), (ONEDRIVE, R_SPO), (OFFICE, R_EXO)]:
+        t += rng.uniform(300, 2400)
+        dd = d if app != TEAMS else dict(ua=UA_TEAMS, os_=d["os_"], browser="Rich Client 5.2.0")
+        w.user(t, u, app, res, net, interactive=app in (OFFICEHOME, OWA), client="Browser" if app in (
+               OFFICEHOME, OWA) else "Mobile Apps and Desktop clients", incoming="primaryRefreshToken",
+               device_id=dev, **dd)
+
+
+def admin_first_cli(w: Writer, u: User, day: datetime) -> None:
+    """Benign: Max, an admin, uses Azure CLI for the first time, from where he works, during his day."""
+    rng = w.rng
+    net = OFFICE_NET if u.office else u.home
+    start = (day + timedelta(hours=8, minutes=0)).timestamp()
+    end = work_session(w, u, start, 8.5, net)
+    d = _desktop(u)
+    t = (day + timedelta(hours=14)).timestamp()
+    w.user(t, u, AZ_CLI, R_ARM, net, interactive=True, client="Mobile Apps and Desktop clients",
+           mfa="Mobile app notification", **d)
+    for _ in range(4):
+        t += rng.uniform(60, 600)
+        w.user(t, u, AZ_CLI, R_ARM, net, interactive=False, client="Mobile Apps and Desktop clients", **d)
+    assert t < end
+
+
+def cafe(w: Writer, u: User, day: datetime) -> None:
+    """Benign: Liam works at the office in the morning and from a cafe after lunch, on the same laptop
+    (one sessionId, two networks: the café's ISP is new for him)."""
+    rng = w.rng
+    start = (day + timedelta(hours=8, minutes=5)).timestamp()
+    t = work_session(w, u, start, 4, OFFICE_NET if u.office else u.home)
+    cafe_net = ("198.51.100.99", 7545 if u.home[1] != 7545 else 4804, "Sydney", "New South Wales", "AU",
+                -33.88, 151.2)
+    d = _desktop(u)
+    apps = [(TEAMS, R_TEAMS), (OFFICE, R_EXO), (ONEDRIVE, R_SPO), (OFFICE, R_EXO)]
+    for _ in range(6):
+        t += rng.uniform(600, 1800)
+        app, res = rng.choice(apps)
+        dd = d if app != TEAMS else dict(ua=UA_TEAMS, os_=d["os_"], browser="Rich Client 5.2.0")
+        w.user(t, u, app, res, cafe_net, interactive=False, client="Mobile Apps and Desktop clients",
+               sid=sid_for(u, d["os_"], d["browser"], t), **dd)
 
 
 # ------------------------------------------------------------------ outside the tenant
@@ -825,9 +993,11 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
 
     wl = Writer(rng)
     live = day0 + timedelta(days=days)
-    jane, ben, isla, mia, james, sophie, ruby = (by_name[n] for n in (
-        "jane.citizen", "ben.nguyen", "isla.johnson", "mia.martin", "james.king", "sophie.davis", "ruby.kelly"))
-    users_day(wl, live, users, skip={x.name for x in (jane, ben, isla, mia, james, sophie, ruby)}, routine=False)
+    jane, ben, isla, mia, james, sophie, ruby, grace, cooper, sienna, maxm, liam = (by_name[n] for n in (
+        "jane.citizen", "ben.nguyen", "isla.johnson", "mia.martin", "james.king", "sophie.davis", "ruby.kelly",
+        "grace.thomas", "cooper.scott", "sienna.baker", "max.murphy", "liam.jones"))
+    users_day(wl, live, users, skip={x.name for x in (jane, ben, isla, mia, james, sophie, ruby, grace, cooper,
+                                                      sienna, maxm, liam)}, routine=False)
     workloads_day(wl, live)
     outside_day(wl, live, users)
     aitm(wl, jane, live)
@@ -847,6 +1017,15 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
     # from the research report
     device_code_phish(wl, ruby, live)
     client_id_spray(wl, users[23:37], live)  # ethan.wright ... (14 accounts)
+    # round 3
+    consentfix(wl, grace, live)
+    leaked_secrets(wl, live)
+    disposable_user(wl, live)
+    quiet_replay(wl, cooper, live)
+    residential_spray(wl, users[23:35], live)  # 12 of the client-id spray's accounts, later that day
+    new_laptop(wl, sienna, live)
+    admin_first_cli(wl, maxm, live)
+    cafe(wl, liam, live)
     live_path = out_dir / "live.jsonl"
     wl.write(live_path, duplicate=3)
     return base_path, live_path

@@ -453,13 +453,66 @@ agents fingerprint apart from people.
 
 The parser already keeps `uniqueTokenIdentifier` for the first of these.
 
-## 9. Detection
+## 9. A third round of scenarios
+
+Eight more scenarios went into the demo tenant: five attacks taken from the research report and
+three benign sessions that look like them. Each was built first, run against the detector as it
+stood, and only then was the detector changed.
+
+| Scenario | What happens | Result |
+|---|---|---|
+| ConsentFix (Grace) | She pastes an Azure CLI authorisation code into a phishing page; a Node.js client on AWS redeems it with her session | *likely malicious*: `session_multi_network`, `dev_tool_client`, `impossible_travel` |
+| Leaked secrets | Secrets scraped from a repository, tried from Contabo: three are wrong (7000215), the vendor app's works and reads mail | the source network: `credential_validation` (3 apps); Acme Meeting Rooms: *likely malicious* |
+| Disposable user (AntiFox) | The HR connector's stolen credential creates a user, which signs in by ROPC from the same VPS, cycles clients past Conditional Access and is disabled | HR app: `risky_change` "Add user"; the new user: `ca_evasion`, `new_identity`; both *likely malicious* |
+| Quiet session replay (Cooper) | His session cookie, replayed from a residential proxy in Australia, Microsoft apps only | *suspicious*: only `session_multi_network` ties it together |
+| Residential spray | One wrong password for each of 12 accounts, each from a different Australian ISP, one every 30-50 minutes | **was missed** (see below); now each source: `distributed_spray`, *suspicious* |
+| New laptop (Sienna), benign | Device registration, a "Register device" audit, then her day with the new device's PRT | was *likely malicious*; now *suspicious* |
+| First Azure CLI (Max), benign | An admin's first Azure CLI sign-in, from his usual network | *suspicious* (`dev_tool_client`) |
+| Café Wi-Fi (Liam), benign | His browser session continues on a café's network | *suspicious* (risk 4-5, `session_multi_network`); on seed 7 the tuned threshold drops it |
+
+What changed in the detector:
+
+* **`distributed_spray`.** The residential spray was invisible: each source tried one account,
+  so no per-source threshold could fire, and every source session was flagged only as a rare
+  network and triaged *benign*. On one seed only 4 of 14 sources were flagged at all. `mark_spray`
+  (in `aggregate.py`) now looks across sources. A *stray* source tried only wrong passwords, for at
+  most `spray_max_accounts` (2) real accounts, none of which signed in successfully from that
+  network. A user's own typo is followed by their success from the same network, so it is never
+  stray. `spray_sources` (6) stray sources with different accounts within `spray_window` (24 h)
+  are a distributed spray, and each one carries the signal. The 12 sources still don't form a
+  cluster, because each fingerprint names its own network. They are listed as 12 findings
+  with the same text. The analyst's actions say that blocking networks won't help.
+* **Everyday churn is capped at *suspicious*.** Sienna's new laptop added up to 7: new app,
+  new resource, an app no one else uses (the Authentication Broker), and a self-service device
+  registration. A session whose only signals are new apps, resources, clients, platforms or dev
+  tools, unusual hours or a severity-1 change can now reach 6 at most. Any network, country,
+  session-lineage, Conditional Access or credential signal lifts the cap.
+* **Wording.** `hosting_network` on a source session says "Sign-in attempts", not "User
+  sign-ins": the leaked secrets were apps.
+
+What this round shows about the limits:
+
+* **Cooper's replay** stays *suspicious* (risk 5). Nothing about it is unusual except one session
+  id seen from two networks. A residential proxy in the user's own country defeats every
+  location signal. `session_multi_network` is the only thing that catches it, and it needs the
+  `sessionId` field, which non-interactive rows don't always carry.
+* **The spray's accounts.** Three of the 12 accounts also appear as *suspicious* user
+  sessions, with one failed attempt from a new network. The source sessions are the better
+  lead, and the actions name every account the spray tried.
+* **The look-alikes.** Sienna and Max are real changes that someone should confirm, so
+  *suspicious* is the honest verdict. Liam's café hop cannot be told apart from Cooper's replay
+  by the session alone: both are one session id on a new residential network. It lands at risk
+  4 to 5, next to Cooper's 5. A bigger gap would need to know whether the user's device was
+  on that network: Intune or Defender device data, which entraprint doesn't read.
+
+## 10. Detection
 
 The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities:
 
 * **Outlier.** The nearest-neighbour score across the whole baseline is below
   `outlier_threshold`. The default is 0.90. On the demo tenant, across six seeds, every planted
-  attack scores ≤0.81, every benign session ≥0.96, and `tune` picks 0.83 to 0.89. Run `tune --apply` on your own baseline.
+  attack scores ≤0.84, every ordinary benign session ≥0.96, and `tune` picks 0.83 to 0.89. The
+  three benign look-alikes of section 9 score 0.62 to 0.87 on purpose. Run `tune --apply` on your own baseline.
 * **Cluster.** Sessions of **different identities** reach similarity ≥0.97. The cluster needs
   ≥3 identities, each member must carry a signal of severity ≥2, and no member may have a
   near-exact baseline match (≥0.98). This is the password-spray and phishing-campaign pattern.
@@ -468,7 +521,7 @@ The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities
 * **Learning.** `detect --learn` folds unflagged sessions into the baseline, in time order.
   Flagged sessions are never learned automatically.
 
-## 10. AI analyst
+## 11. AI analyst
 
 The analyst is the same as fortiprint's, with an identity-specific system prompt:
 
@@ -495,7 +548,7 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
     session revocation) and block the device-code flow;
   * for a `risky_change`, undo the consent, credential, device or MFA method first.
 
-## 11. Deployment notes and limitations
+## 12. Deployment notes and limitations
 
 * **Licensing and latency.** User sign-in logs need Entra ID P1/P2. Diagnostic settings deliver
   within minutes, but a sign-in can arrive late, so run `detect` on windows that have settled.

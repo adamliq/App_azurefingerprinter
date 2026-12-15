@@ -85,6 +85,10 @@ DEVICE_REGISTRATION_RESOURCES = {
 # on activityDisplayName, case-insensitively, as a prefix. Severity of a first occurrence for an
 # identity.
 AUDIT_CATEGORIES = {"AuditLogs"}
+# Changes people make for themselves. From a network the person normally uses they are weak
+# evidence (severity 1); from anywhere else they keep their full severity.
+SELF_SERVICE_AUDIT = ("register device", "add registered owner to device", "user registered security info",
+                      "user registered all required security info")
 RISKY_AUDIT_ACTIVITIES = {
     "consent to application": 3,
     "add app role assignment to service principal": 3,
@@ -229,16 +233,20 @@ class Config:
     ca_probe_attempts: int = 3     # distinct sign-in combinations CA refused = gap hunting
     sources: bool = True           # also group credential-validating failures per source network
     validation_accounts: int = 5   # accounts tested from one network = credential validation
+    validation_apps: int = 3       # apps whose secrets were tried from one network (ARTEX: >=3 an hour)
     spoofed_client_ids: int = 10   # distinct unknown client ids (700016) from one network
     tempo_window: float = 30.0     # seconds
     tempo_events: int = 8          # interactive/failed sign-ins within tempo_window = machine speed
+    spray_sources: int = 6         # stray wrong-password sources (each few accounts) within spray_window
+    spray_max_accounts: int = 2    #   ... a stray source tries at most this many accounts
+    spray_window: float = 86400.0  #   = distributed (residential proxy) spray; 0 sources turns it off
     audit_after: float = 7200.0    # AuditLogs changes up to this long after a session belong to it
     warmup_days: float = 3.0       # identities/apps first seen this early in the baseline already existed
     hosting_asns: list[int] = field(default_factory=list)  # extra hosting/VPS ASNs for your region
 
     # --- detection ------------------------------------------------------------
     # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1-5, 7) every planted
-    # attack scores <= 0.81 and every benign session >= 0.96 (DESIGN.md, section 9);
+    # attack scores <= 0.84 and every ordinary benign session >= 0.96 (DESIGN.md, section 10);
     # `tune` picks 0.83-0.89.
     # Re-run `tune` on your own baseline.
     outlier_threshold: float = 0.90

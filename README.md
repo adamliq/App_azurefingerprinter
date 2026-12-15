@@ -35,7 +35,7 @@ design.
 
 ```bash
 pip install -e .                    # numpy only; add [eventhub] for the consumer, [claude] for the Claude analyst
-entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 13 planted scenarios
+entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 21 planted scenarios
 
 entraprint baseline sample_data/baseline.jsonl --state state
 entraprint tune --state state --apply           # optional: threshold from the baseline's own distribution
@@ -46,8 +46,8 @@ The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly t
 sign-in samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
 The demo's AuditLogs records use the same envelope as the AuditLogs sample there, but simpler
 targets (a real record often has `displayName: null` and names things in `modifiedProperties`).
-Expected result after `tune --apply` (103 live sessions, no false positives; one line per
-finding kind, signals trimmed):
+Expected result after `tune --apply` (118 live sessions, 72 flagged, no ordinary session
+flagged; one line per finding kind, signals trimmed):
 
 ```
 [OUTLIER] Sign-in attempts from AS13335 [probe:AS13335] @2026-12-14 14:40:00Z  nn=0.2633  risk=10/10 LIKELY_MALICIOUS
@@ -72,13 +72,29 @@ finding kind, signals trimmed):
     - [structure] Changes this identity never made before: Update application – Certificates and secrets management (svc-payroll-sync)
 [OUTLIER] isla.johnson@contoso.com.au @2026-12-14 21:50:00Z  nn=0.5091  risk=10/10 LIKELY_MALICIOUS
     - [pace] Sign-in method cycling from 198.51.100.231: 3 methods tried (...), then one succeeded
+[OUTLIER] Acme Meeting Rooms [sp:4e3d2c1b-...] @2026-12-14 16:05:23Z  nn=0.585  risk=10/10 LIKELY_MALICIOUS
+    - [novelty] First sign-in from countries: DE
+[OUTLIER] svc-hr-connector [sp:5a4b3c2d-...] @2026-12-14 17:15:00Z  nn=0.4921  risk=10/10 LIKELY_MALICIOUS
+    - [structure] Changes this identity never made before: Add user (svc-sync-7f3a@contoso.com.au)
+[OUTLIER] svc-sync-7f3a@contoso.com.au @2026-12-14 17:15:13Z  nn=0.3562  risk=10/10 LIKELY_MALICIOUS
+    - [structure] Got past Conditional Access by changing the sign-in: Microsoft Azure PowerShell on none/curl refused, then Microsoft Graph Command Line Tools ...
+[OUTLIER] grace.thomas@contoso.com.au @2026-12-14 21:10:00Z  nn=0.5488  risk=10/10 LIKELY_MALICIOUS
+    - [structure] One sign-in session used from 2 networks (AS1221, AS16509 Amazon AWS), AS16509 Amazon AWS new for this identity: session or token replay
 [OUTLIER] svc-payroll-sync [sp:9f8e7d6c-...] @2026-12-15 03:30:00Z  nn=0.4686  risk=10/10 LIKELY_MALICIOUS
 [OUTLIER] svc-monitoring [sp:2b3c4d5e-...] @2026-12-15 05:04:47Z  nn=0.4813  risk=10/10 LIKELY_MALICIOUS
 [OUTLIER] dan.kowalski@fabrikam-supplies.com @2026-12-15 12:30:00Z  nn=0.5748  risk=10/10 LIKELY_MALICIOUS
 [OUTLIER] sophie.davis@contoso.com.au @2026-12-14 15:30:00Z  nn=0.7961  risk=7/10 LIKELY_MALICIOUS
 [OUTLIER] mia.martin@contoso.com.au @2026-12-14 21:35:00Z  nn=0.7801  risk=7/10 LIKELY_MALICIOUS
     - [structure] Changes this identity never made before: Consent to application (MeetingMind AI Notetaker)
-[OUTLIER] ben.nguyen@contoso.com.au @2026-12-14 19:41:41Z  nn=0.7533  risk=6/10 SUSPICIOUS
+[OUTLIER] Sign-in attempts from AS51167 [probe:AS51167] @2026-12-14 16:05:00Z  nn=0.4907  risk=7/10 LIKELY_MALICIOUS
+    - [pace] Credentials tested against 3 accounts from one network (3 of them apps, with client secrets: svc-github-deploy, svc-monitoring, svc-payroll-sync)
+[OUTLIER] ben.nguyen@contoso.com.au @2026-12-14 19:30:17Z  nn=0.7324  risk=6/10 SUSPICIOUS
+[OUTLIER] Sign-in attempts from AS38285 [probe:AS38285] @2026-12-14 20:00:00Z  nn=0.4394  risk=6/10 SUSPICIOUS
+    - [pace] One of 12 networks that each tried a wrong password for one or two accounts within 24h (12 accounts in all, none signing in from that network): a spray spread over residential proxies
+    ...                                     (+11 more sources of the same spray)
+[OUTLIER] max.murphy@contoso.com.au @2026-12-14 21:00:00Z  nn=0.7095  risk=6/10 SUSPICIOUS
+[OUTLIER] sienna.baker@contoso.com.au @2026-12-14 21:15:00Z  nn=0.7176  risk=6/10 SUSPICIOUS
+[OUTLIER] cooper.scott@contoso.com.au @2026-12-14 21:05:00Z  nn=0.8003  risk=5/10 SUSPICIOUS
 [OUTLIER] MeetingMind AI Notetaker [sp:0d9c8b7a-...] @2026-12-14 23:20:00Z  nn=0.4766  risk=4/10 SUSPICIOUS
     ...  (+ the source sessions of the agent's and the leaked secret's refused attempts)
 ```
@@ -118,7 +134,20 @@ The planted scenarios are:
     accounts, each with a random app id. Two passwords are right (700016). No single account
     looks attacked; the source network's session does;
 * a user who works a day from Auckland on his usual laptop. This is a benign case, and it stays
-  *suspicious* even though a report-only location policy also hits it.
+  *suspicious* even though a report-only location policy also hits it;
+* a third round (DESIGN.md, section 9) of five attacks:
+  * **ConsentFix**: Grace's Azure CLI authorisation code, phished and redeemed from AWS;
+  * **leaked secrets** from a repository, tried from Contabo: three apps' secrets are wrong, and
+    the vendor app's works and reads mail;
+  * **a disposable user** (AntiFox): the HR connector's stolen credential creates a user that
+    signs in by ROPC, cycles clients past Conditional Access, and is disabled minutes later;
+  * **a quiet session replay**: Cooper's cookie replayed from a residential proxy in Australia.
+    Only the session id gives it away, so it stays *suspicious*;
+  * **a residential-proxy spray**: one wrong password per account for 12 accounts, each from a
+    different Australian ISP. No single source stands out; `distributed_spray` looks across them;
+* and three benign look-alikes: Sienna's new laptop (device registration), Max's first Azure
+  CLI sign-in, and Liam's browser session continuing on café Wi-Fi. They are flagged
+  *suspicious* at most, never *likely malicious*.
 
 The baseline also contains the ordinary versions of these: mistyped user names, a sanctioned
 third-party app registered in its publisher's tenant, the supplier's guest working normally, and

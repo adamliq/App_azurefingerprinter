@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 
 from .aggregate import SessionAgg, aggregate, fastest_hop
 from .baseline import ProfileStore, start_hour
-from .config import (CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, ERROR_NAMES, RISKY_AUDIT_ACTIVITIES, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
+from .config import (CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, ERROR_NAMES, RISKY_AUDIT_ACTIVITIES, SELF_SERVICE_AUDIT, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
                      Config, is_scripted)
 from .sessionize import Session
 
@@ -277,7 +277,8 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         if hosted:
             names = sorted({hosting[int(a)] for a in hosted})
             signals.append(Signal("novelty", "hosting_network", 2,
-                                  f"User sign-ins from hosting/VPS networks: {_short_list(names, 4)}", names, names))
+                                  f"{'Sign-in attempts' if agg.kind == 'probe' else 'User sign-ins'} from "
+                                  f"hosting/VPS networks: {_short_list(names, 4)}", names, names))
 
     # --------------------------------------------------------------- PACE
     hop = agg.travel
@@ -304,15 +305,26 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
                               f"(e.g. {_short_list(unknown, 3)})", unknown))
     tested = [t for t, v in agg.outcomes.items() if v in ("correct", "wrong")]
     confirmed = [t for t, v in agg.outcomes.items() if v == "correct"]
-    if agg.kind == "probe" and (len(tested) >= cfg.validation_accounts or (confirmed and len(tested) >= 2)):
+    apps_tested = [t for t in tested if t in agg.app_targets]
+    if agg.kind == "probe" and (len(tested) >= cfg.validation_accounts or (confirmed and len(tested) >= 2)
+                                or len(apps_tested) >= cfg.validation_apps):
         # Spread thin on purpose (one attempt per account), invisible per identity: one network, many
         # accounts. A refusal by CA, MFA or an unknown client id comes *after* the password check.
         signals.append(Signal("pace", "credential_validation",
                               3 if confirmed or len(tested) >= 4 * cfg.validation_accounts else 2,
                               f"Credentials tested against {len(tested)} accounts from one network"
+                              + (f" ({len(apps_tested)} of them apps, with client secrets: "
+                                 f"{_short_list(apps_tested, 3)})" if apps_tested else "")
                               + (f"; the password was right for {len(confirmed)} ({_short_list(confirmed, 3)}), "
                                  f"stopped only by MFA, Conditional Access or the client id" if confirmed else ""),
                               tested, ["confirmed"] if confirmed else []))
+    if agg.kind == "probe" and agg.spray:
+        sp = agg.spray
+        signals.append(Signal("pace", "distributed_spray", 3,
+                              f"One of {sp['sources']} networks that each tried a wrong password for one or two "
+                              f"accounts within {cfg.spray_window / 3600:.0f}h ({sp['accounts']} accounts in all, "
+                              f"none signing in from that network): a spray spread over residential proxies",
+                              sp["networks"], ["distributed"]))
     if len(agg.spoofed_apps) >= cfg.spoofed_client_ids:
         signals.append(Signal("structure", "client_id_spoofing", 3,
                               f"{len(agg.spoofed_apps)} client ids the tenant doesn't know (unnamed, or 700016): random "
@@ -439,7 +451,9 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
                                   f"Token for device registration: {_short_list(agg.devreg, 2)}. A registered "
                                   f"device gets a Primary Refresh Token that survives session revocation",
                                   agg.devreg))
-        new_prt = [d for d in agg.prt_devices if prof is None or d not in prof.devices]
+        # A new laptop's PRT from the office is a new laptop; from a network the user never used it is not.
+        new_prt = [d for d, ips in agg.prt_devices.items() if (prof is None or d not in prof.devices)
+                   and any(ip not in known_ips for ip in ips)]
         if new_prt:
             signals.append(Signal("structure", "new_device_prt", 3,
                                   f"Primary Refresh Token presented by a device never seen for this identity: "
@@ -456,6 +470,8 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         for a in agg.audits:
             act = a["activity"].lower()
             sev = next((v for k, v in RISKY_AUDIT_ACTIVITIES.items() if act.startswith(k)), 0)
+            if sev and act.startswith(SELF_SERVICE_AUDIT) and a.get("ip") in known_ips:
+                sev = 1  # a new device or authenticator, set up from where this person always works
             if sev and (prof is None or act not in prof.audits):
                 new_acts.append((sev, f"{a['activity']} ({_short_list(a['targets'], 2)})"
                                  if a["targets"] else a["activity"], act))

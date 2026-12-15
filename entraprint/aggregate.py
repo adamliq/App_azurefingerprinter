@@ -18,7 +18,7 @@ from .config import (CA_BLOCK_CODES, CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, DEVICE_RE
 from .parser import SignIn
 from .sessionize import Session
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _RISK_ORDER = {"none": 0, "hidden": 0, "unknownFutureValue": 0, "low": 1, "medium": 2, "high": 3}
 
 
@@ -77,6 +77,7 @@ class SessionAgg:
     last_loc: dict | None = None
     # what successful sign-ins used: only these become identity history
     ok_platforms: list[str] = field(default_factory=list)
+    ok_asns: list[int] = field(default_factory=list)             # networks with a successful sign-in
     ok_cred_keys: list[str] = field(default_factory=list)
     ok_protocols: list[str] = field(default_factory=list)
     # per source IP, in order of first appearance: what an adaptive agent changes between attempts
@@ -101,17 +102,19 @@ class SessionAgg:
     mfa_skip_apps: dict[str, int] = field(default_factory=dict)  # password-only successes an MFA policy skipped
     # sources (probe sessions): what each account tried taught the sender
     outcomes: dict[str, str] = field(default_factory=dict)       # target -> correct | wrong | unknown
+    app_targets: list[str] = field(default_factory=list)         # targets that are apps (client secrets)
     spoofed_apps: list[str] = field(default_factory=list)        # unknown client ids (700016 / no app name)
     tempo: int = 0                                                # most sign-ins within cfg.tempo_window
     # session and token lineage
     sids: dict[str, dict] = field(default_factory=dict)          # sessionId -> {"asns": [...], "uas": [...]}
     devcode_ips: list[str] = field(default_factory=list)         # IPs redeeming tokens from a device-code flow
-    prt_devices: list[str] = field(default_factory=list)         # devices presenting a Primary Refresh Token
+    prt_devices: dict[str, list[str]] = field(default_factory=dict)  # device presenting a PRT -> its IPs
     ok_devices: list[str] = field(default_factory=list)
     devreg: list[str] = field(default_factory=list)              # "<resource> from <ip>": device registration
     dev_tools: dict[str, list[str]] = field(default_factory=dict)  # dev-tool client id -> protocols used
     agent_types: list[str] = field(default_factory=list)
     audits: list[dict] = field(default_factory=list)             # AuditLogs changes made by/after this session
+    spray: dict = field(default_factory=dict)  # probe: one of many networks spraying a few accounts each
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -170,6 +173,36 @@ def attach_audits(aggs: list[SessionAgg], audits, cfg: Config) -> None:
             best.audits.append(ev.to_dict())
 
 
+def _probe_asn(entity: str) -> int | None:
+    return int(entity[8:]) if entity.startswith("probe:AS") and entity[8:].isdigit() else None
+
+
+def mark_spray(aggs: list[SessionAgg], cfg: Config) -> None:
+    """Low-and-slow spraying through residential proxies (CovertNetwork-1658, "7777"): every network
+    tries a wrong password for one or two accounts, so nothing stands out per network. Across the
+    tenant it does: a stray source tries only wrong passwords, for at most cfg.spray_max_accounts
+    real accounts, none of which then signs in from that network (a user's own typo is followed by
+    their success from the same network). cfg.spray_sources stray sources with different accounts
+    within cfg.spray_window are a distributed spray; each source session is marked."""
+    if not cfg.spray_sources:
+        return
+    ok = {(a.entity, asn) for a in aggs if a.kind == "user" for asn in a.ok_asns}
+    stray = []
+    for a in aggs:
+        asn = _probe_asn(a.entity)
+        if asn is None or not a.outcomes or len(a.outcomes) > cfg.spray_max_accounts:
+            continue
+        if all(v == "wrong" for v in a.outcomes.values()) and not any((t, asn) in ok for t in a.outcomes):
+            stray.append(a)
+    stray.sort(key=lambda a: a.start)
+    for i, a in enumerate(stray):
+        near = [b for b in stray if abs(b.start - a.start) <= cfg.spray_window]
+        accounts = {t for b in near for t in b.outcomes}
+        if len(near) >= cfg.spray_sources and len(accounts) >= cfg.spray_sources:
+            a.spray = {"sources": len(near), "accounts": len(accounts),
+                       "networks": sorted(b.entity[6:] for b in near)}
+
+
 def _loc(e: SignIn) -> dict:
     return {"ts": e.ts, "lat": e.lat, "lon": e.lon, "country": e.country, "city": e.city, "ip": e.ip}
 
@@ -200,7 +233,7 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
     cats, plats, devs, creds, protos, reqs, mfas, toks = (Counter() for _ in range(8))
     risk, risk_events, ca_fail, mfa_fail, unmanaged = "none", set(), 0, 0, 0
     locs: list[dict] = []
-    ok_plats, ok_creds, ok_protos = set(), set(), set()
+    ok_plats, ok_creds, ok_protos, ok_asns = set(), set(), set(), set()
     ip_detail: dict[str, dict] = {}
     targets, xt = Counter(), Counter()
     external_owner = guest_home = ""
@@ -210,9 +243,11 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
     ok_ca, trusted_sf, gap = set(), [], set()
     mfa_skip = Counter()
     outcomes: dict[str, str] = {}
+    app_targets: list[str] = []
     spoofed: list[str] = []
     sids: dict[str, dict] = {}
-    devcode, prts, okdev, devreg = [], [], set(), []
+    devcode, okdev, devreg = [], set(), []
+    prts: dict[str, list[str]] = {}
     dev_tools: dict[str, set] = {}
     agents = set()
     rank = {"correct": 3, "wrong": 2, "unknown": 1, "": 0}
@@ -269,6 +304,8 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         if e.success:
             if e.kind == "user":
                 ok_plats.add(e.platform)
+                if e.asn:
+                    ok_asns.add(e.asn)
             if e.cred_key:
                 ok_creds.add(e.cred_key)
             if e.protocol and e.protocol != "none":
@@ -298,6 +335,9 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
                 ca_evasions.append({"ip": e.ip, "asn": e.asn, "try": attempt, "ts": e.ts,
                                     "same_ip": any(b["ip"] == e.ip for b in ca_blocks)})
         if e.kind == "probe" and e.target:
+            if e.client in ("clientSecret", "clientAssertion", "federatedIdentityCredential") \
+                    and e.target not in app_targets:
+                app_targets.append(e.target)
             v = e.validation
             if rank[v] > rank[outcomes.get(e.target, "")]:
                 outcomes[e.target] = v
@@ -318,8 +358,10 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
                         d2["uas"].append(e.platform)
                 if e.transfer == "deviceCodeFlow" and not e.interactive and e.ip not in devcode:
                     devcode.append(e.ip)
-                if e.incoming_token == "primaryRefreshToken" and e.device_id and e.device_id not in prts:
-                    prts.append(e.device_id)
+                if e.incoming_token == "primaryRefreshToken" and e.device_id:
+                    ips = prts.setdefault(e.device_id, [])
+                    if e.ip not in ips:
+                        ips.append(e.ip)
         if e.success:
             if e.device_id:
                 okdev.add(e.device_id)
@@ -370,7 +412,7 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         risk_level=risk, risk_events=sorted(risk_events), ca_failures=ca_fail, mfa_failures=mfa_fail,
         resource_burst=burst, travel=fastest_hop(locs, cfg.travel_min_km),
         first_loc=locs[0] if locs else None, last_loc=locs[-1] if locs else None,
-        ok_platforms=sorted(ok_plats), ok_cred_keys=sorted(ok_creds), ok_protocols=sorted(ok_protos),
+        ok_platforms=sorted(ok_plats), ok_asns=sorted(ok_asns), ok_cred_keys=sorted(ok_creds), ok_protocols=sorted(ok_protos),
         ip_detail={ip: {k: v for k, v in d.items() if k != "_bad"} for ip, d in sorted(ip_detail.items())},
         targets=dict(sorted(targets.items())), external_owner=external_owner, guest_home=guest_home,
         cross_tenant=dict(sorted(xt.items())),
@@ -378,7 +420,7 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         ca_blocks=ca_blocks, ca_evasions=ca_evasions, ok_ca_status=sorted(ok_ca),
         unenforced_apps=dict(sorted(unenforced.items())), trusted_single_factor=trusted_sf,
         gap_clients=sorted(gap), mfa_skip_apps=dict(sorted(mfa_skip.items())),
-        outcomes=dict(sorted(outcomes.items())), spoofed_apps=spoofed, tempo=tempo,
+        outcomes=dict(sorted(outcomes.items())), app_targets=sorted(app_targets), spoofed_apps=spoofed, tempo=tempo,
         sids=dict(sorted(sids.items())), devcode_ips=devcode, prt_devices=prts, ok_devices=sorted(okdev),
         devreg=devreg, dev_tools={k: sorted(v) for k, v in sorted(dev_tools.items())},
         agent_types=sorted(agents),

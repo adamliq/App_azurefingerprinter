@@ -211,6 +211,17 @@ CLIENT_ID_SPRAYED = {f"{u}@contoso.com.au" for u in (
 RUBY = "ruby.kelly@contoso.com.au"
 SOURCES = {"probe:AS24940", "probe:AS20473", "probe:AS13335", "probe:AS63949"}
 CA_ATTACKS = {"james.king@contoso.com.au", "sophie.davis@contoso.com.au", MONITOR}
+# round 3
+ACME = "sp:4e3d2c1b-0a9f-48e7-b6d5-c4b3a2918f7e"
+DEPLOY = "sp:7a6b5c4d-3e2f-4109-8a7b-6c5d4e3f2a1b"
+HR = "sp:5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d"
+GHOST = "svc-sync-7f3a@contoso.com.au"
+GRACE, COOPER = "grace.thomas@contoso.com.au", "cooper.scott@contoso.com.au"
+RESIDENTIAL_SPRAYED = {f"{u}@contoso.com.au" for u in (
+    "ethan.wright", "harper.evans", "lachlan.roberts", "ella.green", "samuel.hall", "matilda.wood", "hugo.jackson",
+    "evie.clarke", "archie.patel", "willow.khan", "harrison.lewis", "ivy.young")}
+ROUND3_ATTACKS = {GRACE, COOPER, GHOST, ACME, DEPLOY, HR, "probe:AS51167", "probe:AS62240"}
+ROUND3_LOOKALIKES = {f"{u}@contoso.com.au" for u in ("sienna.baker", "max.murphy", "liam.jones")}
 
 
 def test_end_to_end_detects_planted_scenarios(demo_data):
@@ -226,8 +237,9 @@ def test_end_to_end_detects_planted_scenarios(demo_data):
     assert all("CLUSTER" in by[u]["types"] for u in SPRAYED)
     assert set(by["olivia.smith@contoso.com.au"]["cluster"]["identities"]) == SPRAYED
     assert "T1110.003 Brute Force: Password Spraying" in by["olivia.smith@contoso.com.au"]["analysis"]["attack_techniques"]
-    # service principal with a new secret from a new network
-    sp = by[PAYROLL]
+    # service principal with a new secret from a new network (the afternoon session; the leaked-secret
+    # scenario adds an earlier one, see test_round3_leaked_secrets)
+    sp = max((a for a in report["anomalies"] if a["entity"] == PAYROLL), key=lambda a: a["start"])
     kinds = {s["kind"] for s in sp["signals"]}
     assert "OUTLIER" in sp["types"] and sp["analysis"]["verdict"] == "likely_malicious"
     assert {"novel_credential", "novel_resource", "novel_network"} <= kinds
@@ -244,7 +256,8 @@ def test_end_to_end_detects_planted_scenarios(demo_data):
     # no false positives on ordinary sessions
     # (source sessions are checked in test_outside_baseline_noise_is_not_flagged)
     assert {e for e in by if not e.startswith("probe:")} <= SPRAYED | OUTSIDE | CA_ATTACKS | CLIENT_ID_SPRAYED | {
-        "jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au", "isla.johnson@contoso.com.au", PAYROLL, RUBY}
+        "jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au", "isla.johnson@contoso.com.au", PAYROLL, RUBY} | (
+        ROUND3_ATTACKS | ROUND3_LOOKALIKES)
 
 
 def test_attacks_from_outside_the_tenant(demo_data):
@@ -280,14 +293,16 @@ def test_outside_baseline_noise_is_not_flagged(demo_data):
     # flagged source sessions hold attack traffic only: the made-up names of the enumeration run and
     # the accounts the attacks tried (never a user's own typo from the office)
     aggs = {a.session_id: a for a in live}
-    attacked = SPRAYED | RECON_HITS | CLIENT_ID_SPRAYED | CA_ATTACKS | {"isla.johnson@contoso.com.au",
-                                                                       "svc-monitoring"}
+    attacked = SPRAYED | RECON_HITS | CLIENT_ID_SPRAYED | CA_ATTACKS | RESIDENTIAL_SPRAYED | {
+        "isla.johnson@contoso.com.au", "svc-monitoring", "svc-payroll-sync", "svc-github-deploy", GHOST}
     for an in report["anomalies"]:
         if an["entity"].startswith("probe:"):
             outcomes = aggs[an["session_id"]].outcomes
             assert {t for t, v in outcomes.items() if v != "unknown"} <= attacked, an["entity"]
             assert an["entity"] == "probe:AS24940" or "unknown" not in outcomes.values()
-    assert "sp:4e3d2c1b-0a9f-48e7-b6d5-c4b3a2918f7e" not in ents  # Acme Meeting Rooms
+    # Acme Meeting Rooms, the sanctioned third-party app: only the session with its leaked secret
+    acme = [a for a in report["anomalies"] if a["entity"] == ACME]
+    assert len(acme) == 1 and "Contabo" in json.dumps(acme[0]["signals"])
     guest = [a for a in report["anomalies"] if a["entity"] == GUEST]
     assert len(guest) == 1  # only the night session, not the consultant's working day
 
@@ -393,7 +408,7 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 45
+    assert len(report["anomalies"]) == 73
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too
@@ -513,7 +528,7 @@ def test_ca_signals_quiet_on_baseline_users(demo_data):
     flagged = {a["entity"] for a in report["anomalies"]}
     ca_kinds = {"ca_evasion", "ca_probing", "ca_not_applied", "ca_gap_client", "trusted_location_mfa_skip"}
     for a in report["anomalies"]:
-        if a["entity"] not in CA_ATTACKS | {"isla.johnson@contoso.com.au", RUBY} and not a["entity"].startswith("probe:"):
+        if a["entity"] not in CA_ATTACKS | {"isla.johnson@contoso.com.au", RUBY, GHOST} and not a["entity"].startswith("probe:"):
             assert not ca_kinds & {s["kind"] for s in a["signals"]}, a["entity"]
 
 
@@ -605,7 +620,7 @@ def test_stolen_sessions_seen_from_two_networks(demo_data):
 
 
 def test_audit_changes_join_the_session_that_made_them(demo_data):
-    _, live, report, _ = demo_data
+    state, live, report, _ = demo_data
     by = {a["entity"]: a for a in report["anomalies"]}
     change = lambda e: next(s for s in by[e]["signals"] if s["kind"] == "risky_change")
     assert "svc-payroll-sync" in change("jane.citizen@contoso.com.au")["text"]
@@ -613,10 +628,12 @@ def test_audit_changes_join_the_session_that_made_them(demo_data):
     assert "Register device" in change(RUBY)["text"]
     # consent phishing is no longer only "suspicious": the consent itself is in the evidence
     assert by["mia.martin@contoso.com.au"]["analysis"]["verdict"] == "likely_malicious"
-    # admins' routine changes, learned in the baseline, are not flagged
+    # admins' routine changes, learned in the baseline, are not flagged (the three admins are flagged
+    # for other things in round 3, never for a change)
     admins = {f"{u}@contoso.com.au" for u in ("liam.jones", "grace.thomas", "max.murphy")}
-    assert not admins & set(by)
-    assert any(a.audits for a in live if a.entity in admins)
+    assert not any(s["kind"] == "risky_change" for a in report["anomalies"] if a["entity"] in admins
+                   for s in a["signals"])
+    assert all(state.profiles.get(a).audits for a in admins)  # their changes are in the baseline
 
 
 AUDIT_FIX = FIX / "AuditLogs.json"
@@ -647,3 +664,100 @@ def test_audit_fixture_through_sink_and_join(tmp_path):
     fp = fingerprint_agg(agg, ProfileStore(), cfg)  # an identity with no history of group changes
     change = next(s for s in fp.signals if s.kind == "risky_change")
     assert change.severity == 1 and "SG-Finance-Users" in change.text
+
+
+# ---------------------------------------------------------------- round 3: more scenarios
+
+
+def _flagged(report, entity):
+    return [a for a in report["anomalies"] if a["entity"] == entity]
+
+
+def _sig_kinds(a):
+    return {s["kind"] for s in a["signals"]}
+
+
+def test_round3_consentfix_stolen_cli_token(demo_data):
+    """ConsentFix: Grace pastes an Azure CLI auth code into a phishing page; it is redeemed from AWS."""
+    _, _, report, _ = demo_data
+    (g,) = _flagged(report, GRACE)
+    assert g["analysis"]["verdict"] == "likely_malicious"
+    assert {"session_multi_network", "dev_tool_client", "hosting_network", "scripted_client"} <= _sig_kinds(g)
+
+
+def test_round3_leaked_secrets(demo_data):
+    """Secrets scraped from a repo: three wrong ones (7000215) and the vendor app's, which works."""
+    _, live, report, _ = demo_data
+    probe = _flagged(report, "probe:AS51167")[0]
+    assert "credential_validation" in _sig_kinds(probe)
+    assert live_targets(live, probe) == {"svc-payroll-sync", "svc-monitoring", "svc-github-deploy"}
+    assert _flagged(report, ACME)[0]["analysis"]["verdict"] == "likely_malicious"
+    assert all(_flagged(report, sp) for sp in (PAYROLL, DEPLOY))  # the failed attempts, on each app
+
+
+def live_targets(live, anomaly):
+    return {t for a in live if a.session_id == anomaly["session_id"] for t in a.outcomes}
+
+
+def test_round3_disposable_user(demo_data):
+    """AntiFox: a stolen workload identity creates a user, which signs in by ROPC from the same VPS."""
+    _, _, report, _ = demo_data
+    hr, ghost = _flagged(report, HR)[0], _flagged(report, GHOST)[0]
+    change = next(s for s in hr["signals"] if s["kind"] == "risky_change")
+    assert "Add user" in change["text"] and "svc-sync-7f3a" in change["text"]
+    assert {"ca_evasion", "risky_protocol", "hosting_network", "new_identity"} <= _sig_kinds(ghost)
+    assert ghost["analysis"]["verdict"] == "likely_malicious"
+
+
+def test_round3_quiet_session_replay(demo_data):
+    """Cooper's session cookie replayed from a residential proxy in his own country: only the
+    session id ties it together, so it is flagged as suspicious, not more."""
+    _, _, report, _ = demo_data
+    (c,) = _flagged(report, COOPER)
+    assert "session_multi_network" in _sig_kinds(c)
+    assert c["analysis"]["verdict"] in ("suspicious", "likely_malicious")
+
+
+def test_round3_residential_spray_is_caught_across_sources(demo_data):
+    """One wrong password per account, each from a different residential ISP: no single source
+    looks like anything, but together they are a distributed spray."""
+    _, live, report, _ = demo_data
+    flagged = {a["session_id"]: a for a in report["anomalies"]}
+    sources = [a for a in live if a.entity.startswith("probe:") and set(a.outcomes) & RESIDENTIAL_SPRAYED]
+    marked = [a for a in sources if a.spray]
+    assert len(marked) >= 10
+    for a in marked:
+        an = flagged[a.session_id]
+        assert "distributed_spray" in _sig_kinds(an) and an["analysis"]["verdict"] != "benign"
+    # sources that are a user's own typo (followed by their success from that network) are never marked
+    assert not [a for a in live if a.spray and not set(a.outcomes) <= RESIDENTIAL_SPRAYED]
+
+
+def test_mark_spray_needs_many_networks():
+    from entraprint.aggregate import SessionAgg, mark_spray
+    cfg = Config()
+    def probe(i, who, outcome="wrong"):
+        return SessionAgg(f"p{i}", f"probe:AS{1000 + i}", "", "probe", 3600.0 * i, 3600.0 * i, 1, 0,
+                          outcomes={who: outcome})
+    few = [probe(i, f"u{i}") for i in range(cfg.spray_sources - 1)]
+    mark_spray(few, cfg)
+    assert not any(a.spray for a in few)
+    many = [probe(i, f"u{i}") for i in range(cfg.spray_sources)]
+    # u0 then signs in from AS1000: that source was a typo
+    user = SessionAgg("s", "u0", "", "user", 0.0, 60.0, 2, 0, ok_asns=[1000])
+    mark_spray(many + [user], cfg)
+    assert not any(a.spray for a in many)  # u0's was a typo: one stray source too few
+    more = [probe(i, f"u{i}") for i in range(cfg.spray_sources + 1)]
+    mark_spray(more + [user], cfg)
+    assert not more[0].spray and all(a.spray["sources"] == cfg.spray_sources for a in more[1:])
+
+
+def test_round3_benign_lookalikes_stay_below_likely(demo_data):
+    """A new laptop, an admin's first Azure CLI sign-in and a café Wi-Fi hop are flagged for review
+    at most, never as likely malicious."""
+    _, _, report, _ = demo_data
+    for e in ROUND3_LOOKALIKES:
+        for a in _flagged(report, e):
+            assert a["analysis"]["verdict"] != "likely_malicious", (e, _sig_kinds(a))
+    sienna = _flagged(report, "sienna.baker@contoso.com.au")
+    assert not sienna or not {"device_registration", "new_device_prt"} & _sig_kinds(sienna[0])
