@@ -2,3 +2,10 @@
 []
 access = read : [ * ], write : [ admin, sc_admin ]
 export = none
+
+# The engine's search commands work from any app.
+[commands]
+export = system
+
+[searchbnf]
+export = system

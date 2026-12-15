@@ -11,7 +11,12 @@ Assumes the app is installed and the demo tenant is loaded (test_app.sh does bot
    last --hours hours, with dispatch.now and trigger_actions=1, as the scheduler would.
 3. Compares each alert's rows with replay.py's results for the plain .spl files (--plain).
 4. Checks that every run that returned rows fired an alert (index=_audit action=alert_fired).
-5. Checks that Splunk's scheduler runs the alerts on their own hourly schedules meanwhile.
+5. entraprint's own anomaly detection: runs the "entraprint engine - Baseline" search over
+   the demo's baseline days, checks that `entraprintdetect` over the live day finds exactly
+   what the CLI finds in the same records, replays the hourly "Anomaly detection" alert over
+   the same hours and compares every run with the engine run on that run's 25-hour window
+   (with the state Splunk saved, copied out of the container), and checks its suppression.
+6. Checks that Splunk's scheduler runs the alerts, the engine's included, on their schedules.
 
 Writes results.json and APP_RESULTS.md. Exits 1 if any check fails. Standard library only.
 """
@@ -63,8 +68,136 @@ class Splunk:
         return d.get("results", [])
 
 
+ENGINE = f"{APP} engine"
+BASELINE_SS, ALERT_SS = f"{ENGINE} - Baseline", f"{ENGINE} - Anomaly detection"
+
+
 def ss_path(name: str) -> str:
     return f"/servicesNS/nobody/{APP}/saved/searches/" + urllib.parse.quote(name, safe="")
+
+
+def _wait(sp: Splunk, sid: str) -> dict:
+    while True:
+        job = sp.call("GET", f"/services/search/jobs/{sid}")["entry"][0]["content"]
+        if job.get("isDone") or job.get("dispatchState") in ("DONE", "FAILED"):
+            return job
+        time.sleep(0.3)
+
+
+def engine_checks(sp: Splunk, a, check, dispatch, nows: list[int]) -> dict:
+    """entraprintbaseline and entraprintdetect in Splunk against the engine run directly."""
+    import subprocess
+    import tempfile
+    from collections import Counter
+    from datetime import datetime, timezone
+
+    from entraprint.analyst import analyse_all
+    from entraprint.config import Config
+    from entraprint.engine import State, aggs_from_records, build_baseline, detect, tune
+    from entraprint.parser import iter_records, parse_time
+
+    def in_app(spl: str) -> list[dict]:
+        d = sp.call("POST", f"/servicesNS/{a.user}/{APP}/search/jobs",
+                    {"search": "search " + spl, "exec_mode": "oneshot", "count": 0})
+        bad = [m["text"] for m in d.get("messages") or [] if m.get("type") in ("ERROR", "FATAL")]
+        if bad:
+            raise RuntimeError("; ".join(bad))
+        return d.get("results", [])
+
+    # load.py shifted the demo's times by one offset: find it, and with it the end of the baseline days
+    demo = Path(a.demo)
+    bmax = max(parse_time(r["time"]) for r in iter_records([demo / "baseline.jsonl"]))
+    lmax = max(parse_time(r["time"]) for r in iter_records([demo / "live.jsonl"]))
+    events = [(float(r["t"]), json.loads(r["_raw"])) for r in
+              in_app("`entraprint_base` earliest=0 latest=+10y | eval t=_time | fields t _raw")]
+    cut = int(bmax + max(t for t, _ in events) - lmax) + 1
+    base_recs = [r for t, r in events if t < cut]
+    live_recs = [r for t, r in events if t >= cut]
+
+    # the Baseline saved search, over the baseline days
+    sp.call("POST", ss_path(BASELINE_SS) + "/enable")
+    sid = sp.call("POST", ss_path(BASELINE_SS) + "/dispatch",
+                  {"dispatch.earliest_time": 0, "dispatch.latest_time": cut})["sid"]
+    job = _wait(sp, sid)
+    row = (sp.call("GET", f"/services/search/jobs/{sid}/results", {"count": 0}).get("results") or [{}])[0]
+    cli = build_baseline(aggs_from_records(base_recs, Config()), Config())
+    cli.cfg.outlier_threshold = tune(cli)["suggested_outlier_threshold"]
+    check("engine baseline saved search", not job.get("isFailed") and row.get("sessions") == str(len(cli.store))
+          and float(row.get("outlier_threshold", 0)) == cli.cfg.outlier_threshold,
+          f"{row.get('records')} records, {row.get('sessions')} sessions of {row.get('identities')} identities, "
+          f"outlier threshold tuned to {row.get('outlier_threshold')} (CLI: {len(cli.store)} sessions, "
+          f"{cli.cfg.outlier_threshold}), {float(job.get('runDuration', 0)):.1f} s")
+
+    # the state Splunk saved (pure Python, no NumPy) is byte for byte the CLI's
+    tmp = Path(tempfile.mkdtemp())
+    subprocess.run(["docker", "cp", f"{a.container}:/opt/splunk/var/lib/entraprint/default", str(tmp / "splunk")],
+                   check=True)
+    cli.save(tmp / "cli")
+    same = [f for f in ("config.json", "profiles.json", "vectors.npy", "vectors_meta.json")
+            if (tmp / "splunk" / f).read_bytes() == (tmp / "cli" / f).read_bytes()]
+    check("the baseline Splunk saved is the CLI's, byte for byte", len(same) == 4,
+          f"{', '.join(same)} identical; {len(cli.store)} vectors in {row.get('path')}")
+    state = lambda: State.load(tmp / "splunk")  # noqa: E731
+
+    # entraprintdetect over the live day, against the engine on the same records
+    rows = in_app(f"`entraprint_base` earliest={cut} latest=+10y | fields _raw | entraprintdetect")
+    rep = analyse_all(detect(aggs_from_records(live_recs, state().cfg), state()), "heuristic")
+    mv = lambda v: tuple(v) if isinstance(v, list) else (v,) if v else ()  # noqa: E731
+    got = sorted((r["session_id"], mv(r["types"]), float(r["nn_score"]), int(r["risk_score"]), r["verdict"],
+                  mv(r.get("catalogue"))) for r in rows)
+    want = sorted((x["session_id"], tuple(x["types"]), x["nn_score"], x["analysis"]["risk_score"],
+                   x["analysis"]["verdict"], tuple(x["analysis"]["catalogue"])) for x in rep["anomalies"])
+    v = Counter(r["verdict"] for r in rows)
+    check("entraprintdetect finds what the CLI finds", got == want and len(got) > 0,
+          f"{len(got)} anomalous sessions in Splunk, {len(want)} from the CLI engine "
+          f"({v['likely_malicious']} likely malicious, {v['suspicious']} suspicious, {v['benign']} benign)")
+
+    # the hourly alert, replayed without suppression: every run against the engine on its window
+    sp.call("POST", ss_path(ALERT_SS), {"alert.suppress": 0})
+    sp.call("POST", ss_path(ALERT_SS) + "/enable")
+    hours, diff, errs, fired, counts = [], [], set(), [], {}
+    st = state()
+    for now in nows:
+        got_rows, msgs, failed, sid = dispatch(ALERT_SS, now)
+        errs.update(msgs + (["ERROR: job failed"] if failed else []))
+        recs = [r for t_, r in events if now - 25 * 3600 <= t_ < now]
+        exp = [x for x in analyse_all(detect(aggs_from_records(recs, st.cfg), st), "heuristic")["anomalies"]
+               if x["end"] > now - 3600 and x["analysis"]["risk_score"] >= 3]
+        g = sorted((r["session_id"], int(r["risk_score"])) for r in got_rows)
+        e = sorted((x["session_id"], x["analysis"]["risk_score"]) for x in exp)
+        counts[now] = len(g)
+        if g != e:
+            diff.append(datetime.fromtimestamp(now, timezone.utc).strftime("%H:%M"))
+        if got_rows:
+            fired.append(sid)
+            vv = Counter(r["verdict"] for r in got_rows)
+            hours.append({"now": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                          "splunk": len(g), "engine": len(e),
+                          "verdicts": ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in vv.most_common())})
+    check("hourly anomaly alert = the engine on each 25-hour window", not diff and not errs and fired,
+          f"{len(nows)} runs, {len(fired)} with anomalies, {sum(h['splunk'] for h in hours)} rows"
+          + (f"; differ at {', '.join(diff)}" if diff else "") + (f"; {'; '.join(sorted(errs))}" if errs else ""))
+    deadline = time.time() + 120
+    while True:
+        audited = {r["sid"] for r in sp.search(f'index=_audit action=alert_fired ss_name="{ALERT_SS}" earliest=-1h '
+                                               "| fields sid | table sid")}
+        if set(fired) <= audited or time.time() > deadline:
+            break
+        time.sleep(5)
+    check("the anomaly alert fires for every run with anomalies", set(fired) <= audited,
+          f"{len(set(fired) & audited)} of {len(fired)}")
+
+    # suppression: once per session for 24 hours
+    sp.call("POST", ss_path(ALERT_SS), {"alert.suppress": 1})
+    busiest = max(counts, key=counts.get)
+    first, _, _, s1 = dispatch(ALERT_SS, busiest)
+    again, _, _, s2 = dispatch(ALERT_SS, busiest)
+    time.sleep(15)
+    aud = {r["sid"] for r in sp.search(f'index=_audit action=alert_fired ss_name="{ALERT_SS}" earliest=-10m '
+                                       "| fields sid | table sid")}
+    check("the anomaly alert is suppressed per session", first and not again and s1 in aud and s2 not in aud,
+          f"{len(first)} sessions fired, the same run again: {len(again)}")
+    return {"cut": cut, "hours": hours}
 
 
 def main() -> None:
@@ -77,6 +210,10 @@ def main() -> None:
     ap.add_argument("--password", default=os.environ.get("SPLUNK_PASSWORD", "Entraprint-test-1"))
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--scheduler-wait", type=int, default=420, help="seconds to wait for the real scheduler")
+    ap.add_argument("--demo", help="the demo tenant load.py loaded (baseline.jsonl, live.jsonl): enables the "
+                                   "engine checks")
+    ap.add_argument("--container", default=os.environ.get("NAME", "entraprint-app-test"),
+                    help="the Splunk container, to copy the engine's saved baseline out of")
     a = ap.parse_args()
     sp = Splunk(a.url, a.user, a.password)
     checks: list[tuple[str, bool, str]] = []
@@ -109,6 +246,15 @@ def main() -> None:
     check("overview dashboard", f"{APP}_overview" in views, ", ".join(views))
     nav = sp.call("GET", f"/servicesNS/-/{APP}/data/ui/nav/default")["entry"][0]["content"]["eai:data"]
     check("nav defaults to the dashboard", f'name="{APP}_overview" default="true"' in nav)
+    eng = {e["name"]: e["content"] for e in sp.call("GET", f"/servicesNS/-/{APP}/saved/searches",
+                                                     {"count": 0, "search": f"eai:acl.app={APP}"})["entry"]
+           if e["name"].startswith(f"{ENGINE} - ")}
+    check("engine searches: baseline and anomaly alert, shipped disabled",
+          sorted(eng) == [BASELINE_SS, ALERT_SS] and all(x.get("disabled") in (True, "1", 1) for x in eng.values()),
+          ", ".join(sorted(eng)))
+    cmds = {e["name"] for e in sp.call("GET", f"/servicesNS/-/{APP}/configs/conf-commands",
+                                       {"count": 0, "search": f"eai:acl.app={APP}"})["entry"]}
+    check("custom search commands", {"entraprintbaseline", "entraprintdetect"} <= cmds, ", ".join(sorted(cmds)))
 
     # every regex compiles in Splunk: rex only compiles its pattern when an event reaches it, so
     # run each one over a single made-up event
@@ -209,31 +355,50 @@ def main() -> None:
           f"{len(listed)} listed, {len(want)} expected; {dropped} deleted by Splunk"
           + (f"; missing {', '.join(sorted(n.split(' ')[2] for n in want - listed))}" if want - listed else ""))
 
-    # ---------------------------------------------------------------- 5. the real scheduler
-    # the alerts' own hourly schedules (minutes spread over the hour) run while the test does
+    # ---------------------------------------------------------------- 5. the anomaly detection engine
+    engine = engine_checks(sp, a, check, dispatch, nows) if a.demo else {}
+
+    # ---------------------------------------------------------------- 6. the real scheduler
+    # the alerts' own hourly schedules (minutes spread over the hour) run while the test does;
+    # the engine's alert is put on a one-minute schedule for the wait, then restored
+    t6 = time.time()
+    if a.demo:
+        sp.call("POST", ss_path(ALERT_SS), {"cron_schedule": "* * * * *"})
     deadline = time.time() + a.scheduler_wait
     while True:
         runs = sp.search(f"index=_internal sourcetype=scheduler app={APP} sid=scheduler__* earliest={int(t0) - 90} "
                          "| stats count by savedsearch_name status")
-        names_run = {r["savedsearch_name"] for r in runs}
-        if len(names_run) >= 2 or time.time() > deadline:
+        names_run = {r["savedsearch_name"] for r in runs if not r["savedsearch_name"].startswith(ENGINE)}
+        engine_run = sp.search(f'index=_internal sourcetype=scheduler app={APP} savedsearch_name="{ALERT_SS}" '
+                               f"earliest={int(t6) - 5} | stats count by status") if a.demo else [{"status": "success"}]
+        if (len(names_run) >= 2 and engine_run) or time.time() > deadline:
             break
         time.sleep(15)
+    if a.demo:
+        sp.call("POST", ss_path(ALERT_SS), {"cron_schedule": "9 * * * *"})
     statuses = sorted({r["status"] for r in runs})
     # schedule_window = auto lets the scheduler defer runs, so how many fall inside the test varies
     check("the scheduler runs the alerts on their schedules", len(names_run) >= 2 and statuses == ["success"],
           f"{len(names_run)} alerts run by the scheduler, status {', '.join(statuses) or 'none'}: "
           + ", ".join(sorted(n.split(' ')[2] for n in names_run)))
+    if a.demo:
+        st = sorted({r["status"] for r in engine_run})
+        check("the scheduler runs the engine's alert", st == ["success"], f"status {', '.join(st) or 'none'}")
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "results.json").write_text(json.dumps({"checks": checks, "results": results}, indent=1))
+    (out / "results.json").write_text(json.dumps({"checks": checks, "results": results, "engine": engine}, indent=1))
     lines = ["# entraprint Splunk app: test results", "", f"App version {app.get('version')}, "
              f"{len(names)} alerts, {a.hours} hourly runs each.", "", "| check | result | detail |", "|---|---|---|"]
     lines += [f"| {n} | {'pass' if ok else '**FAIL**'} | {d} |" for n, ok, d in checks]
     lines += ["", "| alert | rows | runs that fired |", "|---|---|---|"]
     lines += [f"| {r['name']} | {len(r['rows'])} | {r['runs_with_rows']} |"
               for d, r in sorted(results.items()) if r["rows"]]
+    if engine.get("hours"):
+        lines += ["", "Engine: anomalous sessions (risk 3 or more) reported by each hourly run of "
+                  f"\"{ALERT_SS}\", and by the engine run on the same 25-hour window.", "",
+                  "| run (dispatch.now, UTC) | Splunk | engine | verdicts |", "|---|---|---|---|"]
+        lines += [f"| {h['now']} | {h['splunk']} | {h['engine']} | {h['verdicts']} |" for h in engine["hours"]]
     (out / "APP_RESULTS.md").write_text("\n".join(lines) + "\n")
     failed = [n for n, ok, _ in checks if not ok]
     print(f"{len(checks) - len(failed)}/{len(checks)} checks passed -> {out}/APP_RESULTS.md")

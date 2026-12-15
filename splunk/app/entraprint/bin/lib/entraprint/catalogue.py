@@ -1,0 +1,647 @@
+"""The Entra ID detection catalogue (120 scenarios: AUD, SIN, SPI, COR) mapped onto entraprint.
+
+Three things live here:
+
+* AUDIT_RULES: every AuditLogs activity the catalogue names, by lower-case prefix of
+  activityDisplayName, with the severity of a change an identity has never made before and the
+  catalogue ids it covers. Activity names follow Microsoft's audit activity reference; a few are
+  listed in VERIFY because tenants and API versions word them differently.
+* audit_findings(): checks on modifiedProperties old/new values. These spot what the activity
+  name hides: a Conditional Access policy switched to report-only, a user excluded from it, an
+  app made multitenant, a redirect URI added, a guest made a member.
+* COVERAGE: for each of the 120 ids, how entraprint covers it (signal names), or why not.
+"""
+from __future__ import annotations
+
+import json
+import re
+
+# activity prefix (lower case) -> (severity when new for the actor, catalogue ids)
+AUDIT_RULES: dict[str, tuple[int, tuple[str, ...]]] = {
+    # user account manipulation
+    "add user": (2, ("AUD-001",)),
+    "invite external user": (2, ("AUD-003",)),
+    "enable account": (2, ("AUD-005",)),
+    "delete user": (2, ("AUD-006",)),
+    "hard delete user": (2, ("AUD-006",)),
+    "restore user": (2, ("AUD-008",)),
+    "reset user password": (2, ("AUD-010",)),
+    "reset password (by admin)": (2, ("AUD-010",)),
+    "set password policy": (3, ("AUD-012",)),
+    "update password policy": (3, ("AUD-012",)),
+    # authentication methods and MFA
+    "user registered security info": (2, ("AUD-013",)),
+    "user registered all required security info": (2, ("AUD-013",)),
+    "admin registered security info": (2, ("AUD-013",)),
+    "add passkey": (2, ("AUD-017",)),
+    "user deleted security info": (2, ("AUD-014",)),
+    "admin deleted security info": (2, ("AUD-014",)),
+    "user changed default security info": (2, ("AUD-015",)),
+    "admin updated security info": (2, ("AUD-016",)),
+    "admin registered temporary access pass": (3, ("AUD-018",)),
+    "create temporary access pass": (3, ("AUD-018",)),
+    "authentication methods policy update": (3, ("AUD-019",)),
+    "update authentication methods policy": (3, ("AUD-019",)),
+    "update sspr settings": (3, ("AUD-020",)),
+    "update self-service password reset": (3, ("AUD-020",)),
+    "update authentication strength": (3, ("AUD-021",)),
+    "require re-register": (2, ("AUD-022",)),
+    # Conditional Access
+    "add conditional access policy": (2, ()),
+    "update conditional access policy": (3, ("AUD-024", "AUD-025", "AUD-026", "AUD-027", "AUD-028", "AUD-030",
+                                              "AUD-031", "AUD-032", "AUD-033", "AUD-034")),
+    "delete conditional access policy": (3, ("AUD-023",)),
+    "add named location": (3, ("AUD-029",)),
+    "update named location": (3, ("AUD-029",)),
+    "delete named location": (2, ("AUD-029",)),
+    # application registrations and enterprise applications
+    "add application": (2, ("AUD-035",)),
+    "add service principal credentials": (3, ("AUD-037", "AUD-038")),
+    "remove service principal credentials": (2, ("AUD-039",)),
+    "add service principal": (2, ("AUD-036",)),
+    "update application – certificates and secrets management": (3, ("AUD-037", "AUD-038", "AUD-039")),
+    "update application - certificates and secrets management": (3, ("AUD-037", "AUD-038", "AUD-039")),
+    "add owner to application": (2, ("AUD-040",)),
+    "add owner to service principal": (2, ("AUD-041",)),
+    "consent to application": (3, ("AUD-045", "AUD-046")),
+    "add delegated permission grant": (3, ("AUD-047",)),
+    "add app role assignment to service principal": (3, ("AUD-048",)),
+    "update service principal": (1, ("AUD-050",)),
+    # privilege escalation and group manipulation
+    "add member to role in pim completed (permanent)": (3, ("AUD-057",)),
+    "add member to role completed (pim activation)": (2, ("AUD-056",)),
+    "add member to role": (3, ("AUD-051", "AUD-052", "AUD-053", "AUD-054", "AUD-055")),
+    "add eligible member to role": (3, ("AUD-058",)),
+    "update role setting in pim": (3, ("AUD-059",)),
+    "add member to group": (1, ("AUD-060",)),  # routine for admins (learned); weak, but groups carry access
+    "add owner to group": (2, ("AUD-061",)),
+    "add role definition": (3, ("AUD-064",)),
+    "update role definition": (3, ("AUD-064",)),
+    # federation, tenant and device manipulation
+    "set federation settings on domain": (3, ("AUD-065",)),
+    "set domain authentication": (3, ("AUD-065",)),
+    "add unverified domain": (2, ("AUD-066",)),
+    "add verified domain": (3, ("AUD-066",)),
+    "verify domain": (3, ("AUD-066",)),
+    "add a partner to cross-tenant access setting": (3, ("AUD-067",)),
+    "update a partner cross-tenant": (3, ("AUD-067",)),
+    "update the company default cross-tenant": (3, ("AUD-067",)),
+    "delete partner specific cross-tenant": (2, ("AUD-067",)),
+    "update authorization policy": (2, ("AUD-068",)),
+    "update external collaboration settings": (2, ("AUD-068",)),
+    "register device": (3, ("AUD-069",)),
+    "add registered owner to device": (2, ("AUD-070",)),
+    "add registered users to device": (2, ("AUD-070",)),
+}
+# longest prefix first, so "add service principal credentials" is not read as "add service principal"
+_RULES = sorted(AUDIT_RULES.items(), key=lambda kv: -len(kv[0]))
+
+# Changes a person makes for themselves. From a network they normally use they are weak evidence
+# (severity 1); from anywhere else they keep their full severity.
+SELF_SERVICE_AUDIT = ("register device", "add registered owner to device", "user registered security info",
+                      "user registered all required security info", "add passkey",
+                      "user changed default security info")
+
+# Mass changes by one identity in one session (distinct targets >= Config.bulk_changes).
+BULK_ACTIVITIES = {"delete user": "AUD-007", "hard delete user": "AUD-007", "reset user password": "AUD-011",
+                   "reset password (by admin)": "AUD-011", "disable account": "AUD-007"}
+
+# Changes made *to* an identity that matter if that identity's next sign-in is unusual:
+# activity prefix -> catalogue ids.
+LINK_ACTIVITIES: dict[str, tuple[str, ...]] = {
+    "add user": ("COR-003",),
+    "enable account": ("COR-004",),
+    "reset user password": ("COR-002",),
+    "reset password (by admin)": ("COR-002",),
+    "admin registered temporary access pass": ("COR-002", "AUD-018"),
+    "create temporary access pass": ("COR-002", "AUD-018"),
+    "admin registered security info": ("COR-001",),
+    "invite external user": ("COR-005",),
+    "add member to role": ("COR-006",),
+    "add eligible member to role": ("COR-006",),
+    "add service principal": ("COR-011",),
+    "update application – certificates and secrets management": ("COR-012", "COR-013", "COR-014"),
+    "update application - certificates and secrets management": ("COR-012", "COR-013", "COR-014"),
+    "add service principal credentials": ("COR-012", "COR-013"),
+    "add app role assignment to service principal": ("COR-015",),
+    "add owner to application": ("COR-016",),
+    "add owner to service principal": ("COR-016",),
+}
+CREDENTIAL_LINKS = ("COR-012", "COR-013", "COR-014")
+
+# The roles AUD-051 to AUD-055 name.
+PRIVILEGED_ROLES = {
+    "global administrator": "AUD-051", "company administrator": "AUD-051",
+    "privileged role administrator": "AUD-052",
+    "application administrator": "AUD-053", "cloud application administrator": "AUD-053",
+    "authentication administrator": "AUD-054", "privileged authentication administrator": "AUD-054",
+    "conditional access administrator": "AUD-055",
+}
+
+
+def audit_rule(activity: str) -> tuple[int, tuple[str, ...]] | None:
+    act = activity.lower()
+    for k, v in _RULES:
+        if act.startswith(k):
+            return v
+    return None
+
+
+def link_rule(activity: str) -> tuple[str, ...] | None:
+    act = activity.lower()
+    for k in sorted(LINK_ACTIVITIES, key=len, reverse=True):
+        if act.startswith(k):
+            return LINK_ACTIVITIES[k]
+    return None
+
+
+def role_ids(targets) -> tuple[str, ...]:
+    """AUD-051..055 for the role named in a role assignment's targets ("role Global Administrator")."""
+    out = []
+    for t in targets:
+        t = t.lower()
+        name = t[5:] if t.startswith("role ") else t
+        if name in PRIVILEGED_ROLES:
+            out.append(PRIVILEGED_ROLES[name])
+    return tuple(dict.fromkeys(out))
+
+
+# ------------------------------------------------------------------ modifiedProperties
+
+def _value(v):
+    """modifiedProperties values are JSON text, often a one-element list: '["Guest"]'."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        try:
+            v = json.loads(s)
+        except ValueError:
+            return s.strip('"')
+    if isinstance(v, list) and len(v) == 1:
+        v = v[0]
+    return v
+
+
+def _lower_keys(o):
+    if isinstance(o, dict):
+        return {str(k).lower(): _lower_keys(v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_lower_keys(x) for x in o]
+    return o
+
+
+def _get(d, *path):
+    for p in path:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(p)
+    return d
+
+
+def _as_set(v) -> set:
+    if v is None:
+        return set()
+    if isinstance(v, (list, tuple, set)):
+        return {str(x).lower() for x in v}
+    return {str(v).lower()}
+
+
+def _ca_findings(old, new) -> list[dict]:
+    """A Conditional Access policy before and after: what got weaker."""
+    o, n = _lower_keys(old) or {}, _lower_keys(new) or {}
+    if not isinstance(n, dict):
+        return []
+    name = n.get("displayname") or o.get("displayname") or "a Conditional Access policy"
+    out = []
+
+    def add(ids, what, sev=3):
+        out.append({"sev": sev, "ids": ids, "text": f"{name}: {what}"})
+
+    so, sn = str(o.get("state") or "").lower(), str(n.get("state") or "").lower()
+    if so == "enabled" and sn == "disabled":
+        add(("AUD-024",), "disabled")
+    elif so == "enabled" and sn.startswith("enabledforreporting"):
+        add(("AUD-025",), "switched to report-only")
+    for key, ids, label in (("excludeusers", ("AUD-026",), "users excluded"),
+                            ("excludegroups", ("AUD-027",), "groups excluded"),
+                            ("excluderoles", ("AUD-026",), "roles excluded")):
+        added = _as_set(_get(n, "conditions", "users", key)) - _as_set(_get(o, "conditions", "users", key))
+        if added:
+            add(ids, f"{label}: {', '.join(sorted(added)[:3])}")
+    added = (_as_set(_get(n, "conditions", "applications", "excludeapplications"))
+             - _as_set(_get(o, "conditions", "applications", "excludeapplications")))
+    if added:
+        add(("AUD-028",), f"applications excluded: {', '.join(sorted(added)[:3])}")
+    added = (_as_set(_get(n, "conditions", "locations", "excludelocations"))
+             - _as_set(_get(o, "conditions", "locations", "excludelocations")))
+    if added:
+        add(("AUD-029",), f"locations excluded: {', '.join(sorted(added)[:3])}")
+    go = _as_set(_get(o, "grantcontrols", "builtincontrols"))
+    gn = _as_set(_get(n, "grantcontrols", "builtincontrols"))
+    if "mfa" in go and "mfa" not in gn or (_get(o, "grantcontrols", "authenticationstrength")
+                                           and not _get(n, "grantcontrols", "authenticationstrength")):
+        add(("AUD-030",), "MFA requirement removed")
+    if go & {"compliantdevice", "domainjoineddevice"} and not gn & {"compliantdevice", "domainjoineddevice"}:
+        add(("AUD-031",), "device compliance requirement removed")
+    if str(_get(o, "grantcontrols", "operator") or "").upper() == "AND" and \
+            str(_get(n, "grantcontrols", "operator") or "").upper() == "OR" and len(gn) > 1:
+        add(("AUD-030", "AUD-031"), "grant controls changed from all-of to one-of")
+    sfo, sfn = _get(o, "sessioncontrols", "signinfrequency"), _get(n, "sessioncontrols", "signinfrequency")
+    if isinstance(sfo, dict) and sfo.get("isenabled") and not (isinstance(sfn, dict) and sfn.get("isenabled")):
+        add(("AUD-032",), "sign-in frequency removed")
+    elif isinstance(sfo, dict) and isinstance(sfn, dict) and sfo.get("type") == sfn.get("type") and \
+            isinstance(sfo.get("value"), (int, float)) and isinstance(sfn.get("value"), (int, float)) and \
+            sfn["value"] > sfo["value"]:
+        add(("AUD-032",), f"sign-in frequency lengthened ({sfo['value']} to {sfn['value']} {sfn.get('type', '')})")
+    pb = _get(n, "sessioncontrols", "persistentbrowser")
+    if isinstance(pb, dict) and pb.get("isenabled") and str(pb.get("mode", "")).lower() == "always" and \
+            _get(o, "sessioncontrols", "persistentbrowser") != _get(n, "sessioncontrols", "persistentbrowser"):
+        add(("AUD-032",), "persistent browser sessions always allowed", 2)
+    for key in ("signinrisklevels", "userrisklevels"):
+        lost = _as_set(_get(o, "conditions", key)) - _as_set(_get(n, "conditions", key))
+        if lost:
+            add(("AUD-033",), f"{key[:-6].replace('signin', 'sign-in ').replace('user', 'user ')}risk levels no "
+                              f"longer covered: {', '.join(sorted(lost))}")
+    if _get(o, "conditions", "clientapplications") != _get(n, "conditions", "clientapplications") and (
+            _get(o, "conditions", "clientapplications") or _get(n, "conditions", "clientapplications")):
+        add(("AUD-034",), "workload identity scope changed", 2)
+    return out
+
+
+_URL = re.compile(r"https?://[^\s\"'\],\\]+", re.I)
+
+
+def audit_findings(activity: str, resources) -> list[dict]:
+    """Property-level findings for one AuditLogs record: [{"sev", "ids", "text"}]."""
+    act = (activity or "").lower()
+    out: list[dict] = []
+    for t in resources or []:
+        if not isinstance(t, dict):
+            continue
+        who = t.get("userPrincipalName") or t.get("displayName") or t.get("id") or "?"
+        for mp in t.get("modifiedProperties") or []:
+            if not isinstance(mp, dict):
+                continue
+            key = str(mp.get("displayName") or "")
+            k = key.lower()
+            old, new = mp.get("oldValue"), mp.get("newValue")
+            if k == "conditionalaccesspolicy":
+                out += _ca_findings(_value(old), _value(new))
+            elif k == "accountenabled" and str(_value(old)).lower() == "false" and str(_value(new)).lower() == "true":
+                out.append({"sev": 2, "ids": ("AUD-005",), "text": f"{who}: disabled account re-enabled"})
+            elif k == "userprincipalname" and _value(old) and _value(new) and _value(old) != _value(new):
+                out.append({"sev": 2, "ids": ("AUD-009",), "text": f"UPN changed: {_value(old)} to {_value(new)}"})
+            elif k == "usertype" and str(_value(old)).lower() == "guest" and str(_value(new)).lower() == "member":
+                out.append({"sev": 3, "ids": ("AUD-004",), "text": f"{who}: guest converted to member"})
+            elif k == "appaddress":
+                added = set(_URL.findall(str(new or ""))) - set(_URL.findall(str(old or "")))
+                if added:
+                    out.append({"sev": 2, "ids": ("AUD-042",),
+                                "text": f"{who}: redirect URIs added: {', '.join(sorted(added)[:3])}"})
+            elif k == "identifieruri" and _value(old) != _value(new) and _value(new):
+                out.append({"sev": 2, "ids": ("AUD-043",), "text": f"{who}: identifier URI changed"})
+            elif (k == "availabletoothertenants" and str(_value(new)).lower() == "true"
+                  and str(_value(old)).lower() != "true") or (
+                    k == "signinaudience" and "multiple" in str(_value(new)).lower()
+                    and "multiple" not in str(_value(old)).lower()):
+                out.append({"sev": 3, "ids": ("AUD-044",), "text": f"{who}: made multitenant"})
+            elif k == "federatedidentitycredentials" and _value(new) and _value(new) != _value(old):
+                out.append({"sev": 3, "ids": ("AUD-049",), "text": f"{who}: federated identity credential added"})
+            elif k == "consentcontext.isadminconsent" and str(_value(new)).lower() == "true":
+                out.append({"sev": 3, "ids": ("AUD-046",), "text": f"tenant-wide admin consent to {who}"})
+            elif k == "membershiprule" and _value(old) != _value(new):
+                out.append({"sev": 2, "ids": ("AUD-062",), "text": f"{who}: dynamic membership rule changed"})
+            elif k == "isassignabletorole" and str(_value(new)).lower() == "true" and act.startswith("add group"):
+                out.append({"sev": 2, "ids": ("AUD-063",), "text": f"role-assignable group created: {who}"})
+            elif k == "preferredsinglesignonmode" and _value(old) != _value(new):
+                out.append({"sev": 2, "ids": ("AUD-050",), "text": f"{who}: single sign-on mode changed"})
+    return out
+
+
+def target_keys(resources) -> tuple[str, ...]:
+    """Entity keys of the identities a change touched, to link it with their sign-ins: a user's UPN
+    (lower case), "sp:<id>" for a service principal, "app:<display name>" for an application."""
+    out = []
+    for t in resources or []:
+        if not isinstance(t, dict):
+            continue
+        typ = str(t.get("type") or "").lower()
+        if typ == "user" and (t.get("userPrincipalName") or t.get("id")):
+            out.append((t.get("userPrincipalName") or t.get("id")).lower())
+        elif typ == "serviceprincipal" and t.get("id"):
+            out.append(f"sp:{t['id']}")
+            if t.get("displayName"):
+                out.append(f"app:{t['displayName'].lower()}")
+        elif typ == "application" and t.get("displayName"):
+            out.append(f"app:{t['displayName'].lower()}")
+    return tuple(dict.fromkeys(out))
+
+
+# ------------------------------------------------------------------ signals -> catalogue ids
+
+SIGNAL_IDS: dict[str, tuple[str, ...]] = {
+    "credential_validation": ("SIN-001", "SIN-003"),
+    "distributed_spray": ("SIN-001",),
+    "user_enumeration": ("SIN-001",),
+    "client_id_spoofing": ("SIN-001",),
+    "failure_burst": ("SIN-002", "SPI-003"),
+    "auth_cycling": ("SIN-004",),
+    "ca_evasion": ("SIN-004",),
+    "disabled_account": ("SIN-008",),
+    "break_glass_use": ("SIN-009",),
+    "threat_intel_ip": ("SIN-010",),
+    "impossible_travel": ("SIN-011",),
+    "novel_country": ("SIN-012", "SPI-005"),
+    "hosting_network": ("SIN-013",),
+    "novel_network": ("SIN-014", "SPI-006"),
+    "rare_network": ("SIN-014", "SPI-006"),
+    "novel_ip": ("SPI-004",),
+    "new_device_prt": ("SIN-015",),
+    "novel_platform": ("SIN-015",),
+    "ca_gap_client": ("SIN-016", "SIN-017"),
+    "ca_failure": ("SIN-017",),
+    "legacy_auth": ("SIN-018",),
+    "risky_protocol": ("SIN-018",),
+    "mfa_fatigue": ("SIN-019",),
+    "session_multi_network": ("SIN-020",),
+    "device_code_lineage": ("SIN-020",),
+    "risky_sign_in": ("SIN-020",),
+    "dormant_identity": ("SIN-007", "SPI-007"),
+    "novel_credential": ("SPI-001", "SPI-002", "SPI-009"),
+    "novel_resource": ("SPI-008",),
+    "volume_spike": ("SPI-010",),
+    "external_app": ("AUD-045",),
+    "device_registration": ("AUD-069",),
+    "bulk_change": ("AUD-007", "AUD-011"),
+}
+
+
+def signal_ids(kind: str, kind_of_identity: str, refs=()) -> tuple[str, ...]:
+    ids = list(refs) + list(SIGNAL_IDS.get(kind, ()))
+    if kind_of_identity == "sp":
+        ids = [i for i in ids if not i.startswith("SIN-")]
+    else:
+        ids = [i for i in ids if not i.startswith("SPI-")]
+    return tuple(dict.fromkeys(ids))
+
+
+# ------------------------------------------------------------------ coverage of the 120 ids
+
+TITLES: dict[str, str] = {
+    "AUD-001": 'Unauthorised user creation',
+    "AUD-002": 'Privileged user creation',
+    "AUD-003": 'Suspicious guest invitation',
+    "AUD-004": 'Guest converted to member',
+    "AUD-005": 'Disabled account re-enabled',
+    "AUD-006": 'Unauthorised account deletion',
+    "AUD-007": 'Mass account deletion',
+    "AUD-008": 'Deleted account restoration',
+    "AUD-009": 'User principal name modification',
+    "AUD-010": 'Suspicious password reset',
+    "AUD-011": 'Bulk password resets',
+    "AUD-012": 'Password policy weakening',
+    "AUD-013": 'Unauthorised MFA registration',
+    "AUD-014": 'Authentication method removal',
+    "AUD-015": 'Default MFA method modification',
+    "AUD-016": 'Suspicious phone number registration',
+    "AUD-017": 'Unauthorised FIDO2 security key registration',
+    "AUD-018": 'Temporary Access Pass creation',
+    "AUD-019": 'Authentication methods policy modification',
+    "AUD-020": 'Self-service password reset policy modification',
+    "AUD-021": 'Authentication strength policy weakening',
+    "AUD-022": 'Suspicious MFA re-registration request',
+    "AUD-023": 'Conditional Access policy deletion',
+    "AUD-024": 'Conditional Access policy disabled',
+    "AUD-025": 'Policy changed to report-only',
+    "AUD-026": 'User exclusion added',
+    "AUD-027": 'Group exclusion added',
+    "AUD-028": 'Application exclusion added',
+    "AUD-029": 'Named location modification',
+    "AUD-030": 'MFA requirement removed',
+    "AUD-031": 'Device compliance requirement removed',
+    "AUD-032": 'Session control weakening',
+    "AUD-033": 'Sign-in risk policy weakening',
+    "AUD-034": 'Workload identity Conditional Access modification',
+    "AUD-035": 'Unauthorised application registration',
+    "AUD-036": 'Unauthorised service principal creation',
+    "AUD-037": 'Application secret addition',
+    "AUD-038": 'Application certificate addition',
+    "AUD-039": 'Application credential removal',
+    "AUD-040": 'Application owner addition',
+    "AUD-041": 'Service principal owner addition',
+    "AUD-042": 'Redirect URI modification',
+    "AUD-043": 'Application identifier URI modification',
+    "AUD-044": 'Application changed to multitenant',
+    "AUD-045": 'Suspicious OAuth consent',
+    "AUD-046": 'Unauthorised administrator consent',
+    "AUD-047": 'Delegated permission grant',
+    "AUD-048": 'Application permission grant',
+    "AUD-049": 'Federated identity credential addition',
+    "AUD-050": 'Enterprise application SSO configuration modification',
+    "AUD-051": 'Global Administrator assignment',
+    "AUD-052": 'Privileged Role Administrator assignment',
+    "AUD-053": 'Application Administrator assignment',
+    "AUD-054": 'Authentication Administrator assignment',
+    "AUD-055": 'Conditional Access Administrator assignment',
+    "AUD-056": 'Suspicious PIM role activation',
+    "AUD-057": 'Permanent privileged role assignment',
+    "AUD-058": 'Privileged eligible assignment',
+    "AUD-059": 'PIM approval policy modification',
+    "AUD-060": 'Privileged group membership addition',
+    "AUD-061": 'Privileged group ownership change',
+    "AUD-062": 'Dynamic group membership rule modification',
+    "AUD-063": 'Role-assignable group creation',
+    "AUD-064": 'Custom directory role modification',
+    "AUD-065": 'Federation configuration modification',
+    "AUD-066": 'Unauthorised domain addition or verification',
+    "AUD-067": 'Cross-tenant access policy modification',
+    "AUD-068": 'External collaboration policy weakening',
+    "AUD-069": 'Suspicious device registration',
+    "AUD-070": 'Unauthorised device ownership modification',
+    "SIN-001": 'Password spraying',
+    "SIN-002": 'Brute-force authentication',
+    "SIN-003": 'Credential stuffing',
+    "SIN-004": 'Successful authentication following repeated failures',
+    "SIN-005": 'Compromised privileged account',
+    "SIN-006": 'Compromised guest account',
+    "SIN-007": 'Dormant account authentication',
+    "SIN-008": 'Disabled account authentication attempts',
+    "SIN-009": 'Emergency access account usage',
+    "SIN-010": 'Authentication from malicious IP',
+    "SIN-011": 'Impossible travel',
+    "SIN-012": 'Authentication from a new country',
+    "SIN-013": 'Authentication from an anonymous proxy',
+    "SIN-014": 'Authentication from an unexpected ASN',
+    "SIN-015": 'Authentication from an unfamiliar device',
+    "SIN-016": 'Authentication from an unmanaged device',
+    "SIN-017": 'Authentication from a non-compliant device',
+    "SIN-018": 'Suspicious legacy authentication',
+    "SIN-019": 'MFA fatigue',
+    "SIN-020": 'Suspicious session or token use',
+    "SPI-001": 'Compromised client secret',
+    "SPI-002": 'Compromised application certificate',
+    "SPI-003": 'Service principal authentication brute force',
+    "SPI-004": 'Authentication from a new IP',
+    "SPI-005": 'Authentication from a new country',
+    "SPI-006": 'Authentication from an unexpected ASN',
+    "SPI-007": 'Dormant service principal authentication',
+    "SPI-008": 'Service principal accessing a new resource',
+    "SPI-009": 'Newly added application credential used',
+    "SPI-010": 'Abnormal authentication volume',
+    "COR-001": 'Suspicious login followed by MFA registration',
+    "COR-002": 'Password reset followed by unfamiliar authentication',
+    "COR-003": 'Account creation followed by immediate authentication',
+    "COR-004": 'Account reactivation followed by authentication',
+    "COR-005": 'Guest invitation followed by suspicious authentication',
+    "COR-006": 'Privileged role assignment followed by authentication',
+    "COR-007": 'Suspicious login followed by Conditional Access changes',
+    "COR-008": 'Suspicious login followed by application registration',
+    "COR-009": 'Suspicious login followed by OAuth consent',
+    "COR-010": 'Suspicious login followed by privileged group changes',
+    "COR-011": 'New service principal followed by authentication',
+    "COR-012": 'New application secret followed by credential usage',
+    "COR-013": 'New certificate followed by certificate authentication',
+    "COR-014": 'New federated credential followed by authentication',
+    "COR-015": 'Application permission grant followed by authentication to the associated resource',
+    "COR-016": 'Application ownership change followed by unusual authentication',
+    "COR-017": 'Service principal authentication followed by directory changes',
+    "COR-018": 'Suspicious user and service principal using the same IP',
+    "COR-019": 'Suspicious user authentication, application credential change and workload authentication',
+    "COR-020": 'Suspicious user authentication, application permission grant and workload authentication',
+}
+
+# status: "yes" = a signal fires on it; "partial" = covered when it is unusual for the identity, or
+# only some forms of it; "no" = out of scope, with the reason.
+
+_AUD_RULE_IDS = {i for _, (_, ids) in AUDIT_RULES.items() for i in ids}
+_PROPERTY = {"AUD-004", "AUD-005", "AUD-009", "AUD-024", "AUD-025", "AUD-026", "AUD-027", "AUD-028", "AUD-029",
+             "AUD-030", "AUD-031", "AUD-032", "AUD-033", "AUD-034", "AUD-042", "AUD-043", "AUD-044", "AUD-046",
+             "AUD-049", "AUD-050", "AUD-062", "AUD-063"}
+
+COVERAGE: dict[str, tuple[str, str]] = {}
+for n in range(1, 71):
+    i = f"AUD-{n:03d}"
+    if i in _PROPERTY:
+        COVERAGE[i] = ("yes", "config_weakening / risky_change: modifiedProperties old and new values")
+    elif i in ("AUD-007", "AUD-011"):
+        COVERAGE[i] = ("yes", "bulk_change: one identity, many targets in one session")
+    elif i == "AUD-002":
+        COVERAGE[i] = ("partial", "risky_change on Add user plus Add member to role in one session; "
+                                  "changed_then_used when the new account then signs in unusually")
+    elif i == "AUD-016":
+        COVERAGE[i] = ("partial", "risky_change on the security-info activities; the phone number itself is "
+                                  "not compared")
+    elif i in ("AUD-020", "AUD-021", "AUD-022", "AUD-012"):
+        COVERAGE[i] = ("partial", "risky_change on the activity; its settings are not compared")
+    elif i in ("AUD-056", "AUD-057", "AUD-058", "AUD-059"):
+        COVERAGE[i] = ("partial", "risky_change on the PIM activity, for an actor new to it; activation time "
+                                  "and duration are not compared")
+    elif i == "AUD-060":
+        COVERAGE[i] = ("partial", "risky_change at severity 1: entraprint does not know which groups are "
+                                  "privileged (Graph inventory)")
+    elif i in _AUD_RULE_IDS:
+        COVERAGE[i] = ("yes", "risky_change: an activity this identity never performed before")
+    else:
+        COVERAGE[i] = ("no", "not mapped")
+COVERAGE.update({
+    "SIN-001": ("yes", "credential_validation, distributed_spray, user_enumeration, CLUSTER"),
+    "SIN-002": ("yes", "failure_burst"),
+    "SIN-003": ("yes", "credential_validation with confirmed passwords; CLUSTER"),
+    "SIN-004": ("yes", "auth_cycling, ca_evasion (failure then success with a changed method)"),
+    "SIN-005": ("yes", "Config.privileged: the analyst adds weight to signals on privileged identities"),
+    "SIN-006": ("yes", "guests are profiled like members (guest_home); all novelty signals apply"),
+    "SIN-007": ("yes", "dormant_identity (Config.dormant_days)"),
+    "SIN-008": ("yes", "disabled_account (error 50057)"),
+    "SIN-009": ("yes", "break_glass_use (Config.break_glass): any sign-in"),
+    "SIN-010": ("yes", "threat_intel_ip (Config.threat_ips, IPs or CIDRs)"),
+    "SIN-011": ("yes", "impossible_travel"),
+    "SIN-012": ("yes", "novel_country"),
+    "SIN-013": ("partial", "hosting_network (ASN list) and risky_sign_in (Identity Protection's anonymizedIPAddress); "
+                           "no IP-reputation feed of its own"),
+    "SIN-014": ("yes", "novel_network, rare_network"),
+    "SIN-015": ("yes", "novel_platform, new_device_prt"),
+    "SIN-016": ("partial", "ca_gap_client; an unmanaged device alone is not a signal"),
+    "SIN-017": ("partial", "ca_failure (53000), ca_gap_client"),
+    "SIN-018": ("yes", "legacy_auth, risky_protocol"),
+    "SIN-019": ("yes", "mfa_fatigue"),
+    "SIN-020": ("yes", "session_multi_network, device_code_lineage, risky_sign_in"),
+    "SPI-001": ("yes", "novel_credential with novel_network / novel_ip"),
+    "SPI-002": ("yes", "novel_credential (certificate key ids are credential keys too)"),
+    "SPI-003": ("yes", "failure_burst; credential_validation on the source network (7000215)"),
+    "SPI-004": ("yes", "novel_ip"),
+    "SPI-005": ("yes", "novel_country"),
+    "SPI-006": ("yes", "novel_network, rare_network"),
+    "SPI-007": ("yes", "dormant_identity"),
+    "SPI-008": ("yes", "novel_resource"),
+    "SPI-009": ("yes", "novel_credential; changed_then_used names the audit that added it (COR-012)"),
+    "SPI-010": ("yes", "volume_spike: sign-ins per session against the identity's own maximum"),
+    "COR-001": ("yes", "risky_change (security info) joined to the session that made it, plus changed_then_used "
+                       "for admin-registered methods"),
+    "COR-002": ("yes", "changed_then_used: password reset or Temporary Access Pass, then an unusual sign-in"),
+    "COR-003": ("yes", "changed_then_used: account created, then an unusual sign-in"),
+    "COR-004": ("yes", "changed_then_used: account re-enabled, then an unusual sign-in"),
+    "COR-005": ("yes", "changed_then_used: guest invited, then an unusual sign-in"),
+    "COR-006": ("yes", "changed_then_used: role assigned, then an unusual sign-in"),
+    "COR-007": ("yes", "config_weakening / risky_change joined to the suspicious session that made it"),
+    "COR-008": ("yes", "risky_change (Add application) joined to the session that made it"),
+    "COR-009": ("yes", "risky_change (Consent to application) joined to the session; related app sessions"),
+    "COR-010": ("partial", "risky_change (group membership, owner) joined to the session; privileged groups are "
+                           "not known"),
+    "COR-011": ("yes", "changed_then_used: service principal created, then an unusual sign-in"),
+    "COR-012": ("yes", "changed_then_used: secret added, then a sign-in with a credential never used before"),
+    "COR-013": ("yes", "changed_then_used: certificate added, then first use"),
+    "COR-014": ("partial", "changed_then_used when the credential is added with the certificates-and-secrets "
+                           "activity; federated sign-ins carry federatedCredentialId, not a key id"),
+    "COR-015": ("yes", "changed_then_used: app role assigned, then an unusual sign-in"),
+    "COR-016": ("yes", "changed_then_used: owner added, then an unusual sign-in"),
+    "COR-017": ("yes", "risky_change on the service principal's own session"),
+    "COR-018": ("partial", "the source-network sessions group users and apps refused from one network; "
+                           "successful user and app sign-ins sharing an IP are not linked"),
+    "COR-019": ("yes", "the user session's risky_change (credential added) and the app session's "
+                       "changed_then_used name each other"),
+    "COR-020": ("partial", "as COR-019 for an app role assignment; the grant's resource is not compared to the "
+                           "token's"),
+})
+
+
+# Activity names to check against your tenant's AuditLogs: wording varies between services and
+# API versions, and prefix matching misses a differently worded activity silently.
+VERIFY = {"AUD-012", "AUD-016", "AUD-017", "AUD-018", "AUD-019", "AUD-020", "AUD-021", "AUD-022", "AUD-056",
+          "AUD-057", "AUD-059", "AUD-064", "AUD-067", "AUD-068", "AUD-070"}
+
+
+def coverage_counts() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for status, _ in COVERAGE.values():
+        out[status] = out.get(status, 0) + 1
+    return out
+
+
+def coverage_markdown() -> str:
+    """The coverage table (docs/CATALOGUE.md is this output)."""
+    c = coverage_counts()
+    out = ["# Detection catalogue coverage", "",
+           "How entraprint covers the 120 scenarios of the *Microsoft Entra ID detection catalogue for "
+           "Splunk*. Generated by `entraprint catalogue`; the mapping is in `entraprint/catalogue.py`.", "",
+           f"**{c.get('yes', 0)} covered, {c.get('partial', 0)} partly covered, {c.get('no', 0)} not covered.**",
+           "", "Every finding in a report lists the catalogue ids of its signals (`catalogue` on each signal "
+           "and in the analysis), so a Splunk detection and an entraprint finding can be matched.", "",
+           "entraprint is behavioural: most AuditLogs scenarios fire when the identity making the change has "
+           "never made it before (`risky_change`), joined to the sign-in session that made it. What "
+           "`modifiedProperties` shows got weaker (`config_weakening`) is reported even for identities "
+           "that make such changes routinely.", ""]
+    head = {"AUD": "AuditLogs", "SIN": "SignInLogs", "SPI": "ServicePrincipalSignInLogs", "COR": "Cross-source"}
+    mark = {"yes": "yes", "partial": "partly", "no": "no"}
+    last = None
+    for i in TITLES:
+        if i[:3] != last:
+            last = i[:3]
+            out += ["", f"## {head[last]}", "", "| ID | Scenario | Covered | How |", "|---|---|---|---|"]
+        st, how = COVERAGE[i]
+        if i in VERIFY:
+            how += " (check the activity name in your tenant)"
+        out.append(f"| {i} | {TITLES[i]} | {mark[st]} | {how} |")
+    return "\n".join(out) + "\n"

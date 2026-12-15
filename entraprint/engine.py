@@ -5,8 +5,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import numpy as np
-
+from . import vectors
 from .aggregate import SessionAgg, aggregate, attach_audits, drop_typos, link_targets, mark_spray
 from .baseline import ProfileStore
 from .config import Config
@@ -14,8 +13,9 @@ from .embed import Embedder, get_embedder
 from .catalogue import signal_ids
 from .fingerprint import Fingerprint, fingerprint_agg
 from .graph import edge_table
-from .sessionize import Session
+from .sessionize import Session, sessionize
 from .store import NumpyStore
+from .vectors import SparseStore, load_store, make_store, np, percentile, take
 
 
 def to_aggs(sessions: list[Session], cfg: Config, audits=None) -> list[SessionAgg]:
@@ -30,12 +30,51 @@ def to_aggs(sessions: list[Session], cfg: Config, audits=None) -> list[SessionAg
     return aggs
 
 
+class Records:
+    """Diagnostic records (sign-ins and AuditLogs, any order, in any number of batches) parsed as
+    they arrive, so only the parsed sign-ins and audit events are kept, not the JSON."""
+
+    def __init__(self) -> None:
+        self.signins: list = []
+        self.audits: list = []
+        self.records = 0
+        self._seen: set = set()
+
+    def add(self, records) -> None:
+        from .parser import record_to_audit, record_to_signin
+        for rec in records:
+            self.records += 1
+            s = record_to_signin(rec)
+            if s is not None:
+                if not s.id or ("s", s.category, s.id) not in self._seen:
+                    self._seen.add(("s", s.category, s.id))
+                    self.signins.append(s)
+            a = record_to_audit(rec)
+            if a is not None and (not a.id or ("a", a.id) not in self._seen):
+                self._seen.add(("a", a.id))
+                self.audits.append(a)
+
+    def aggs(self, cfg: Config) -> list[SessionAgg]:
+        audits = sorted(self.audits, key=lambda a: (a.ts, a.id))
+        aggs = to_aggs(sessionize(self.signins, cfg), cfg, audits)
+        aggs.sort(key=lambda s: (s.start, s.entity))
+        return aggs
+
+
+def aggs_from_records(records: list[dict], cfg: Config) -> list[SessionAgg]:
+    """Diagnostic records (sign-ins and AuditLogs, any order) -> session aggregates, as the CLI
+    builds them from log files."""
+    r = Records()
+    r.add(records)
+    return r.aggs(cfg)
+
+
 @dataclass
 class State:
     cfg: Config
     embedder_name: str
     profiles: ProfileStore
-    store: NumpyStore
+    store: NumpyStore | SparseStore
     _embedder: Embedder | None = field(default=None, repr=False)
     # "in-order": baseline sessions were fingerprinted against the history before them
     # (fingerprint_in_order). States saved before that change lack it and score differently.
@@ -59,7 +98,7 @@ class State:
     def load(cls, d: Path) -> "State":
         meta = json.loads((d / "config.json").read_text())
         return cls(Config.from_dict(meta["config"]), meta["embedder"],
-                   ProfileStore.load(d / "profiles.json"), NumpyStore.load(d),
+                   ProfileStore.load(d / "profiles.json"), load_store(d),
                    fingerprints=meta.get("fingerprints"))
 
 
@@ -89,7 +128,7 @@ def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "ha
     profiles = ProfileStore()
     fps = fingerprint_in_order(aggs, profiles, cfg)
     emb = get_embedder(embedder_name)
-    store = NumpyStore(emb.dim)
+    store = make_store(emb.dim)
     if fps:
         store.add(emb.embed(fps), [_meta(fp) for fp in fps])
     return State(cfg, embedder_name, profiles, store, emb, fingerprints="in-order")
@@ -110,7 +149,7 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
     results = []
     for i, fp in enumerate(fps):
         nn = nn_any[i]
-        own = state.store.search(V[i:i + 1], k=1, only_entity=fp.entity)[0]
+        own = state.store.search(take(V, i), k=1, only_entity=fp.entity)[0]
         results.append({
             "fp": fp,
             "session": aggs[i],
@@ -130,7 +169,6 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
     # job), so a cluster needs >= cluster_min_identities distinct identities, by default the
     # shared behaviour must carry at least one meaningful key signal, and it
     # must not be something the baseline already holds (cluster_max_nn).
-    S = V @ V.T
     ents = [fp.entity for fp in fps]
     parent = list(range(len(fps)))
 
@@ -143,8 +181,7 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
     # signals (if required) and no near-exact match in the baseline: see Config.cluster_max_nn
     eligible = [(not cfg.cluster_require_signals or _cluster_signals(fp)) and r["nn_score"] < cfg.cluster_max_nn
                 for fp, r in zip(fps, results)]
-    ii, jj = np.where(np.triu(S, 1) >= cfg.cluster_threshold)
-    for i, j in zip(ii.tolist(), jj.tolist()):
+    for i, j in vectors.pairs_at_least(V, cfg.cluster_threshold):
         if ents[i] != ents[j] and eligible[i] and eligible[j]:
             parent[find(i)] = find(j)
     groups: dict[int, list[int]] = {}
@@ -156,14 +193,14 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
         if len(idents) < cfg.cluster_min_identities:
             continue
         cid += 1
-        sims = [float(S[a, b]) for a in members for b in members if a < b]
+        sims = [vectors.sim(V, a, b) for a in members for b in members if a < b]
         for m in members:
             results[m]["types"].append("CLUSTER")
             results[m]["cluster"] = {
                 "id": f"C{cid}", "identities": sorted(idents), "size": len(members),
                 "min_similarity": round(min(sims), 4), "max_similarity": round(max(sims), 4),
             }
-            results[m]["cluster_score"] = max(float(S[m, o]) for o in members if o != m)
+            results[m]["cluster_score"] = max(vectors.sim(V, m, o) for o in members if o != m)
 
     anomalies = []
     for r in results:
@@ -203,8 +240,8 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
         "sessions": len(fps),
         "thresholds": {"outlier": cfg.outlier_threshold, "cluster": cfg.cluster_threshold},
         "score_distribution": {
-            "p1": round(float(np.percentile([r["nn_score"] for r in results], 1)), 4),
-            "p50": round(float(np.median([r["nn_score"] for r in results])), 4),
+            "p1": round(percentile([r["nn_score"] for r in results], 1), 4),
+            "p50": round(percentile([r["nn_score"] for r in results], 50), 4),
         },
         "anomalies": anomalies,
     }
@@ -253,19 +290,22 @@ def tune(state: State, outlier_pct: float = 0.5, margin: float = 0.02) -> dict:
     them sits at ~1.0 and would never let a campaign through. Benign clusters
     are kept out by cluster_require_signals and cluster_max_nn instead.
     """
-    V = state.store.vectors
-    if len(V) < 10:
+    if len(state.store) < 10:
         raise ValueError("need at least 10 baseline sessions to tune")
-    ents = np.array([m["entity"] for m in state.store.meta])
-    S = V @ V.T
-    np.fill_diagonal(S, -np.inf)
-    loo = S.max(axis=1)
-    cross = np.where(ents[:, None] == ents[None, :], -np.inf, S).max(axis=1)
-    cross = cross[np.isfinite(cross)]  # a one-identity baseline has no cross-identity pairs
+    if isinstance(state.store, SparseStore):
+        loo, cross = state.store.loo_cross()
+    else:
+        V = state.store.vectors
+        ents = np.array([m["entity"] for m in state.store.meta])
+        S = V @ V.T
+        np.fill_diagonal(S, -np.inf)
+        loo = S.max(axis=1)
+        cross = np.where(ents[:, None] == ents[None, :], -np.inf, S).max(axis=1)
+        cross = cross[np.isfinite(cross)]  # a one-identity baseline has no cross-identity pairs
     return {
-        "baseline_sessions": int(len(V)),
-        "loo_nn": {p: round(float(np.percentile(loo, p)), 4) for p in (0.5, 1, 5, 50)},
-        "cross_identity_nn": {p: round(float(np.percentile(cross, p)), 4) for p in (50, 95, 99, 99.5)} if len(cross) else {},
-        "suggested_outlier_threshold": round(float(np.percentile(loo, outlier_pct)) - margin, 4),
+        "baseline_sessions": len(state.store),
+        "loo_nn": {p: round(percentile(loo, p), 4) for p in (0.5, 1, 5, 50)},
+        "cross_identity_nn": {p: round(percentile(cross, p), 4) for p in (50, 95, 99, 99.5)} if len(cross) else {},
+        "suggested_outlier_threshold": round(percentile(loo, outlier_pct) - margin, 4),
         "suggested_cluster_threshold": None,
     }

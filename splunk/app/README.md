@@ -1,7 +1,8 @@
 # entraprint Splunk app
 
 `entraprint-<version>.spl` is an installable Splunk app. It holds the 120 detection-catalogue searches from
-`entraprint spl` as scheduled alerts. `entraprint/` is the same app unpacked. Both are generated:
+`entraprint spl` as scheduled alerts, and entraprint's own anomaly detection (the PLoB engine) as two
+custom search commands. `entraprint/` is the same app unpacked. Both are generated:
 
 ```
 entraprint splunk-app --out splunk/app        # options as for `entraprint spl`: --state, --break-glass, ...
@@ -11,7 +12,9 @@ entraprint splunk-app --out splunk/app        # options as for `entraprint spl`:
 |---|---|
 | 120 alerts, named `entraprint - <ID> <title>` | `default/savedsearches.conf` |
 | The data the searches read | macro `entraprint_base`, by default `index=azure sourcetype="mscs:azure:eventhub"` (`--index`, `--sourcetype`) |
-| Overview dashboard: detections enabled, alerts fired over time and by detection, the detection list | `default/data/ui/views/entraprint_overview.xml` (the app's home page) |
+| Overview dashboard: detections enabled, alerts fired over time and by detection, the engine's anomalous sessions, the detection list | `default/data/ui/views/entraprint_overview.xml` (the app's home page) |
+| The anomaly detection engine: `entraprintbaseline` and `entraprintdetect` | `bin/`, `default/commands.conf`, `default/searchbnf.conf`; the engine's modules and the Splunk SDK's search command library in `bin/lib/` |
+| Two engine searches: a nightly baseline and an hourly anomaly alert | `default/savedsearches.conf`, named `entraprint engine - ...` |
 
 ![entraprint overview dashboard after the test run](entraprint_overview.png)
 
@@ -23,8 +26,57 @@ Alert settings:
 * No alert actions are configured. Add email, webhook or SOAR actions per alert.
 * Each alert's description carries its catalogue id, MITRE technique, entraprint equivalent, false positives and investigation steps.
 
-The app has no code, no lookups, no index definitions and no `limits.conf`. The `.spl` is
-reproducible: the same version builds to the same bytes (see the `.sha256`).
+The app has no lookups, no index definitions and no `limits.conf`. The `.spl` is reproducible:
+the same version builds to the same bytes (see the `.sha256`).
+
+## Anomaly detection (the entraprint engine)
+
+The catalogue alerts are rules. The engine is entraprint itself, the same code as the CLI,
+running in Splunk's own Python:
+
+1. It groups each identity's sign-ins and audit events into sessions.
+2. It fingerprints each session against the identity's history and embeds it with the hashing embedder.
+3. It scores each session by its nearest neighbour in the baseline. A session below the tuned
+   threshold is an **OUTLIER**. Near-identical sessions from three or more identities are a
+   **CLUSTER**.
+4. The heuristic analyst rates each one from 0 to 10, with a verdict, signals, catalogue ids,
+   ATT&CK techniques and recommended actions.
+
+| Search | What it does |
+|---|---|
+| `entraprint engine - Baseline` (nightly, 01:41) | `` `entraprint_base` earliest=-30d@d latest=@d \| fields _raw \| entraprintbaseline baseline=default `` builds the baseline, tunes the outlier threshold (as `entraprint tune --apply`) and saves it on the search head in `$SPLUNK_HOME/var/lib/entraprint/default/` |
+| `entraprint engine - Anomaly detection` (hourly, minute 9) | `` `entraprint_base` earliest=-25h@h latest=@h \| fields _raw \| entraprintdetect baseline=default recent=3600 min_risk=3 `` rebuilds the last 25 hours of sessions, so each has its context, and reports those that ended in the last hour with risk 3 or more. It alerts once per result, suppressed for 24 hours per `session_id`, so a session that runs across the hour is reported once |
+
+Both ship disabled. Enable the baseline (or open it in Search and run it once) before the alert;
+without a baseline, `entraprintdetect` stops with an error that says so. By hand:
+
+```
+`entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
+`entraprint_base` earliest=-24h | fields _raw | entraprintdetect | table start entity types risk_score verdict summary
+```
+
+`entraprintdetect` takes `baseline=`, `recent=<seconds>` (0, the default, keeps every session),
+`min_risk=`, `outlier_threshold=` and `cluster_threshold=`. Each row has `session_id`,
+`entity`, `display`, `kind`, `types`, `nn_score`, `own_history_score`, `cluster`,
+`cluster_identities`, `risk_score`, `verdict`, `summary`, `signals`, `catalogue`,
+`attack_techniques`, `recommended_actions`, `privileged`, `start` and `end`. Lists are multivalue fields.
+
+Notes:
+* **NumPy.** Splunk's Python 3.13 has none. The engine then runs its pure-Python vector code
+  (`vectors.py`): exact cosine search over sparse rows, at float32 precision. It gives the CLI's
+  scores to the last digit and reads and writes the same `vectors.npy`. A baseline built by
+  `entraprint baseline` can be copied into `$SPLUNK_HOME/var/lib/entraprint/<name>/`, and a
+  baseline built in Splunk can be read by the CLI.
+* **Where it runs.** Both commands are reporting commands without a map phase: every record goes
+  to the search head, which needs the baseline directory. In a search head cluster, the baseline
+  is local to the member that built it. Run the baseline on each member, or copy the directory.
+* **Memory.** Records are parsed as they arrive, and only the parsed sign-ins and audit events
+  are kept. In testing that took about 9 KB per record (130 MB at the peak for the demo's 9,185
+  records), so a month of a million sign-ins needs about 9 GB on the search head. Shorten the
+  baseline window if that is too much.
+* **Python.** `commands.conf` asks for Python 3.13 (`python.required = 3.13`), which the
+  vendored Splunk SDK for Python (3.0.2, Apache 2.0, in `splunk/vendor/`) requires. That is Splunk 10 or later.
+* **Analyst.** The commands use the offline heuristic analyst. The Claude analyst stays in the CLI.
 
 ## Install
 
@@ -32,7 +84,7 @@ reproducible: the same version builds to the same bytes (see the `.sha256`).
 2. Point the `entraprint_base` macro at your Entra ID diagnostic records. These are Event Hub
    records indexed one per event, as the Splunk Add-on for Microsoft Cloud Services writes them.
    Set the macro under *Settings → Advanced search → Search macros*.
-3. Enable the alerts you want.
+3. Enable the alerts you want, and the engine's baseline and anomaly alert (below).
 
 **Field extraction.** The searches read the records' JSON paths, such as
 `'properties.status.errorCode'`, through Splunk's automatic extraction. That is either the default
@@ -71,10 +123,24 @@ limits, only the `azure` index created) and loads the demo tenant. It then check
 * each alert, dispatched once an hour over the demo's 25 hours as the scheduler would run it, runs
   without errors and returns exactly the rows of the plain `.spl` search;
 * every run that returned rows fired a triggered alert;
-* Splunk's own scheduler runs the alerts;
-* the overview dashboard renders with data in headless Chromium.
+* the engine:
+  * the Baseline search, run over the demo's baseline days, saves a baseline that is byte for byte
+    the one the CLI builds from the same records (copied out of the container);
+  * `entraprintdetect` over the live day returns exactly the CLI's anomalous sessions, with the same
+    scores, risk, verdicts and catalogue ids;
+  * the Anomaly detection alert, dispatched once an hour over the same 25 hours, returns in every run
+    exactly what the engine finds in that run's 25-hour window. Each run with anomalies fires an
+    alert, and running the same hour again is suppressed;
+* Splunk's own scheduler runs the alerts, the engine's alert included;
+* the overview dashboard renders with data in headless Chromium, the engine's panel included.
+
+`tests/test_entraprint.py::test_splunk_commands_match_cli` runs the packaged commands outside
+Splunk, under the chunked search command protocol, in a Python where NumPy cannot be imported.
+It checks them against the CLI.
 
 AppInspect (`splunk-appinspect inspect entraprint-<version>.spl --mode precert`, with and without
-`--included-tags cloud`) reports no errors, failures or warnings.
+`--included-tags cloud`) reports no errors or failures. It gives three warnings, all about the
+vendored SDK and all informational: Python files are present, the SDK version is 3.0.2, and the
+SDK's `external_search_command.py` uses `subprocess`. The app does not use that module.
 
 Results of the last run are in [`../docker/APP_RESULTS.md`](../docker/APP_RESULTS.md).

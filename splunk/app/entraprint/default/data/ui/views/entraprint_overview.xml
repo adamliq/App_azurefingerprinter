@@ -6,6 +6,10 @@
       <label>Fired in</label>
       <default><earliest>-7d@d</earliest><latest>now</latest></default>
     </input>
+    <input type="time" token="e">
+      <label>Engine: sessions in</label>
+      <default><earliest>-24h@h</earliest><latest>now</latest></default>
+    </input>
   </fieldset>
   <row>
     <panel>
@@ -56,6 +60,17 @@
       <table>
         <search><query>index=_audit action=alert_fired ss_app=entraprint | eval severity=case(severity=5, "high", severity=4, "medium", severity=3, "low", true(), severity) | stats count as fired latest(_time) as last by ss_name severity | sort - last | convert ctime(last) | rename ss_name as detection</query><earliest>$t.earliest$</earliest><latest>$t.latest$</latest></search>
         <drilldown><link target="_blank">/app/entraprint/alert?s=%2FservicesNS%2Fnobody%2Fentraprint%2Fsaved%2Fsearches%2F$row.detection|u$</link></drilldown>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Anomalous sessions (entraprint engine, baseline "default")</title>
+      <description>Nearest-neighbour outliers and cross-identity clusters scored against the saved baseline, with the analyst's verdict. Needs a baseline: run the "entraprint engine - Baseline" search once, or enable it.</description>
+      <table>
+        <search><query>`entraprint_base` | fields _raw | entraprintdetect baseline=default | table start entity display types risk_score verdict nn_score cluster summary catalogue | sort - risk_score</query><earliest>$e.earliest$</earliest><latest>$e.latest$</latest></search>
+        <option name="count">20</option>
+        <option name="wrap">true</option>
       </table>
     </panel>
   </row>

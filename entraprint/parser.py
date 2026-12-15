@@ -319,8 +319,13 @@ def iter_records(paths: Iterable[str | Path]) -> Iterator[dict]:
 
 def read_signins(paths: Iterable[str | Path]) -> Iterator[SignIn]:
     """Yield sign-ins from Event Hub captures / exports, de-duplicated on sign-in id."""
+    return signins_from_records(iter_records(paths))
+
+
+def signins_from_records(records: Iterable[dict]) -> Iterator[SignIn]:
+    """Sign-ins from diagnostic records (e.g. Splunk events' _raw), de-duplicated on sign-in id."""
     seen: set[tuple[str, str]] = set()
-    for rec in iter_records(paths):
+    for rec in records:
         s = record_to_signin(rec)
         if s is None:
             continue
@@ -415,9 +420,14 @@ def record_to_audit(rec: dict) -> AuditEvent | None:
 
 def read_audits(paths: Iterable[str | Path]) -> list[AuditEvent]:
     """AuditLogs records from the same Event Hub captures as the sign-ins, de-duplicated on id."""
+    return audits_from_records(iter_records(paths))
+
+
+def audits_from_records(records: Iterable[dict]) -> list[AuditEvent]:
+    """AuditLogs events from diagnostic records, de-duplicated on id, in time order."""
     seen: set[str] = set()
     out = []
-    for rec in iter_records(paths):
+    for rec in records:
         a = record_to_audit(rec)
         if a is None:
             continue

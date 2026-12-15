@@ -604,14 +604,44 @@ installable app, `splunk/app/entraprint-<version>.spl`. It holds three things:
 * An `entraprint_base` macro in place of the index and sourcetype.
 * An overview dashboard.
 
-The app holds no code, lookups, indexes or `limits.conf`, and the package is reproducible.
-It passes AppInspect, including the Splunk Cloud checks.
+It also runs entraprint's own detection: the two custom search commands of the next part.
+The app holds no lookups, indexes or `limits.conf`, and the package is reproducible. It passes
+AppInspect, including the Splunk Cloud checks; the only warnings are informational ones about
+the vendored SDK.
+
+**The engine in Splunk.** `entraprintbaseline` and `entraprintdetect` (`splunk_commands.py`)
+are reporting commands (splunklib, protocol v2, no map phase). Each collects the search's
+`_raw` records on the search head and runs the CLI's pipeline on them. The baseline command
+builds and tunes a baseline and saves it in the CLI's `--state` format in
+`$SPLUNK_HOME/var/lib/entraprint/<name>/`. The detect command scores sessions against that
+baseline and returns one row per OUTLIER or CLUSTER, with the heuristic analyst's verdict.
+
+Three changes made the engine portable:
+* **No NumPy.** Splunk's Python has none. `vectors.py` does the vector maths in pure Python
+  when NumPy is missing. A hashing vector has a few dozen non-zeros out of 2,048, so an inverted
+  index gives *exact* cosine search, with values rounded to float32 as NumPy stores them. It
+  reads and writes the same `vectors.npy`. On the demo it finds the same anomalies with the
+  same scores (score difference 0.0) and the same tuned threshold, in 1.7 s against NumPy's 1.0 s.
+* **Records, not files.** `engine.Records` parses diagnostic records in batches, in any order,
+  and keeps only the parsed sign-ins and audit events: about 9 KB per record at the peak.
+* **Packaging.** `splunk-app` copies the engine's modules (not the CLI or the generators) and
+  the vendored Splunk SDK for Python into `bin/lib/`.
+
+The hourly alert searches 25 hours and reports the sessions that ended in the last hour
+(`recent=3600`). Sessions are therefore rebuilt with their context. A session still running
+at the hour mark is reported again an hour later under the same `session_id`, which the alert's
+24-hour suppression absorbs. Cluster and spray detection depend on which sessions are in the
+batch, so an hourly run is not a slice of a whole-day run: in the test, the union of the hourly
+runs differed from one whole-day run by a handful of sessions. The test therefore compares each
+hourly run with the engine on that run's own window, and those match exactly.
 
 `splunk/docker/test_app.sh` installs it in a fresh Splunk 10.6.2 with default limits and checks
 that:
 * every regex compiles in Splunk;
 * each alert, replayed hourly, returns exactly the rows of its plain search;
 * every run with rows fires a triggered alert;
+* the engine's saved baseline is byte for byte the CLI's, `entraprintdetect` returns the CLI's
+  anomalies, and each hourly run of the anomaly alert returns what the engine finds in its window;
 * the scheduler runs the alerts;
 * the dashboard renders.
 
@@ -694,5 +724,6 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
   untested against a live server.
 * **Data handling.** The default embedder and analyst keep everything local. The `openai` and
   `claude` options send fingerprints, which contain UPNs, IPs and locations, to that provider.
-* **Not ported (yet).** fortiprint's browser-only Splunk app. The aggregate format
+* **Not ported (yet).** fortiprint's browser-only Splunk app. The entraprint Splunk app instead
+  runs the engine itself as search commands (section 10). The aggregate format
   (`entraprint export`) is the intended interface for a Sentinel/KQL or browser front end.

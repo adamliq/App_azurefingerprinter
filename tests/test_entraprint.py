@@ -1022,7 +1022,16 @@ def test_splunk_app_saved_searches(tmp_path):
     root, pkg = write_app(tmp_path)
     conf = _read_conf((root / "default" / "savedsearches.conf").read_text())
     dets = build_spl(base=f"`{MACRO}`")
-    assert list(conf) == [search_name(d) for d in dets]
+    assert list(conf) == [search_name(d) for d in dets] + ["entraprint engine - Baseline",
+                                                           "entraprint engine - Anomaly detection"]
+    eng = conf["entraprint engine - Anomaly detection"]
+    assert eng["search"].endswith("| entraprintdetect baseline=default recent=3600 min_risk=3")
+    assert eng["disabled"] == "1" and eng["alert.suppress.fields"] == "session_id"
+    assert "| entraprintbaseline baseline=default" in conf["entraprint engine - Baseline"]["search"]
+    cmds = _read_conf((root / "default" / "commands.conf").read_text())
+    assert set(cmds) == {"entraprintbaseline", "entraprintdetect"}
+    for c, v in cmds.items():
+        assert v["chunked"] == "true" and (root / "bin" / v["filename"]).is_file()
     for d in dets:
         s = conf[search_name(d)]
         # the search survives the .conf round trip (trailing spaces aside) and reads through the macro
@@ -1088,3 +1097,134 @@ def test_spl_regexes_compile():
     url = re.compile(re.sub(r"\(\?<", "(?P<", spl_unescape(raw)))
     assert [m.group(1) for m in url.finditer('["https://app.contoso.com/cb","https://evil.example/x?a=1"]')] == [
         "https://app.contoso.com/cb", "https://evil.example/x?a=1"]
+
+
+# ---------------------------------------------------------------------- without NumPy (Splunk's Python)
+def test_pure_python_engine_matches_numpy(tmp_path, monkeypatch):
+    """The pure-Python path (no NumPy, as in Splunk) finds exactly what the NumPy path finds, and
+    the two read each other's saved baselines."""
+    from entraprint import vectors
+    from entraprint.engine import State
+    base, live = generate(tmp_path, seed=5)
+    cfg = Config()
+
+    def run(numpy: bool, where: Path):
+        monkeypatch.setattr(vectors, "NUMPY", numpy)
+        st = build_baseline(to_aggs(sessionize(read_signins([base]), cfg), cfg, read_audits([base])), cfg)
+        st.save(where)
+        rep = detect(to_aggs(sessionize(read_signins([live]), cfg), cfg, read_audits([live])), State.load(where))
+        return st, tune(st), rep
+
+    sa, ta, a = run(True, tmp_path / "np")
+    sb, tb, b = run(False, tmp_path / "pure")
+    assert type(sb.store).__name__ == "SparseStore"
+    assert ta == tb
+    key = lambda r: [(x["session_id"], x["types"], x["nn_score"], x["own_history_score"],  # noqa: E731
+                      (x["cluster"] or {}).get("identities")) for x in r["anomalies"]]
+    assert key(a) == key(b) and len(a["anomalies"]) > 20
+    assert a["score_distribution"] == b["score_distribution"]
+    monkeypatch.setattr(vectors, "NUMPY", False)
+    assert State.load(tmp_path / "np").store.rows == sb.store.rows  # pure reads NumPy's vectors.npy
+    monkeypatch.setattr(vectors, "NUMPY", True)
+    import numpy as np
+    assert np.array_equal(State.load(tmp_path / "pure").store.vectors, sa.store.vectors)
+
+
+def test_engine_imports_without_numpy(tmp_path):
+    import subprocess
+    import sys
+    code = ("import sys; sys.modules['numpy'] = None\n"
+            "from entraprint import vectors\n"
+            "from entraprint.engine import aggs_from_records, build_baseline, detect\n"
+            "from entraprint.parser import iter_records\n"
+            "from entraprint.config import Config\n"
+            "assert vectors.np is None and not vectors.NUMPY\n"
+            f"recs = list(iter_records([{str(FIX / 'SignInLogs.json')!r}, {str(FIX / 'AuditLogs.json')!r}]))\n"
+            "st = build_baseline(aggs_from_records(recs, Config()), Config())\n"
+            "print(type(st.store).__name__, len(st.store), detect(aggs_from_records(recs, Config()), st)['sessions'])\n")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=Path(__file__).parent.parent)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.startswith("SparseStore ")
+
+
+def test_aggs_from_records_matches_files(tmp_path):
+    import random
+    from entraprint.cli import _load_aggs
+    from entraprint.engine import aggs_from_records
+    from entraprint.parser import iter_records
+    _, live = generate(tmp_path, seed=2)
+    recs = list(iter_records([live]))
+    random.Random(0).shuffle(recs)  # Splunk returns events newest first
+    a, b = _load_aggs([str(live)], Config()), aggs_from_records(recs, Config())
+    assert [x.to_dict() for x in a] == [x.to_dict() for x in b]
+
+
+def _chunked(script: Path, args: list[str], raws: list[str], env: dict, chunk: int = 50000,
+             latest: float = 0.0) -> list[dict]:
+    """Run a custom search command as Splunk does (search command protocol v2, chunked)."""
+    import csv
+    import io
+    import os
+    import subprocess
+    import sys
+
+    def msg(meta, body=""):
+        m, b = json.dumps(meta).encode(), body.encode()
+        return f"chunked 1.0,{len(m)},{len(b)}\n".encode() + m + b
+    data = msg({"action": "getinfo", "preview": False, "searchinfo": {
+        "args": args, "raw_args": args, "dispatch_dir": str(script.parent), "sid": "t", "app": "entraprint",
+        "owner": "admin", "splunk_version": "10.6.2", "splunkd_uri": "https://127.0.0.1:8089",
+        "session_key": "x", "earliest_time": "0", "latest_time": str(latest), "search": "t",
+        "command": script.stem, "maxresultrows": 50000}})
+    for i in range(0, len(raws), chunk):
+        out = io.StringIO()
+        w = csv.writer(out, lineterminator="\n")
+        w.writerows([["_raw"]] + [[r] for r in raws[i:i + chunk]])
+        data += msg({"action": "execute", "finished": i + chunk >= len(raws)}, out.getvalue())
+    p = subprocess.run([sys.executable, str(script)], input=data, capture_output=True, env={**os.environ, **env})
+    s, rows = io.BytesIO(p.stdout), []
+    while h := s.readline():
+        _, ml, bl = h.decode().split(",")
+        meta, body = json.loads(s.read(int(ml))), s.read(int(bl)).decode()
+        assert "error" not in str(meta.get("inspector", "")).lower(), (meta, p.stderr.decode())
+        rows += list(csv.DictReader(io.StringIO(body))) if body else []
+    assert p.returncode == 0, p.stderr.decode()
+    return rows
+
+
+def test_splunk_commands_match_cli(tmp_path):
+    """The app's entraprintbaseline and entraprintdetect, run from the packaged bin/ under the
+    chunked protocol in a Python without NumPy, find exactly what the CLI finds."""
+    from entraprint.parser import iter_records
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    base, live = generate(tmp_path, seed=7)
+    nonp = tmp_path / "nonp"
+    nonp.mkdir()
+    (nonp / "numpy.py").write_text("raise ImportError('no numpy, as in Splunk')\n")
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state"), "PYTHONPATH": str(nonp)}
+    bin_ = root / "bin"
+    braw = [json.dumps(r) for r in iter_records([base])][::-1]  # Splunk returns newest first
+    out = _chunked(bin_ / "entraprintbaseline.py", ["baseline=t1"], braw, env, chunk=4000)
+    assert len(out) == 1 and out[0]["sessions"] == "710" and out[0]["tuned"] == "1"
+    lraw = [json.dumps(r) for r in iter_records([live])][::-1]
+    rows = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1"], lraw, env, chunk=500)
+
+    assert main(["baseline", str(base), "--state", str(tmp_path / "cli")]) == 0
+    assert main(["tune", "--state", str(tmp_path / "cli"), "--apply"]) == 0
+    assert main(["detect", str(live), "--state", str(tmp_path / "cli"), "--report", str(tmp_path / "r.json")]) in (0, 2)
+    cli = json.loads((tmp_path / "r.json").read_text())["anomalies"]
+    key = lambda s, t, n, r, v: (s, tuple(t), float(n), int(r), v)  # noqa: E731
+    assert sorted(key(r["session_id"], r["types"].split("\n"), r["nn_score"], r["risk_score"], r["verdict"])
+                  for r in rows) == sorted(key(a["session_id"], a["types"], a["nn_score"],
+                                               a["analysis"]["risk_score"], a["analysis"]["verdict"]) for a in cli)
+    assert len(rows) > 20 and out[0]["outlier_threshold"] == str(
+        json.loads((tmp_path / "cli" / "config.json").read_text())["config"]["outlier_threshold"])
+
+    # recent= keeps the sessions that ended in the last <seconds> of the search; min_risk= filters
+    end = max(a["end"] for a in cli)
+    last_hour = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "recent=3600"], lraw, env, latest=end + 1)
+    assert {r["session_id"] for r in last_hour} == {a["session_id"] for a in cli if a["end"] > end + 1 - 3600}
+    risky = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "min_risk=7"], lraw, env)
+    assert {r["session_id"] for r in risky} == {a["session_id"] for a in cli if a["analysis"]["risk_score"] >= 7}

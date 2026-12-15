@@ -10,8 +10,12 @@ Activity → Triggered Alerts. The searches read their data through the
 is one edit, not 120. There is also an overview dashboard of the detections and what
 they have fired.
 
-The app has no code, no lookups and no index definitions. The `.spl` is reproducible:
-building the same version twice gives the same bytes.
+The app also runs entraprint's own anomaly detection, the PLoB engine, in Splunk: two
+custom search commands (`entraprintbaseline`, `entraprintdetect`, in bin/) with the
+engine's modules and the Splunk SDK's search command library (vendored in
+splunk/vendor/) in bin/lib/. Two more searches, also disabled, use them: a nightly
+baseline and an hourly anomaly alert. The app has no lookups and no index definitions.
+The `.spl` is reproducible: building the same version twice gives the same bytes.
 """
 from __future__ import annotations
 
@@ -29,6 +33,8 @@ from .spl import Detection, build
 
 APP = "entraprint"
 MACRO = "entraprint_base"
+ENGINE = f"{APP} engine"   # the engine's searches; "entraprint - <id>" names the catalogue's
+BASELINE = "default"
 # Splunk alert severities: 1 debug, 2 info, 3 low, 4 medium, 5 high, 6 critical
 SEVERITY = {"low": 3, "medium": 4, "high": 5}
 
@@ -95,6 +101,115 @@ def savedsearches(dets: list[Detection]) -> str:
     return "\n".join(out)
 
 
+def engine_searches() -> str:
+    """The engine's own two searches: a nightly baseline and an hourly anomaly alert."""
+    return f"""
+# entraprint's own anomaly detection (PLoB): sessionize -> fingerprint -> embed -> nearest
+# neighbour -> OUTLIER / CLUSTER -> analyst. Both ship disabled. Run the baseline once (or
+# enable it) before enabling the alert.
+[{ENGINE} - Baseline]
+description = Builds the entraprint baseline "{BASELINE}" from the last 30 days of Entra ID sign-in and audit records: identity sessions, their behavioural fingerprints and embeddings, and an outlier threshold tuned from the baseline itself. Saved on the search head in $SPLUNK_HOME/var/lib/entraprint/{BASELINE}/ for the Anomaly detection alert. Nightly.
+search = `{MACRO}` | fields _raw | entraprintbaseline baseline={BASELINE}
+disabled = 1
+enableSched = 1
+cron_schedule = 41 1 * * *
+schedule_window = auto
+dispatch.earliest_time = -30d@d
+dispatch.latest_time = @d
+dispatch.max_time = 3600
+alert.track = 0
+action.email = 0
+request.ui_dispatch_app = {APP}
+request.ui_dispatch_view = search
+
+[{ENGINE} - Anomaly detection]
+description = entraprint's anomaly detection: rebuilds the identity sessions of the last 25 hours, scores the ones that ended in the last hour against the baseline "{BASELINE}" (nearest neighbour below the tuned threshold = OUTLIER; near-identical sessions from 3 or more identities = CLUSTER) and triggers once per session the analyst rates suspicious or worse (risk 3 or more out of 10). Each result gives the verdict, risk score, signals, catalogue ids and recommended actions. Needs the Baseline search to have run.
+search = `{MACRO}` | fields _raw | entraprintdetect baseline={BASELINE} recent=3600 min_risk=3
+disabled = 1
+enableSched = 1
+cron_schedule = 9 * * * *
+schedule_window = auto
+dispatch.earliest_time = -25h@h
+dispatch.latest_time = @h
+counttype = number of events
+relation = greater than
+quantity = 0
+alert.track = 1
+alert.digest_mode = 0
+alert.severity = 4
+alert.suppress = 1
+alert.suppress.fields = session_id
+alert.suppress.period = 24h
+action.email = 0
+request.ui_dispatch_app = {APP}
+request.ui_dispatch_view = search
+"""
+
+
+def commands_conf() -> str:
+    return """# entraprint's anomaly detection engine as custom search commands (bin/, bin/lib/).
+[entraprintbaseline]
+filename = entraprintbaseline.py
+chunked = true
+python.required = 3.13
+
+[entraprintdetect]
+filename = entraprintdetect.py
+chunked = true
+python.required = 3.13
+"""
+
+
+SEARCHBNF = """[entraprintbaseline-command]
+syntax = entraprintbaseline (baseline=<string>)? (tune=<bool>)? (outlier_pct=<num>)?
+shortdesc = Builds and saves an entraprint baseline from Entra ID records (_raw).
+description = Sessionizes the Entra ID sign-in and audit records in _raw, fingerprints and embeds every session, tunes the outlier threshold and saves the baseline on the search head for entraprintdetect.
+usage = public
+example1 = `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
+comment1 = Build the baseline "default" from the last 30 days.
+related = entraprintdetect
+
+[entraprintdetect-command]
+syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)?
+shortdesc = Scores Entra ID sessions against an entraprint baseline and returns the anomalous ones.
+description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals and catalogue ids. recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range.
+usage = public
+example1 = `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
+comment1 = The anomalous sessions that ended in the last hour.
+related = entraprintbaseline
+"""
+
+LAUNCHER = """# entraprint custom search command. The code is in lib/entraprint/splunk_commands.py.
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+
+from entraprint.splunk_commands import main  # noqa: E402
+
+main("{command}")
+"""
+
+# The engine modules the commands need (not the CLI, the generators or the Event Hub consumer).
+ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "embed", "engine",
+                  "fingerprint", "graph", "parser", "sessionize", "splunk_commands", "store", "vectors")
+VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
+
+
+def code_files() -> dict[str, str]:
+    """bin/: the two command launchers, the engine and the Splunk SDK's search command library."""
+    files = {f"bin/{c}.py": LAUNCHER.format(command=c) for c in ("entraprintbaseline", "entraprintdetect")}
+    pkg = Path(__file__).resolve().parent
+    for m in ENGINE_MODULES:
+        files[f"bin/lib/entraprint/{m}.py"] = (pkg / f"{m}.py").read_text(encoding="utf-8")
+    if not VENDOR.is_dir():
+        raise FileNotFoundError(f"{VENDOR}: the vendored Splunk SDK (splunklib) is missing")
+    for p in sorted(VENDOR.rglob("*")):
+        if p.is_file() and "__pycache__" not in p.parts:
+            files[f"bin/lib/{p.relative_to(VENDOR).as_posix()}"] = p.read_text(encoding="utf-8")
+    return files
+
+
 def app_conf(ver: str) -> str:
     major, minor, patch = (int(x) for x in (ver.split(".") + ["0", "0"])[:3])
     return f"""# Generated by `entraprint splunk-app`.
@@ -148,6 +263,7 @@ def dashboard(dets: list[Detection]) -> str:
     rest = (f"| rest /servicesNS/-/{app}/saved/searches splunk_server=local count=0 "
             f"| search eai:acl.app={app} title=\"{app} - *\"")
     fired = f"index=_audit action=alert_fired ss_app={app}"
+    engine = f"`{MACRO}` | fields _raw | entraprintdetect baseline={BASELINE}"
     return f"""<form version="1.1" theme="light">
   <label>entraprint overview</label>
   <description>The Entra ID detection catalogue as scheduled alerts. Alerts ship disabled: enable them under Detections. Data: the {MACRO} macro.</description>
@@ -155,6 +271,10 @@ def dashboard(dets: list[Detection]) -> str:
     <input type="time" token="t">
       <label>Fired in</label>
       <default><earliest>-7d@d</earliest><latest>now</latest></default>
+    </input>
+    <input type="time" token="e">
+      <label>Engine: sessions in</label>
+      <default><earliest>-24h@h</earliest><latest>now</latest></default>
     </input>
   </fieldset>
   <row>
@@ -211,6 +331,17 @@ def dashboard(dets: list[Detection]) -> str:
   </row>
   <row>
     <panel>
+      <title>Anomalous sessions (entraprint engine, baseline "{BASELINE}")</title>
+      <description>Nearest-neighbour outliers and cross-identity clusters scored against the saved baseline, with the analyst's verdict. Needs a baseline: run the "{ENGINE} - Baseline" search once, or enable it.</description>
+      <table>
+        <search><query>{escape(engine)} | table start entity display types risk_score verdict nn_score cluster summary catalogue | sort - risk_score</query><earliest>$e.earliest$</earliest><latest>$e.latest$</latest></search>
+        <option name="count">20</option>
+        <option name="wrap">true</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
       <title>Detections</title>
       <table>
         <search><query>{escape(rest)} | eval id=replace(title, "^{app} - (\\S+) .*", "\\1"), name=replace(title, "^{app} - \\S+ ", ""), status=if(disabled=0, "enabled", "disabled"), severity=case('alert.severity'=5, "high", 'alert.severity'=4, "medium", 'alert.severity'=3, "low") | table id name severity status cron_schedule | sort id</query></search>
@@ -226,12 +357,20 @@ META = """# Everyone may read the app's objects; admins may change them.
 []
 access = read : [ * ], write : [ admin, sc_admin ]
 export = none
+
+# The engine's search commands work from any app.
+[commands]
+export = system
+
+[searchbnf]
+export = system
 """
 
 README = """# entraprint for Splunk
 
 The 120 scenarios of the Microsoft Entra ID detection catalogue, as scheduled Splunk alerts,
-generated by entraprint (`entraprint splunk-app`).
+and entraprint's own behavioural anomaly detection, generated by entraprint
+(`entraprint splunk-app`).
 
 1. Install the app (Apps > Manage Apps > Install app from file).
 2. Point the `entraprint_base` macro at your Entra ID Event Hub data (Settings > Advanced
@@ -246,6 +385,32 @@ generated by entraprint (`entraprint splunk-app`).
 Each alert's description gives its catalogue id, MITRE technique, severity, expected false
 positives and how to investigate. DETECTIONS.md in the entraprint repository has the full
 write-up.
+
+Anomaly detection (entraprint's engine): two custom search commands run entraprint's PLoB
+pipeline in Splunk. They group each identity's sign-ins and audit events into sessions,
+fingerprint and embed every session, and score it against a baseline by nearest neighbour.
+A session that nothing in the baseline resembles is an OUTLIER. Near-identical sessions from
+three or more identities form a CLUSTER. An analyst then rates each one from 0 to 10, with a
+verdict, signals, catalogue ids and recommended actions.
+
+1. Build the baseline: run (or enable) "entraprint engine - Baseline". It reads the last
+   30 days, tunes the outlier threshold and saves the baseline on the search head in
+   $SPLUNK_HOME/var/lib/entraprint/default/. Enabled, it rebuilds the baseline nightly.
+2. Enable "entraprint engine - Anomaly detection". Each hour it rebuilds the sessions of the
+   last 25 hours, reports those that ended in the last hour with risk 3 or more, and alerts
+   once per session (suppressed for 24 hours on session_id).
+3. The overview dashboard lists the anomalous sessions of the chosen time range.
+
+By hand:
+    `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
+    `entraprint_base` earliest=-24h | fields _raw | entraprintdetect
+
+entraprintdetect options: baseline=<name>, recent=<seconds>, min_risk=<0-10>,
+outlier_threshold=<n>, cluster_threshold=<n>. The commands keep every session of the search
+in memory on the search head: about 9 KB per record in testing (130 MB at the peak for 9,185
+records), so a month of a million sign-ins needs about 9 GB. Shorten the baseline window if
+that is too much. The baseline directory has the same files as the CLI's
+--state directory: a baseline built by `entraprint baseline` can be copied there.
 
 Field extraction: the searches read the records' JSON paths through Splunk's automatic
 extraction (the default KV_MODE = auto, or the add-on's KV_MODE = json). By default Splunk
@@ -266,11 +431,14 @@ def write_app(out_dir, cfg: Config | None = None, index: str = "azure",
     files = {
         "default/app.conf": app_conf(ver),
         "default/macros.conf": macros_conf(index, sourcetype),
-        "default/savedsearches.conf": savedsearches(dets),
+        "default/savedsearches.conf": savedsearches(dets) + engine_searches(),
+        "default/commands.conf": commands_conf(),
+        "default/searchbnf.conf": SEARCHBNF,
         "default/data/ui/nav/default.xml": NAV,
         f"default/data/ui/views/{APP}_overview.xml": dashboard(dets),
         "metadata/default.meta": META,
         "README.md": README,
+        **code_files(),
     }
     out = Path(out_dir)
     root = out / APP
@@ -297,7 +465,8 @@ def _package(files: dict[str, str]) -> bytes:
         for rel in sorted(files):
             data = files[rel].encode()
             ti = tarfile.TarInfo(f"{APP}/{rel}")
-            ti.size, ti.mode, ti.mtime = len(data), 0o644, 0
+            ti.size, ti.mtime = len(data), 0
+            ti.mode = 0o755 if rel.startswith("bin/") and rel.count("/") == 1 else 0o644
             tar.addfile(ti, io.BytesIO(data))
     gz = io.BytesIO()
     with gzip.GzipFile(fileobj=gz, mode="wb", mtime=0, filename="") as f:

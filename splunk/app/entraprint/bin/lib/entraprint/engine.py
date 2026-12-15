@@ -1,0 +1,311 @@
+"""Baseline building, nearest-neighbour hunting (outliers + clusters), tuning."""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import vectors
+from .aggregate import SessionAgg, aggregate, attach_audits, drop_typos, link_targets, mark_spray
+from .baseline import ProfileStore
+from .config import Config
+from .embed import Embedder, get_embedder
+from .catalogue import signal_ids
+from .fingerprint import Fingerprint, fingerprint_agg
+from .graph import edge_table
+from .sessionize import Session, sessionize
+from .store import NumpyStore
+from .vectors import SparseStore, load_store, make_store, np, percentile, take
+
+
+def to_aggs(sessions: list[Session], cfg: Config, audits=None) -> list[SessionAgg]:
+    """Aggregate sessions; AuditLogs events (parser.read_audits), if given, join the session of
+    the identity that made each change."""
+    aggs = [aggregate(s, cfg) for s in sessions]
+    if audits:
+        attach_audits(aggs, audits, cfg)
+        link_targets(aggs, audits, cfg)
+    aggs = drop_typos(aggs, cfg) if cfg.sources else aggs
+    mark_spray(aggs, cfg)
+    return aggs
+
+
+class Records:
+    """Diagnostic records (sign-ins and AuditLogs, any order, in any number of batches) parsed as
+    they arrive, so only the parsed sign-ins and audit events are kept, not the JSON."""
+
+    def __init__(self) -> None:
+        self.signins: list = []
+        self.audits: list = []
+        self.records = 0
+        self._seen: set = set()
+
+    def add(self, records) -> None:
+        from .parser import record_to_audit, record_to_signin
+        for rec in records:
+            self.records += 1
+            s = record_to_signin(rec)
+            if s is not None:
+                if not s.id or ("s", s.category, s.id) not in self._seen:
+                    self._seen.add(("s", s.category, s.id))
+                    self.signins.append(s)
+            a = record_to_audit(rec)
+            if a is not None and (not a.id or ("a", a.id) not in self._seen):
+                self._seen.add(("a", a.id))
+                self.audits.append(a)
+
+    def aggs(self, cfg: Config) -> list[SessionAgg]:
+        audits = sorted(self.audits, key=lambda a: (a.ts, a.id))
+        aggs = to_aggs(sessionize(self.signins, cfg), cfg, audits)
+        aggs.sort(key=lambda s: (s.start, s.entity))
+        return aggs
+
+
+def aggs_from_records(records: list[dict], cfg: Config) -> list[SessionAgg]:
+    """Diagnostic records (sign-ins and AuditLogs, any order) -> session aggregates, as the CLI
+    builds them from log files."""
+    r = Records()
+    r.add(records)
+    return r.aggs(cfg)
+
+
+@dataclass
+class State:
+    cfg: Config
+    embedder_name: str
+    profiles: ProfileStore
+    store: NumpyStore | SparseStore
+    _embedder: Embedder | None = field(default=None, repr=False)
+    # "in-order": baseline sessions were fingerprinted against the history before them
+    # (fingerprint_in_order). States saved before that change lack it and score differently.
+    fingerprints: str | None = None
+
+    @property
+    def embedder(self) -> Embedder:
+        if self._embedder is None:
+            self._embedder = get_embedder(self.embedder_name)
+        return self._embedder
+
+    def save(self, d: Path) -> None:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.json").write_text(json.dumps(
+            {"config": self.cfg.to_dict(), "embedder": self.embedder_name,
+             "fingerprints": self.fingerprints}, indent=2))
+        self.profiles.save(d / "profiles.json")
+        self.store.save(d)
+
+    @classmethod
+    def load(cls, d: Path) -> "State":
+        meta = json.loads((d / "config.json").read_text())
+        return cls(Config.from_dict(meta["config"]), meta["embedder"],
+                   ProfileStore.load(d / "profiles.json"), load_store(d),
+                   fingerprints=meta.get("fingerprints"))
+
+
+def _meta(fp: Fingerprint) -> dict:
+    return {"session_id": fp.session_id, "entity": fp.entity, "display": fp.display, "kind": fp.kind,
+            "start": fp.start, "signals": [s.kind for s in fp.signals], "text": fp.text}
+
+
+def fingerprint_in_order(aggs: list[SessionAgg], profiles: ProfileStore, cfg: Config) -> list[Fingerprint]:
+    """Fingerprint sessions in time order, each against the identity history
+    *before* it, folding it into ``profiles`` afterwards.
+
+    Live sessions are fingerprinted this way, so baseline sessions must be
+    too: fingerprinting the baseline against final profiles strips every
+    novelty signal from it, and ordinary novelty (a new phone, a new
+    app, a first trip abroad) then has no neighbour and reads as an outlier."""
+    fps = []
+    for a in sorted(aggs, key=lambda a: (a.start, a.entity)):
+        fps.append(fingerprint_agg(a, profiles, cfg))
+        profiles.update(a)
+    return fps
+
+
+def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "hashing") -> State:
+    """Fingerprint every session against the history before it (see
+    fingerprint_in_order), embed and store."""
+    profiles = ProfileStore()
+    fps = fingerprint_in_order(aggs, profiles, cfg)
+    emb = get_embedder(embedder_name)
+    store = make_store(emb.dim)
+    if fps:
+        store.add(emb.embed(fps), [_meta(fp) for fp in fps])
+    return State(cfg, embedder_name, profiles, store, emb, fingerprints="in-order")
+
+
+def _cluster_signals(fp: Fingerprint) -> bool:
+    return any(s.severity >= 2 and s.kind != "new_identity" for s in fp.signals)
+
+
+def detect(aggs: list[SessionAgg], state: State, learn: bool = False) -> dict:
+    cfg = state.cfg
+    fps = [fingerprint_agg(a, state.profiles, cfg) for a in aggs]
+    if not fps:
+        return {"sessions": 0, "anomalies": []}
+    V = state.embedder.embed(fps)
+
+    nn_any = state.store.search(V, k=3)
+    results = []
+    for i, fp in enumerate(fps):
+        nn = nn_any[i]
+        own = state.store.search(take(V, i), k=1, only_entity=fp.entity)[0]
+        results.append({
+            "fp": fp,
+            "session": aggs[i],
+            "nn_score": nn[0][0] if nn else -1.0,
+            "nn_session": nn[0][1]["session_id"] if nn else None,
+            "own_history_score": own[0][0] if own else None,
+            "types": [],
+        })
+
+    # ---- OUTLIER hunt: nothing in the historical baseline looks like this.
+    for r in results:
+        if r["nn_score"] < cfg.outlier_threshold:
+            r["types"].append("OUTLIER")
+
+    # ---- CLUSTER hunt: near-identical sessions from *different* identities.
+    # One identity repeating itself is normal (a service principal's nightly
+    # job), so a cluster needs >= cluster_min_identities distinct identities, by default the
+    # shared behaviour must carry at least one meaningful key signal, and it
+    # must not be something the baseline already holds (cluster_max_nn).
+    ents = [fp.entity for fp in fps]
+    parent = list(range(len(fps)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    # signals (if required) and no near-exact match in the baseline: see Config.cluster_max_nn
+    eligible = [(not cfg.cluster_require_signals or _cluster_signals(fp)) and r["nn_score"] < cfg.cluster_max_nn
+                for fp, r in zip(fps, results)]
+    for i, j in vectors.pairs_at_least(V, cfg.cluster_threshold):
+        if ents[i] != ents[j] and eligible[i] and eligible[j]:
+            parent[find(i)] = find(j)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(fps)):
+        groups.setdefault(find(i), []).append(i)
+    cid = 0
+    for members in groups.values():
+        idents = {ents[m] for m in members}
+        if len(idents) < cfg.cluster_min_identities:
+            continue
+        cid += 1
+        sims = [vectors.sim(V, a, b) for a in members for b in members if a < b]
+        for m in members:
+            results[m]["types"].append("CLUSTER")
+            results[m]["cluster"] = {
+                "id": f"C{cid}", "identities": sorted(idents), "size": len(members),
+                "min_similarity": round(min(sims), 4), "max_similarity": round(max(sims), 4),
+            }
+            results[m]["cluster_score"] = max(vectors.sim(V, m, o) for o in members if o != m)
+
+    anomalies = []
+    for r in results:
+        if not r["types"]:
+            continue
+        fp: Fingerprint = r["fp"]
+        anomalies.append({
+            "session_id": fp.session_id,
+            "entity": fp.entity,
+            "display": fp.display,
+            "kind": fp.kind,
+            "start": fp.start,
+            "end": fp.end,
+            "types": r["types"],
+            "nn_score": round(r["nn_score"], 4),
+            "nn_session": r["nn_session"],
+            "own_history_score": None if r["own_history_score"] is None else round(r["own_history_score"], 4),
+            "cluster": r.get("cluster"),
+            "privileged": fp.entity in {x.lower() for x in cfg.privileged} or fp.display in cfg.privileged,
+            "cluster_score": round(r["cluster_score"], 4) if "cluster_score" in r else None,
+            "signals": [{"pillar": s.pillar, "kind": s.kind, "severity": s.severity, "text": s.text,
+                         "catalogue": list(signal_ids(s.kind, fp.kind, s.refs))}
+                        for s in fp.signals],
+            "fingerprint": fp.text,
+            "features": fp.features,
+            "edges": edge_table(r["session"]),
+        })
+    _link_external_apps(anomalies, results)
+
+    if learn:
+        clean = [r["session"] for r in results if not r["types"]]
+        if clean:
+            fps2 = fingerprint_in_order(clean, state.profiles, cfg)
+            state.store.add(state.embedder.embed(fps2), [_meta(fp) for fp in fps2])
+
+    return {
+        "sessions": len(fps),
+        "thresholds": {"outlier": cfg.outlier_threshold, "cluster": cfg.cluster_threshold},
+        "score_distribution": {
+            "p1": round(percentile([r["nn_score"] for r in results], 1), 4),
+            "p50": round(percentile([r["nn_score"] for r in results], 50), 4),
+        },
+        "anomalies": anomalies,
+    }
+
+
+def _link_external_apps(anomalies: list[dict], results: list[dict]) -> None:
+    """Join the two halves of a consent grant: the user who first signed in to a tenant-new app,
+    and the app (registered in another tenant) signing in with its own credentials. Neither half
+    proves malice - a sanctioned app being set up looks the same - but the analyst needs both."""
+    users_by_app: dict[str, list[tuple[float, str]]] = {}
+    for r in results:
+        agg = r["session"]
+        if agg.kind == "user":
+            for e in agg.edges:
+                users_by_app.setdefault(e.app_id, []).append((e.first, agg.entity))
+    flagged = {a["session_id"]: a for a in anomalies}
+    for r in results:
+        agg = r["session"]
+        if not agg.external_owner or agg.session_id not in flagged:
+            continue
+        app_ids = {e.app_id for e in agg.edges}
+        users = sorted({u for a in app_ids for t, u in users_by_app.get(a, []) if t <= agg.start})
+        if users:
+            flagged[agg.session_id]["related"] = {
+                "signed_in_to_this_app_first": users,
+                "note": "users who signed in to this app before it started signing in on its own: "
+                        "likely the consent grant"}
+        for a in anomalies:
+            if a["entity"] in users and any(s["kind"] == "rare_app" for s in a["signals"]):
+                a["related"] = {"app_sessions": [agg.session_id],
+                                "note": f"the app this user signed in to then signed in with its own "
+                                        f"credentials ({agg.display}, registered in tenant {agg.external_owner})"}
+
+
+def tune(state: State, outlier_pct: float = 0.5, margin: float = 0.02) -> dict:
+    """Auto-tune the outlier threshold from the baseline's own leave-one-out NN scores.
+
+    outlier: the `outlier_pct` percentile of each baseline session's best
+    match elsewhere in the baseline, minus `margin` (a live session must be
+    clearly less typical than the strangest normal sessions).
+
+    The cluster threshold is not tuned (suggested_cluster_threshold is None);
+    cross-identity similarities are reported for reference only. Any real
+    tenant has near-identical sessions on different identities (the same
+    Teams/Outlook day, sibling service principals), so a high percentile of
+    them sits at ~1.0 and would never let a campaign through. Benign clusters
+    are kept out by cluster_require_signals and cluster_max_nn instead.
+    """
+    if len(state.store) < 10:
+        raise ValueError("need at least 10 baseline sessions to tune")
+    if isinstance(state.store, SparseStore):
+        loo, cross = state.store.loo_cross()
+    else:
+        V = state.store.vectors
+        ents = np.array([m["entity"] for m in state.store.meta])
+        S = V @ V.T
+        np.fill_diagonal(S, -np.inf)
+        loo = S.max(axis=1)
+        cross = np.where(ents[:, None] == ents[None, :], -np.inf, S).max(axis=1)
+        cross = cross[np.isfinite(cross)]  # a one-identity baseline has no cross-identity pairs
+    return {
+        "baseline_sessions": len(state.store),
+        "loo_nn": {p: round(percentile(loo, p), 4) for p in (0.5, 1, 5, 50)},
+        "cross_identity_nn": {p: round(percentile(cross, p), 4) for p in (50, 95, 99, 99.5)} if len(cross) else {},
+        "suggested_outlier_threshold": round(percentile(loo, outlier_pct) - margin, 4),
+        "suggested_cluster_threshold": None,
+    }

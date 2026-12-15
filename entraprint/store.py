@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import numpy as np
+from .vectors import np  # None in Splunk's Python: vectors.SparseStore is used there
 
 
 class NumpyStore:
@@ -21,12 +21,12 @@ class NumpyStore:
     def __len__(self) -> int:
         return len(self.meta)
 
-    def add(self, vectors: np.ndarray, meta: list[dict]) -> None:
+    def add(self, vectors, meta: list[dict]) -> None:
         assert vectors.shape[1] == self.dim and len(vectors) == len(meta)
         self.vectors = np.vstack([self.vectors, vectors.astype(np.float32)])
         self.meta.extend(meta)
 
-    def search(self, q: np.ndarray, k: int = 5, exclude_entity: str | None = None,
+    def search(self, q, k: int = 5, exclude_entity: str | None = None,
                only_entity: str | None = None) -> list[list[tuple[float, dict]]]:
         """Cosine similarity (vectors are L2-normalised so it is a dot product)."""
         if len(self) == 0:
@@ -71,7 +71,7 @@ class MilvusStore:  # pragma: no cover - needs a Milvus server
     def __len__(self) -> int:
         return int(self.client.get_collection_stats(self.collection)["row_count"])
 
-    def add(self, vectors: np.ndarray, meta: list[dict]) -> None:
+    def add(self, vectors, meta: list[dict]) -> None:
         rows = [{"vector": v.tolist(), **m} for v, m in zip(vectors, meta)]
         self.client.insert(self.collection, rows)
 

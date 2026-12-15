@@ -230,6 +230,9 @@ None of them is flagged.
 * `entraprint splunk-app --out splunk/app` packages the same searches as an installable Splunk app,
   [`splunk/app/entraprint-<version>.spl`](splunk/app/README.md). It holds:
   * 120 scheduled alerts, shipped disabled, which run hourly and trigger on rows;
+  * entraprint's own anomaly detection, as two custom search commands, `entraprintbaseline` and
+    `entraprintdetect`. They run the engine in Splunk's Python without NumPy and give the same
+    results as the CLI. A nightly baseline search and an hourly anomaly alert use them;
   * an `entraprint_base` macro for your index and sourcetype;
   * an overview dashboard.
 

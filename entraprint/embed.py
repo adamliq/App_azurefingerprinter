@@ -13,19 +13,19 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Protocol, Sequence
 
-import numpy as np
-
+from . import vectors
 from .fingerprint import Fingerprint
+from .vectors import np
 
 
 class Embedder(Protocol):
     name: str
     dim: int
 
-    def embed(self, fps: Sequence[Fingerprint]) -> np.ndarray: ...
+    def embed(self, fps: Sequence[Fingerprint]): ...
 
 
-def _normalise(m: np.ndarray) -> np.ndarray:
+def _normalise(m):
     norms = np.linalg.norm(m, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
     return (m / norms).astype(np.float32)
@@ -60,7 +60,17 @@ class HashingEmbedder:
         h = token_hash(token)
         return h % self.dim, (1.0 if h >> 31 else -1.0)
 
-    def embed(self, fps: Sequence[Fingerprint]) -> np.ndarray:
+    def embed(self, fps: Sequence[Fingerprint]):
+        """L2-normalised float32 vectors: a NumPy matrix, or sparse rows without NumPy."""
+        if not vectors.NUMPY:
+            rows = []
+            for fp in fps:
+                r: dict[int, float] = {}
+                for tok in sorted(fp.tokens):
+                    j, sign = self._slot(tok)
+                    r[j] = r.get(j, 0.0) + sign * fp.tokens[tok]
+                rows.append(r)
+            return vectors.normalise_rows(rows, self.dim)
         m = np.zeros((len(fps), self.dim), dtype=np.float64)
         for i, fp in enumerate(fps):
             for tok in sorted(fp.tokens):  # fixed order => bit-identical sums across languages
@@ -78,7 +88,7 @@ class SentenceTransformerEmbedder:
         self.model = SentenceTransformer(model)
         self.dim = self.model.get_sentence_embedding_dimension()
 
-    def embed(self, fps: Sequence[Fingerprint]) -> np.ndarray:
+    def embed(self, fps: Sequence[Fingerprint]):
         return _normalise(np.asarray(self.model.encode([fp.text for fp in fps])))
 
 
@@ -91,7 +101,7 @@ class OpenAIEmbedder:
         self.model = model
         self.dim = 3072 if model.endswith("large") else 1536
 
-    def embed(self, fps: Sequence[Fingerprint]) -> np.ndarray:
+    def embed(self, fps: Sequence[Fingerprint]):
         out = []
         for i in range(0, len(fps), 256):
             resp = self.client.embeddings.create(model=self.model, input=[f.text for f in fps[i:i + 256]])

@@ -41,7 +41,7 @@ python3 splunk/docker/load.py "$WORK/demo/baseline.jsonl" "$WORK/demo/live.jsonl
 sleep 20
 python3 splunk/docker/replay.py --spl splunk/spl --out "$WORK/plain" || true
 status=0
-python3 splunk/docker/test_app.py --plain "$WORK/plain/results.json" --out "$WORK/app-results" || status=$?
+python3 splunk/docker/test_app.py --plain "$WORK/plain/results.json" --demo "$WORK/demo" --out "$WORK/app-results" || status=$?
 if node -e 'require("playwright")' 2>/dev/null; then
   SHOT="$WORK/app-results/entraprint_overview.png" node splunk/docker/dashboard.cjs || status=1
 else
