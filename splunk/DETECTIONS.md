@@ -2398,8 +2398,10 @@ index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs  earliest=-65m@
        risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), user_type='properties.userType',
        session_id='properties.sessionId', ok=if(error_code=0, 1, 0),
        lat=tonumber('properties.location.geoCoordinates.latitude'), lon=tonumber('properties.location.geoCoordinates.longitude')
-| stats dc(user) as accounts count(eval(error_code=50126)) as wrong count(eval(error_code=50034)) as unknown count(eval(ok=1)) as successes values(user) as users by src_ip asn
-| where accounts>=5 AND wrong>0 AND (unknown>0 OR successes>0)
+| eval failed_user=if(in(error_code, 50126, 50034), user, null())
+| stats dc(user) as accounts dc(failed_user) as failed_accounts count(eval(error_code=50126)) as wrong count(eval(error_code=50034)) as unknown count(eval(ok=1)) as successes values(user) as users by src_ip asn
+``` TUNE: many accounts failing from one source; a shared office NAT has many accounts but few failing ```
+| where failed_accounts>=5 AND wrong>0 AND (unknown>0 OR successes>0)
 ```
 
 **Triage.** False positives: Shared egress (VDI, proxies). Investigation: Successes from the same IP are compromised accounts: reset and revoke.
@@ -3261,6 +3263,7 @@ index=azure sourcetype="mscs:azure:eventhub" earliest=-26h latest=now ((category
 | eval bad=if(src="signin" AND suspicious=1, _time, null()), done=if(src="audit", _time, null()),
        what=if(src="audit", activity." (".mvjoin('properties.targetResources{}.displayName', ", ").")", null())
 | stats values(bad) as bad values(done) as done values(what) as changes values(eval(if(src="signin" AND suspicious=1, 'properties.ipAddress', null()))) as bad_ips by user
+| where isnotnull(done)
 | mvexpand done
 | eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))
 | where isnotnull(near) AND done>=relative_time(now(), "-65m@m")
@@ -3475,6 +3478,7 @@ index=azure sourcetype="mscs:azure:eventhub" earliest=-26h latest=now (category=
 | eval bad=if(src="signin" AND suspicious=1, _time, null()), done=if(src="audit", _time, null()),
        what=if(src="audit", activity." (".mvjoin('properties.targetResources{}.displayName', ", ").")", null())
 | stats values(bad) as bad values(done) as done values(what) as changes values(eval(if(src="signin" AND suspicious=1, 'properties.ipAddress', null()))) as bad_ips by user
+| where isnotnull(done)
 | mvexpand done
 | eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))
 | where isnotnull(near) AND done>=relative_time(now(), "-65m@m")
@@ -3509,6 +3513,7 @@ index=azure sourcetype="mscs:azure:eventhub" earliest=-26h latest=now ((category
 | eval bad=if(src="signin" AND suspicious=1, _time, null()), done=if(src="audit", _time, null()),
        what=if(src="audit", activity." (".mvjoin('properties.targetResources{}.displayName', ", ").")", null())
 | stats values(bad) as bad values(done) as done values(what) as changes values(eval(if(src="signin" AND suspicious=1, 'properties.ipAddress', null()))) as bad_ips by user
+| where isnotnull(done)
 | mvexpand done
 | eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))
 | where isnotnull(near) AND done>=relative_time(now(), "-65m@m")
@@ -3543,6 +3548,7 @@ index=azure sourcetype="mscs:azure:eventhub" earliest=-26h latest=now ((category
 | eval bad=if(src="signin" AND suspicious=1, _time, null()), done=if(src="audit", _time, null()),
        what=if(src="audit", activity." (".mvjoin('properties.targetResources{}.displayName', ", ").")", null())
 | stats values(bad) as bad values(done) as done values(what) as changes values(eval(if(src="signin" AND suspicious=1, 'properties.ipAddress', null()))) as bad_ips by user
+| where isnotnull(done)
 | mvexpand done
 | eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))
 | where isnotnull(near) AND done>=relative_time(now(), "-65m@m")
@@ -3577,6 +3583,7 @@ index=azure sourcetype="mscs:azure:eventhub" earliest=-26h latest=now ((category
 | eval bad=if(src="signin" AND suspicious=1, _time, null()), done=if(src="audit", _time, null()),
        what=if(src="audit", activity." (".mvjoin('properties.targetResources{}.displayName', ", ").")", null())
 | stats values(bad) as bad values(done) as done values(what) as changes values(eval(if(src="signin" AND suspicious=1, 'properties.ipAddress', null()))) as bad_ips by user
+| where isnotnull(done)
 | mvexpand done
 | eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))
 | where isnotnull(near) AND done>=relative_time(now(), "-65m@m")
@@ -3817,6 +3824,7 @@ index=azure sourcetype="mscs:azure:eventhub" earliest=-26h latest=now ((category
 | eventstats min(eval(if(src="sp", _time, null()))) as asn_first by sp_id asn
 | eval bad=if(src="sp" AND (hosting=1 OR asn_first>=relative_time(now(), "-26h")), _time, null()), done=if(src="audit", _time, null()), what=if(src="audit", activity, null())
 | stats values(bad) as bad values(done) as done values(what) as changes values(eval(if(src="sp", 'properties.servicePrincipalName', null()))) as sp by sp_id
+| where isnotnull(done)
 | mvexpand done
 | eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))
 | where isnotnull(near) AND done>=relative_time(now(), "-65m@m")

@@ -1029,7 +1029,14 @@ def consent_phishing(w: Writer, u: User, day: datetime) -> None:
     t = (day + timedelta(hours=10, minutes=5)).timestamp()
     w.user(t, u, NOTETAKER_APP, R_GRAPH, OFFICE_NET, interactive=True, client="Browser",
            mfa="Mobile app notification", **_desktop(u))
-    w.audit(t + 25, "Consent to application", u, OFFICE_NET[0], [(NOTETAKER_APP[1], "ServicePrincipal")])
+    grant = (f"[] => [[Id: Gy1xNDkS, ClientId: {NOTETAKER['id']}, PrincipalId: {u.id}, "
+             "ResourceId: 6f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f, ConsentType: Principal, "
+             "Scope:  openid profile User.Read Mail.Read offline_access, CreatedDateTime: , LastModifiedDateTime ]]; ")
+    w.audit(t + 25, "Consent to application", u, OFFICE_NET[0], [(NOTETAKER_APP[1], "ServicePrincipal", (
+        ("ConsentContext.IsAdminConsent", "", '"False"'), ("ConsentContext.IsAppOnly", "", '"False"'),
+        ("ConsentContext.OnBehalfOfAll", "", '"False"'), ("ConsentContext.Tags", "", "[]"),
+        ("ConsentAction.Permissions", "", json.dumps(grant)),
+        ("TargetId.ServicePrincipalNames", "", json.dumps(NOTETAKER_APP[0]))))])
     t += 15 * 60
     for _ in range(24):
         w.workload(t, NOTETAKER, rng.choice([R_GRAPH, R_GRAPH, R_GRAPH, R_EXO]), AWS_US)

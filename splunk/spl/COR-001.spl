@@ -12,6 +12,7 @@ index=azure sourcetype="mscs:azure:eventhub" earliest=-26h latest=now ((category
 | eval bad=if(src="signin" AND suspicious=1, _time, null()), done=if(src="audit", _time, null()),
        what=if(src="audit", activity." (".mvjoin('properties.targetResources{}.displayName', ", ").")", null())
 | stats values(bad) as bad values(done) as done values(what) as changes values(eval(if(src="signin" AND suspicious=1, 'properties.ipAddress', null()))) as bad_ips by user
+| where isnotnull(done)
 | mvexpand done
 | eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))
 | where isnotnull(near) AND done>=relative_time(now(), "-65m@m")

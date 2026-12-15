@@ -580,9 +580,22 @@ followed, within `link_window`, by an unusual sign-in. "Unusual" means entraprin
 that need no history (risk, hosting network, legacy or ROPC/device-code flow) or a network the
 user had not used before. Embedding similarity and clustering don't translate to SPL, so they
 stay in entraprint. The tests check every search's field paths against the Event Hub samples
-and the synthetic tenant, plus its quoting, brackets and commands. Nothing has run in Splunk:
-`mvmap` expressions that refer to a second field, used to compare times, need Splunk 8.0+, and
-the comments need 8.1+.
+and the synthetic tenant, plus its quoting, brackets and commands. `mvmap` expressions that refer to
+a second field, used to compare times, need Splunk 8.0+, and the comments need 8.1+.
+
+**Run in Splunk.** `splunk/docker/run.sh` starts a Splunk Enterprise container (tested with
+10.6.2). It loads the demo tenant through HEC, shifted so the live day ends now. Then it replays every
+search hourly over 25 hours, setting the job's `now` as the scheduler would. All 120 run with no
+error or warning, and 50 of the 52 planted identities are named. The run found three problems,
+all fixed:
+- SIN-003 flagged an office NAT; it now needs five *failing* accounts.
+- `mvexpand` warned on a field missing in quiet hours.
+- The demo's consent event lacked `ConsentAction.Permissions`.
+
+The searches flag two benign lookalikes on a single rule each (a new laptop, a café network).
+entraprint also reports them, but only as suspicious, which is the point of its scoring. The
+splunk/docker README has the details and the config a production Splunk needs (`KV_MODE = json`
+and higher `[kv]`/`[spath]` limits).
 
 **Caveats.** Fifteen activity names, marked in the table, come from Microsoft's documentation and
 should be checked against your own AuditLogs: prefix matching misses a differently worded

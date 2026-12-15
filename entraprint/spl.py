@@ -282,7 +282,7 @@ class Builder:
                 '       what=if(src="audit", activity." (".mvjoin(\'properties.targetResources{}.displayName\', ", ").")", null())\n'
                 "| stats values(bad) as bad values(done) as done values(what) as changes "
                 "values(eval(if(src=\"signin\" AND suspicious=1, 'properties.ipAddress', null()))) as bad_ips by user\n"
-                "| mvexpand done\n"
+                "| where isnotnull(done)\n| mvexpand done\n"
                 "| eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))\n"
                 f"| where isnotnull(near) AND done>=relative_time(now(), {RECENT})\n"
                 f'| eval catalogue="{ids_note}"\n'
@@ -696,9 +696,11 @@ def build(cfg: Config | None = None, index: str = "azure", sourcetype: str = "ms
         fp="Users with a saved old password on a device.", inv="Smart lockout (50053) shows Entra already stepped in.")
     add("SIN-003", "high", "T1110.004 Brute Force: Credential Stuffing",
         s("", "-65m@m") + "\n"
-        "| stats dc(user) as accounts count(eval(error_code=50126)) as wrong count(eval(error_code=50034)) as unknown "
-        "count(eval(ok=1)) as successes values(user) as users by src_ip asn\n"
-        "| where accounts>=5 AND wrong>0 AND (unknown>0 OR successes>0)",
+        "| eval failed_user=if(in(error_code, 50126, 50034), user, null())\n"
+        "| stats dc(user) as accounts dc(failed_user) as failed_accounts count(eval(error_code=50126)) as wrong "
+        "count(eval(error_code=50034)) as unknown count(eval(ok=1)) as successes values(user) as users by src_ip asn\n"
+        "``` TUNE: many accounts failing from one source; a shared office NAT has many accounts but few failing ```\n"
+        "| where failed_accounts>=5 AND wrong>0 AND (unknown>0 OR successes>0)",
         fp="Shared egress (VDI, proxies).", inv="Successes from the same IP are compromised accounts: reset and revoke.")
     add("SIN-004", "high", "T1110 Brute Force",
         s("", "-2h") + "\n"
@@ -931,7 +933,7 @@ def build(cfg: Config | None = None, index: str = "azure", sourcetype: str = "ms
         'done=if(src="audit", _time, null()), what=if(src="audit", activity, null())\n'
         "| stats values(bad) as bad values(done) as done values(what) as changes values(eval(if(src=\"sp\", "
         "'properties.servicePrincipalName', null()))) as sp by sp_id\n"
-        "| mvexpand done\n| eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))\n"
+        "| where isnotnull(done)\n| mvexpand done\n| eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))\n"
         f"| where isnotnull(near) AND done>=relative_time(now(), {RECENT})\n| convert ctime(done)\n| table sp_id sp done changes",
         "hourly, last 26 hours", "Provisioning connectors on new infrastructure.",
         "The disposable-user pattern: an app's credential creates users or grants roles (entraprint risky_change).")

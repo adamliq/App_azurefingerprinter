@@ -13,5 +13,7 @@ index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs  earliest=-65m@
        risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), user_type='properties.userType',
        session_id='properties.sessionId', ok=if(error_code=0, 1, 0),
        lat=tonumber('properties.location.geoCoordinates.latitude'), lon=tonumber('properties.location.geoCoordinates.longitude')
-| stats dc(user) as accounts count(eval(error_code=50126)) as wrong count(eval(error_code=50034)) as unknown count(eval(ok=1)) as successes values(user) as users by src_ip asn
-| where accounts>=5 AND wrong>0 AND (unknown>0 OR successes>0)
+| eval failed_user=if(in(error_code, 50126, 50034), user, null())
+| stats dc(user) as accounts dc(failed_user) as failed_accounts count(eval(error_code=50126)) as wrong count(eval(error_code=50034)) as unknown count(eval(ok=1)) as successes values(user) as users by src_ip asn
+``` TUNE: many accounts failing from one source; a shared office NAT has many accounts but few failing ```
+| where failed_accounts>=5 AND wrong>0 AND (unknown>0 OR successes>0)

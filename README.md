@@ -223,8 +223,10 @@ None of them is flagged.
   from entraprint's own mapping and thresholds. `--index` and `--sourcetype` match your
   ingestion. The watch-list and `--hosting-asn` options, or `--state` (a baseline's
   configuration), are written into the searches. Each search is self-contained and judges
-  "unusual" against the identity's own last 30 days, as entraprint does. The searches have
-  **not been run in Splunk**: validate them before enabling.
+  "unusual" against the identity's own last 30 days, as entraprint does. All 120 searches have been
+  run in Splunk 10.6 against the demo tenant, with no errors. [`splunk/docker/`](splunk/docker/README.md)
+  repeats that in a throwaway container (`splunk/docker/run.sh`). It names 50 of the 52 planted
+  identities. Still check the searches against your own data before you enable them.
 * `entraprint catalogue` prints how each of the 120 scenarios of the Entra ID detection catalogue
   is covered (see [`docs/CATALOGUE.md`](docs/CATALOGUE.md); the catalogue itself is
   [`docs/Entra-ID-Detection-Catalogue.md`](docs/Entra-ID-Detection-Catalogue.md)). Each finding in a report lists the
