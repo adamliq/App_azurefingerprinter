@@ -143,7 +143,13 @@ User sign-ins from scripted HTTP clients: none/axios | ... Session Summary: User
 | Structure | `legacy_auth`         | IMAP/POP/SMTP/ActiveSync/"Other clients"; severity 3 if one succeeded |
 | Structure | `risky_protocol`      | `deviceCode` (severity 3, device-code phishing) or `ropc` (severity 2) |
 | Structure | `risky_sign_in`       | Entra ID Protection `riskLevelDuringSignIn` low/medium/high, plus risk event types |
-| Structure | `ca_failure`          | Conditional Access blocked a sign-in |
+| Structure | `ca_failure`          | Conditional Access blocked a sign-in; names the policies that failed |
+| Structure | `ca_evasion`          | After a CA refusal, a success with a different app/platform (users) or resource (workload identities), from an IP new for the identity. Severity 3 (section 7) |
+| Structure | `ca_probing`          | ≥3 different sign-in combinations refused by CA, none got in: policy-gap hunting |
+| Structure | `ca_not_applied`      | User: a successful sign-in no CA policy evaluated, for an identity whose successes always had CA applied |
+| Structure | `ca_gap_client`       | User: first sign-in to Microsoft Authentication Broker or Intune Company Portal from an unmanaged device. Severity 3 |
+| Structure | `ca_report_only`      | A report-only policy would have blocked or challenged the sign-in, new for the identity. Severity 1 (corroboration) |
+| Structure | `trusted_location_mfa_skip` | User: password-only interactive sign-in allowed by a trusted named location, from an IP the identity never used |
 | Structure | `scripted_client`     | User sign-ins from HTTP libraries and AI SDKs (`python-requests`, `python-httpx`, `aiohttp`, `OpenAI/Python`, `axios`, `curl`...) |
 | Structure | `client_switch`       | One IP new for this identity used both a scripted client and a browser/app client: user-agent spoofing after recon |
 | Pace      | `user_enumeration`    | Probe: ≥5 account names that don't exist, tried from one network (severity 3 from 20) |
@@ -265,25 +271,91 @@ appearing through `passthrough` or a GDAP `serviceProvider` path.
 
 **What this cannot see:**
 
+* **Possibly the enumeration itself.** Microsoft does not document whether sign-ins for
+  names that don't exist (50034) reach the tenant's sign-in log. The evidence collected so far
+  says they mostly don't. A Microsoft Q&A thread reports that they stopped appearing around
+  April 2022, Netwrix (2026) says they are not written, and a Sentinel rule description says
+  Entra logs only requests that match existing accounts. If your tenant doesn't log them, `probe:`
+  sessions never appear. The real accounts an agent finds still fail with 50126 under their own
+  names and still form a cluster, as in the demo. Check your own logs: try a made-up name against
+  your tenant and see whether a 50034 row arrives on the Event Hub.
 * Enumeration through endpoints that don't create sign-ins (`GetCredentialType`, Autodiscover,
   OneDrive URL probing). Many tools prefer these because they are silent.
 * What an external app does with the permissions it was granted. That needs AuditLogs (the
   consent) and Microsoft Graph activity logs (the calls).
 
-Across four seeds every outside attack was flagged. The benign baseline traffic (typos, the
-sanctioned app, the guest's normal days) was never flagged. Seed 1 had one false positive: a
-two-sign-in evening mail check from a home network the user hadn't used during the baseline. It
-scored 3/10 on old signals, not on any of the outside-the-tenant ones. The consent-phishing user
-is the weakest detection (NN 0.78 to 0.84), because the rest of her day is normal.
+Across six seeds (7, 1 to 5) every outside attack was flagged. The benign baseline traffic
+(typos, the sanctioned app, the guest's normal days) was never flagged. Seed 3 has two false
+positives: users signing in from their home ISP for the first time, having been in the office
+throughout the baseline. Each scored 2/10 *benign* on `novel_network` alone, not on any of the
+outside-the-tenant or Conditional Access signals. The consent-phishing user
+is among the weakest detections (NN about 0.78), because the rest of her day is normal.
 
-## 7. Detection
+## 7. Conditional Access
+
+Conditional Access (CA) decides each sign-in from conditions the client mostly describes itself:
+device platform (from the user agent, which Microsoft documents as unverified), client app,
+resource, and network location. An attacker with a password or a stolen session, and an agent
+even more so, can vary those conditions until a combination no policy covers gets through. The
+sign-in log records every step: `conditionalAccessStatus`, and per policy
+`appliedConditionalAccessPolicies[].result` (`success`, `failure`, `notApplied`,
+`reportOnlyFailure`, `reportOnlyInterrupted`...). `networkLocationDetails` shows whether the IP
+was in a trusted named location. Note that a CA refusal (53000, 53003...) is only returned after
+the password has been checked, so the attacker learns from it that the password is right.
+
+**Getting past a refusal (`ca_evasion`).** For each session, entraprint keeps the distinct
+attempts CA refused, described as *app on platform* for users and *resource via credential* for
+workload identities. It then looks at what succeeded afterwards. A success that looks different
+from every refused attempt, from an IP the identity has never used, is the gap being found. The
+same rule catches a user who changes their user agent from Windows to Linux, the agent of
+section 5 changing from a blocked legacy protocol to a stolen refresh token, and a leaked
+workload secret moving from a VPS to an Azure VM inside the allowed location. People retry from
+where they are, so successes from the identity's known IPs don't count. Without a success,
+three or more different refused combinations are `ca_probing` (the MFASweep pattern).
+
+**No policy applied (`ca_not_applied`).** A sign-in that no policy evaluated is how most gaps
+end. Examples are an excluded app, a platform no policy names, or a resource excluded from an
+"All resources" policy (Microsoft changed the behaviour for that last case in 2026, but tenants
+can keep the old one). This is only unusual for an identity whose successful sign-ins always had
+CA applied, so the status is learned per identity, like the other history.
+
+**Compliance-gap clients (`ca_gap_client`).** Researchers have used the Intune Company Portal
+client to obtain tokens despite a compliant-device requirement, and Storm-2372's device-code
+phishing used the Microsoft Authentication Broker client to register a device and obtain a
+Primary Refresh Token. A user's first sign-in to either, from an unmanaged device, is severity 3.
+The list is `CA_GAP_CLIENTS` in `config.py`.
+
+**Trusted locations (`trusted_location_mfa_skip`).** Policies that skip MFA on a trusted network
+turn a password into full access for anyone who reaches that network, for example through a
+compromised branch device or the VPN. A password-only sign-in allowed by a trusted location, from
+an IP the user has never used, is flagged. Staff who work at the branch every week build that
+history and are not flagged (the demo baseline includes them).
+
+**Report-only policies (`ca_report_only`).** A report-only policy that would have blocked or
+challenged a session is worth showing to the analyst. It is a tenant already piloting the
+control that would have stopped this. It is weak evidence on its own: a report-only "block
+outside Australia" policy hitting a traveller restates `novel_country`. So it is severity 1, and
+the heuristic analyst does not score it when `novel_country` is also present. The demo traveller
+stays *suspicious*.
+
+**Workload identities.** Conditional Access for workload identities (Workload ID Premium) can
+only block, and applies only to single-tenant service principals. Its refusals appear in
+ServicePrincipalSignInLogs like any other, and `ca_failure` and `ca_evasion` work the same way.
+An allowed location of "Azure datacenters" admits anyone with an Azure subscription.
+
+**What this cannot see:** what CA would decide for a sign-in that never happened, so a gap is
+only visible once someone uses it; continuous access evaluation decisions at the resource; and
+token replay that stays inside the conditions CA checked at issue time (same platform, same
+city). That last case is what the novelty and pace signals are for.
+
+## 8. Detection
 
 The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities:
 
 * **Outlier.** The nearest-neighbour score across the whole baseline is below
-  `outlier_threshold`. The default is 0.90. On the demo tenant, across four seeds, every planted
-  session scores ≤0.84, every benign one ≥0.92 apart from the one false positive described in
-  section 6, and `tune` picks 0.84 to 0.90. Run `tune --apply` on your own baseline.
+  `outlier_threshold`. The default is 0.90. On the demo tenant, across six seeds, every planted
+  attack scores ≤0.80, every benign session ≥0.93 apart from the two false positives described
+  in section 6 (0.73 and 0.89), and `tune` picks 0.86 to 0.90. Run `tune --apply` on your own baseline.
 * **Cluster.** Sessions of **different identities** reach similarity ≥0.97. The cluster needs
   ≥3 identities, each member must carry a signal of severity ≥2, and no member may have a
   near-exact baseline match (≥0.98). This is the password-spray and phishing-campaign pattern.
@@ -292,7 +364,7 @@ The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities
 * **Learning.** `detect --learn` folds unflagged sessions into the baseline, in time order.
   Flagged sessions are never learned automatically.
 
-## 8. AI analyst
+## 9. AI analyst
 
 The analyst is the same as fortiprint's, with an identity-specific system prompt:
 
@@ -310,9 +382,12 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
   * block networks with CA named locations, and look for 50076 among spray attempts;
   * for method cycling or a client switch, revoke tokens at once (the source is adapting) and
     find where the password or token was taken from;
-  * for workload identities, audit "Add service principal credentials" and rotate secrets.
+  * for workload identities, audit "Add service principal credentials" and rotate secrets;
+  * for a Conditional Access gap, replay the sign-in in the What If tool, block unknown
+    platforms, remove app exclusions from MFA policies, and stop skipping MFA on trusted
+    locations. If a workload secret got past CA, rotate it now.
 
-## 9. Deployment notes and limitations
+## 10. Deployment notes and limitations
 
 * **Licensing and latency.** User sign-in logs need Entra ID P1/P2. Diagnostic settings deliver
   within minutes, but a sign-in can arrive late, so run `detect` on windows that have settled.

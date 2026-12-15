@@ -30,11 +30,25 @@ INTERRUPT_CODES = {
 }
 MFA_FAILURE_CODES = {500121, 500122, 50088}           # MFA denied / failed / timed out
 CA_BLOCK_CODES = {53000, 53001, 53002, 53003, 53004, 530032}
+# appliedConditionalAccessPolicies[].result of a report-only policy that *would* have blocked or
+# challenged the sign-in had it been enforced.
+CA_REPORT_ONLY_HITS = {"reportOnlyFailure", "reportOnlyInterrupted"}
+# networkLocationDetails[].networkType of a location Conditional Access treats as trusted.
+TRUSTED_NETWORK_TYPES = {"trustedNamedLocation", "trusted"}
+# First-party clients that researchers have used to get tokens past device-compliance policies
+# (Intune Company Portal) or to register a device and mint a Primary Refresh Token
+# (Authentication Broker: Storm-2372 device-code phishing). A user who never used them before,
+# signing in to one from an unmanaged device, is worth a look.
+CA_GAP_CLIENTS = {
+    "29d9ed98-a469-4536-ade2-f981bc1d605e": "Microsoft Authentication Broker",
+    "9ba1a5c7-f17a-4de9-a1f1-6178c8d51223": "Microsoft Intune Company Portal",
+}
 ERROR_NAMES = {
     50126: "invalid username or password", 50053: "account locked (smart lockout)",
     50034: "user does not exist", 50057: "account disabled", 50076: "MFA required",
     50074: "strong authentication required", 500121: "MFA failed or denied",
-    53003: "blocked by Conditional Access", 7000215: "invalid client secret",
+    53003: "blocked by Conditional Access", 53000: "device not compliant (Conditional Access)",
+    53001: "device not domain-joined (Conditional Access)", 530032: "blocked by security policy", 7000215: "invalid client secret",
     7000222: "expired client secret", 700016: "application not found in tenant",
     50173: "grant revoked", 70043: "refresh token expired",
 }
@@ -140,13 +154,14 @@ class Config:
     max_ips_user: int = 6          # distinct IPs with successful sign-ins in one user session
     cycling_methods: int = 3       # distinct sign-in methods tried from one new IP, after a failure
     enum_names: int = 5            # account names that don't exist, tried from one network => enumeration
+    ca_probe_attempts: int = 3     # distinct sign-in combinations CA refused = gap hunting
     warmup_days: float = 3.0       # identities/apps first seen this early in the baseline already existed
     hosting_asns: list[int] = field(default_factory=list)  # extra hosting/VPS ASNs for your region
 
     # --- detection ------------------------------------------------------------
-    # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1, 2, 3, 7) every planted
-    # session scores <= 0.84 and every benign one >= 0.92 but one (DESIGN.md, section 6);
-    # `tune` picks 0.84-0.90.
+    # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1-5, 7) every planted
+    # attack scores <= 0.80 and every benign session >= 0.93 but two (DESIGN.md, sections 6 and 8);
+    # `tune` picks 0.86-0.90.
     # Re-run `tune` on your own baseline.
     outlier_threshold: float = 0.90
     cluster_threshold: float = 0.97   # cross-identity similarity above this => CLUSTER member

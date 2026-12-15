@@ -20,7 +20,7 @@ from pathlib import Path
 from .aggregate import SessionAgg
 
 _SETS = ("ips", "asns", "countries", "apps", "resources", "clients", "platforms", "cred_keys",
-         "protocols", "hours", "access_paths")
+         "protocols", "hours", "access_paths", "ca_statuses", "report_only")
 
 
 @dataclass
@@ -37,6 +37,8 @@ class IdentityProfile:
     protocols: set[str] = field(default_factory=set)
     hours: set[str] = field(default_factory=set)         # UTC hour of session start, "00".."23"
     access_paths: set[str] = field(default_factory=set)  # crossTenantAccessType values used
+    ca_statuses: set[str] = field(default_factory=set)   # conditionalAccessStatus of successful sign-ins
+    report_only: set[str] = field(default_factory=set)   # report-only policies that hit this identity
     first_seen: float = 0.0
     last_seen: float = 0.0
     last_loc: dict | None = None
@@ -84,6 +86,8 @@ class ProfileStore:
         h.cred_keys.update(agg.ok_cred_keys)
         h.protocols.update(agg.ok_protocols)
         h.access_paths.update(agg.cross_tenant)
+        h.ca_statuses.update(agg.ok_ca_status)
+        h.report_only.update(agg.report_only)
         if agg.last_loc and (h.last_loc is None or agg.last_loc["ts"] >= h.last_loc["ts"]):
             h.last_loc = agg.last_loc
 

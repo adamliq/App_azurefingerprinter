@@ -27,7 +27,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator
 
-from .config import INTERRUPT_CODES, SIGNIN_CATEGORIES, UNKNOWN_ACCOUNT_CODES, ua_family
+from .config import (CA_REPORT_ONLY_HITS, INTERRUPT_CODES, SIGNIN_CATEGORIES, TRUSTED_NETWORK_TYPES,
+                     UNKNOWN_ACCOUNT_CODES, ua_family)
 
 _FRAC = re.compile(r"(\.\d{1,6})\d*")
 
@@ -74,6 +75,9 @@ class SignIn:
     home_tenant: str = ""    # the identity's home tenant (differs from `tenant` for B2B guests)
     cross_tenant: str = ""   # crossTenantAccessType: none | b2bCollaboration | passthrough | serviceProvider ...
     app_owner_tenant: str = ""  # service principals: the tenant that registered the application
+    ca_failed: tuple[str, ...] = ()       # enforced Conditional Access policies with result failure
+    ca_report_only: tuple[str, ...] = ()  # report-only policies that would have blocked / challenged
+    trusted_location: str = ""            # name of the trusted named location the IP belongs to
 
     @property
     def success(self) -> bool:
@@ -191,6 +195,17 @@ def record_to_signin(rec: dict) -> SignIn | None:
     if lat == 0.0 and lon == 0.0:
         lat = lon = None
 
+    pols = [x for x in (p.get("appliedConditionalAccessPolicies") or []) if isinstance(x, dict)]
+    ca_failed = tuple(sorted({x.get("displayName") or x.get("id") or "?" for x in pols
+                              if x.get("result") == "failure"}))
+    ca_report_only = tuple(sorted({x.get("displayName") or x.get("id") or "?" for x in pols
+                                   if x.get("result") in CA_REPORT_ONLY_HITS}))
+    trusted = ""
+    for nl in p.get("networkLocationDetails") or []:
+        if isinstance(nl, dict) and nl.get("networkType") in TRUSTED_NETWORK_TYPES:
+            trusted = ", ".join(nl.get("networkNames") or []) or nl.get("networkType")
+            break
+
     return SignIn(
         ts=ts,
         id=p.get("id") or p.get("originalRequestId") or "",
@@ -231,6 +246,7 @@ def record_to_signin(rec: dict) -> SignIn | None:
         home_tenant=p.get("homeTenantId") or "",
         cross_tenant=p.get("crossTenantAccessType") or "",
         app_owner_tenant=p.get("appOwnerTenantId") or "",
+        ca_failed=ca_failed, ca_report_only=ca_report_only, trusted_location=trusted,
     )
 
 

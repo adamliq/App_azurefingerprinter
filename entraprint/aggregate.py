@@ -13,11 +13,12 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
-from .config import MFA_FAILURE_CODES, CA_BLOCK_CODES, MICROSOFT_TENANTS, Config, haversine_km
+from .config import (CA_BLOCK_CODES, CA_GAP_CLIENTS, MFA_FAILURE_CODES, MICROSOFT_TENANTS, Config,
+                     haversine_km)
 from .parser import SignIn
 from .sessionize import Session
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _RISK_ORDER = {"none": 0, "hidden": 0, "unknownFutureValue": 0, "low": 1, "medium": 2, "high": 3}
 
 
@@ -88,6 +89,15 @@ class SessionAgg:
     external_owner: str = ""   # workload identity whose app is registered in another (non-Microsoft) tenant
     guest_home: str = ""       # B2B guest: the home tenant
     cross_tenant: dict[str, int] = field(default_factory=dict)   # crossTenantAccessType other than none
+    # Conditional Access
+    ca_policies: dict[str, int] = field(default_factory=dict)    # enforced policies that failed
+    report_only: dict[str, int] = field(default_factory=dict)    # report-only policies that would have hit
+    ca_blocks: list[dict] = field(default_factory=list)          # distinct attempts CA refused: ip, try
+    ca_evasions: list[dict] = field(default_factory=list)        # later successes that looked different
+    ok_ca_status: list[str] = field(default_factory=list)        # conditionalAccessStatus of successes
+    unenforced_apps: dict[str, int] = field(default_factory=dict)  # successes CA did not evaluate
+    trusted_single_factor: list[str] = field(default_factory=list)  # IPs: password-only thanks to location
+    gap_clients: list[str] = field(default_factory=list)         # CA_GAP_CLIENTS used from unmanaged devices
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -153,6 +163,10 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
     ip_detail: dict[str, dict] = {}
     targets, xt = Counter(), Counter()
     external_owner = guest_home = ""
+    ca_pols, ro_pols, unenforced = Counter(), Counter(), Counter()
+    ca_blocks: list[dict] = []
+    ca_evasions: list[dict] = []
+    ok_ca, trusted_sf, gap = set(), [], set()
     first = s.events[0]
     for e in s.events:
         k = (e.ip, e.app_id, e.resource_id, e.client)
@@ -219,8 +233,33 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         if _RISK_ORDER.get(e.risk_level, 0) > _RISK_ORDER.get(risk, 0):
             risk = e.risk_level
         risk_events.update(e.risk_events)
+        person_like = e.kind in ("user", "probe")
+        # users: app and platform (what CA conditions on); workload identities: resource and credential
+        attempt = (f"{e.app or e.app_id} on {e.platform}" if person_like
+                   else f"{e.resource or e.resource_id} via {e.client or '?'}")
         if e.ca_status == "failure" or e.error_code in CA_BLOCK_CODES:
             ca_fail += 1
+            ca_pols.update(e.ca_failed or (f"error {e.error_code}",))
+            if not any(b["ip"] == e.ip and b["try"] == attempt for b in ca_blocks):
+                ca_blocks.append({"ip": e.ip, "asn": e.asn, "try": attempt, "ts": e.ts})
+        elif e.success and ca_blocks:
+            # Got in after Conditional Access refused this identity: what changed?
+            if (not any(b["try"] == attempt and b["ip"] == e.ip for b in ca_blocks)
+                    and not any(v["try"] == attempt and v["ip"] == e.ip for v in ca_evasions)):
+                ca_evasions.append({"ip": e.ip, "asn": e.asn, "try": attempt, "ts": e.ts,
+                                    "same_ip": any(b["ip"] == e.ip for b in ca_blocks)})
+        if e.success:
+            ro_pols.update(e.ca_report_only)
+            if e.kind == "user":
+                if e.ca_status:
+                    ok_ca.add(e.ca_status)
+                if e.ca_status == "notApplied":
+                    unenforced[e.app or e.app_id] += 1
+                if (e.trusted_location and e.interactive and e.auth_requirement == "singleFactorAuthentication"
+                        and e.ip not in trusted_sf):
+                    trusted_sf.append(e.ip)
+                if e.app_id in CA_GAP_CLIENTS and not e.compliant and not e.managed:
+                    gap.add(e.app_id)
         if e.error_code in MFA_FAILURE_CODES:
             mfa_fail += 1
         if e.success and e.lat is not None and e.lon is not None:
@@ -250,4 +289,8 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         ip_detail={ip: {k: v for k, v in d.items() if k != "_bad"} for ip, d in sorted(ip_detail.items())},
         targets=dict(sorted(targets.items())), external_owner=external_owner, guest_home=guest_home,
         cross_tenant=dict(sorted(xt.items())),
+        ca_policies=dict(sorted(ca_pols.items())), report_only=dict(sorted(ro_pols.items())),
+        ca_blocks=ca_blocks, ca_evasions=ca_evasions, ok_ca_status=sorted(ok_ca),
+        unenforced_apps=dict(sorted(unenforced.items())), trusted_single_factor=trusted_sf,
+        gap_clients=sorted(gap),
     )

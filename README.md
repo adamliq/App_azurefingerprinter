@@ -18,7 +18,10 @@ with the key signals first. It then embeds the fingerprints and hunts for two th
   phishing kit working through a user list.
 
 It also follows attacks from **outside the tenant**: account-name enumeration, applications
-registered in another tenant (consent phishing), and B2B guests.
+registered in another tenant (consent phishing), and B2B guests. It also follows attacks on
+**Conditional Access**: hunting for a policy gap after a refusal, sign-ins no policy evaluated,
+compliance-bypass clients, MFA skipped from a trusted location, and report-only policies that
+would have stopped a session.
 
 Each finding then gets a context-aware AI triage. See **[DESIGN.md](DESIGN.md)** for the full
 design.
@@ -27,7 +30,7 @@ design.
 
 ```bash
 pip install -e .                    # numpy only; add [eventhub] for the consumer, [claude] for the Claude analyst
-entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 8 planted scenarios
+entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 11 planted scenarios
 
 entraprint baseline sample_data/baseline.jsonl --state state
 entraprint tune --state state --apply           # optional: threshold from the baseline's own distribution
@@ -36,7 +39,7 @@ entraprint detect sample_data/live.jsonl --state state --report live.report.json
 
 The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly the shape of the
 two samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
-Expected result after `tune --apply` (78 live sessions, no false positives; signals trimmed):
+Expected result after `tune --apply` (82 live sessions, no false positives; signals trimmed):
 
 ```
 [OUTLIER] Unknown account names from AS24940 [probe:AS24940] @2026-12-14 15:30:00Z  nn=0.2996  risk=10/10 LIKELY_MALICIOUS
@@ -48,6 +51,9 @@ Expected result after `tune --apply` (78 live sessions, no false positives; sign
 [OUTLIER+CLUSTER] olivia.smith@contoso.com.au @2026-12-14 16:10:00Z  nn=0.5402 cluster=C2(8 identities)  risk=10/10 LIKELY_MALICIOUS
     - [novelty] Networks new for this identity: AS20473 Vultr
     ...                                     (+7 more identities in the same password-spray cluster)
+[OUTLIER] james.king@contoso.com.au @2026-12-14 21:25:00Z  nn=0.5784  risk=10/10 LIKELY_MALICIOUS
+    - [structure] Got past Conditional Access by changing the sign-in: OfficeHome on Windows10/Edge refused, then Microsoft Intune Company Portal on Linux/Chrome got in from the same IP 198.51.100.244 (+2 more)
+    - [structure] First sign-in to Microsoft Intune Company Portal from an unmanaged device (device-compliance bypass / device registration for a PRT)
 [OUTLIER] jane.citizen@contoso.com.au @2026-12-14 21:40:00Z  nn=0.5405  risk=10/10 LIKELY_MALICIOUS
     - [pace] Impossible travel: Sydney, AU (203.0.113.45) to Amsterdam, NL (192.0.2.77), 16643 km in 2 min ...
 [OUTLIER] isla.johnson@contoso.com.au @2026-12-14 21:50:00Z  nn=0.5292  risk=10/10 LIKELY_MALICIOUS
@@ -55,11 +61,17 @@ Expected result after `tune --apply` (78 live sessions, no false positives; sign
     - [structure] Client changed mid-session on a new IP (user-agent spoofing): 198.51.100.231: none/python-httpx -> Windows10/Edge
 [OUTLIER] svc-payroll-sync [sp:9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a] @2026-12-15 03:30:00Z  nn=0.5314  risk=10/10 LIKELY_MALICIOUS
     - [novelty] Credential never used before by this identity: 8d7c6b5a-4f3e-4d2c-9b1a-0f9e8d7c6b5a
+[OUTLIER] svc-monitoring [sp:2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091] @2026-12-15 05:00:01Z  nn=0.4813  risk=10/10 LIKELY_MALICIOUS
+    - [structure] Got past Conditional Access by changing the sign-in: Microsoft Graph via clientSecret refused from 192.0.2.60, then Azure Key Vault via clientSecret got in from 20.70.14.9 (+3 more)
 [OUTLIER] dan.kowalski@fabrikam-supplies.com @2026-12-15 12:30:00Z  nn=0.546  risk=10/10 LIKELY_MALICIOUS
     - [novelty] First sign-in from countries: FR
     - [novelty] Networks new for this identity: AS16276 OVH
-[OUTLIER] ben.nguyen@contoso.com.au @2026-12-14 19:30:36Z  nn=0.7666  risk=6/10 SUSPICIOUS
+[OUTLIER] sophie.davis@contoso.com.au @2026-12-14 15:30:00Z  nn=0.8003  risk=7/10 LIKELY_MALICIOUS
+    - [structure] Signed in without any Conditional Access policy applying, which this identity never did before: ...
+    - [structure] Password-only sign-in allowed because the IP is in a trusted location, from an IP this identity never used: 203.0.113.90
+[OUTLIER] ben.nguyen@contoso.com.au @2026-12-14 19:48:53Z  nn=0.7575  risk=6/10 SUSPICIOUS
     - [novelty] First sign-in from countries: NZ
+    - [structure] Report-only Conditional Access policies would have stopped this: CA040 - Block sign-ins outside Australia (report-only)
 [OUTLIER] mia.martin@contoso.com.au @2026-12-14 21:35:00Z  nn=0.7848  risk=4/10 SUSPICIOUS
     - [novelty] Applications no other identity in the tenant has used: MeetingMind AI Notetaker
 [OUTLIER] MeetingMind AI Notetaker [sp:0d9c8b7a-6f5e-4d4c-a3b2-c1d0e9f8a7b6] @2026-12-14 23:20:00Z  nn=0.4766  risk=4/10 SUSPICIOUS
@@ -82,10 +94,23 @@ The planted scenarios are:
   * consent phishing: Mia signs in to a "MeetingMind AI Notetaker" registered in the attacker's
     tenant, and the app then reads mail with its own secret. Both halves are flagged and linked;
   * a supplier's breached B2B guest account, driven from a VPS at night;
-* a user who works a day from Auckland on his usual laptop. This is a benign case.
+* three attacks on **Conditional Access** (DESIGN.md, section 7). The demo tenant has realistic
+  policies: MFA for everyone (excluding a trusted branch office and Intune Company Portal),
+  compliant devices on Windows and macOS, legacy authentication blocked, two report-only
+  policies, and a location policy for one workload identity. The attacks are:
+  * James's stolen session hunts for a gap. It is refused as Windows and as macOS (device not
+    compliant), then gets in as Linux through Company Portal, and swaps the token for Office,
+    Exchange and SharePoint (FOCI);
+  * a sprayed password is used at 02:30 from the trusted branch network, where MFA is skipped;
+  * `svc-monitoring`'s secret, leaked on GitHub, is tried by an agent from Linode. Conditional
+    Access for workload identities blocks it, so the agent moves to an Azure VM in Australia
+    and gets in to Key Vault;
+* a user who works a day from Auckland on his usual laptop. This is a benign case, and it stays
+  *suspicious* even though a report-only location policy also hits it.
 
 The baseline also contains the ordinary versions of these: mistyped user names, a sanctioned
-third-party app registered in its publisher's tenant, and the supplier's guest working normally.
+third-party app registered in its publisher's tenant, the supplier's guest working normally, and
+Melbourne staff signing in without MFA at the trusted branch office.
 None of them is flagged.
 
 `detect` exits with status 2 when it finds anomalies, so scripts can act on the result.

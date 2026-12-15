@@ -204,6 +204,8 @@ RECON_HITS = {f"{u}@contoso.com.au" for u in ("charlotte.williams", "amelia.wils
 NOTETAKER = "sp:0d9c8b7a-6f5e-4d4c-a3b2-c1d0e9f8a7b6"
 GUEST = "dan.kowalski@fabrikam-supplies.com"
 OUTSIDE = RECON_HITS | {"probe:AS24940", NOTETAKER, "mia.martin@contoso.com.au", GUEST}
+MONITOR = "sp:2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091"
+CA_ATTACKS = {"james.king@contoso.com.au", "sophie.davis@contoso.com.au", MONITOR}
 
 
 def test_end_to_end_detects_planted_scenarios(demo_data):
@@ -235,8 +237,8 @@ def test_end_to_end_detects_planted_scenarios(demo_data):
     assert {s["kind"] for s in ben["signals"]} >= {"novel_country"}
     assert ben["analysis"]["risk_score"] < jane["analysis"]["risk_score"]
     # no false positives on ordinary sessions
-    assert set(by) <= SPRAYED | OUTSIDE | {"jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au",
-                                           "isla.johnson@contoso.com.au", PAYROLL}
+    assert set(by) <= SPRAYED | OUTSIDE | CA_ATTACKS | {"jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au",
+                                                        "isla.johnson@contoso.com.au", PAYROLL}
 
 
 def test_attacks_from_outside_the_tenant(demo_data):
@@ -374,7 +376,7 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 22
+    assert len(report["anomalies"]) == 25
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too
@@ -440,3 +442,59 @@ def test_consume_writes_before_checkpointing(tmp_path):
     assert stats["SignInLogs"] == 1 and stats["ServicePrincipalSignInLogs"] == 1
     assert len(client.ctx.checkpoints) == 1
     assert len(list(read_signins(sorted((tmp_path / "out").glob("*.jsonl"))))) == 2
+
+
+# ---------------------------------------------------------------- Conditional Access
+
+def test_parse_conditional_access_fields():
+    rec = json.loads((FIX / "SignInLogs.json").read_text())
+    rec = rec["records"][0] if "records" in rec else rec
+    p = rec["properties"]
+    p["appliedConditionalAccessPolicies"] = [
+        {"displayName": "Require compliant device", "result": "failure"},
+        {"displayName": "Block outside AU (report-only)", "result": "reportOnlyFailure"},
+        {"displayName": "MFA everywhere (report-only)", "result": "reportOnlyInterrupted"},
+        {"displayName": "Other", "result": "reportOnlySuccess"}]
+    p["networkLocationDetails"] = [{"networkType": "trustedNamedLocation", "networkNames": ["HQ"]}]
+    s = record_to_signin(rec)
+    assert s.ca_failed == ("Require compliant device",)
+    assert s.ca_report_only == ("Block outside AU (report-only)", "MFA everywhere (report-only)")
+    assert s.trusted_location == "HQ"
+
+
+def test_conditional_access_attacks(demo_data):
+    _, _, report, _ = demo_data
+    by = {a["entity"]: a for a in report["anomalies"]}
+    assert CA_ATTACKS <= set(by)
+    # gap hunting: refused as Windows and macOS, in as Linux through Company Portal
+    james = by["james.king@contoso.com.au"]
+    kinds = {s["kind"] for s in james["signals"]}
+    assert "OUTLIER" in james["types"] and james["analysis"]["verdict"] == "likely_malicious"
+    assert {"ca_failure", "ca_evasion", "ca_gap_client", "ca_not_applied"} <= kinds
+    assert any("Company Portal" in s["text"] and "Linux" in s["text"] for s in james["signals"]
+               if s["kind"] == "ca_evasion")
+    # MFA skipped from a trusted location the user never used
+    sophie = by["sophie.davis@contoso.com.au"]
+    assert {"trusted_location_mfa_skip", "ca_not_applied", "ca_report_only"} <= {s["kind"] for s in sophie["signals"]}
+    # leaked workload secret: blocked by CA for workload identities, then in from an allowed Azure IP
+    mon = by[MONITOR]
+    kinds = {s["kind"] for s in mon["signals"]}
+    assert {"ca_failure", "ca_evasion", "novel_resource"} <= kinds
+    assert mon["analysis"]["verdict"] == "likely_malicious"
+    assert any("CA-W01" in s["text"] for s in mon["signals"] if s["kind"] == "ca_failure")
+    # the agent of the earlier scenario also got past a CA refusal (legacy auth blocked, refresh token in)
+    assert "ca_evasion" in {s["kind"] for s in by["isla.johnson@contoso.com.au"]["signals"]}
+    # a report-only location policy on the traveller restates his new country: he stays "suspicious"
+    ben = by["ben.nguyen@contoso.com.au"]
+    assert "ca_report_only" in {s["kind"] for s in ben["signals"]}
+    assert ben["analysis"]["verdict"] == "suspicious"
+
+
+def test_ca_signals_quiet_on_baseline_users(demo_data):
+    """Branch-office users skip MFA there every week: that is their history, not an anomaly."""
+    _, live_aggs, report, _ = demo_data
+    flagged = {a["entity"] for a in report["anomalies"]}
+    ca_kinds = {"ca_evasion", "ca_probing", "ca_not_applied", "ca_gap_client", "trusted_location_mfa_skip"}
+    for a in report["anomalies"]:
+        if a["entity"] not in CA_ATTACKS | {"isla.johnson@contoso.com.au"}:
+            assert not ca_kinds & {s["kind"] for s in a["signals"]}, a["entity"]

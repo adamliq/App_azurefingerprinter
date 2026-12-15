@@ -94,10 +94,15 @@ _TECHNIQUES = {
     "rare_app": "T1528 Steal Application Access Token (illicit consent grant)",
     "external_app": "T1528 Steal Application Access Token (illicit consent grant)",
     "novel_access_path": "T1199 Trusted Relationship",
+    "ca_evasion": "T1556 Modify Authentication Process (Conditional Access policy gap)",
+    "ca_probing": "T1556 Modify Authentication Process (Conditional Access policy gap)",
+    "ca_gap_client": "T1550.001 Use Alternate Authentication Material: Application Access Token",
+    "ca_not_applied": "T1078.004 Valid Accounts: Cloud Accounts",
+    "trusted_location_mfa_skip": "T1078.004 Valid Accounts: Cloud Accounts",
 }
 _TAKEOVER = {"impossible_travel", "novel_country", "hosting_network", "rare_network", "scripted_client",
              "resource_burst", "risky_protocol", "risky_sign_in", "legacy_auth", "client_switch",
-             "auth_cycling"}
+             "auth_cycling", "ca_evasion", "ca_gap_client", "trusted_location_mfa_skip"}
 
 
 def build_prompt(anomaly: dict, anomaly_type: str) -> str:
@@ -111,10 +116,13 @@ def build_prompt(anomaly: dict, anomaly_type: str) -> str:
 
 def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
     factors = []
+    present = {s["kind"] for s in anomaly["signals"]}
     for s in anomaly["signals"]:
         if s["kind"] == "new_identity":
             continue
-        factors.append({"score_modifier": s["severity"], "explanation": s["text"]})
+        # A report-only location policy hitting a session from a new country restates novel_country.
+        redundant = s["kind"] == "ca_report_only" and "novel_country" in present
+        factors.append({"score_modifier": 0 if redundant else s["severity"], "explanation": s["text"]})
     if anomaly_type == "CLUSTER" and anomaly.get("cluster"):
         c = anomaly["cluster"]
         factors.append({"score_modifier": 2, "explanation":
@@ -175,6 +183,17 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
                         "where its password or token was taken from (developer machines, scripts, config files)")
         if "mfa_fatigue" in kinds:
             acts.append("Enable number matching and additional context for Authenticator push notifications")
+        if kinds & {"ca_evasion", "ca_probing", "ca_not_applied", "ca_gap_client"}:
+            acts.append("Close the Conditional Access gap this session found: open each sign-in's 'Conditional "
+                        "Access' tab and use the What If tool with the same app, platform and location; block "
+                        "unknown/unsupported device platforms (the platform comes from the user agent and is not "
+                        "verified), remove app exclusions such as Intune Company Portal from MFA policies, and "
+                        "require a compliant device or phishing-resistant MFA for all resources")
+        if "trusted_location_mfa_skip" in kinds:
+            acts.append("Stop skipping MFA for trusted named locations (a VPN or branch network an attacker can reach "
+                        "is not proof of identity) and check the devices on that network")
+        if "ca_report_only" in kinds:
+            acts.append("A report-only policy would have stopped this session: review its impact and enforce it")
     else:
         acts.append(f"Ask the owner of {who} whether this activity, network and credential are expected")
         rel = (a.get("related") or {}).get("signed_in_to_this_app_first")
@@ -192,6 +211,11 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
                         "permissions and Azure role assignments")
             acts.append("Restrict the workload identity to its known networks with Conditional Access for "
                         "workload identities, and review Graph and Azure activity logs for the session window")
+        if "ca_evasion" in kinds:
+            acts.append("The credential was refused by Conditional Access and then used from an allowed network: "
+                        "the secret is in an attacker's hands. Rotate it now, find where it leaked (code "
+                        "repositories, CI logs, AI tooling), and narrow the allowed locations (any Azure IP is "
+                        "reachable by anyone with a subscription)")
     if "CLUSTER" in a["types"]:
         acts.append("Pivot on the shared networks, clients and user agents across the clustered identities to "
                     "scope the campaign and find other targeted identities")

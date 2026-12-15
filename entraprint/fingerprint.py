@@ -12,9 +12,13 @@ fingerprint (and give them heavy weight in the token vector):
               brute-force failure bursts; MFA fatigue; cycling through sign-in
               methods after a refusal (adaptive agents).
 * Structure - legacy authentication, device-code / ROPC flows, Entra ID
-              Protection risk, Conditional Access failures, scripted clients,
+              Protection risk, scripted clients,
               a client switching mid-session (user-agent spoofing), high
               failure ratios, IP churn.
+* Conditional Access - refusals; getting in after a refusal by changing the
+              platform, client or network (policy gap hunting); sign-ins no
+              policy evaluated; compliance-gap clients; report-only policies
+              that would have hit; MFA skipped thanks to a trusted location.
 
 Fingerprints are computed from ``SessionAgg`` aggregates only, and every
 ordering is explicit, so they are reproducible from exported aggregates.
@@ -28,7 +32,7 @@ from datetime import datetime, timezone
 
 from .aggregate import SessionAgg, aggregate, fastest_hop
 from .baseline import ProfileStore, start_hour
-from .config import (ERROR_NAMES, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
+from .config import (CA_GAP_CLIENTS, ERROR_NAMES, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
                      Config, is_scripted)
 from .sessionize import Session
 
@@ -324,9 +328,57 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
                               f"Entra ID Protection risk {agg.risk_level}"
                               + (f": {_short_list(agg.risk_events, 4)}" if agg.risk_events else ""),
                               agg.risk_events, agg.risk_events))
+    # ---------------------------------------------------- CONDITIONAL ACCESS
     if agg.ca_failures:
+        pols = list(agg.ca_policies)
         signals.append(Signal("structure", "ca_failure", 2,
-                              f"Conditional Access blocked {agg.ca_failures} sign-ins"))
+                              f"Conditional Access blocked {agg.ca_failures} sign-ins"
+                              + (f" ({_short_list(pols, 3)})" if pols else ""), pols, pols))
+    # Gap hunting: after a refusal, an attacker (or an agent) changes the platform, user agent,
+    # client app, resource or network until a combination no policy covers gets through.
+    # People retry from where they are; only successes from places new to the identity count.
+    evasions = [v for v in agg.ca_evasions if v["ip"] not in known_ips]
+    if evasions:
+        v = evasions[0]
+        b = next((b for b in agg.ca_blocks if b["ip"] == v["ip"]), agg.ca_blocks[-1])
+        how = (f"{b['try']} refused, then {v['try']} got in from the same IP {v['ip']}" if v["same_ip"]
+               else f"{b['try']} refused from {b['ip']}, then {v['try']} got in from {v['ip']}")
+        signals.append(Signal("structure", "ca_evasion", 3,
+                              f"Got past Conditional Access by changing the sign-in: {how}"
+                              + (f" (+{len(evasions) - 1} more)" if len(evasions) > 1 else ""),
+                              [f"{x['ip']}: {x['try']}" for x in evasions],
+                              ["same_ip" if v["same_ip"] else "new_ip"]))
+    elif len(agg.ca_blocks) >= cfg.ca_probe_attempts:
+        tries = [b["try"] for b in agg.ca_blocks]
+        signals.append(Signal("structure", "ca_probing", 2,
+                              f"Conditional Access refused {len(tries)} different sign-in combinations "
+                              f"(policy gap hunting?): {_short_list(tries, 3)}", tries))
+    if has_history and is_user and agg.unenforced_apps and "notApplied" not in prof.ca_statuses \
+            and "success" in prof.ca_statuses:
+        apps = list(agg.unenforced_apps)
+        signals.append(Signal("structure", "ca_not_applied", 2,
+                              f"Signed in without any Conditional Access policy applying, which this identity "
+                              f"never did before: {_short_list(apps, 3)}", apps, apps))
+    if is_user and agg.gap_clients:
+        new_gap = [g for g in agg.gap_clients if prof is None or g not in prof.apps]
+        if new_gap:
+            names = [CA_GAP_CLIENTS[g] for g in new_gap]
+            signals.append(Signal("structure", "ca_gap_client", 3,
+                                  f"First sign-in to {_short_list(names)} from an unmanaged device "
+                                  f"(device-compliance bypass / device registration for a PRT)", names, names))
+    new_ro = [r for r in agg.report_only if prof is None or r not in prof.report_only]
+    if new_ro and (prof is not None and prof.sessions >= cfg.min_history):
+        # Corroboration, not evidence of its own: a report-only location or MFA policy mostly restates
+        # what novel_country or trusted_location_mfa_skip already say. Weak, so a traveller stays benign-ish.
+        signals.append(Signal("structure", "ca_report_only", 1,
+                              f"Report-only Conditional Access policies would have stopped this: "
+                              f"{_short_list(new_ro, 3)}", new_ro, new_ro))
+    if is_user and has_history:
+        t_new = [ip for ip in agg.trusted_single_factor if ip not in prof.ips]
+        if t_new:
+            signals.append(Signal("structure", "trusted_location_mfa_skip", 2,
+                                  f"Password-only sign-in allowed because the IP is in a trusted location, from "
+                                  f"an IP this identity never used: {_short_list(t_new, 3)}", t_new))
     if person:
         scripted = sorted(p for p in agg.platforms if is_scripted(p.split("/", 1)[1]))
         if scripted:

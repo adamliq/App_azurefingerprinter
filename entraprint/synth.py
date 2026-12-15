@@ -21,6 +21,24 @@ scenarios:
                        proxy in her city: ROPC refused, ActiveSync blocked, then
                        her stolen refresh token with a spoofed browser UA (OUTLIER)
   * ben.nguyen       - works a day from Auckland on his usual laptop   (OUTLIER, lower risk)
+
+Conditional Access. The tenant's policies (on every sign-in, in
+appliedConditionalAccessPolicies) are:
+  CA001 require MFA (excludes trusted locations and Intune Company Portal),
+  CA010 block legacy authentication, CA030 require a compliant device on
+  Windows/macOS (excludes trusted locations), CA040 block outside Australia
+  (report-only), CA041 require MFA everywhere (report-only), and CA-W01 for
+  workload identities (svc-monitoring only from Azure in Australia). The
+  Melbourne branch office is a trusted named location. Three scenarios attack
+  these policies:
+  * james.king       - stolen session replayed through a Sydney residential proxy,
+                       hunting for a CA gap: refused as Windows and as macOS (not
+                       compliant), gets in as Linux via Company Portal (excluded
+                       from MFA), then Office tokens through FOCI              (OUTLIER)
+  * sophie.davis     - a sprayed password used at 02:30 from the trusted branch
+                       network, where MFA is skipped                          (OUTLIER)
+  * svc-monitoring   - its secret, leaked on GitHub, tried by an agent from Linode
+                       (blocked by CA-W01), then from an Azure VM in Australia (OUTLIER)
 """
 from __future__ import annotations
 
@@ -71,6 +89,43 @@ UA_CHROME_MAC = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/53
                  "Chrome/131.0.0.0 Safari/537.36")
 UA_TEAMS = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Teams/24295.605.3225.8804"
 UA_OUTLOOK_IOS = "Outlook-iOS/4.2449.0"
+UA_CHROME_LINUX = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36")
+
+# --- Conditional Access
+BRANCH_NET = ("203.0.113.90", 1221, "Melbourne", "Victoria", "AU", -37.8136, 144.9631)
+TRUSTED = {BRANCH_NET[0]: "Melbourne branch"}
+COMPANY_PORTAL = ("9ba1a5c7-f17a-4de9-a1f1-6178c8d51223", "Microsoft Intune Company Portal")
+CA001 = "CA001 - Require MFA for all users"
+CA010 = "CA010 - Block legacy authentication"
+CA030 = "CA030 - Require compliant device (Windows, macOS)"
+CA040 = "CA040 - Block sign-ins outside Australia (report-only)"
+CA041 = "CA041 - Require MFA everywhere (report-only)"
+CAW01 = "CA-W01 - Workload identities: Azure Australia only"
+_CA_IDS = {n: f"0c{i:06d}-0000-4000-8000-00000000ca{i:02d}" for i, n in
+           enumerate([CA001, CA010, CA030, CA040, CA041, CAW01])}
+
+
+def _ca_policies(*, app_id: str, os_: str, cc: str, trusted: bool, single_factor: bool, interactive: bool,
+                 error: int, block: str | None) -> tuple[str, list[dict]]:
+    """What appliedConditionalAccessPolicies and conditionalAccessStatus look like for a user sign-in."""
+    def pol(name, result, grant):
+        return {"id": _CA_IDS[name], "displayName": name, "enforcedGrantControls": grant,
+                "enforcedSessionControls": [], "result": result}
+    if block:   # refused by one policy
+        return "failure", [pol(n, "failure" if n == block else "notApplied", g) for n, g in
+                           ((CA001, ["Mfa"]), (CA010, ["Block"]), (CA030, ["RequireCompliantDevice"]))]
+    if error:   # failed before Conditional Access was evaluated
+        return "notApplied", []
+    r001 = "notApplied" if trusted or app_id == COMPANY_PORTAL[0] else "success"
+    r030 = "success" if os_ in ("Windows10", "MacOs") and not trusted else "notApplied"
+    pols = [pol(CA001, r001, ["Mfa"]), pol(CA010, "notApplied", ["Block"]),
+            pol(CA030, r030, ["RequireCompliantDevice"]),
+            pol(CA040, "reportOnlySuccess" if cc == "AU" else "reportOnlyFailure", ["Block"]),
+            pol(CA041, "reportOnlyInterrupted" if single_factor and interactive else "reportOnlySuccess",
+                ["Mfa"])]
+    status = "success" if "success" in (r001, r030) else "notApplied"
+    return status, pols
 
 FIRST = ["jane", "ben", "olivia", "liam", "charlotte", "noah", "amelia", "jack", "isla", "william",
          "mia", "oliver", "ava", "henry", "grace", "leo", "chloe", "lucas", "zoe", "thomas",
@@ -120,9 +175,17 @@ class Writer:
     def user(self, ts: float, u: User, app, res, net, *, interactive: bool, client: str, ua: str,
              os_: str, browser: str, error: int = 0, failure: str = "", mfa: str = "", requirement: str = "",
              protocol: str = "none", managed: bool = True, risk: str = "none", risk_events=(),
-             category: str | None = None, guest_home: str | None = None, cross: str = "none") -> None:
+             category: str | None = None, guest_home: str | None = None, cross: str = "none",
+             ca_block: str | None = None) -> None:
         rng = self.rng
         ip, asn, city, state, cc, lat, lon = net
+        trusted = TRUSTED.get(ip)
+        if trusted and interactive and not error and not requirement:  # MFA is skipped here
+            requirement, mfa = "singleFactorAuthentication", ""
+        req = requirement or ("multiFactorAuthentication" if interactive else "singleFactorAuthentication")
+        ca_status, ca_pols = _ca_policies(app_id=app[0], os_=os_, cc=cc, trusted=bool(trusted),
+                                          single_factor=req == "singleFactorAuthentication",
+                                          interactive=interactive, error=error, block=ca_block)
         rid = _uuid(rng)
         category = category or ("SignInLogs" if interactive else "NonInteractiveUserSignInLogs")
         corr = _uuid(rng)
@@ -133,12 +196,11 @@ class Writer:
             "resourceTenantId": TENANT, "homeTenantId": guest_home or TENANT, "ipAddress": ip, "autonomousSystemNumber": asn,
             "clientAppUsed": client, "userAgent": ua, "correlationId": corr, "originalRequestId": _uuid(rng),
             "isInteractive": interactive,
-            "authenticationRequirement": requirement or ("multiFactorAuthentication" if interactive
-                                                         else "singleFactorAuthentication"),
+            "authenticationRequirement": req,
             "tokenIssuerName": "", "tokenIssuerType": "AzureAD",
             "processingTimeInMilliseconds": rng.randint(40, 400), "crossTenantAccessType": cross,
-            "conditionalAccessStatus": "success" if not error else "notApplied",
-            "appliedConditionalAccessPolicies": [],
+            "conditionalAccessStatus": ca_status,
+            "appliedConditionalAccessPolicies": ca_pols,
             "status": ({"errorCode": 0, "additionalDetails": "MFA requirement satisfied by claim in the token"}
                        if not error else {"errorCode": error, "failureReason": failure}),
             "deviceDetail": {"deviceId": u.device_id if managed and os_ != "Ios" else "",
@@ -150,7 +212,9 @@ class Writer:
             "riskDetail": "none", "riskLevelAggregated": risk, "riskLevelDuringSignIn": risk,
             "riskState": "none" if risk == "none" else "atRisk",
             "riskEventTypes": list(risk_events), "riskEventTypes_v2": list(risk_events),
-            "networkLocationDetails": [], "authenticationProtocol": protocol,
+            "networkLocationDetails": ([{"networkType": "trustedNamedLocation", "networkNames": [trusted]}]
+                                       if trusted else []),
+            "authenticationProtocol": protocol,
             "incomingTokenType": "none" if interactive else "refreshToken",
         }
         if mfa:
@@ -162,6 +226,11 @@ class Writer:
                  category: str = "ServicePrincipalSignInLogs") -> None:
         rng = self.rng
         ip, asn, city, state, cc, lat, lon = net
+        ca_status, ca_pols = "notApplied", []
+        if sp.get("ca"):
+            ca_status = "failure" if error in (53003,) else "success"
+            ca_pols = [{"id": _CA_IDS[sp["ca"]], "displayName": sp["ca"], "enforcedGrantControls": ["Block"],
+                        "enforcedSessionControls": [], "result": ca_status}]
         corr = _uuid(rng)
         rid = _uuid(rng)
         props = {
@@ -177,8 +246,10 @@ class Writer:
             "resourceDisplayName": res[1], "resourceId": res[0], "resourceServicePrincipalId": _uuid(rng),
             "resourceOwnerTenantId": "f8cdef31-a31e-4b4a-93e4-5f571e91255a",
             "correlationId": corr, "originalRequestId": rid, "uniqueTokenIdentifier": _uuid(rng)[:22],
-            "sessionId": "", "userAgent": "", "status": {"errorCode": error},
-            "conditionalAccessStatus": "notApplied", "appliedConditionalAccessPolicies": [],
+            "sessionId": "", "userAgent": "",
+            "status": {"errorCode": error, **({"failureReason": "Access has been blocked by Conditional Access "
+                                                                 "policies."} if error == 53003 else {})},
+            "conditionalAccessStatus": ca_status, "appliedConditionalAccessPolicies": ca_pols,
             "conditionalAccessAudiences": [res[0]], "authenticationProcessingDetails": [],
             "networkLocationDetails": [], "autonomousSystemNumber": asn,
         }
@@ -223,7 +294,7 @@ HR = {"name": "svc-hr-connector", "id": "5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
       "net": ("203.0.113.10", 1221, "Sydney", "New South Wales", "AU", -33.8688, 151.2093)}
 MONITOR = {"name": "svc-monitoring", "id": "2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091",
            "app_id": "6d5c4b3a-2918-4706-b5f4-e3d2c1b0a998", "cred": "clientSecret",
-           "key": "7e6d5c4b-3a29-4180-9f7e-6d5c4b3a2918",
+           "key": "7e6d5c4b-3a29-4180-9f7e-6d5c4b3a2918", "ca": CAW01,
            "net": ("20.53.110.55", 8075, "Sydney", "New South Wales", "AU", -33.8688, 151.2093)}
 BACKUP = {"name": "mi-backup-vm", "id": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
           "app_id": "e5f4d3c2-b1a0-4998-8877-665544332211", "cred": "managedIdentity",
@@ -324,6 +395,8 @@ def users_day(w: Writer, day: datetime, users: list[User], skip: set[str] = froz
             continue
         at_office = u.office and rng.random() < 0.75
         net = OFFICE_NET if at_office else u.home
+        if u.city == "Melbourne" and rng.random() < 0.3:
+            net = BRANCH_NET
         start = (day + timedelta(hours=7.75, minutes=rng.uniform(0, 100))).timestamp()
         work_session(w, u, start, rng.uniform(7.5, 9.5), net)
         if u.phone and rng.random() < 0.5:
@@ -416,7 +489,7 @@ def agentic(w: Writer, u: User, day: datetime) -> None:
     t += rng.uniform(2, 5)
     # 2. adapts: a legacy protocol that skips MFA. Conditional Access blocks it.
     w.user(t, u, OWA, R_EXO, proxy, interactive=True, client="Exchange ActiveSync",
-           requirement="singleFactorAuthentication", error=53003,
+           requirement="singleFactorAuthentication", error=53003, ca_block=CA010,
            failure="Access has been blocked by Conditional Access policies.", **httpx)
     t += rng.uniform(2, 5)
     # 3. adapts again: redeems the refresh token stolen from her laptop, now with her browser's user agent
@@ -434,6 +507,70 @@ def traveller(w: Writer, u: User, day: datetime) -> None:
     # Auckland is UTC+13 in December: 08:30 there is 06:30 in Sydney
     start = (day + timedelta(hours=6, minutes=30 + rng.uniform(0, 20))).timestamp()
     work_session(w, u, start, 8, akl)
+
+
+# ------------------------------------------------------------------ Conditional Access
+def ca_gap_hunt(w: Writer, u: User, day: datetime) -> None:
+    """James's session, stolen by an AiTM kit, replayed through a residential proxy in Sydney. The
+    device-compliance policy (CA030) refuses the replay as Windows and as macOS; the attacker then
+    claims Linux, which CA030 doesn't cover, and the Company Portal client, which CA001 excludes. The
+    refresh token it gets is a FOCI token: it is redeemed for Office, Exchange and SharePoint."""
+    rng = w.rng
+    start = (day + timedelta(hours=8, minutes=25)).timestamp()
+    end = work_session(w, u, start, 8.5, OFFICE_NET if u.office else u.home)
+    asn = next(a for a in HOME_ASNS if a not in (u.home[1], OFFICE_NET[1]))
+    proxy = ("198.51.100.244", asn, "Sydney", "New South Wales", "AU", -33.87, 151.21)
+    unmanaged = dict(managed=False, mfa="Previously satisfied")
+    t = (day + timedelta(hours=13, minutes=10)).timestamp()
+    w.user(t, u, OFFICEHOME, R_GRAPH, proxy, interactive=True, client="Browser", ua=UA_EDGE, os_="Windows10",
+           browser="Edge 131.0.0", error=53000, failure="Device is not in required device state: compliant.",
+           ca_block=CA030, **unmanaged)
+    t += rng.uniform(20, 40)
+    w.user(t, u, OFFICE, R_EXO, proxy, interactive=True, client="Mobile Apps and Desktop clients",
+           ua=UA_CHROME_MAC, os_="MacOs", browser="Chrome 131.0.0", error=53000,
+           failure="Device is not in required device state: compliant.", ca_block=CA030, **unmanaged)
+    t += rng.uniform(20, 40)
+    linux = dict(ua=UA_CHROME_LINUX, os_="Linux", browser="Chrome 131.0.0", managed=False)
+    w.user(t, u, COMPANY_PORTAL, R_GRAPH, proxy, interactive=True, client="Mobile Apps and Desktop clients",
+           mfa="Previously satisfied", **linux)
+    for app, res in [(OFFICE, R_EXO), (OFFICE, R_SPO), (OFFICE, R_GRAPH), (OFFICE, R_EXO), (ONEDRIVE, R_SPO),
+                     (OFFICE, R_EXO)]:
+        t += rng.uniform(30, 120)
+        w.user(t, u, app, res, proxy, interactive=False, client="Mobile Apps and Desktop clients", **linux)
+    assert t < end
+
+
+def trusted_branch(w: Writer, u: User, day: datetime) -> None:
+    """A sprayed password used at 02:30 from the Melbourne branch network (a compromised device there,
+    or its VPN). The branch is a trusted location, so MFA (CA001) and compliance (CA030) are skipped."""
+    rng = w.rng
+    start = (day + timedelta(hours=8, minutes=30)).timestamp()
+    work_session(w, u, start, 8.5, OFFICE_NET if u.office else u.home)
+    t = (day + timedelta(hours=2, minutes=30)).timestamp()
+    d = dict(ua=UA_EDGE, os_="Windows10", browser="Edge 131.0.0", managed=False)
+    w.user(t, u, OFFICEHOME, R_GRAPH, BRANCH_NET, interactive=True, client="Browser", **d)
+    t += rng.uniform(5, 20)
+    w.user(t, u, OWA, R_EXO, BRANCH_NET, interactive=True, client="Browser", **d)
+    for _ in range(5):
+        t += rng.uniform(60, 400)
+        w.user(t, u, rng.choice([OWA, OFFICEHOME]), rng.choice([R_EXO, R_SPO]), BRANCH_NET, interactive=False,
+               client="Browser", **d)
+
+
+def leaked_secret(w: Writer, day: datetime) -> None:
+    """svc-monitoring's secret, leaked in a GitHub repository, found and tried by an agent: CA-W01
+    blocks it from Linode, so the agent moves to an Azure VM in Australia East and gets in."""
+    rng = w.rng
+    t = (day + timedelta(hours=16, minutes=5)).timestamp()
+    linode = ("192.0.2.60", 63949, "Singapore", "Singapore", "SG", 1.3521, 103.8198)
+    for res in (R_ARM, R_KV, R_GRAPH):
+        w.workload(t, MONITOR, res, linode, error=53003)
+        t += rng.uniform(1, 3)
+    t += rng.uniform(40, 90)
+    azure = ("20.70.14.9", 8075, "Sydney", "New South Wales", "AU", -33.8688, 151.2093)
+    for res in (R_KV, R_KV, R_STORAGE, R_ARM, R_KV, R_GRAPH, R_STORAGE):
+        w.workload(t, MONITOR, res, azure)
+        t += rng.uniform(2, 10)
 
 
 # ------------------------------------------------------------------ outside the tenant
@@ -560,8 +697,9 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
 
     wl = Writer(rng)
     live = day0 + timedelta(days=days)
-    jane, ben, isla, mia = (by_name[n] for n in ("jane.citizen", "ben.nguyen", "isla.johnson", "mia.martin"))
-    users_day(wl, live, users, skip={jane.name, ben.name, isla.name, mia.name})
+    jane, ben, isla, mia, james, sophie = (by_name[n] for n in ("jane.citizen", "ben.nguyen", "isla.johnson",
+                                                                 "mia.martin", "james.king", "sophie.davis"))
+    users_day(wl, live, users, skip={x.name for x in (jane, ben, isla, mia, james, sophie)})
     workloads_day(wl, live)
     outside_day(wl, live, users)
     aitm(wl, jane, live)
@@ -574,6 +712,10 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
     external_recon(wl, [users[i] for i in (4, 6, 12, 15, 16, 18)], live)  # charlotte.williams ... zoe.ryan
     consent_phishing(wl, mia, live)
     compromised_guest(wl, live)
+    # against Conditional Access
+    ca_gap_hunt(wl, james, live)
+    trusted_branch(wl, sophie, live)
+    leaked_secret(wl, live)
     live_path = out_dir / "live.jsonl"
     wl.write(live_path, duplicate=3)
     return base_path, live_path
