@@ -1,0 +1,27 @@
+``` SIN-001 Password spraying | T1110.003 Brute Force: Password Spraying | severity high | hourly, last 24 hours ```
+index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs ("properties.status.errorCode"=50126 OR "properties.status.errorCode"=50053 OR "properties.status.errorCode"=50034) earliest=-24h latest=now
+| eval user=lower('properties.userPrincipalName'), app='properties.appDisplayName',
+       src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       country='properties.location.countryOrRegion', city='properties.location.city',
+       error_code=tonumber('properties.status.errorCode'), failure='properties.status.failureReason',
+       ca_status='properties.conditionalAccessStatus', client_app='properties.clientAppUsed',
+       protocol='properties.authenticationProtocol', auth_req='properties.authenticationRequirement',
+       device_id='properties.deviceDetail.deviceId', managed='properties.deviceDetail.isManaged',
+       compliant='properties.deviceDetail.isCompliant', os='properties.deviceDetail.operatingSystem',
+       browser='properties.deviceDetail.browser', ua='properties.userAgent',
+       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',
+       risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), user_type='properties.userType',
+       session_id='properties.sessionId', ok=if(error_code=0, 1, 0),
+       lat=tonumber('properties.location.geoCoordinates.latitude'), lon=tonumber('properties.location.geoCoordinates.longitude')
+| eval key=coalesce("AS".asn, src_ip)
+| stats dc(user) as accounts count as attempts dc(src_ip) as ips values(error_code) as errors max(_time) as last by key
+| where accounts>=5 AND attempts<=accounts*3 AND last>=relative_time(now(), "-65m@m")
+``` entraprint credential_validation: >=5 accounts from one network, few tries each ```
+| append [search index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs "properties.status.errorCode"=50126 earliest=-24h latest=now
+  | eval user=lower('properties.userPrincipalName'), asn='properties.autonomousSystemNumber'
+  | stats dc(user) as accounts count as attempts dc(asn) as networks by user
+  | where attempts<=2
+  | stats dc(user) as accounts sum(networks) as networks
+  | where accounts>=6 AND networks>=6
+  | eval key="distributed (residential proxies)"]
+| convert ctime(last)

@@ -1,0 +1,19 @@
+``` SIN-013 Authentication from an anonymous proxy | T1090.003 Proxy: Multi-hop Proxy | severity high | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs  earliest=-65m@m latest=now
+| eval user=lower('properties.userPrincipalName'), app='properties.appDisplayName',
+       src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       country='properties.location.countryOrRegion', city='properties.location.city',
+       error_code=tonumber('properties.status.errorCode'), failure='properties.status.failureReason',
+       ca_status='properties.conditionalAccessStatus', client_app='properties.clientAppUsed',
+       protocol='properties.authenticationProtocol', auth_req='properties.authenticationRequirement',
+       device_id='properties.deviceDetail.deviceId', managed='properties.deviceDetail.isManaged',
+       compliant='properties.deviceDetail.isCompliant', os='properties.deviceDetail.operatingSystem',
+       browser='properties.deviceDetail.browser', ua='properties.userAgent',
+       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',
+       risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), user_type='properties.userType',
+       session_id='properties.sessionId', ok=if(error_code=0, 1, 0),
+       lat=tonumber('properties.location.geoCoordinates.latitude'), lon=tonumber('properties.location.geoCoordinates.longitude')
+| eval hosting=if(in(asn, "132203", "13335", "14061", "14618", "15169", "16276", "16509", "20473", "212238", "24940", "31898", "36352", "396982", "45102", "51167", "53667", "60068", "62240", "63949", "8075", "9009"), 1, 0), legacy=if(in(client_app, "Authenticated SMTP", "AutoDiscover", "Exchange ActiveSync", "Exchange Online PowerShell", "Exchange Web Services", "IMAP4", "MAPI Over HTTP", "Offline Address Book", "Other clients", "Outlook Anywhere (RPC over HTTP)", "POP3", "SMTP", "Universal Outlook"), 1, 0),
+       suspicious=if(in(risk, "medium", "high") OR in(risk_agg, "medium", "high") OR hosting=1 OR legacy=1 OR in(protocol, "deviceCode", "ropc") OR match(risk_events, "(?i)anonymized|malicious|unfamiliar|tokenIssuerAnomaly|anomalousToken|attackerinTheMiddle"), 1, 0)
+| where hosting=1 OR match(risk_events, "(?i)anonymizedIPAddress")
+| stats count values(app) as apps values(ua) as user_agents by user src_ip asn country error_code

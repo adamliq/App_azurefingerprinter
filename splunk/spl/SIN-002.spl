@@ -1,0 +1,18 @@
+``` SIN-002 Brute-force authentication | T1110.001 Brute Force: Password Guessing | severity medium | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs ("properties.status.errorCode"=50126 OR "properties.status.errorCode"=50053) earliest=-65m@m latest=now
+| eval user=lower('properties.userPrincipalName'), app='properties.appDisplayName',
+       src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       country='properties.location.countryOrRegion', city='properties.location.city',
+       error_code=tonumber('properties.status.errorCode'), failure='properties.status.failureReason',
+       ca_status='properties.conditionalAccessStatus', client_app='properties.clientAppUsed',
+       protocol='properties.authenticationProtocol', auth_req='properties.authenticationRequirement',
+       device_id='properties.deviceDetail.deviceId', managed='properties.deviceDetail.isManaged',
+       compliant='properties.deviceDetail.isCompliant', os='properties.deviceDetail.operatingSystem',
+       browser='properties.deviceDetail.browser', ua='properties.userAgent',
+       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',
+       risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), user_type='properties.userType',
+       session_id='properties.sessionId', ok=if(error_code=0, 1, 0),
+       lat=tonumber('properties.location.geoCoordinates.latitude'), lon=tonumber('properties.location.geoCoordinates.longitude')
+| bin _time span=10m
+| stats count as failures dc(src_ip) as ips values(src_ip) as src_ips by _time user
+| where failures>=10

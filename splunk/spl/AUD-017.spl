@@ -1,0 +1,10 @@
+``` AUD-017 Unauthorised FIDO2 security key registration | T1556.006 Modify Authentication Process: Multi-Factor Authentication | severity medium | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" category=AuditLogs  earliest=-65m@m latest=now
+| eval activity='properties.activityDisplayName', result='properties.result',
+       actor=lower(coalesce('properties.initiatedBy.user.userPrincipalName', 'properties.initiatedBy.app.displayName', 'properties.initiatedBy.app.servicePrincipalId')),
+       actor_ip='properties.initiatedBy.user.ipAddress',
+       target_upn=mvmap('properties.targetResources{}.userPrincipalName', lower('properties.targetResources{}.userPrincipalName')),
+       target=coalesce(target_upn, 'properties.targetResources{}.displayName')
+| where result="success"
+| where match(activity, "(?i)passkey|fido2|security key") OR (match(activity, "(?i)registered security info") AND match(_raw, "(?i)fido2|passkey"))
+| table _time actor actor_ip activity target

@@ -217,6 +217,14 @@ None of them is flagged.
   * `--break-glass UPN` flags every sign-in of an emergency-access account (SIN-009);
   * `--privileged UPN` makes an identity's signals weigh more in triage (SIN-005);
   * `--threat-ips FILE` takes one IP or CIDR per line (SIN-010).
+* `entraprint spl --out splunk` writes Splunk searches for all 120 catalogue scenarios:
+  one `.spl` file each, plus [`splunk/DETECTIONS.md`](splunk/DETECTIONS.md) with severity,
+  MITRE technique, telemetry, logic, triage and assurance for each. The searches are generated
+  from entraprint's own mapping and thresholds. `--index` and `--sourcetype` match your
+  ingestion. The watch-list and `--hosting-asn` options, or `--state` (a baseline's
+  configuration), are written into the searches. Each search is self-contained and judges
+  "unusual" against the identity's own last 30 days, as entraprint does. The searches have
+  **not been run in Splunk**: validate them before enabling.
 * `entraprint catalogue` prints how each of the 120 scenarios of the Entra ID detection catalogue
   is covered (see [`docs/CATALOGUE.md`](docs/CATALOGUE.md); the catalogue itself is
   [`docs/Entra-ID-Detection-Catalogue.md`](docs/Entra-ID-Detection-Catalogue.md)). Each finding in a report lists the

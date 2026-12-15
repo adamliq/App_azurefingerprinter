@@ -1,0 +1,13 @@
+``` SPI-007 Dormant service principal authentication | T1078.004 Valid Accounts: Cloud Accounts | severity medium | hourly, 90-day look-back ```
+index=azure sourcetype="mscs:azure:eventhub" category=ServicePrincipalSignInLogs "properties.status.errorCode"=0 earliest=-90d@d latest=now
+| eval sp_id='properties.servicePrincipalId', sp=coalesce('properties.servicePrincipalName', 'properties.appDisplayName'),
+       app_id='properties.appId', src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       country='properties.location.countryOrRegion', resource='properties.resourceDisplayName',
+       resource_id='properties.resourceId', error_code=tonumber('properties.status.errorCode'),
+       cred_type='properties.clientCredentialType', key_id='properties.servicePrincipalCredentialKeyId',
+       thumbprint='properties.servicePrincipalCredentialThumbprint', fic_id='properties.federatedCredentialId', ok=if(error_code=0, 1, 0)
+| eval recent=if(_time>=relative_time(now(), "-65m@m"), 1, 0)
+| stats max(eval(if(recent=0, _time, null()))) as previous min(eval(if(recent=1, _time, null()))) as now_seen values(sp) as sp by sp_id
+| where isnotnull(now_seen) AND isnotnull(previous) AND now_seen-previous>2592000
+| eval dormant_days=round((now_seen-previous)/86400)
+| convert ctime(previous) ctime(now_seen)

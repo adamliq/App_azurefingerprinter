@@ -1,0 +1,13 @@
+``` AUD-060 Privileged group membership addition | T1098 Account Manipulation | severity medium | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" category=AuditLogs "Add member to group" earliest=-65m@m latest=now
+| eval activity='properties.activityDisplayName', result='properties.result',
+       actor=lower(coalesce('properties.initiatedBy.user.userPrincipalName', 'properties.initiatedBy.app.displayName', 'properties.initiatedBy.app.servicePrincipalId')),
+       actor_ip='properties.initiatedBy.user.ipAddress',
+       target_upn=mvmap('properties.targetResources{}.userPrincipalName', lower('properties.targetResources{}.userPrincipalName')),
+       target=coalesce(target_upn, 'properties.targetResources{}.displayName')
+| where result="success"
+| eval mp=mvzip('properties.targetResources{}.modifiedProperties{}.displayName', 'properties.targetResources{}.modifiedProperties{}.newValue', "="),
+       group=trim(replace(mvindex(mvfilter(match(mp, "^Group\.DisplayName=")), 0), "^Group\.DisplayName=|\"", ""))
+``` TUNE: list your privileged and role-assignable groups ```
+| where match(group, "(?i)admin|privileged|global|tier ?0|break.?glass|pim")
+| table _time actor actor_ip group target_upn

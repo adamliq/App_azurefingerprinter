@@ -156,6 +156,19 @@ def cmd_catalogue(a):
         print(md)
 
 
+def cmd_spl(a):
+    from .spl import write
+    cfg = _apply_cfg(Config(), a)
+    if a.state:  # the thresholds a baseline was built with
+        cfg = _apply_cfg(State.load(Path(a.state)).cfg, a)
+    dets = write(a.out, cfg, a.index, a.sourcetype, a.id)
+    if not dets:
+        print(f"no catalogue id {a.id}")
+        return 1
+    print(f"wrote {len(dets)} searches to {a.out}/spl" + ("" if a.id else f" and {a.out}/DETECTIONS.md"))
+    return 0
+
+
 def cmd_tune(a):
     state = State.load(Path(a.state))
     t = tune(state, a.outlier_pct, a.margin)
@@ -283,6 +296,15 @@ def main(argv=None) -> int:
     s = sub.add_parser("catalogue", help="coverage of the Entra ID detection catalogue (AUD/SIN/SPI/COR ids)")
     s.add_argument("--out", help="write the markdown table here")
     s.set_defaults(func=cmd_catalogue)
+
+    s = sub.add_parser("spl", help="generate Splunk searches for the 120 detection-catalogue scenarios")
+    s.add_argument("--out", default="splunk", help="output directory (default splunk)")
+    s.add_argument("--index", default="azure")
+    s.add_argument("--sourcetype", default="mscs:azure:eventhub")
+    s.add_argument("--id", help="only this catalogue id, e.g. COR-012")
+    s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
+    _cfg_args(s)
+    s.set_defaults(func=cmd_spl)
 
     s = sub.add_parser("detect", help="detect outlier / cluster sessions in new sign-in logs")
     s.add_argument("logs", nargs="+")

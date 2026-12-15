@@ -1,0 +1,23 @@
+``` SIN-005 Compromised privileged account | T1078.004 Valid Accounts: Cloud Accounts | severity high | hourly; 30-day look-back in the search ```
+index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs  earliest=-30d@d latest=now
+| eval user=lower('properties.userPrincipalName'), app='properties.appDisplayName',
+       src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       country='properties.location.countryOrRegion', city='properties.location.city',
+       error_code=tonumber('properties.status.errorCode'), failure='properties.status.failureReason',
+       ca_status='properties.conditionalAccessStatus', client_app='properties.clientAppUsed',
+       protocol='properties.authenticationProtocol', auth_req='properties.authenticationRequirement',
+       device_id='properties.deviceDetail.deviceId', managed='properties.deviceDetail.isManaged',
+       compliant='properties.deviceDetail.isCompliant', os='properties.deviceDetail.operatingSystem',
+       browser='properties.deviceDetail.browser', ua='properties.userAgent',
+       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',
+       risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), user_type='properties.userType',
+       session_id='properties.sessionId', ok=if(error_code=0, 1, 0),
+       lat=tonumber('properties.location.geoCoordinates.latitude'), lon=tonumber('properties.location.geoCoordinates.longitude')
+| eval hosting=if(in(asn, "132203", "13335", "14061", "14618", "15169", "16276", "16509", "20473", "212238", "24940", "31898", "36352", "396982", "45102", "51167", "53667", "60068", "62240", "63949", "8075", "9009"), 1, 0), legacy=if(in(client_app, "Authenticated SMTP", "AutoDiscover", "Exchange ActiveSync", "Exchange Online PowerShell", "Exchange Web Services", "IMAP4", "MAPI Over HTTP", "Offline Address Book", "Other clients", "Outlook Anywhere (RPC over HTTP)", "POP3", "SMTP", "Universal Outlook"), 1, 0),
+       suspicious=if(in(risk, "medium", "high") OR in(risk_agg, "medium", "high") OR hosting=1 OR legacy=1 OR in(protocol, "deviceCode", "ropc") OR match(risk_events, "(?i)anonymized|malicious|unfamiliar|tokenIssuerAnomaly|anomalousToken|attackerinTheMiddle"), 1, 0)
+| join type=left user [search index=azure sourcetype="mscs:azure:eventhub" category=AuditLogs "Add member to role" earliest=-90d | eval user=lower(mvindex('properties.targetResources{}.userPrincipalName', 0)) | where isnotnull(user) | stats count as privileged by user | eval privileged=1]
+| where privileged=1 AND ok=1
+| eventstats min(_time) as asn_first by user asn
+| eval new_network=if(asn_first>=relative_time(now(), "-65m@m"), 1, 0)
+| where _time>=relative_time(now(), "-65m@m") AND (suspicious=1 OR new_network=1)
+| table _time user app src_ip asn country risk hosting legacy protocol new_network

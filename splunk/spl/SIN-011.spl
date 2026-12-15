@@ -1,0 +1,23 @@
+``` SIN-011 Impossible travel | T1550.001 Use Alternate Authentication Material: Application Access Token | severity high | hourly, last 25 hours ```
+index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs "properties.status.errorCode"=0 earliest=-25h latest=now
+| eval user=lower('properties.userPrincipalName'), app='properties.appDisplayName',
+       src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       country='properties.location.countryOrRegion', city='properties.location.city',
+       error_code=tonumber('properties.status.errorCode'), failure='properties.status.failureReason',
+       ca_status='properties.conditionalAccessStatus', client_app='properties.clientAppUsed',
+       protocol='properties.authenticationProtocol', auth_req='properties.authenticationRequirement',
+       device_id='properties.deviceDetail.deviceId', managed='properties.deviceDetail.isManaged',
+       compliant='properties.deviceDetail.isCompliant', os='properties.deviceDetail.operatingSystem',
+       browser='properties.deviceDetail.browser', ua='properties.userAgent',
+       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',
+       risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), user_type='properties.userType',
+       session_id='properties.sessionId', ok=if(error_code=0, 1, 0),
+       lat=tonumber('properties.location.geoCoordinates.latitude'), lon=tonumber('properties.location.geoCoordinates.longitude')
+| where isnotnull(lat) AND isnotnull(lon)
+| sort 0 user _time
+| streamstats current=f window=1 last(lat) as plat last(lon) as plon last(_time) as ptime last(city) as pcity last(src_ip) as pip by user
+| eval rlat1=plat*pi()/180, rlat2=lat*pi()/180, dlat=rlat2-rlat1, dlon=(lon-plon)*pi()/180,
+       a=pow(sin(dlat/2), 2)+cos(rlat1)*cos(rlat2)*pow(sin(dlon/2), 2), km=round(6371*2*atan2(sqrt(a), sqrt(1-a))),
+       hours=max((_time-ptime)/3600, 1/60), kmh=round(km/hours)
+| where km>=500 AND kmh>=900 AND _time>=relative_time(now(), "-65m@m")
+| table _time user pcity pip city src_ip km kmh

@@ -1,0 +1,7 @@
+``` COR-018 Suspicious user and service principal using the same IP | T1078.004 Valid Accounts: Cloud Accounts | severity medium | hourly, last 24 hours ```
+index=azure sourcetype="mscs:azure:eventhub" earliest=-24h latest=now (category=SignInLogs OR category=ServicePrincipalSignInLogs) "properties.status.errorCode"=0
+| eval who=if(category="SignInLogs", lower('properties.userPrincipalName'), "sp:".'properties.servicePrincipalName'), src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       risk='properties.riskLevelDuringSignIn'
+| eval hosting=if(in(asn, "132203", "13335", "14061", "14618", "15169", "16276", "16509", "20473", "212238", "24940", "31898", "36352", "396982", "45102", "51167", "53667", "60068", "62240", "63949", "8075", "9009"), 1, 0)
+| stats dc(eval(if(category="SignInLogs", who, null()))) as users dc(eval(if(category!="SignInLogs", who, null()))) as apps values(who) as identities max(hosting) as hosting values(risk) as risks by src_ip
+| where users>=1 AND apps>=1 AND (hosting=1 OR match(mvjoin(risks, ","), "medium|high"))

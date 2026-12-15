@@ -1,0 +1,26 @@
+``` AUD-038 Application certificate addition | T1098.001 Account Manipulation: Additional Cloud Credentials | severity high | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" category=AuditLogs ("Update application – Certificates and secrets management" OR "Update application - Certificates and secrets management" OR "Add service principal credentials" OR "Remove service principal credentials") earliest=-65m@m latest=now
+| eval activity='properties.activityDisplayName', result='properties.result',
+       actor=lower(coalesce('properties.initiatedBy.user.userPrincipalName', 'properties.initiatedBy.app.displayName', 'properties.initiatedBy.app.servicePrincipalId')),
+       actor_ip='properties.initiatedBy.user.ipAddress',
+       target_upn=mvmap('properties.targetResources{}.userPrincipalName', lower('properties.targetResources{}.userPrincipalName')),
+       target=coalesce(target_upn, 'properties.targetResources{}.displayName')
+| where result="success"
+| spath path=properties.targetResources{} output=tr
+| mvexpand tr
+| spath input=tr path=displayName output=t_name
+| spath input=tr path=userPrincipalName output=t_upn
+| spath input=tr path=type output=t_type
+| spath input=tr path=modifiedProperties{} output=mp
+| mvexpand mp
+| spath input=mp path=displayName output=prop
+| spath input=mp path=oldValue output=old
+| spath input=mp path=newValue output=new
+| eval t=coalesce(t_upn, t_name), old_v=trim(replace(old, "[\[\]\"]", "")), new_v=trim(replace(new, "[\[\]\"]", ""))
+| where match(prop, "(?i)^KeyDescription$")
+| rex field=old max_match=50 "KeyIdentifier=(?<o_key>[0-9a-f-]{36}),KeyType=(?<o_type>\w+)"
+| rex field=new max_match=50 "KeyIdentifier=(?<n_key>[0-9a-f-]{36}),KeyType=(?<n_type>\w+)"
+| eval n_pairs=mvzip(n_key, n_type, ":"), o_pairs=mvzip(o_key, o_type, ":")
+| eval added=mvmap(n_pairs, if(isnull(mvfind(o_pairs, "^".n_pairs."$")) AND match(n_pairs, ":AsymmetricX509Cert$"), n_pairs, null()))
+| where isnotnull(added)
+| table _time actor actor_ip activity t added

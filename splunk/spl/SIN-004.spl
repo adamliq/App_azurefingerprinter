@@ -1,0 +1,19 @@
+``` SIN-004 Successful authentication following repeated failures | T1110 Brute Force | severity high | hourly, last 2 hours ```
+index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs  earliest=-2h latest=now
+| eval user=lower('properties.userPrincipalName'), app='properties.appDisplayName',
+       src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       country='properties.location.countryOrRegion', city='properties.location.city',
+       error_code=tonumber('properties.status.errorCode'), failure='properties.status.failureReason',
+       ca_status='properties.conditionalAccessStatus', client_app='properties.clientAppUsed',
+       protocol='properties.authenticationProtocol', auth_req='properties.authenticationRequirement',
+       device_id='properties.deviceDetail.deviceId', managed='properties.deviceDetail.isManaged',
+       compliant='properties.deviceDetail.isCompliant', os='properties.deviceDetail.operatingSystem',
+       browser='properties.deviceDetail.browser', ua='properties.userAgent',
+       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',
+       risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), user_type='properties.userType',
+       session_id='properties.sessionId', ok=if(error_code=0, 1, 0),
+       lat=tonumber('properties.location.geoCoordinates.latitude'), lon=tonumber('properties.location.geoCoordinates.longitude')
+| eval fail=if(in(error_code, 50126, 50053, 50076, 50074, 500121, 53003), _time, null()), win=if(ok=1, _time, null())
+| stats count(fail) as failures min(fail) as first_fail max(win) as success dc(src_ip) as ips values(src_ip) as src_ips by user
+| where failures>=5 AND success>first_fail AND success>=relative_time(now(), "-65m@m")
+| convert ctime(first_fail) ctime(success)

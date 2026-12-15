@@ -1,0 +1,13 @@
+``` AUD-007 Mass account deletion | T1531 Account Access Removal | severity high | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" category=AuditLogs ("Delete user" OR "Hard delete user" OR "Disable account") earliest=-65m@m latest=now
+| eval activity='properties.activityDisplayName', result='properties.result',
+       actor=lower(coalesce('properties.initiatedBy.user.userPrincipalName', 'properties.initiatedBy.app.displayName', 'properties.initiatedBy.app.servicePrincipalId')),
+       actor_ip='properties.initiatedBy.user.ipAddress',
+       target_upn=mvmap('properties.targetResources{}.userPrincipalName', lower('properties.targetResources{}.userPrincipalName')),
+       target=coalesce(target_upn, 'properties.targetResources{}.displayName')
+| where result="success"
+| search activity IN ("Delete user", "Hard delete user", "Disable account")
+| mvexpand target
+| bin _time span=1h
+| stats dc(target) as accounts values(target) as targets values(actor_ip) as actor_ips by _time actor activity
+| where accounts>=5  ``` entraprint bulk_changes=5 ```

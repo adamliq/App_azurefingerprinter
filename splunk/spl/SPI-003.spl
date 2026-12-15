@@ -1,0 +1,10 @@
+``` SPI-003 Service principal authentication brute force | T1110 Brute Force | severity high | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" category=ServicePrincipalSignInLogs ("properties.status.errorCode"=7000215 OR "properties.status.errorCode"=7000222 OR "properties.status.errorCode"=700027 OR "properties.status.errorCode"=7000221) earliest=-65m@m latest=now
+| eval sp_id='properties.servicePrincipalId', sp=coalesce('properties.servicePrincipalName', 'properties.appDisplayName'),
+       app_id='properties.appId', src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       country='properties.location.countryOrRegion', resource='properties.resourceDisplayName',
+       resource_id='properties.resourceId', error_code=tonumber('properties.status.errorCode'),
+       cred_type='properties.clientCredentialType', key_id='properties.servicePrincipalCredentialKeyId',
+       thumbprint='properties.servicePrincipalCredentialThumbprint', fic_id='properties.federatedCredentialId', ok=if(error_code=0, 1, 0)
+| stats count as failures dc(sp_id) as apps values(sp) as sps values(error_code) as errors by src_ip asn
+| where failures>=10 OR apps>=3

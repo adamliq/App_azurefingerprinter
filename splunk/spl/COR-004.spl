@@ -1,0 +1,22 @@
+``` COR-004 Account reactivation followed by authentication | T1078.004 Valid Accounts: Cloud Accounts | severity high | hourly; 30-day look-back in the search ```
+index=azure sourcetype="mscs:azure:eventhub" earliest=-30d@d latest=now ((category=AuditLogs ("Enable account")) OR category=SignInLogs)
+| eval src=if(category="AuditLogs", "audit", "signin")
+| eval user=lower(if(src="audit", mvindex('properties.targetResources{}.userPrincipalName', 0), 'properties.userPrincipalName')),
+       activity='properties.activityDisplayName', changed_by=coalesce('properties.initiatedBy.user.userPrincipalName', 'properties.initiatedBy.app.displayName'),
+       asn='properties.autonomousSystemNumber', client_app='properties.clientAppUsed',
+       protocol='properties.authenticationProtocol', risk='properties.riskLevelDuringSignIn',
+       risk_agg='properties.riskLevelAggregated', risk_events=mvjoin('properties.riskEventTypes_v2{}', ","),
+       ok=if(tonumber('properties.status.errorCode')=0, 1, 0)
+| search (src=audit activity IN ("Enable account")) OR (src=signin ok=1)
+| eval hosting=if(in(asn, "132203", "13335", "14061", "14618", "15169", "16276", "16509", "20473", "212238", "24940", "31898", "36352", "396982", "45102", "51167", "53667", "60068", "62240", "63949", "8075", "9009"), 1, 0), legacy=if(in(client_app, "Authenticated SMTP", "AutoDiscover", "Exchange ActiveSync", "Exchange Online PowerShell", "Exchange Web Services", "IMAP4", "MAPI Over HTTP", "Offline Address Book", "Other clients", "Outlook Anywhere (RPC over HTTP)", "POP3", "SMTP", "Universal Outlook"), 1, 0),
+       suspicious=if(in(risk, "medium", "high") OR in(risk_agg, "medium", "high") OR hosting=1 OR legacy=1 OR in(protocol, "deviceCode", "ropc") OR match(risk_events, "(?i)anonymized|malicious|unfamiliar|tokenIssuerAnomaly|anomalousToken|attackerinTheMiddle"), 1, 0)
+``` an unusual sign-in: entraprint's red flags, or a network the user did not use before ```
+| eventstats min(eval(if(src="signin", _time, null()))) as asn_first by user asn
+| eval unusual=if(src="signin" AND (suspicious=1 OR asn_first=_time), _time, null()),
+       change_time=if(src="audit", _time, null()), change=if(src="audit", activity." by ".changed_by, null())
+| stats max(change_time) as change_time values(change) as changes values(unusual) as unusual values(eval(if(src="signin", 'properties.ipAddress', null()))) as src_ips by user
+| eval follow=mvmap(unusual, if(unusual>=change_time AND unusual<=change_time+86400, unusual, null()))
+| where isnotnull(follow) AND change_time>=relative_time(now(), "-25h")
+| eval first_unusual=tonumber(mvindex(mvsort(follow), 0)), minutes_after=round((first_unusual-change_time)/60), catalogue="COR-004"
+| convert ctime(change_time) ctime(first_unusual)
+| table user changes change_time first_unusual minutes_after src_ips catalogue

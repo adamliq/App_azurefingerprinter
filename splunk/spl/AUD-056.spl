@@ -1,0 +1,15 @@
+``` AUD-056 Suspicious PIM role activation | T1078.004 Valid Accounts: Cloud Accounts | severity medium | hourly; 30-day look-back in the search ```
+index=azure sourcetype="mscs:azure:eventhub" category=AuditLogs "Add member to role completed (PIM activation)" earliest=-30d@d latest=now
+| eval activity='properties.activityDisplayName', result='properties.result',
+       actor=lower(coalesce('properties.initiatedBy.user.userPrincipalName', 'properties.initiatedBy.app.displayName', 'properties.initiatedBy.app.servicePrincipalId')),
+       actor_ip='properties.initiatedBy.user.ipAddress',
+       target_upn=mvmap('properties.targetResources{}.userPrincipalName', lower('properties.targetResources{}.userPrincipalName')),
+       target=coalesce(target_upn, 'properties.targetResources{}.displayName')
+| where result="success"
+| eval mp=mvzip('properties.targetResources{}.modifiedProperties{}.displayName', 'properties.targetResources{}.modifiedProperties{}.newValue', "="),
+       role=trim(replace(mvindex(mvfilter(match(mp, "^Role\.DisplayName=")), 0), "^Role\.DisplayName=|\"", ""))
+| search activity="Add member to role completed (PIM activation)"
+| eval who=coalesce(mvindex(target_upn, 0), actor), hour=tonumber(strftime(_time, "%H"))
+| stats min(_time) as first_seen max(_time) as last_seen values(hour) as hours by who role
+| where last_seen>=relative_time(now(), "-65m@m") AND first_seen>=relative_time(now(), "-65m@m")
+| convert ctime(first_seen) ctime(last_seen)

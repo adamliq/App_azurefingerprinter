@@ -1,0 +1,15 @@
+``` AUD-002 Privileged user creation | T1136.003 Create Account: Cloud Account; T1098.003 Additional Cloud Roles | severity high | hourly, last 25 hours ```
+index=azure sourcetype="mscs:azure:eventhub" category=AuditLogs ("Add user" OR "Add member to role" OR "Add eligible member to role") earliest=-25h latest=now
+| eval activity='properties.activityDisplayName', result='properties.result',
+       actor=lower(coalesce('properties.initiatedBy.user.userPrincipalName', 'properties.initiatedBy.app.displayName', 'properties.initiatedBy.app.servicePrincipalId')),
+       actor_ip='properties.initiatedBy.user.ipAddress',
+       target_upn=mvmap('properties.targetResources{}.userPrincipalName', lower('properties.targetResources{}.userPrincipalName')),
+       target=coalesce(target_upn, 'properties.targetResources{}.displayName')
+| where result="success"
+| eval mp=mvzip('properties.targetResources{}.modifiedProperties{}.displayName', 'properties.targetResources{}.modifiedProperties{}.newValue', "="),
+       role=trim(replace(mvindex(mvfilter(match(mp, "^Role\.DisplayName=")), 0), "^Role\.DisplayName=|\"", ""))
+| eval user=mvindex(target_upn, 0)
+| stats min(eval(if(activity="Add user", _time, null()))) as created min(eval(if(match(activity, "member to role"), _time, null()))) as role_time values(role) as roles values(actor) as actors by user
+| where isnotnull(created) AND isnotnull(role_time) AND role_time>=created AND role_time<=created+86400
+| where role_time>=relative_time(now(), "-65m@m")
+| convert ctime(created) ctime(role_time)

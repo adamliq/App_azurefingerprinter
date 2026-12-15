@@ -1,0 +1,22 @@
+``` AUD-004 Guest converted to member | T1098 Account Manipulation | severity high | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" category=AuditLogs "Update user" earliest=-65m@m latest=now
+| eval activity='properties.activityDisplayName', result='properties.result',
+       actor=lower(coalesce('properties.initiatedBy.user.userPrincipalName', 'properties.initiatedBy.app.displayName', 'properties.initiatedBy.app.servicePrincipalId')),
+       actor_ip='properties.initiatedBy.user.ipAddress',
+       target_upn=mvmap('properties.targetResources{}.userPrincipalName', lower('properties.targetResources{}.userPrincipalName')),
+       target=coalesce(target_upn, 'properties.targetResources{}.displayName')
+| where result="success"
+| spath path=properties.targetResources{} output=tr
+| mvexpand tr
+| spath input=tr path=displayName output=t_name
+| spath input=tr path=userPrincipalName output=t_upn
+| spath input=tr path=type output=t_type
+| spath input=tr path=modifiedProperties{} output=mp
+| mvexpand mp
+| spath input=mp path=displayName output=prop
+| spath input=mp path=oldValue output=old
+| spath input=mp path=newValue output=new
+| eval t=coalesce(t_upn, t_name), old_v=trim(replace(old, "[\[\]\"]", "")), new_v=trim(replace(new, "[\[\]\"]", ""))
+| where match(prop, "(?i)^(UserType)$") AND match(old_v, "(?i)guest") AND match(new_v, "(?i)member")
+| eval change="guest converted to member"
+| table _time actor actor_ip activity t prop old_v new_v change

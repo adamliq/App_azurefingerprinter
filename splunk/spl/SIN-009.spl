@@ -1,0 +1,18 @@
+``` SIN-009 Emergency access account usage | T1078.004 Valid Accounts: Cloud Accounts | severity high | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" (category=SignInLogs OR category=NonInteractiveUserSignInLogs)  earliest=-65m@m latest=now
+| eval user=lower('properties.userPrincipalName'), app='properties.appDisplayName',
+       src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber',
+       country='properties.location.countryOrRegion', city='properties.location.city',
+       error_code=tonumber('properties.status.errorCode'), failure='properties.status.failureReason',
+       ca_status='properties.conditionalAccessStatus', client_app='properties.clientAppUsed',
+       protocol='properties.authenticationProtocol', auth_req='properties.authenticationRequirement',
+       device_id='properties.deviceDetail.deviceId', managed='properties.deviceDetail.isManaged',
+       compliant='properties.deviceDetail.isCompliant', os='properties.deviceDetail.operatingSystem',
+       browser='properties.deviceDetail.browser', ua='properties.userAgent',
+       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',
+       risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), user_type='properties.userType',
+       session_id='properties.sessionId', ok=if(error_code=0, 1, 0),
+       lat=tonumber('properties.location.geoCoordinates.latitude'), lon=tonumber('properties.location.geoCoordinates.longitude')
+``` TUNE: your emergency-access accounts (entraprint --break-glass) ```
+| search user IN ("breakglass1@contoso.com", "breakglass2@contoso.com")
+| table _time user app src_ip country error_code

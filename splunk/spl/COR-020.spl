@@ -1,0 +1,24 @@
+``` COR-020 Suspicious user authentication, application permission grant and workload authentication | T1098.003 Account Manipulation: Additional Cloud Roles | severity high | hourly; 30-day look-back in the search ```
+index=azure sourcetype="mscs:azure:eventhub" earliest=-30d@d latest=now ((category=AuditLogs ("Add app role assignment to service principal")) OR category=ServicePrincipalSignInLogs)
+| eval src=if(category="AuditLogs", "audit", "sp")
+| eval app=lower(if(src="audit", mvindex('properties.targetResources{}.displayName', 0), coalesce('properties.servicePrincipalName', 'properties.appDisplayName'))),
+       actor=lower('properties.initiatedBy.user.userPrincipalName'), activity='properties.activityDisplayName',
+       key=coalesce('properties.servicePrincipalCredentialKeyId', 'properties.servicePrincipalCredentialThumbprint'),
+       src_ip='properties.ipAddress', asn='properties.autonomousSystemNumber', ok=if(tonumber('properties.status.errorCode')=0, 1, 0)
+| search (src=audit activity IN ("Add app role assignment to service principal")) OR (src=sp ok=1)
+| eventstats min(eval(if(src="sp", _time, null()))) as ip_first by app asn
+| eval used=if(src="sp" AND ip_first=_time, _time, null()), change_time=if(src="audit", _time, null())
+| stats max(change_time) as change_time values(actor) as actor values(used) as used values(src_ip) as src_ips by app
+| eval follow=mvmap(used, if(used>=change_time AND used<=change_time+86400, used, null()))
+| where isnotnull(follow) AND change_time>=relative_time(now(), "-25h")
+| mvexpand actor
+| join type=inner actor [search index=azure sourcetype="mscs:azure:eventhub" category=SignInLogs "properties.status.errorCode"=0 earliest=-26h
+    | eval actor=lower('properties.userPrincipalName'), asn='properties.autonomousSystemNumber',
+           risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated'
+    | where in(asn, "132203", "13335", "14061", "14618", "15169", "16276", "16509", "20473", "212238", "24940", "31898", "36352", "396982", "45102", "51167", "53667", "60068", "62240", "63949", "8075", "9009") OR in(risk, "medium", "high") OR in(risk_agg, "medium", "high")
+    | eval ip='properties.ipAddress'
+    | stats max(_time) as suspicious_signin values(ip) as actor_ips by actor]
+| where suspicious_signin<=change_time AND suspicious_signin>=change_time-7200
+| eval catalogue="COR-020"
+| convert ctime(change_time) ctime(suspicious_signin)
+| table actor actor_ips suspicious_signin app change_time src_ips catalogue

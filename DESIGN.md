@@ -564,6 +564,26 @@ Every signal in a report carries the catalogue ids it covers, and so does the an
   policy values or PIM durations;
 * it lacks the directory inventory to know which groups are privileged.
 
+**Splunk.** `entraprint spl` (`spl.py`) turns the same mapping into 120 standalone SPL
+searches, so a SOC can run the catalogue in Splunk with entraprint's thresholds and
+definitions, alongside or instead of the Python detector. Several things carry over:
+
+* the activity names in `AUDIT_RULES`;
+* the `modifiedProperties` checks, as `spath` on the old and new JSON;
+* bulk, spray, link-window, dormant and volume thresholds from `Config`;
+* the hosting-ASN and legacy-client lists;
+* the watch lists.
+
+Behavioural rules become 30-day first-seen searches: first time this actor made this change,
+first time this user used this network. The COR searches look for a change to an identity
+followed, within `link_window`, by an unusual sign-in. "Unusual" means entraprint's red flags
+that need no history (risk, hosting network, legacy or ROPC/device-code flow) or a network the
+user had not used before. Embedding similarity and clustering don't translate to SPL, so they
+stay in entraprint. The tests check every search's field paths against the Event Hub samples
+and the synthetic tenant, plus its quoting, brackets and commands. Nothing has run in Splunk:
+`mvmap` expressions that refer to a second field, used to compare times, need Splunk 8.0+, and
+the comments need 8.1+.
+
 **Caveats.** Fifteen activity names, marked in the table, come from Microsoft's documentation and
 should be checked against your own AuditLogs: prefix matching misses a differently worded
 activity without warning. The CA policy JSON keys are matched case-insensitively. Excluded users

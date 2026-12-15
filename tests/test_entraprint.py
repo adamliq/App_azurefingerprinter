@@ -1,5 +1,6 @@
 import gzip
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -892,3 +893,96 @@ def test_typo_only_sources_are_dropped():
     assert drop_typos([probe, user], Config()) == [user]
     other = SessionAgg("p2", "probe:AS9", "", "probe", 0.0, 1.0, 1, 0, outcomes={"u": "wrong"})
     assert other in drop_typos([other, user], Config())
+
+
+# ---------------------------------------------------------------- Splunk searches (entraprint spl)
+
+from entraprint.spl import build as build_spl, markdown as spl_markdown  # noqa: E402
+
+
+def _spl_balanced(spl: str) -> str | None:
+    """Quotes, parentheses and brackets outside string literals balance; ``` comments close."""
+    if spl.count("```") % 2:
+        return "unclosed ``` comment"
+    code = "".join(part for i, part in enumerate(spl.split("```")) if i % 2 == 0)
+    depth = {"(": 0, "[": 0}
+    close = {")": "(", "]": "["}
+    q, i = None, 0
+    while i < len(code):
+        c = code[i]
+        if q:
+            if c == "\\":
+                i += 2
+                continue
+            if c == q:
+                q = None
+        elif c in "\"'":
+            q = c
+        elif c in depth:
+            depth[c] += 1
+        elif c in close:
+            depth[close[c]] -= 1
+            if depth[close[c]] < 0:
+                return f"unbalanced {c} at {i}"
+        i += 1
+    if q:
+        return f"unclosed {q}"
+    return None if not any(depth.values()) else f"unbalanced {depth}"
+
+
+def _record_paths(o, pre=""):
+    out = set()
+    if isinstance(o, dict):
+        for k, v in o.items():
+            out |= _record_paths(v, f"{pre}.{k}" if pre else k)
+    elif isinstance(o, list):
+        out.add(pre + "{}")
+        for v in o:
+            out |= _record_paths(v, pre + "{}")
+    else:
+        out.add(pre)
+    return out
+
+
+def test_spl_covers_the_catalogue_and_is_well_formed(demo_data):
+    _, _, _, d = demo_data
+    known = set()
+    for f in (USER_FIX, SP_FIX, AUDIT_FIX):
+        for r in json.loads(f.read_text())["records"]:
+            known |= _record_paths(r)
+    for f in (d / "baseline.jsonl", d / "live.jsonl"):
+        for line in f.read_text().splitlines():
+            for r in json.loads(line)["records"]:
+                known |= _record_paths(r)
+    prefixes = {p.rsplit(".", n)[0] for p in known for n in range(1, 4)} | known
+    dets = build_spl(Config())
+    assert [x.id for x in dets] == list(TITLES)
+    commands = {"eval", "where", "search", "stats", "eventstats", "streamstats", "table", "spath", "mvexpand",
+                "rex", "convert", "bin", "join", "append", "sort", "fields", "lookup"}
+    for x in dets:
+        assert _spl_balanced(x.spl) is None, (x.id, _spl_balanced(x.spl))
+        for path in re.findall(r"properties\.[A-Za-z_.{}0-9]+", x.spl):
+            assert path.rstrip(".") in prefixes, (x.id, path)
+        for cmd in re.findall(r"(?:^|\n|\[)\s*\|\s*([a-z]+)", x.spl):
+            assert cmd in commands, (x.id, cmd)
+        assert x.spl.startswith('index=azure sourcetype="mscs:azure:eventhub"'), x.id
+        assert x.severity in ("low", "medium", "high") and x.mitre.startswith("T")
+
+
+def test_spl_follows_entraprint_config():
+    cfg = Config(bulk_changes=9, break_glass=["bg@contoso.com"], threat_ips=["192.0.2.0/24"], hosting_asns=[64512])
+    by = {x.id: x for x in build_spl(cfg, index="entra", sourcetype="azure:eh")}
+    assert "accounts>=9" in by["AUD-007"].spl
+    assert '"bg@contoso.com"' in by["SIN-009"].spl
+    assert 'cidrmatch("192.0.2.0/24", src_ip)' in by["SIN-010"].spl
+    assert '"64512"' in by["SIN-013"].spl
+    assert by["AUD-001"].spl.startswith('index=entra sourcetype="azure:eh"')
+
+
+def test_spl_files_in_the_repo_are_current(tmp_path):
+    """splunk/ is `entraprint spl --out splunk` with the default configuration."""
+    repo = Path(__file__).parent.parent / "splunk"
+    assert main(["spl", "--out", str(tmp_path)]) == 0
+    assert (tmp_path / "DETECTIONS.md").read_text() == (repo / "DETECTIONS.md").read_text()
+    for f in (tmp_path / "spl").iterdir():
+        assert f.read_text() == (repo / "spl" / f.name).read_text(), f.name

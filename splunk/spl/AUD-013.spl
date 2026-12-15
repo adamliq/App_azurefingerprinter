@@ -1,0 +1,12 @@
+``` AUD-013 Unauthorised MFA registration | T1098.005 Account Manipulation: Device Registration | severity high | hourly; 30-day look-back in the search ```
+index=azure sourcetype="mscs:azure:eventhub" earliest=-30d@d latest=now ((category=AuditLogs ("User registered security info" OR "Admin registered security info" OR "User registered all required security info")) OR category=SignInLogs)
+| eval src=if(category="AuditLogs", "audit", "signin")
+| eval user=lower(if(src="audit", mvindex('properties.targetResources{}.userPrincipalName', 0), 'properties.userPrincipalName')),
+       ip=if(src="audit", 'properties.initiatedBy.user.ipAddress', 'properties.ipAddress'),
+       activity='properties.activityDisplayName', ok=if(tonumber('properties.status.errorCode')=0, 1, 0)
+| where src="audit" OR ok=1
+| eval reg=if(src="audit", _time, null()), seen=if(src="signin", _time, null())
+| stats max(reg) as registered min(seen) as first_signin_from_ip values(activity) as activity by user ip
+| where registered>=relative_time(now(), "-65m@m") AND (isnull(first_signin_from_ip) OR first_signin_from_ip>=registered-900)
+``` entraprint: self-service changes from a network the person normally uses are weak (severity 1) ```
+| convert ctime(registered) ctime(first_signin_from_ip)

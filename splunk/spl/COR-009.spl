@@ -1,0 +1,20 @@
+``` COR-009 Suspicious login followed by OAuth consent | T1528 Steal Application Access Token | severity high | hourly, last 26 hours ```
+index=azure sourcetype="mscs:azure:eventhub" earliest=-26h latest=now ((category=AuditLogs ("Consent to application" OR "Add delegated permission grant" OR "Add app role assignment to service principal")) OR category=SignInLogs)
+| eval src=if(category="AuditLogs", "audit", "signin")
+| eval user=lower(if(src="audit", 'properties.initiatedBy.user.userPrincipalName', 'properties.userPrincipalName')),
+       activity='properties.activityDisplayName', asn='properties.autonomousSystemNumber',
+       client_app='properties.clientAppUsed', protocol='properties.authenticationProtocol',
+       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',
+       risk_events=mvjoin('properties.riskEventTypes_v2{}', ","), ok=if(tonumber('properties.status.errorCode')=0, 1, 0)
+| where (src="audit" AND in(activity, "Consent to application", "Add delegated permission grant", "Add app role assignment to service principal")) OR (src="signin" AND ok=1)
+| eval hosting=if(in(asn, "132203", "13335", "14061", "14618", "15169", "16276", "16509", "20473", "212238", "24940", "31898", "36352", "396982", "45102", "51167", "53667", "60068", "62240", "63949", "8075", "9009"), 1, 0), legacy=if(in(client_app, "Authenticated SMTP", "AutoDiscover", "Exchange ActiveSync", "Exchange Online PowerShell", "Exchange Web Services", "IMAP4", "MAPI Over HTTP", "Offline Address Book", "Other clients", "Outlook Anywhere (RPC over HTTP)", "POP3", "SMTP", "Universal Outlook"), 1, 0),
+       suspicious=if(in(risk, "medium", "high") OR in(risk_agg, "medium", "high") OR hosting=1 OR legacy=1 OR in(protocol, "deviceCode", "ropc") OR match(risk_events, "(?i)anonymized|malicious|unfamiliar|tokenIssuerAnomaly|anomalousToken|attackerinTheMiddle"), 1, 0)
+| eval bad=if(src="signin" AND suspicious=1, _time, null()), done=if(src="audit", _time, null()),
+       what=if(src="audit", activity." (".mvjoin('properties.targetResources{}.displayName', ", ").")", null())
+| stats values(bad) as bad values(done) as done values(what) as changes values(eval(if(src="signin" AND suspicious=1, 'properties.ipAddress', null()))) as bad_ips by user
+| mvexpand done
+| eval near=mvmap(bad, if(bad<=done AND bad>=done-7200, bad, null()))
+| where isnotnull(near) AND done>=relative_time(now(), "-65m@m")
+| eval catalogue="COR-009"
+| convert ctime(done)
+| table user done bad_ips changes catalogue
