@@ -265,6 +265,13 @@ def cmd_export(a):
     print(f"wrote {len(aggs)} session aggregates to {a.out}")
 
 
+def cmd_demo_site(args) -> int:
+    from .demo_site import write_demo_site
+    index = write_demo_site(args.out, seed=args.seed)
+    print(f"wrote {index} and {index.parent / 'demo'}/")
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="entraprint", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -323,6 +330,11 @@ def main(argv=None) -> int:
     s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
     _cfg_args(s)
     s.set_defaults(func=cmd_splunk_app)
+
+    s = sub.add_parser("demo-site", help="write the static demo of the Splunk app's page (for GitHub Pages)")
+    s.add_argument("--out", default="docs", help="output directory (default docs)")
+    s.add_argument("--seed", type=int, default=7, help="synthetic tenant seed (default 7)")
+    s.set_defaults(func=cmd_demo_site)
 
     s = sub.add_parser("detect", help="detect outlier / cluster sessions in new sign-in logs")
     s.add_argument("logs", nargs="+")

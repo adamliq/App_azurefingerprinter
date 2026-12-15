@@ -1089,6 +1089,22 @@ def test_splunk_app_page(tmp_path):
         assert f"\n{pkg} " in notices
 
 
+def test_demo_site_in_the_repo_is_current(tmp_path):
+    """docs/ (the GitHub Pages demo) is what `entraprint demo-site` writes, byte for byte, and its
+    run is the engine's: the same anomalies as `entraprint detect` on the same synthetic tenant."""
+    from entraprint.demo_site import write_demo_site
+    write_demo_site(tmp_path)
+    repo = Path(__file__).resolve().parents[1] / "docs"
+    for rel in ("index.html", ".nojekyll", "demo/entraprint.js", "demo/data.json", "demo/THIRD-PARTY-NOTICES.txt"):
+        assert (tmp_path / rel).read_bytes() == (repo / rel).read_bytes(), f"docs/{rel} is stale: run entraprint demo-site"
+    data = json.loads((tmp_path / "demo" / "data.json").read_text())
+    run = data["run"][0]
+    assert "session_id" not in run and run["sessions"] == len(data["run"]) - 1 == 127
+    assert run["anomalies"] == sum(1 for r in data["run"][1:] if r["types"]) == 70
+    assert data["info"]["sessions"] == len(data["sessions"]) == 710 and all(s["text"] for s in data["sessions"])
+    assert data["tune"]["suggested_outlier_threshold"] == run["thresholds"]["outlier"]
+
+
 def test_splunk_app_in_the_repo_is_current(tmp_path):
     """splunk/app/ is `entraprint splunk-app` with the default configuration."""
     repo = Path(__file__).parent.parent / "splunk" / "app"

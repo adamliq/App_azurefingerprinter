@@ -200,6 +200,11 @@ export class EngineClient {
     if (outlier !== undefined && outlier !== "" && outlier !== null) spl += ` outlier_threshold=${Number(outlier)}`;
     if (cluster !== undefined && cluster !== "" && cluster !== null) spl += ` cluster_threshold=${Number(cluster)}`;
     const rows = await this.search(spl, { earliest, latest, op: "detect", phase: "Detecting in Splunk" });
+    return this.buildRun(rows, { earliest, latest });
+  }
+
+  /** rows of entraprintdetect output=ui -> the page's run */
+  buildRun(rows, source) {
     const head = rows.find((r) => r.session_id === "_run");
     if (!head) throw new Error("entraprintdetect returned no run summary");
     const meta = JSON.parse(head.json);
@@ -222,7 +227,7 @@ export class EngineClient {
         at, baseline: meta.baseline, records: meta.records, skipped: meta.skipped, sessions: results.length, anomalies: anomalies.length,
         outliers: anomalies.filter((a) => a.types.includes("OUTLIER")).length, clusters: clusters.size,
         identities: new Set(anomalies.map((a) => a.entity)).size, thresholds: meta.thresholds,
-        source: { earliest, latest },
+        source,
       },
     };
     return this.run;

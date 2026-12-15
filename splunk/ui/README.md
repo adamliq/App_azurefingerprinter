@@ -20,11 +20,12 @@ Here the engine stays in Python on the search head, and `src/app/engine.js` answ
 |---|---|
 | `src/ui/` | the page: `main.jsx` (mounts on the page template or the classic dashboard), `app.jsx` (header, tabs, progress, toasts), `components.jsx` (tables, verdicts, the session panel), `charts.jsx`, `views/*.jsx` (one per tab), `signals.js` (labels of entraprint's signal kinds), `style.css` |
 | `src/app/engine.js` | the engine calls, as Splunk searches |
+| `src/app/demo.js` | the engine of the static demo (`window.ENTRAPRINT_DEMO`): the same calls, answered from the `data.json` that `entraprint demo-site` writes |
 | `src/app/graph.js` | identity → session → IP / application graph, ForceAtlas2 and column layouts |
 | `src/app/project.js` | PCA, exact cosine kNN and UMAP for the embedding map; store statistics |
 | `src/splunk/rest.js` | Splunk REST search client (fortiprint's, unchanged) |
 | `build.mjs` | esbuild: `dist/entraprint.js` (one ASCII IIFE) and `dist/THIRD-PARTY-NOTICES.txt` |
-| `test/` | `node --test` tests of the graph, kNN, PCA and store statistics |
+| `test/` | `node --test` tests of the graph, kNN, PCA and store statistics; `demo_site.cjs` drives the demo in `docs/` in headless Chromium |
 | `licenses/` | upstream licence texts for packages that ship none (as in fortiprint) |
 
 ```bash
@@ -33,8 +34,9 @@ npm ci            # preact, echarts, graphology (+ ForceAtlas2, noverlap), sigma
 npm run build     # dist/entraprint.js, dist/THIRD-PARTY-NOTICES.txt
 npm test
 cd ../.. && python -m entraprint splunk-app   # copies dist/ into the app
+python -m entraprint demo-site --out docs     # and into the GitHub Pages demo
 ```
 
 `dist/` is committed, so the app builds without Node. `tests/test_entraprint.py` checks that
-`splunk/app` matches what `entraprint splunk-app` writes, the page included.
+`splunk/app` and `docs/` match what `entraprint splunk-app` and `entraprint demo-site` write.
 `splunk/docker/page.cjs` drives the page in a real Splunk (see [`../app/README.md`](../app/README.md)).

@@ -4,12 +4,14 @@
 // pages/splunk_ui_app.html template, which loads /config ($C) and then this
 // file into an otherwise empty <body>: we mount ourselves. The classic Simple
 // XML fallback dashboard sets window.ENTRAPRINT_MANUAL and calls
-// window.Entraprint.mount(element) instead.
+// window.Entraprint.mount(element) instead. With window.ENTRAPRINT_DEMO (the URL of a
+// data.json written by `entraprint demo-site`) it is the static demo, without Splunk.
 import { render } from "preact";
 import css from "./style.css";
 import { App } from "./app.jsx";
 import { splunkEnv } from "./env.js";
 import { EngineClient } from "../app/engine.js";
+import { DemoEngine } from "../app/demo.js";
 
 const SCRIPT_SRC = (typeof document !== "undefined" && document.currentScript && document.currentScript.src) || null;
 
@@ -28,7 +30,8 @@ export function mount(target, opts = {}) {
   root.classList.add("fp-root");
   root.innerHTML = "";
   const env = splunkEnv(opts.scriptSrc || SCRIPT_SRC);
-  const engine = new EngineClient(env);
+  const demo = opts.demo || (typeof window !== "undefined" && window.ENTRAPRINT_DEMO);
+  const engine = demo ? new DemoEngine(env, demo) : new EngineClient(env);
   render(<App engine={engine} env={env} />, root);
   return { engine, env };
 }

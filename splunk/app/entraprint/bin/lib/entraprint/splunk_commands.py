@@ -28,7 +28,6 @@ Splunk's Python has no NumPy; the engine then uses the pure-Python vector code i
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import shutil
@@ -40,9 +39,10 @@ from pathlib import Path
 from splunklib.searchcommands import (Configuration, GeneratingCommand, Option, ReportingCommand, dispatch,
                                       validators)
 
-from .analyst import analyse_all, build_prompt
+from .analyst import analyse_all
 from .config import Config
-from .engine import Records, State, build_baseline, detect, tune as tune_state, tune_scores
+from .engine import Records, State, build_baseline, detect, tune as tune_state
+from .uidata import state_info, state_sessions, state_tune, ui_rows
 from .vectors import SparseRows, f32
 
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -241,36 +241,6 @@ class EntraprintDetectCommand(_Collecting):
                 yield anomaly_row(a)
 
 
-def ui_rows(report: dict, records: Records, skipped: int, baseline: str):
-    """entraprintdetect output=ui: a "_run" row, then one row per session (JSON)."""
-    by_id = {a["session_id"]: a for a in report["anomalies"]}
-    yield {"session_id": "_run", "json": json.dumps({
-        "baseline": baseline, "records": records.records, "skipped": skipped, "sessions": report["sessions"],
-        "anomalies": len(by_id), "thresholds": report.get("thresholds"),
-        "score_distribution": report.get("score_distribution"), "at": time.time()})}
-    for r in report.get("results", []):
-        a = by_id.get(r["session_id"])
-        if a:
-            atype = "CLUSTER" if "CLUSTER" in a["types"] else "OUTLIER"
-            r = {**r, "cluster": a.get("cluster"), "analysis": a["analysis"], "related": a.get("related"),
-                 "privileged": a.get("privileged"), "features": a.get("features"),
-                 "prompt": build_prompt(a, atype)}
-        yield {"_time": r["start"], "session_id": r["session_id"], "json": json.dumps(r, separators=(",", ":"))}
-
-
-def _hist(values: list[float], bins: int = 40, lo: float | None = None, hi: float = 1.0) -> dict:
-    """Pre-binned histogram, as the page's charts take it."""
-    if not values:
-        return {"lo": 0.0, "hi": 1.0, "counts": []}
-    lo = math.floor(min(values) * 100) / 100 if lo is None else lo  # a round axis start
-    lo = min(lo, hi - 0.01)
-    w = (hi - lo) / bins
-    counts = [0] * bins
-    for v in values:
-        counts[min(bins - 1, max(0, int((v - lo) / w)))] += 1
-    return {"lo": round(lo, 6), "hi": hi, "counts": counts}
-
-
 def _admin(service) -> bool:
     """Does the user running the search hold admin_all_objects (as admin and sc_admin do)?"""
     try:
@@ -335,47 +305,13 @@ class EntraprintStateCommand(GeneratingCommand):
 
     def _info(self):
         d, st = self._load()
-        meta = st.store.meta
-        rows = st.store.rows if hasattr(st.store, "rows") else None
-        nnz = [len(r) for r in rows] if rows is not None else []
-        posting: dict[int, int] = {}
-        for r in rows or []:
-            for j in r:
-                posting[j] = posting.get(j, 0) + 1
-        nnz_hist: dict[int, int] = {}
-        for n in nnz:
-            nnz_hist[n] = nnz_hist.get(n, 0) + 1
-        files = {f.name: f.stat().st_size for f in sorted(d.iterdir()) if f.is_file()}
-        starts = [m["start"] for m in meta]
-        dim = st.store.dim
-        info = {
-            "baseline": self.baseline, "path": str(d), "built": (d / "config.json").stat().st_mtime,
-            "sessions": len(meta), "identities": len({m["entity"] for m in meta}),
-            "kinds": {k: sum(1 for m in meta if m.get("kind") == k) for k in sorted({m.get("kind") for m in meta})},
-            "from": min(starts) if starts else None, "to": max(starts) if starts else None,
-            "profiles": len(st.profiles.identities),
-            "embedder": st.embedder_name, "fingerprints": st.fingerprints, "cfg": st.cfg.to_dict(),
-            "store": {
-                "dim": dim, "rows": len(meta), "dims_used": len(posting),
-                "avg_nnz": sum(nnz) / len(nnz) if nnz else 0, "min_nnz": min(nnz, default=0),
-                "max_nnz": max(nnz, default=0), "density": (sum(nnz) / (len(nnz) * dim)) if nnz else 0,
-                "nnz_histogram": sorted(nnz_hist.items()), "longest_posting": max(posting.values(), default=0),
-                "posting_hist": _hist([math.log10(v) for v in posting.values()], 20, 0.0,
-                                      max(1.0, math.log10(max(posting.values(), default=1)) + 0.01)),
-                "vector_bytes": files.get("vectors.npy"), "dense_equivalent_bytes": len(meta) * dim * 4,
-            },
-            "files": files,
-        }
+        info = state_info(self.baseline, d, st)
         yield {"_time": info["built"], "baseline": self.baseline, "json": json.dumps(info)}
 
     def _sessions(self):
         _, st = self._load()
-        for i, m in enumerate(st.store.meta):
-            row = {k: m.get(k) for k in ("session_id", "entity", "display", "kind", "start", "signals")}
-            row["vector"] = [[j, v] for j, v in sorted(st.store.rows[i].items())]
-            if self.text:
-                row["text"] = m.get("text")
-            yield {"_time": m["start"], "session_id": m["session_id"], "json": json.dumps(row, separators=(",", ":"))}
+        for row in state_sessions(st, self.text):
+            yield {"_time": row["start"], "session_id": row["session_id"], "json": json.dumps(row, separators=(",", ":"))}
 
     def _session(self):
         _, st = self._load()
@@ -388,16 +324,7 @@ class EntraprintStateCommand(GeneratingCommand):
 
     def _tune(self):
         _, st = self._load()
-        if len(st.store) < 10:
-            raise ValueError("need at least 10 baseline sessions to tune")
-        loo, cross = tune_scores(st)
-        t = tune_state(st, self.outlier_pct, self.margin)
-        t.update({"loo_hist": _hist(loo), "cross_hist": _hist(cross), "params": {"outlierPct": self.outlier_pct,
-                  "margin": self.margin}, "at": time.time(), "current": {"outlier": st.cfg.outlier_threshold,
-                  "cluster": st.cfg.cluster_threshold},
-                  "cross_identity_nn": {str(k): v for k, v in t["cross_identity_nn"].items()},
-                  "loo_nn": {str(k): v for k, v in t["loo_nn"].items()}})
-        yield {"_time": time.time(), "json": json.dumps(t)}
+        yield {"_time": time.time(), "json": json.dumps(state_tune(st, self.outlier_pct, self.margin))}
 
     def _query(self):
         _, st = self._load()

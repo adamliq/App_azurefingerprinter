@@ -246,9 +246,10 @@ def main() -> None:
     check("entraprint_base macro", "index=" in m.get("definition", ""), m.get("definition", ""))
     views = [e["name"] for e in sp.call("GET", f"/servicesNS/-/{APP}/data/ui/views",
                                         {"count": 0, "search": f"eai:acl.app={APP}"})["entry"]]
-    check("overview dashboard", f"{APP}_overview" in views, ", ".join(views))
+    check("views: the page, its classic fallback, the overview dashboard",
+          {APP, f"{APP}_classic", f"{APP}_overview"} <= set(views), ", ".join(views))
     nav = sp.call("GET", f"/servicesNS/-/{APP}/data/ui/nav/default")["entry"][0]["content"]["eai:data"]
-    check("nav defaults to the dashboard", f'name="{APP}_overview" default="true"' in nav)
+    check("nav defaults to the page", f'name="{APP}" default="true"' in nav)
     eng = {e["name"]: e["content"] for e in sp.call("GET", f"/servicesNS/-/{APP}/saved/searches",
                                                      {"count": 0, "search": f"eai:acl.app={APP}"})["entry"]
            if e["name"].startswith(f"{ENGINE} - ")}

@@ -31,6 +31,14 @@ methods) joined to the session that made them.
 Each finding then gets a context-aware AI triage. See **[DESIGN.md](DESIGN.md)** for the full
 design.
 
+**Demo:** [adamliq.github.io/App_azurefingerprinter](https://adamliq.github.io/App_azurefingerprinter/)
+is the Splunk app's page, served by GitHub Pages from [`docs/`](docs/index.html), on a synthetic
+tenant. It holds one detection run that entraprint computed ahead of time (`entraprint demo-site`).
+In it you can browse the anomalies and their triage, the identity graph, the embedding map and
+the vector store. Building baselines and running detection need Splunk.
+
+![The entraprint page on the synthetic tenant](splunk/app/entraprint_page.png)
+
 ## Quick start
 
 ```bash
@@ -241,6 +249,11 @@ None of them is flagged.
 
   It passes AppInspect, including the Splunk Cloud checks. `splunk/docker/test_app.sh` installs it in
   a fresh Splunk and tests it end to end ([results](splunk/docker/APP_RESULTS.md)).
+* `entraprint demo-site --out docs` writes the static demo of the page (`docs/index.html`,
+  `docs/demo/`): the built page, and the answers the search commands give on the synthetic tenant
+  (seed 7) in `data.json`. To publish it, set *Settings → Pages → Build and deployment* to
+  *Deploy from a branch*, with the branch and the `/docs` folder.
+  `splunk/ui/test/demo_site.cjs` checks it in headless Chromium.
 * `entraprint catalogue` prints how each of the 120 scenarios of the Entra ID detection catalogue
   is covered (see [`docs/CATALOGUE.md`](docs/CATALOGUE.md); the catalogue itself is
   [`docs/Entra-ID-Detection-Catalogue.md`](docs/Entra-ID-Detection-Catalogue.md)). Each finding in a report lists the

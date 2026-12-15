@@ -65,7 +65,7 @@ export function App({ engine, env }) {
 
   useEffect(() => {
     setOp({ name: "status", done: 0, total: 0, phase: "" });
-    refresh().then((st) => { if (!tab) setTab("data"); },
+    refresh().then((st) => { if (!tab) setTab(st.run ? "overview" : "data"); },
       (e) => setFatal(e.message)).finally(() => setOp(null));
   }, []);
 
@@ -99,11 +99,14 @@ export function App({ engine, env }) {
         <div class="fp-brand">entraprint<small>behaviour fingerprinting · Entra ID sign-ins and audit logs</small></div>
         <div class="fp-pills">
           {status && <>
-            <span class="fp-pill" title="The engine runs as Splunk search commands on the search head">engine <b>Splunk search head</b></span>
+            {engine.demo
+              ? <span class="fp-pill warn" title="A static demo: one detection run, computed with entraprint on a synthetic tenant">demo <b>synthetic tenant</b></span>
+              : <span class="fp-pill" title="The engine runs as Splunk search commands on the search head">engine <b>Splunk search head</b></span>}
             <span class="fp-pill" title="The baseline the page reads and detects against">baseline <b>{status.baseline.name}</b>{status.baseline.sessions ? <> · <b>{fmtNum(status.baseline.sessions)}</b> sessions · <b>{fmtNum(status.baseline.identities)}</b> identities</> : " · not built"}</span>
             {status.run && <span class="fp-pill">last run <b>{fmtWhen(status.run.at)}</b></span>}
           </>}
           <button class="fp-iconbtn" type="button" title="Toggle light/dark" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "☀" : "☾"}</button>
+          {engine.demo && <a class="fp-iconbtn" href="https://github.com/adamliq/App_azurefingerprinter" title="entraprint on GitHub">GitHub ↗</a>}
           {env.inSplunk && <a class="fp-iconbtn" href={`${env.root}/${env.locale}/app/${env.app}/entraprint_overview`} title="The classic dashboard of the generated detections">Dashboard ↗</a>}
           {env.inSplunk && !window.ENTRAPRINT_MANUAL && <a class="fp-iconbtn" href={`${env.root}/${env.locale}/app/${env.app}/search`} title="Splunk search in this app">Search ↗</a>}
           {env.inSplunk && <a class="fp-iconbtn" href={`${env.root}/${env.locale}/app/launcher/home`} title="Back to Splunk">Splunk ↗</a>}
@@ -117,7 +120,7 @@ export function App({ engine, env }) {
         ))}
       </nav>
       <main class="fp-main">
-        {fatal ? <div class="fp-empty"><h2>entraprint could not read its baseline</h2><pre class="fp-pre" style={{ textAlign: "left" }}>{fatal}</pre></div>
+        {fatal ? <div class="fp-empty"><h2>entraprint could not {engine.demo ? "load the demo" : "read its baseline"}</h2><pre class="fp-pre" style={{ textAlign: "left" }}>{fatal}</pre></div>
           : !status ? <div class="fp-empty">Reading the baseline from the search head…</div> : (
           <>
             {tab === "overview" && <OverviewView />}
