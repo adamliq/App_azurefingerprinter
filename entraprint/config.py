@@ -63,11 +63,18 @@ HOSTING_ASNS = {
     45102: "Alibaba Cloud", 132203: "Tencent Cloud", 31898: "Oracle Cloud", 62240: "Clouvider",
 }
 
-# User agents of HTTP libraries and attack tooling: a person does not sign in with these.
+# User agents of HTTP libraries, AI SDKs and attack tooling: a person does not sign in with these.
+# Matched as a token anywhere in the user agent ("Python/3.11 aiohttp/3.9.5"), not only at the start.
+# Agentic frameworks (ARTEX and similar) drive Python HTTP stacks: httpx underlies the OpenAI and
+# Anthropic SDKs, aiohttp and requests most agent tool wrappers.
 SCRIPTED_UA = re.compile(
-    r"^(python-requests|python-urllib|aiohttp|httpx|axios|node-fetch|undici|okhttp|go-http-client|"
-    r"curl|wget|libwww-perl|java/|apache-httpclient|powershell|windowspowershell|roadtools|"
-    r"aadinternals|msal-python|bav2ropc)", re.I)
+    r"(?:^|[\s(;,])("
+    r"python-requests|python-httpx|python-urllib|httpx|aiohttp|requests|urllib3|"
+    r"axios|node-fetch|undici|got|okhttp|go-http-client|reqwest|curl|wget|libwww-perl|"
+    r"java-http-client|apache-httpclient|powershell|windowspowershell|"
+    r"openai|anthropic|langchain|llamaindex|"
+    r"roadtools|roadrecon|aadinternals|graphrunner|tokentactics|msal-python|bav2ropc"
+    r")(?=[/\s;)]|$)", re.I)
 
 _BROWSERS = [("Teams", "Teams"), ("Edg", "Edge"), ("OPR", "Opera"), ("Firefox", "Firefox"), ("Chrome", "Chrome"),
              ("CriOS", "Chrome"), ("Safari", "Safari")]
@@ -82,9 +89,9 @@ def ua_family(ua: str, browser: str = "") -> str:
     ua = (ua or "").strip()
     if not ua:
         return "none"
-    m = SCRIPTED_UA.match(ua)
+    m = SCRIPTED_UA.search(ua)
     if m:
-        return m.group(1).rstrip("/").lower()
+        return m.group(1).lower()
     if ua.startswith("Mozilla/"):
         for marker, name in _BROWSERS:
             if f"{marker}/" in ua:
@@ -94,7 +101,7 @@ def ua_family(ua: str, browser: str = "") -> str:
 
 
 def is_scripted(family: str) -> bool:
-    return bool(SCRIPTED_UA.match(family))
+    return bool(SCRIPTED_UA.search(family))
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -124,11 +131,12 @@ class Config:
     travel_kmh: float = 900.0      # faster than an airliner between successful sign-ins...
     travel_min_km: float = 500.0   # ...over more than this distance => impossible travel
     max_ips_user: int = 6          # distinct IPs with successful sign-ins in one user session
+    cycling_methods: int = 3       # distinct sign-in methods tried from one new IP, after a failure
     hosting_asns: list[int] = field(default_factory=list)  # extra hosting/VPS ASNs for your region
 
     # --- detection ------------------------------------------------------------
     # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1, 2, 3, 7) every benign
-    # live session scores >= 0.90 and every planted one <= 0.77; `tune` picks 0.88-0.92.
+    # live session scores >= 0.90 and every planted one <= 0.78; `tune` picks 0.88-0.92.
     # Re-run `tune` on your own baseline.
     outlier_threshold: float = 0.90
     cluster_threshold: float = 0.97   # cross-identity similarity above this => CLUSTER member

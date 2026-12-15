@@ -131,11 +131,13 @@ User sign-ins from scripted HTTP clients: none/axios | ... Session Summary: User
 | Pace      | `resource_burst`      | ≥5 distinct resources within 60 s: token enumeration (ROADtools, GraphRunner, AzureHound) |
 | Pace      | `failure_burst`       | ≥10 failed sign-ins in one session |
 | Pace      | `mfa_fatigue`         | ≥3 MFA denials or failures (500121...) |
+| Pace      | `auth_cycling`        | From one IP new for this identity: ≥3 different sign-in methods (client + protocol) after a refusal. Severity 3 if a later one succeeded |
 | Structure | `legacy_auth`         | IMAP/POP/SMTP/ActiveSync/"Other clients"; severity 3 if one succeeded |
 | Structure | `risky_protocol`      | `deviceCode` (severity 3, device-code phishing) or `ropc` (severity 2) |
 | Structure | `risky_sign_in`       | Entra ID Protection `riskLevelDuringSignIn` low/medium/high, plus risk event types |
 | Structure | `ca_failure`          | Conditional Access blocked a sign-in |
-| Structure | `scripted_client`     | User sign-ins from HTTP libraries (`python-requests`, `axios`, `curl`, `Go-http-client`...) |
+| Structure | `scripted_client`     | User sign-ins from HTTP libraries and AI SDKs (`python-requests`, `python-httpx`, `aiohttp`, `OpenAI/Python`, `axios`, `curl`...) |
+| Structure | `client_switch`       | One IP new for this identity used both a scripted client and a browser/app client: user-agent spoofing after recon |
 | Structure | `ip_churn`            | User: ≥6 IPs with successful sign-ins in one session |
 | Structure | `high_failure_ratio`  | ≥30 % failed with ≥5 sign-ins (when there was no failure burst) |
 
@@ -165,13 +167,55 @@ The hashing embedder weights:
 
 Signals dominate the vector direction. Everyday churn, such as a new mobile IP, barely moves it.
 
-## 5. Detection
+## 5. Autonomous AI attack agents (ARTEX and similar)
+
+Agentic attack frameworks such as ARTEX run a planner agent and worker agents, adapt when a step
+fails, and may switch to a spoofed user agent after reconnaissance. The FBI has warned about
+both behaviours. From the sign-in logs' point of view, an agent holding a stolen password and
+refresh token does three things a person does not:
+
+* **It drives an HTTP library.** Agent stacks use `httpx` (which underlies the OpenAI and
+  Anthropic SDKs), `aiohttp` or `requests`. The scripted-client pattern matches these anywhere
+  in the user agent (`Python/3.11 aiohttp/3.9.5`), not only at the start.
+* **It changes method when refused** (`auth_cycling`). A person who mistypes retries the
+  *same* method, which never fires this signal. An agent moves on to the next method: ROPC,
+  then a legacy protocol, then device code or a stolen refresh token.
+* **It changes user agent mid-session** (`client_switch`). Once it has a token, an agent that
+  fakes a browser leaves both clients on the same new IP. Faking the user agent is meant to
+  avoid the scripted-client signal, and here the evasion itself becomes the signal.
+
+Both signals only count IPs that are new for the identity. An admin who runs a PowerShell
+script and uses a browser from their usual office IP does not trigger them. The same admin
+doing that from a hotel will, and it is a reasonable thing to check.
+
+The demo plants such an agent against Isla, deliberately quiet:
+
+* it uses a residential proxy in her own city, during her working day;
+* it touches only apps and resources she uses anyway;
+* so there is no new country, no hosting network, no impossible travel and no token burst.
+
+| Variant (4 seeds) | Before these signals | With them |
+|---|---|---|
+| As planted: ROPC refused, ActiveSync blocked, then the stolen token | Flagged, NN 0.69 to 0.71 (by the legacy-auth and ROPC rules) | Flagged, NN 0.51 to 0.53, `auth_cycling` and `client_switch` lead |
+| Quiet: a browser sign-in stopped by MFA, then the stolen token, with no legacy auth or ROPC | **Not flagged on any seed** | Flagged, NN 0.74 to 0.76, 8/10 likely malicious |
+
+Across the same seeds the lowest benign score did not change, so the signals added no false
+positives on the demo. The quiet variant is a test (`test_quiet_agent_without_legacy_or_ropc_is_still_caught`).
+
+There are limits. An agent that fakes a browser user agent from its very first request, never
+gets refused, and stays inside the victim's usual apps leaves only `novel_network` and novelty
+of hours or resources. Sign-in logs also cannot see what it does with the token (Graph calls,
+mailbox reads); that needs Graph activity logs or Defender for Cloud Apps. And none of this has
+been tested against real ARTEX traffic: the scenario follows published descriptions of how such
+agents behave.
+
+## 6. Detection
 
 The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities:
 
 * **Outlier.** The nearest-neighbour score across the whole baseline is below
   `outlier_threshold`. The default is 0.90. On the demo tenant every benign live session scores
-  ≥0.90 across four seeds, every planted one scores ≤0.77, and `tune` picks 0.88 to 0.92. Run
+  ≥0.90 across four seeds, every planted one scores ≤0.78, and `tune` picks 0.88 to 0.92. Run
   `tune --apply` on your own baseline.
 * **Cluster.** Sessions of **different identities** reach similarity ≥0.97. The cluster needs
   ≥3 identities, each member must carry a signal of severity ≥2, and no member may have a
@@ -181,7 +225,7 @@ The rules are fortiprint's (see its DESIGN.md, section 4), applied to identities
 * **Learning.** `detect --learn` folds unflagged sessions into the baseline, in time order.
   Flagged sessions are never learned automatically.
 
-## 6. AI analyst
+## 7. AI analyst
 
 The analyst is the same as fortiprint's, with an identity-specific system prompt:
 
@@ -197,9 +241,11 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
   actions:
   * revoke sessions, reset the password and review MFA methods;
   * block networks with CA named locations, and look for 50076 among spray attempts;
+  * for method cycling or a client switch, revoke tokens at once (the source is adapting) and
+    find where the password or token was taken from;
   * for workload identities, audit "Add service principal credentials" and rotate secrets.
 
-## 7. Deployment notes and limitations
+## 8. Deployment notes and limitations
 
 * **Licensing and latency.** User sign-in logs need Entra ID P1/P2. Diagnostic settings deliver
   within minutes, but a sign-in can arrive late, so run `detect` on windows that have settled.

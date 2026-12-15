@@ -8,7 +8,7 @@ ManagedIdentitySignInLogs (the same shape as the samples in tests/fixtures).
 Tenant: contoso.com.au, an Australian company (AEDT, UTC+11) with 40 users and
 five workload identities.
 
-Baseline: 10 days of ordinary work. Live day: ordinary work plus four planted
+Baseline: 10 days of ordinary work. Live day: ordinary work plus five planted
 scenarios:
   * jane.citizen     - adversary-in-the-middle: her session is replayed from a
                        hosting network in the Netherlands with a scripted client,
@@ -17,6 +17,9 @@ scenarios:
                        password is right and hits 50076                (CLUSTER)
   * svc-payroll-sync - a new client secret used from DigitalOcean to reach
                        Key Vault and ARM                               (OUTLIER)
+  * isla.johnson     - an autonomous attack agent (ARTEX-style) on a residential
+                       proxy in her city: ROPC refused, ActiveSync blocked, then
+                       her stolen refresh token with a spoofed browser UA (OUTLIER)
   * ben.nguyen       - works a day from Auckland on his usual laptop   (OUTLIER, lower risk)
 """
 from __future__ import annotations
@@ -392,6 +395,39 @@ def sp_abuse(w: Writer, day: datetime) -> None:
         t += rng.uniform(20, 120)
 
 
+def agentic(w: Writer, u: User, day: datetime) -> None:
+    """An autonomous attack agent (ARTEX-style) with Isla's harvested password and refresh token.
+
+    Deliberately quiet: a residential proxy in her own city, during her working day, touching
+    only apps and resources she uses anyway. What gives it away is behaviour: it adapts when a
+    sign-in is refused (ROPC, then a legacy protocol, then the stolen refresh token) and switches
+    from its HTTP library to a spoofed browser user agent once reconnaissance is done."""
+    rng = w.rng
+    start = (day + timedelta(hours=8, minutes=50)).timestamp()
+    end = work_session(w, u, start, 8.5, u.home if not u.office else OFFICE_NET)
+    asn = next(a for a in HOME_ASNS if a not in (u.home[1], OFFICE_NET[1]))
+    proxy = ("198.51.100.231", asn, *u.home[2:])
+    t = (day + timedelta(hours=10, minutes=20)).timestamp()
+    httpx = dict(ua="python-httpx/0.27.0", os_="", browser="", managed=False)
+    # 1. password only, via ROPC: right password, but MFA required
+    w.user(t, u, OFFICE, R_EXO, proxy, interactive=True, client="Mobile Apps and Desktop clients",
+           protocol="ropc", requirement="singleFactorAuthentication", error=50076,
+           failure="you must use multi-factor authentication to access the resource.", **httpx)
+    t += rng.uniform(2, 5)
+    # 2. adapts: a legacy protocol that skips MFA. Conditional Access blocks it.
+    w.user(t, u, OWA, R_EXO, proxy, interactive=True, client="Exchange ActiveSync",
+           requirement="singleFactorAuthentication", error=53003,
+           failure="Access has been blocked by Conditional Access policies.", **httpx)
+    t += rng.uniform(2, 5)
+    # 3. adapts again: redeems the refresh token stolen from her laptop, now with her browser's user agent
+    for app, res in [(OFFICE, R_EXO), (OFFICE, R_GRAPH), (OFFICE, R_EXO), (ONEDRIVE, R_SPO), (OFFICE, R_EXO),
+                     (OFFICE, R_EXO), (ONEDRIVE, R_SPO), (OFFICE, R_EXO), (OFFICE, R_GRAPH), (OFFICE, R_EXO)]:
+        t += rng.uniform(15, 45)
+        w.user(t, u, app, res, proxy, interactive=False, client="Mobile Apps and Desktop clients",
+               ua=UA_EDGE, os_="Windows10", browser="Edge 131.0.0", managed=False)
+    assert t < end
+
+
 def traveller(w: Writer, u: User, day: datetime) -> None:
     rng = w.rng
     akl = ("192.0.2.150", 9500, "Auckland", "Auckland", "NZ", -36.8485, 174.7633)
@@ -417,14 +453,15 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
 
     wl = Writer(rng)
     live = day0 + timedelta(days=days)
-    jane, ben = by_name["jane.citizen"], by_name["ben.nguyen"]
-    users_day(wl, live, users, skip={jane.name, ben.name})
+    jane, ben, isla = by_name["jane.citizen"], by_name["ben.nguyen"], by_name["isla.johnson"]
+    users_day(wl, live, users, skip={jane.name, ben.name, isla.name})
     workloads_day(wl, live)
     aitm(wl, jane, live)
     victims = [users[i] for i in (2, 5, 7, 9, 11, 13, 17, 19)]  # olivia.smith ... thomas.robinson
     spray(wl, victims, live)
     sp_abuse(wl, live)
     traveller(wl, ben, live)
+    agentic(wl, isla, live)
     live_path = out_dir / "live.jsonl"
     wl.write(live_path, duplicate=3)
     return base_path, live_path

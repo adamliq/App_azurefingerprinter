@@ -22,7 +22,9 @@ the sign-in pattern implies and be explicit about what cannot be known from sign
 travel, VPNs, new devices, new apps rolled out by IT, and automation owned by the tenant. \
 Typical malicious explanations include adversary-in-the-middle phishing and session-token \
 replay, password spraying and brute force, MFA fatigue, device-code phishing, legacy \
-authentication abuse, and stolen or newly added service principal credentials. Score risk \
+authentication abuse, stolen or newly added service principal credentials, and autonomous \
+AI attack agents (ARTEX and similar), which work at machine speed, retry refused sign-ins \
+with other methods and may switch to a spoofed browser user agent after reconnaissance. Score risk \
 from 0 (benign) to 10 (confirmed compromise); risk_score must equal the sum of the \
 risk_factors score_modifiers, clamped to 0-10."""
 
@@ -82,9 +84,12 @@ _TECHNIQUES = {
     "risky_protocol": "T1528 Steal Application Access Token",
     "novel_credential": "T1098.001 Account Manipulation: Additional Cloud Credentials",
     "risky_sign_in": "T1078.004 Valid Accounts: Cloud Accounts",
+    "client_switch": "T1036 Masquerading (user-agent spoofing)",
+    "auth_cycling": "T1550.001 Use Alternate Authentication Material: Application Access Token",
 }
 _TAKEOVER = {"impossible_travel", "novel_country", "hosting_network", "rare_network", "scripted_client",
-             "resource_burst", "risky_protocol", "risky_sign_in", "legacy_auth"}
+             "resource_burst", "risky_protocol", "risky_sign_in", "legacy_auth", "client_switch",
+             "auth_cycling"}
 
 
 def build_prompt(anomaly: dict, anomaly_type: str) -> str:
@@ -143,6 +148,10 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
             acts.append("Block the source networks with a Conditional Access named location, confirm legacy "
                         "authentication is blocked, and check for attempts that returned 50076/50074 (the "
                         "password was correct and only MFA stopped the sign-in)")
+        if kinds & {"auth_cycling", "client_switch"}:
+            acts.append("Treat as a possible autonomous/agentic intrusion: the source adapted after being refused. "
+                        "Revoke the identity's refresh tokens now rather than after confirmation, and look for "
+                        "where its password or token was taken from (developer machines, scripts, config files)")
         if "mfa_fatigue" in kinds:
             acts.append("Enable number matching and additional context for Authenticator push notifications")
     else:

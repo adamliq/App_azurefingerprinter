@@ -11,7 +11,8 @@ traffic. Entraprint keeps the same pipeline and swaps the network semantics for 
 It cuts each identity's sign-ins into activity sessions and builds a fingerprint of each session,
 with the key signals first. It then embeds the fingerprints and hunts for two things:
 
-* **Outliers:** sessions unlike anything in the baseline, such as a replayed session cookie or a
+* **Outliers:** sessions unlike anything in the baseline, such as a replayed session cookie, an
+  autonomous AI attack agent (ARTEX-style) working through a stolen password and token, or a
   service principal used with a new secret from a new network.
 * **Clusters:** near-identical sessions across several identities, such as a password spray or a
   phishing kit working through a user list.
@@ -23,7 +24,7 @@ design.
 
 ```bash
 pip install -e .                    # numpy only; add [eventhub] for the consumer, [claude] for the Claude analyst
-entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 4 planted scenarios
+entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 5 planted scenarios
 
 entraprint baseline sample_data/baseline.jsonl --state state
 entraprint tune --state state --apply           # optional: threshold from the baseline's own distribution
@@ -32,7 +33,7 @@ entraprint detect sample_data/live.jsonl --state state --report live.report.json
 
 The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly the shape of the
 two samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
-Expected result (76 live sessions, no false positives):
+Expected result (74 live sessions, no false positives):
 
 ```
 [OUTLIER+CLUSTER] olivia.smith@contoso.com.au @2026-12-14 16:10:00Z  nn=0.5707 cluster=C1(8 identities)  risk=10/10 LIKELY_MALICIOUS
@@ -40,27 +41,35 @@ Expected result (76 live sessions, no false positives):
     - [novelty] First sign-in attempt from countries: US (failed attempts only)
     - [novelty] Networks new for this identity: AS20473 Vultr
     ...                                     (+7 more identities in the same password-spray cluster)
-[OUTLIER] jane.citizen@contoso.com.au @2026-12-14 21:40:00Z  nn=0.4981  risk=10/10 LIKELY_MALICIOUS
+[OUTLIER] jane.citizen@contoso.com.au @2026-12-14 21:40:00Z  nn=0.5029  risk=10/10 LIKELY_MALICIOUS
     - [novelty] First sign-in from countries: NL
     - [novelty] Resources new for this identity: Azure Key Vault, Azure Resource Manager, Windows Azure Active Directory
-    - [pace] Impossible travel: Sydney, AU (203.0.113.45) to Amsterdam, NL (192.0.2.77), 16643 km in 1 min ...
+    - [pace] Impossible travel: Sydney, AU (203.0.113.45) to Amsterdam, NL (192.0.2.77), 16643 km in 2 min ...
     - [novelty] Networks new for this identity: AS9009 M247
+[OUTLIER] isla.johnson@contoso.com.au @2026-12-14 21:50:00Z  nn=0.5247  risk=10/10 LIKELY_MALICIOUS
+    - [pace] Sign-in method cycling from 198.51.100.231: 3 methods tried (Mobile Apps and Desktop clients via ropc (refused), Exchange ActiveSync (refused), Mobile Apps and Desktop clients), then one succeeded
+    - [structure] Client changed mid-session on a new IP (user-agent spoofing): 198.51.100.231: none/python-httpx -> Windows10/Edge
+    - [novelty] Networks new for this identity: AS4804
 [OUTLIER] svc-payroll-sync [sp:9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a] @2026-12-15 03:30:00Z  nn=0.5314  risk=10/10 LIKELY_MALICIOUS
     - [novelty] First sign-in from countries: US
     - [novelty] Resources new for this identity: Azure Key Vault, Azure Resource Manager
     - [novelty] Credential never used before by this identity: 8d7c6b5a-4f3e-4d2c-9b1a-0f9e8d7c6b5a
     - [novelty] Networks new for this identity: AS14061 DigitalOcean
-[OUTLIER] ben.nguyen@contoso.com.au @2026-12-14 19:33:54Z  nn=0.7619  risk=6/10 SUSPICIOUS
+[OUTLIER] ben.nguyen@contoso.com.au @2026-12-14 19:44:01Z  nn=0.7744  risk=6/10 SUSPICIOUS
     - [novelty] First sign-in from countries: NZ
     - [novelty] Networks new for this identity: AS9500
 ```
 
-The four planted scenarios are:
+The five planted scenarios are:
 
 * an adversary-in-the-middle session replay against Jane, from a hosting network with a
   scripted client;
 * a ROPC password spray against 8 users, one of whose passwords was right (error 50076);
 * a secret added to `svc-payroll-sync` and used to reach Key Vault and Azure Resource Manager;
+* an autonomous AI attack agent (ARTEX-style) with Isla's password and stolen refresh token. It
+  works through a residential proxy in her own city during her working day, and touches only
+  apps she uses. It is caught by how it behaves: it switches sign-in methods after each refusal,
+  and changes from `python-httpx` to a spoofed browser user agent. See DESIGN.md, section 5;
 * a user who works a day from Auckland on his usual laptop. This is the benign case, and it
   scores lowest.
 

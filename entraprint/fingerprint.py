@@ -9,10 +9,12 @@ fingerprint (and give them heavy weight in the token vector):
               platforms and credentials this identity has never used;
               networks no other identity in the tenant uses; hosting networks.
 * Pace      - impossible travel; token bursts across many resources;
-              brute-force failure bursts; MFA fatigue.
+              brute-force failure bursts; MFA fatigue; cycling through sign-in
+              methods after a refusal (adaptive agents).
 * Structure - legacy authentication, device-code / ROPC flows, Entra ID
               Protection risk, Conditional Access failures, scripted clients,
-              high failure ratios, IP churn.
+              a client switching mid-session (user-agent spoofing), high
+              failure ratios, IP churn.
 
 Fingerprints are computed from ``SessionAgg`` aggregates only, and every
 ordering is explicit, so they are reproducible from exported aggregates.
@@ -253,6 +255,22 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     if agg.mfa_failures >= cfg.mfa_failures:
         signals.append(Signal("pace", "mfa_fatigue", 3,
                               f"Repeated MFA denials/failures: {agg.mfa_failures}"))
+    # Adaptive agents (ARTEX and similar) retry a refused sign-in with another method from the same
+    # place: ROPC, then legacy protocols, then device code or a stolen refresh token. People retry
+    # the same method. Only IPs new for this identity count.
+    known_ips = prof.ips if prof is not None else set()
+    cycling = [(ip, d) for ip, d in agg.ip_detail.items()
+               if ip not in known_ips and d["failed"] and len(d["methods"]) >= cfg.cycling_methods]
+    if cycling:
+        ip, d = max(cycling, key=lambda x: (len(x[1]["methods"]), x[0]))
+        won = any(d2["success_after_failure"] for _, d2 in cycling)
+        tried = [m.replace("|standard", "").replace("|", " via ") + (" (refused)" if m in d["failed"] else "")
+                 for m in d["methods"]]
+        signals.append(Signal("pace", "auth_cycling", 3 if won else 2,
+                              f"Sign-in method cycling from {ip}: {len(d['methods'])} methods tried "
+                              f"({_short_list(tried, 4)})" + (", then one succeeded" if won else ""),
+                              [x[0] for x in cycling], sorted({m.split("|")[1] for _, d2 in cycling
+                                                               for m in d2["methods"]})))
 
     # ---------------------------------------------------------- STRUCTURE
     legacy = sorted({e.client for e in edges if e.client in LEGACY_CLIENTS})
@@ -281,6 +299,18 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
             signals.append(Signal("structure", "scripted_client", 2,
                                   f"User sign-ins from scripted HTTP clients: {_short_list(scripted, 3)}",
                                   scripted, [p.split("/", 1)[1] for p in scripted]))
+        # Faking a browser user agent after scripted recon leaves both clients on one new IP.
+        switches = []
+        for ip, d in agg.ip_detail.items():
+            plats = d["platforms"]
+            fams = [p.split("/", 1)[1] for p in plats]
+            if (ip not in known_ips and any(is_scripted(f) for f in fams)
+                    and any(not is_scripted(f) and f != "none" for f in fams)):
+                switches.append(f"{ip}: {' -> '.join(plats)}")
+        if switches:
+            signals.append(Signal("structure", "client_switch", 3,
+                                  f"Client changed mid-session on a new IP (user-agent spoofing): "
+                                  f"{_short_list(switches, 2)}", switches))
         if len(ok_ips) >= cfg.max_ips_user:
             signals.append(Signal("structure", "ip_churn", 2,
                                   f"Successful sign-ins from {len(ok_ips)} IPs in one session", ok_ips))

@@ -95,6 +95,22 @@ def test_ua_family():
     assert ua_family("") == "none"
 
 
+@pytest.mark.parametrize("ua", ["python-httpx/0.27.0", "Python/3.11 aiohttp/3.9.5", "OpenAI/Python 1.40.0",
+                                "Anthropic/Python 0.40.0", "python-requests/2.31.0", "curl/8.4.0"])
+def test_agent_http_stacks_are_scripted(ua):
+    from entraprint.config import is_scripted
+    assert is_scripted(ua_family(ua))
+
+
+@pytest.mark.parametrize("ua", ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                                "Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", "Outlook-iOS/4.2449.0",
+                                "Microsoft Office/16.0 (Windows NT 10.0; Microsoft Outlook 16.0.17928; Pro)",
+                                "Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8)"])
+def test_people_clients_are_not_scripted(ua):
+    from entraprint.config import is_scripted
+    assert not is_scripted(ua_family(ua))
+
+
 # ---------------------------------------------------------------- sessions and aggregates
 
 def _signin(ts_offset: float, **kw):
@@ -139,6 +155,35 @@ def test_failed_attempts_never_become_history():
     assert prof.sessions == 1 and not prof.asns and not prof.countries and not prof.platforms
 
 
+def _kinds(events, profiles=None):
+    from entraprint.baseline import ProfileStore
+    cfg = Config()
+    (sess,) = sessionize(events, cfg)
+    return {s.kind for s in fingerprint_agg(aggregate(sess, cfg), profiles or ProfileStore(), cfg).signals}
+
+
+def test_auth_cycling_needs_different_methods_not_retries():
+    new_ip = dict(ip="198.51.100.231")
+    # a person mistyping: the same method three times, then success
+    typos = [_signin(i, error_code=50126, **new_ip) for i in range(3)] + [_signin(10, **new_ip)]
+    assert "auth_cycling" not in _kinds(typos)
+    # an agent: ROPC refused, ActiveSync blocked, then a token redeemed
+    agent = [_signin(0, error_code=50076, protocol="ropc", client="Mobile Apps and Desktop clients", **new_ip),
+             _signin(3, error_code=53003, client="Exchange ActiveSync", **new_ip),
+             _signin(9, client="Mobile Apps and Desktop clients", interactive=False, **new_ip)]
+    assert "auth_cycling" in _kinds(agent)
+
+
+def test_client_switch_on_new_ip_only():
+    from entraprint.baseline import ProfileStore
+    scripted = dict(user_agent="python-httpx/0.27.0", os="", browser="")
+    events = [_signin(0, error_code=50076, **scripted), _signin(20)]  # then the fixture's Edge on Windows
+    assert "client_switch" in _kinds(events)
+    ps = ProfileStore()
+    ps.identities["jane.citizen@contoso.com.au"].ips.add("203.0.113.45")  # an IP she always uses
+    assert "client_switch" not in _kinds(events, ps)
+
+
 # ---------------------------------------------------------------- end to end on the synthetic tenant
 
 @pytest.fixture(scope="module")
@@ -174,12 +219,47 @@ def test_end_to_end_detects_planted_scenarios(demo_data):
     kinds = {s["kind"] for s in sp["signals"]}
     assert "OUTLIER" in sp["types"] and sp["analysis"]["verdict"] == "likely_malicious"
     assert {"novel_credential", "novel_resource", "novel_network"} <= kinds
+    # autonomous agent on a residential proxy: caught by its behaviour, not its location
+    isla = by["isla.johnson@contoso.com.au"]
+    kinds = {s["kind"] for s in isla["signals"]}
+    assert "OUTLIER" in isla["types"] and isla["analysis"]["verdict"] == "likely_malicious"
+    assert {"auth_cycling", "client_switch"} <= kinds
+    assert not kinds & {"novel_country", "impossible_travel", "hosting_network", "rare_network"}
     # traveller: flagged, but triaged below the attacks
     ben = by["ben.nguyen@contoso.com.au"]
     assert {s["kind"] for s in ben["signals"]} >= {"novel_country"}
     assert ben["analysis"]["risk_score"] < jane["analysis"]["risk_score"]
     # no false positives on ordinary sessions
-    assert set(by) <= SPRAYED | {"jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au", PAYROLL}
+    assert set(by) <= SPRAYED | {"jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au",
+                                 "isla.johnson@contoso.com.au", PAYROLL}
+
+
+def test_quiet_agent_without_legacy_or_ropc_is_still_caught(demo_data):
+    """The agent only tries a normal browser sign-in (MFA stops it), then redeems the stolen token
+    with a spoofed browser user agent. No legacy auth, no ROPC, no new country, no hosting network:
+    before client_switch and the httpx user-agent fix, this session was not flagged at all."""
+    state, _, _, d = demo_data
+    lines = []
+    for line in (d / "live.jsonl").read_text().splitlines():
+        body = json.loads(line)
+        recs = []
+        for r in body["records"]:
+            p = r["properties"]
+            if p.get("ipAddress") == "198.51.100.231":
+                if p["clientAppUsed"] == "Exchange ActiveSync":
+                    continue
+                if p["authenticationProtocol"] == "ropc":
+                    p["authenticationProtocol"], p["clientAppUsed"] = "none", "Browser"
+            recs.append(r)
+        body["records"] = recs
+        lines.append(json.dumps(body))
+    quiet = d / "live_quiet.jsonl"
+    quiet.write_text("\n".join(lines) + "\n")
+    cfg = state.cfg
+    report = analyse_all(detect(to_aggs(sessionize(read_signins([quiet]), cfg), cfg), state))
+    (isla,) = [a for a in report["anomalies"] if a["entity"] == "isla.johnson@contoso.com.au"]
+    assert "client_switch" in {s["kind"] for s in isla["signals"]}
+    assert isla["analysis"]["verdict"] == "likely_malicious"
 
 
 def test_supplied_events_are_normal_for_the_demo_tenant(demo_data):
@@ -240,7 +320,7 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 11
+    assert len(report["anomalies"]) == 12
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too

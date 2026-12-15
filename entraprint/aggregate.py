@@ -78,6 +78,11 @@ class SessionAgg:
     ok_platforms: list[str] = field(default_factory=list)
     ok_cred_keys: list[str] = field(default_factory=list)
     ok_protocols: list[str] = field(default_factory=list)
+    # per source IP, in order of first appearance: what an adaptive agent changes between attempts
+    #   platforms: os/client families seen from this IP (users only)
+    #   methods:   "client|protocol" sign-in methods tried, with "failed" ones listed separately
+    #   success_after_failure: a sign-in succeeded after one from this IP had failed or been interrupted
+    ip_detail: dict[str, dict] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -140,6 +145,7 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
     risk, risk_events, ca_fail, mfa_fail, unmanaged = "none", set(), 0, 0, 0
     locs: list[dict] = []
     ok_plats, ok_creds, ok_protos = set(), set(), set()
+    ip_detail: dict[str, dict] = {}
     first = s.events[0]
     for e in s.events:
         k = (e.ip, e.app_id, e.resource_id, e.client)
@@ -158,6 +164,19 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         times[k].append(e.ts)
 
         cats[e.category] += 1
+        d = ip_detail.setdefault(e.ip, {"platforms": [], "methods": [], "failed": [],
+                                        "success_after_failure": False, "_bad": False})
+        if e.kind == "user" and e.platform not in d["platforms"]:
+            d["platforms"].append(e.platform)
+        method = f"{e.client or '?'}|{e.protocol if e.protocol and e.protocol != 'none' else 'standard'}"
+        if method not in d["methods"]:
+            d["methods"].append(method)
+        if not e.success:
+            if method not in d["failed"]:
+                d["failed"].append(method)
+            d["_bad"] = True
+        elif d["_bad"]:
+            d["success_after_failure"] = True
         if e.kind == "user":
             plats[e.platform] += 1
             if e.device_id:
@@ -212,4 +231,5 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         resource_burst=burst, travel=fastest_hop(locs, cfg.travel_min_km),
         first_loc=locs[0] if locs else None, last_loc=locs[-1] if locs else None,
         ok_platforms=sorted(ok_plats), ok_cred_keys=sorted(ok_creds), ok_protocols=sorted(ok_protos),
+        ip_detail={ip: {k: v for k, v in d.items() if k != "_bad"} for ip, d in sorted(ip_detail.items())},
     )
