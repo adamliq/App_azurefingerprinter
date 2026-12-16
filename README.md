@@ -239,10 +239,12 @@ None of them is flagged.
   [`splunk/app/entraprint-<version>.spl`](splunk/app/README.md). It holds:
   * 120 scheduled alerts, shipped disabled, which run hourly and trigger on rows;
   * entraprint's own anomaly detection, as custom search commands, `entraprintbaseline`,
-    `entraprintdetect` and `entraprintstate`. They run the engine in Splunk's Python without NumPy
+    `entraprintdetect`, `entraprintcollect` and `entraprintstate`. They run the engine in Splunk's Python without NumPy
     and give the same results as the CLI. A nightly baseline search and an hourly anomaly alert use them;
   * the app's home page: fortiprint's page (overview, anomalies, identity graph, embedding map,
     vector store, light and dark) on those commands, so the baseline stays on the search head.
+    It is used the same way: Search Splunk, then Build baseline (or Append); Search Splunk,
+    then Analyse (or Re-score, or fold the clean sessions into the baseline).
     Its source is [`splunk/ui/`](splunk/ui/README.md);
   * an `entraprint_base` macro for your index and sourcetype;
   * an overview dashboard.

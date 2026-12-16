@@ -134,6 +134,17 @@ def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "ha
     return State(cfg, embedder_name, profiles, store, emb, fingerprints="in-order")
 
 
+def extend_baseline(state: State, aggs: list[SessionAgg]) -> int:
+    """Add sessions to a baseline, each fingerprinted against the history before it, as
+    build_baseline does; sessions it already holds are skipped. Returns how many were added."""
+    known = {m["session_id"] for m in state.store.meta}
+    new = [a for a in aggs if a.session_id not in known]
+    if new:
+        fps = fingerprint_in_order(new, state.profiles, state.cfg)
+        state.store.add(state.embedder.embed(fps), [_meta(fp) for fp in fps])
+    return len(new)
+
+
 def _cluster_signals(fp: Fingerprint) -> bool:
     return any(s.severity >= 2 and s.kind != "new_identity" for s in fp.signals)
 
@@ -236,11 +247,10 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
         })
     _link_external_apps(anomalies, results)
 
+    learned = 0
     if learn:
-        clean = [r["session"] for r in results if not r["types"]]
-        if clean:
-            fps2 = fingerprint_in_order(clean, state.profiles, cfg)
-            state.store.add(state.embedder.embed(fps2), [_meta(fp) for fp in fps2])
+        # a session already in the baseline (a re-scored run, an overlapping range) is not added twice
+        learned = extend_baseline(state, [r["session"] for r in results if not r["types"]])
 
     out = {
         "sessions": len(fps),
@@ -251,6 +261,8 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
         },
         "anomalies": anomalies,
     }
+    if learn:
+        out["learned"] = learned
     if detail:
         out["results"] = [{
             "session_id": r["fp"].session_id, "entity": r["fp"].entity, "display": r["fp"].display,

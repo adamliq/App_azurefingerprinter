@@ -5,13 +5,16 @@ The source of the entraprint Splunk app's home page. It is fortiprint's page
 Preact components, ECharts charts, sigma.js graph, UMAP map, styles and light/dark themes,
 moved from FortiGate hosts to Entra ID identities. fortiprint runs its engine in the browser.
 Here the engine stays in Python on the search head, and `src/app/engine.js` answers the same
-`engine.call(name, args)` calls by running the app's search commands:
+`engine.call(name, args)` calls by running the app's search commands. As on fortiprint's page,
+collecting data (Search Splunk) and using it (Build baseline, Append, Analyse, Re-score) are
+separate steps; the collected records stay on the search head, per Splunk user:
 
 | Call | Search |
 |---|---|
-| `status`, `vdbStats` | `\| entraprintstate action=list`, `action=info` |
-| `buildBaseline` | `` search `entraprint_base` \| fields _raw \| entraprintbaseline baseline=<name> `` |
-| `detect` | `` search `entraprint_base` \| fields _raw \| entraprintdetect baseline=<name> output=ui `` |
+| `status`, `vdbStats` | `\| entraprintstate action=list`, `action=info`, `action=dataset` |
+| `loadSplunk` (Search Splunk) | `` search `entraprint_base` \| fields _raw \| entraprintcollect purpose=baseline\|live baseline=<name> `` |
+| `buildBaseline` | `\| entraprintstate action=build mode=replace\|append`, on what `loadSplunk` collected |
+| `detect` | `\| entraprintstate action=detect [learn=t] [outlier_threshold=…]`, on what `loadSplunk` collected (also for Re-score) |
 | `sessionDetail` | the last run, or `\| entraprintstate action=session` for a baseline session |
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
 | `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions` |

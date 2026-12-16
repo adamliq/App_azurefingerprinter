@@ -1029,7 +1029,7 @@ def test_splunk_app_saved_searches(tmp_path):
     assert eng["disabled"] == "1" and eng["alert.suppress.fields"] == "session_id"
     assert "| entraprintbaseline baseline=default" in conf["entraprint engine - Baseline"]["search"]
     cmds = _read_conf((root / "default" / "commands.conf").read_text())
-    assert set(cmds) == {"entraprintbaseline", "entraprintdetect", "entraprintstate"}
+    assert set(cmds) == {"entraprintbaseline", "entraprintdetect", "entraprintcollect", "entraprintstate"}
     for c, v in cmds.items():
         assert v["chunked"] == "true" and (root / "bin" / v["filename"]).is_file()
     for d in dets:
@@ -1197,7 +1197,7 @@ def test_aggs_from_records_matches_files(tmp_path):
 
 
 def _chunked(script: Path, args: list[str], raws: list[str], env: dict, chunk: int = 50000,
-             latest: float = 0.0) -> list[dict]:
+             latest: float = 0.0, user: str = "admin") -> list[dict]:
     """Run a custom search command as Splunk does (search command protocol v2, chunked)."""
     import csv
     import io
@@ -1210,7 +1210,7 @@ def _chunked(script: Path, args: list[str], raws: list[str], env: dict, chunk: i
         return f"chunked 1.0,{len(m)},{len(b)}\n".encode() + m + b
     data = msg({"action": "getinfo", "preview": False, "searchinfo": {
         "args": args, "raw_args": args, "dispatch_dir": str(script.parent), "sid": "t", "app": "entraprint",
-        "owner": "admin", "splunk_version": "10.6.2", "splunkd_uri": "https://127.0.0.1:8089",
+        "owner": "admin", "username": user, "splunk_version": "10.6.2", "splunkd_uri": "https://127.0.0.1:8089",
         "session_key": "x", "earliest_time": "0", "latest_time": str(latest), "search": "t",
         "command": script.stem, "maxresultrows": 50000}})
     if not raws:  # a generating command gets one empty chunk
@@ -1293,3 +1293,70 @@ def test_splunk_commands_match_cli(tmp_path):
     assert abs(top["score"] - anom[0]["nn_score"]) < 1e-3
     with pytest.raises(AssertionError, match="admin_all_objects"):
         st("action=set", "outlier_threshold=0.5")
+
+
+def test_splunk_two_step_workflow(tmp_path):
+    """The page's fortiprint-style workflow: Search Splunk (entraprintcollect), then Build
+    baseline / Append / Analyse / Re-score / learn (entraprintstate) on what was collected. It
+    finds what the one-step commands find, and each Splunk user has their own collected data."""
+    from entraprint.parser import iter_records
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    base, live = generate(tmp_path, seed=7)
+    nonp = tmp_path / "nonp"
+    nonp.mkdir()
+    (nonp / "numpy.py").write_text("raise ImportError('no numpy, as in Splunk')\n")
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state"), "PYTHONPATH": str(nonp)}
+    bin_ = root / "bin"
+    braw = [json.dumps(r) for r in iter_records([base])][::-1]
+    lraw = [json.dumps(r) for r in iter_records([live])][::-1]
+    st = lambda *a, user="admin": _chunked(bin_ / "entraprintstate.py", ["baseline=two", *a], [], env,  # noqa: E731
+                                           user=user)
+    collect = lambda purpose, raws, user="admin": _chunked(  # noqa: E731
+        bin_ / "entraprintcollect.py", [f"purpose={purpose}", "baseline=two"], raws, env, chunk=4000, user=user)
+
+    # nothing collected yet
+    assert st("action=dataset") == []
+    with pytest.raises(AssertionError, match="Search Splunk first"):
+        st("action=build")
+
+    # step 1: collect the baseline range; step 2: build
+    c = collect("baseline", braw + ["not json"])
+    summ = json.loads(c[0]["json"])
+    assert c[0]["sessions"] == "710" and summ["skipped"] == 1 and summ["warnings"] and summ["from"] < summ["to"]
+    b = st("action=build")[0]
+    one = _chunked(bin_ / "entraprintbaseline.py", ["baseline=one"], braw, env, chunk=4000)[0]
+    assert (b["mode"], b["sessions"], b["added"]) == ("replace", "710", "710")
+    assert b["outlier_threshold"] == one["outlier_threshold"]
+
+    # append: the same sessions again add nothing; the thresholds stay
+    a = st("action=build", "mode=append")[0]
+    assert (a["mode"], a["added"], a["sessions"], a["outlier_threshold"]) == ("append", "0", "710", b["outlier_threshold"])
+
+    # collect the live range, analyse: the same anomalies as entraprintdetect output=ui
+    collect("live", lraw)
+    assert {r["purpose"] for r in st("action=dataset")} == {"baseline", "live"}
+    ui = st("action=detect")
+    ref = _chunked(bin_ / "entraprintdetect.py", ["baseline=one", "output=ui"], lraw, env)
+    anom = lambda rows: sorted((j["session_id"], j["nn_score"], j["analysis"]["risk_score"])  # noqa: E731
+                               for j in (json.loads(r["json"]) for r in rows[1:]) if j.get("analysis"))
+    run = json.loads(ui[0]["json"])
+    assert anom(ui) == anom(ref) and run["source"]["kind"] == "splunk" and run["learned"] == 0
+
+    # re-score with an override: more outliers, nothing saved
+    loose = st("action=detect", "outlier_threshold=0.99")
+    assert len(anom(loose)) > len(anom(ui))
+    assert json.loads(st("action=info")[0]["json"])["cfg"]["outlier_threshold"] == float(b["outlier_threshold"])
+
+    # learn: the clean sessions join the baseline once; the thresholds are not changed
+    learned = json.loads(st("action=detect", "learn=t")[0]["json"])["learned"]
+    info = json.loads(st("action=info")[0]["json"])
+    assert learned == run["sessions"] - run["anomalies"] and info["sessions"] == 710 + learned
+    assert info["cfg"]["outlier_threshold"] == float(b["outlier_threshold"])
+    # again: only sessions the grown baseline now finds clean are added, never one twice
+    again = json.loads(st("action=detect", "learn=t")[0]["json"])["learned"]
+    ids = [json.loads(r["json"])["session_id"] for r in st("action=sessions")]
+    assert again < learned and len(ids) == len(set(ids)) == 710 + learned + again
+
+    # another user has collected nothing
+    assert st("action=dataset", user="alice") == []

@@ -155,6 +155,11 @@ filename = entraprintdetect.py
 chunked = true
 python.required = 3.13
 
+[entraprintcollect]
+filename = entraprintcollect.py
+chunked = true
+python.required = 3.13
+
 [entraprintstate]
 filename = entraprintstate.py
 chunked = true
@@ -180,17 +185,26 @@ example1 = `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprin
 comment1 = The anomalous sessions that ended in the last hour.
 related = entraprintbaseline
 
+[entraprintcollect-command]
+syntax = entraprintcollect purpose=(baseline|live) (baseline=<string>)?
+shortdesc = Keeps the search's Entra ID records for the entraprint page's next step.
+description = The page's first step (Search Splunk). Parses the Entra ID records in _raw, keeps them on the search head for the user, and returns their records, sessions, identities, time span and warnings. The page then builds the baseline (| entraprintstate action=build) or analyses them (| entraprintstate action=detect).
+usage = public
+example1 = `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintcollect purpose=baseline
+comment1 = Collect 30 days for a baseline; | entraprintstate action=build then builds it.
+related = entraprintstate
+
 [entraprintstate-command]
-syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|tune|query|set))?
+syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect))?
 shortdesc = Reads a saved entraprint baseline: statistics, sessions, tuning, query by example, thresholds.
-description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability.
+description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>) work on what entraprintcollect kept.
 usage = public
 example1 = | entraprintstate action=info
 comment1 = Statistics of the baseline "default", as JSON.
 related = entraprintbaseline entraprintdetect
 """
 
-COMMANDS = ("entraprintbaseline", "entraprintdetect", "entraprintstate")
+COMMANDS = ("entraprintbaseline", "entraprintdetect", "entraprintcollect", "entraprintstate")
 LAUNCHER = """# entraprint custom search command. The code is in lib/entraprint/splunk_commands.py.
 import os
 import sys
@@ -203,8 +217,8 @@ main("{command}")
 """
 
 # The engine modules the commands need (not the CLI, the generators or the Event Hub consumer).
-ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "embed", "engine",
-                  "fingerprint", "graph", "parser", "sessionize", "splunk_commands", "store", "uidata", "vectors")
+ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "datasets", "embed",
+                  "engine", "fingerprint", "graph", "parser", "sessionize", "splunk_commands", "store", "uidata", "vectors")
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 
@@ -493,12 +507,17 @@ verdict, signals, catalogue ids and recommended actions.
 3. The overview dashboard lists the anomalous sessions of the chosen time range.
 
 The app opens on the entraprint page (Splunk 10.4 or later; "entraprint (classic)" for older
-versions). It is fortiprint's page on these commands: build a baseline, run detection on any
-time range, and look at the result through an overview, an anomaly list with each session's
-triage, signals, fingerprint, nearest baseline sessions and sign-ins, an identity graph, an
-embedding map and the baseline's vector store. Every analysis runs on the search head; the
-page keeps the last run in memory only. A third command reads a saved baseline for it:
-    | entraprintstate action=list|info|sessions|session|tune|query|set
+versions). It is fortiprint's page on these commands, used the same way. On the Data tab,
+pick a baseline range and press Search Splunk, then Build baseline (or Append to baseline);
+then pick a recent range, press Search Splunk, then Analyse. Look at the result through an
+overview, an anomaly list with each session's triage, signals, fingerprint, nearest baseline
+sessions and sign-ins, an identity graph, an embedding map and the baseline's vector store.
+Every analysis runs on the search head; the page keeps the last run in memory only.
+Search Splunk runs `entraprintcollect purpose=baseline|live`, which keeps the parsed records
+for your Splunk user in $SPLUNK_HOME/var/lib/entraprint/.datasets/. The next step reads them,
+so building, analysing again with other thresholds ("Re-score") or appending does not search
+Splunk again. A fourth command reads a saved baseline and runs those steps:
+    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
 THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.
 

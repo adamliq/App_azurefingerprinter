@@ -15,7 +15,7 @@ entraprint splunk-app --out splunk/app        # options as for `entraprint spl`:
 | The data the searches read | macro `entraprint_base`, by default `index=azure sourcetype="mscs:azure:eventhub"` (`--index`, `--sourcetype`) |
 | The entraprint page (the app's home page): fortiprint's UI on the engine's commands | `default/data/ui/views/entraprint.xml`, `appserver/static/pages/entraprint.js` (built from [`../ui/`](../ui/README.md)); `entraprint_classic.xml` and `appserver/static/classic_boot.js` for Splunk before 10.4; `THIRD-PARTY-NOTICES.txt` |
 | Overview dashboard: detections enabled, alerts fired over time and by detection, the engine's anomalous sessions, the detection list | `default/data/ui/views/entraprint_overview.xml` |
-| The anomaly detection engine: `entraprintbaseline`, `entraprintdetect` and `entraprintstate` | `bin/`, `default/commands.conf`, `default/searchbnf.conf`; the engine's modules and the Splunk SDK's search command library in `bin/lib/` |
+| The anomaly detection engine: `entraprintbaseline`, `entraprintdetect`, `entraprintcollect` and `entraprintstate` | `bin/`, `default/commands.conf`, `default/searchbnf.conf`; the engine's modules and the Splunk SDK's search command library in `bin/lib/` |
 | Two engine searches: a nightly baseline and an hourly anomaly alert | `default/savedsearches.conf`, named `entraprint engine - ...` |
 
 ![entraprint overview dashboard after the test run](entraprint_overview.png)
@@ -88,7 +88,7 @@ runs it through Splunk searches as the logged-in user:
 
 | Tab | What it shows | Search behind it |
 |---|---|---|
-| Data & baseline | the baseline in use; build or rebuild it over a time range; auto-tune; detect over a time range, with per-run threshold overrides; the SPL | `entraprintbaseline`, `entraprintdetect output=ui`, `entraprintstate action=tune` |
+| Data & baseline | as on fortiprint's page, two steps each. Baseline: pick a range, **Search Splunk** (what was found: sessions, identities, span, warnings), then **Build baseline** or **Append to baseline**. Detect: pick a range, **Search Splunk**, then **Analyse**, with per-run threshold overrides, optionally folding the clean sessions into the baseline; **Re-score last run** after a threshold change. Auto-tune; the SPL | `entraprintcollect`, then `entraprintstate action=build` / `action=detect`; `action=tune` |
 | Overview | sessions, anomalies, OUTLIER and CLUSTER counts; sessions over time against the threshold; the similarity histogram; the identities to look at; key signals per identity; the CLUSTER groups | (the last run) |
 | Anomalies | every anomaly (or every session) by risk, with filters and CSV/JSON export; for one session: the triage, ATT&CK and catalogue ids, recommended actions, key signals, the fingerprint, the nearest baseline sessions (any identity, own history, other identities), the sign-ins, the LLM prompt and a link to the raw events | `entraprintstate action=session` for a baseline neighbour |
 | Identity graph | identity → session → IP address and application, with failed sign-ins in red and CLUSTER members linked (sigma.js, ForceAtlas2 or columns) | (the last run) |
@@ -110,6 +110,22 @@ the triage and the LLM prompt). For the demo's 127 sessions that is about 1.2 MB
 | `tune` | the suggested outlier threshold (`outlier_pct=`, `margin=`) and the leave-one-out and cross-identity histograms |
 | `query` | the `k=` nearest baseline sessions to `session_id=` or `vector=<col:value,...>`; `entity=` with `scope=only\|exclude`, `min_score=`, `after=`, `before=` |
 | `set` | writes `outlier_threshold=` and/or `cluster_threshold=` into the baseline; needs `admin_all_objects`. The scheduled alert then uses them |
+| `dataset` | one row per purpose (`baseline`, `live`) the user has collected with `entraprintcollect`: records, sessions, identities, span, warnings |
+| `build` | builds the baseline from the user's collected `baseline` set: `mode=replace` (tuned, unless `autotune=f`) or `mode=append` |
+| `detect` | analyses the user's collected `live` set, as `entraprintdetect output=ui`; `outlier_threshold=` and `cluster_threshold=` for this run only; `learn=t` adds the clean sessions to the baseline |
+
+**Collected data.** Search Splunk runs `` `entraprint_base` | fields _raw | entraprintcollect
+purpose=baseline|live ``. The command parses the records and keeps the parsed sign-ins and audit
+events on the search head for the Splunk user who ran it, in
+`$SPLUNK_HOME/var/lib/entraprint/.datasets/<user>/`, one set per purpose; a new search replaces the
+user's previous one. Build baseline, Append, Analyse and Re-score read that set, so they do not
+search Splunk again, and two analysts do not overwrite each other's. Live sessions are cut with
+the baseline's own settings. Appending adds only sessions the baseline does not hold yet, keeps
+its thresholds, and fingerprints each new session against the identity history before it, as a
+build does. Learning (the checkbox under Analyse) adds the run's clean sessions the same way;
+a threshold override decides what is clean for that run but is not saved. Event Hub files go
+through the CLI instead (`entraprint baseline LOG... --state DIR`); copy the state directory to
+`$SPLUNK_HOME/var/lib/entraprint/<baseline>/` to use it here.
 
 The browser keeps only the last run, in page memory (gone on reload), and its preferences
 (baseline name, base search, time ranges, theme) in `localStorage`. The page is the
@@ -117,6 +133,8 @@ The browser keeps only the last run, in page memory (gone on reload), and its pr
 *entraprint (classic)*, a Simple XML dashboard that loads the same page.
 
 ![The entraprint page: overview of a detection run](entraprint_page.png)
+
+![The Data & baseline tab: Search Splunk, then Build baseline or Append; Search Splunk, then Analyse](entraprint_data.png)
 
 ## Install
 

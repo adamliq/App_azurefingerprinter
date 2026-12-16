@@ -1,4 +1,4 @@
-import { useContext, useState, useEffect } from "preact/hooks";
+import { useContext, useState, useEffect, useRef } from "preact/hooks";
 import { Fragment } from "preact";
 import { Ctx } from "../app.jsx";
 import { Card } from "../components.jsx";
@@ -47,8 +47,15 @@ export function SettingsView() {
   const [baseline, setBaseline] = useState(s.baseline);
   const [baseSearch, setBaseSearch] = useState(s.baseSearch);
   const [th, setTh] = useState({ outlier: status.cfg?.outlier_threshold ?? "", cluster: status.cfg?.cluster_threshold ?? "" });
-  useEffect(() => { setBaseline(s.baseline); setBaseSearch(s.baseSearch); }, [s.baseline, s.baseSearch]);
-  useEffect(() => { setTh({ outlier: status.cfg?.outlier_threshold ?? "", cluster: status.cfg?.cluster_threshold ?? "" }); }, [status.cfg]);
+  // Follow the stored values when they change, not on mount: effects run after the first
+  // paint, and resetting then would undo what was typed in between.
+  const seen = useRef({ baseline: s.baseline, baseSearch: s.baseSearch, cfg: status.cfg });
+  useEffect(() => {
+    const o = seen.current;
+    if (o.baseline !== s.baseline || o.baseSearch !== s.baseSearch) { setBaseline(s.baseline); setBaseSearch(s.baseSearch); }
+    if (o.cfg !== status.cfg) setTh({ outlier: status.cfg?.outlier_threshold ?? "", cluster: status.cfg?.cluster_threshold ?? "" });
+    seen.current = { baseline: s.baseline, baseSearch: s.baseSearch, cfg: status.cfg };
+  }, [s.baseline, s.baseSearch, status.cfg]);
   const cfg = status.cfg;
 
   const save = async () => {

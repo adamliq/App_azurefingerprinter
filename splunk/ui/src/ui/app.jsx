@@ -17,7 +17,7 @@ const TABS = [
 ];
 
 const OP_LABEL = {
-  status: "Reading the baseline", buildBaseline: "Building baseline", detect: "Detecting anomalies", tune: "Tuning thresholds",
+  status: "Reading the baseline", loadSplunk: "Searching Splunk", buildBaseline: "Building baseline", detect: "Detecting anomalies", tune: "Tuning thresholds",
   graph: "Laying out graph", embeddingMap: "Projecting embeddings", setConfig: "Saving thresholds", query: "Searching",
 };
 

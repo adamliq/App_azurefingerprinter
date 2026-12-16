@@ -1,0 +1,87 @@
+"""Datasets for the page's two-step workflow, as fortiprint's page has it: first *collect* (search
+Splunk, look at what came back), then *build the baseline* or *analyse* from what was collected.
+
+``entraprintcollect purpose=baseline|live`` parses the search's records and keeps them on the
+search head, one dataset per purpose and Splunk user, in
+``$SPLUNK_HOME/var/lib/entraprint/.datasets/<user>/<purpose>.pickle.gz``. The baseline step
+(``entraprintstate action=build``) and the detect step (``action=detect``) then read it, so a
+second step, a re-score with other thresholds or an append does not search Splunk again.
+
+The parsed sign-ins and audit events are kept, not the sessions: sessions depend on the
+configuration, and detection sessionizes with the baseline's own.
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import os
+import pickle
+import re
+import time
+from pathlib import Path
+
+from .config import Config
+from .engine import Records
+
+FORMAT = 1
+PURPOSES = ("baseline", "live")
+
+
+def user_dir(root: Path, user: str) -> Path:
+    """The user's dataset directory: a readable name plus a hash, so no two users share one."""
+    user = user or "nobody"
+    safe = re.sub(r"[^A-Za-z0-9_.@-]", "_", user)[:40]
+    return root / ".datasets" / f"{safe}-{hashlib.sha256(user.encode()).hexdigest()[:10]}"
+
+
+def path(root: Path, user: str, purpose: str) -> Path:
+    if purpose not in PURPOSES:
+        raise ValueError(f"purpose must be one of {', '.join(PURPOSES)}, not {purpose!r}")
+    return user_dir(root, user) / f"{purpose}.pickle.gz"
+
+
+def save(p: Path, records: Records, skipped: int, source: dict) -> None:
+    """Write next to the old dataset, then swap it in."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}")
+    body = {"format": FORMAT, "records": records.records, "skipped": skipped, "source": source,
+            "signins": records.signins, "audits": records.audits, "saved": time.time()}
+    with gzip.open(tmp, "wb", compresslevel=3) as f:
+        pickle.dump(body, f, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp.replace(p)
+
+
+def load(p: Path) -> tuple[Records, int, dict]:
+    """(records, skipped, source). The file is one this app wrote in its own state directory."""
+    if not p.exists():
+        raise ValueError(f"nothing collected yet for {p.stem.split('.')[0]}: press Search Splunk first")
+    with gzip.open(p, "rb") as f:
+        body = pickle.load(f)  # noqa: S301 - written by entraprintcollect, in the app's state dir
+    if body.get("format") != FORMAT:
+        raise ValueError("the collected data was saved by another entraprint version: search Splunk again")
+    r = Records()
+    r.signins, r.audits, r.records = body["signins"], body["audits"], body["records"]
+    return r, body["skipped"], {**body["source"], "saved": body["saved"]}
+
+
+def summary(purpose: str, records: Records, skipped: int, source: dict, cfg: Config | None = None) -> dict:
+    """What the page shows under "Loaded": sessions, identities, span, warnings."""
+    aggs = records.aggs(cfg or Config())
+    kinds: dict[str, int] = {}
+    for e in {(a.entity, a.kind) for a in aggs}:
+        kinds[e[1]] = kinds.get(e[1], 0) + 1
+    warnings = []
+    if skipped:
+        warnings.append(f"{skipped} events were not JSON (not Entra ID records) and were skipped")
+    if records.records and not records.signins:
+        warnings.append("no sign-in records: check that the base search returns SignInLogs / "
+                        "ServicePrincipalSignInLogs (or the entraprint_base macro)")
+    elif not records.records:
+        warnings.append("the search returned no events: check the time range and the entraprint_base macro")
+    return {
+        "purpose": purpose, "records": records.records, "skipped": skipped, "signins": len(records.signins),
+        "audits": len(records.audits), "sessions": len(aggs), "identities": len({a.entity for a in aggs}),
+        "kinds": dict(sorted(kinds.items())),
+        "from": min((a.start for a in aggs), default=None), "to": max((a.end for a in aggs), default=None),
+        "source": source, "warnings": warnings,
+    }

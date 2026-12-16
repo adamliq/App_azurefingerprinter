@@ -3,9 +3,14 @@
 // head. The baseline (vectors, profiles, thresholds) lives there, in
 // $SPLUNK_HOME/var/lib/entraprint/<baseline>/, shared with the scheduled alert.
 //
-//   status / vdbStats   | entraprintstate action=list, action=info
-//   buildBaseline       `entraprint_base` | fields _raw | entraprintbaseline baseline=<b>
-//   detect              `entraprint_base` | fields _raw | entraprintdetect baseline=<b> output=ui
+// As on fortiprint's page, collecting data and using it are two steps:
+//
+//   status / vdbStats   | entraprintstate action=list, action=info, action=dataset
+//   loadSplunk          `entraprint_base` | fields _raw | entraprintcollect purpose=baseline|live
+//                       (the parsed records are kept on the search head, per Splunk user)
+//   buildBaseline       | entraprintstate action=build mode=replace|append
+//   detect              | entraprintstate action=detect [learn=t] [outlier_threshold=..]
+//                       (re-score: the same, on the same collected data)
 //   sessionDetail       the last run (in memory), or | entraprintstate action=session
 //   query / tune        | entraprintstate action=query / action=tune
 //   setConfig (cfg)     | entraprintstate action=set (admin_all_objects)
@@ -60,6 +65,7 @@ export class EngineClient {
     this.info = null;
     this.baselines = [];
     this.tuneResult = null;
+    this.datasets = { baseline: null, live: null }; // what Search Splunk collected (entraprintcollect)
     this.vectors = null; // baseline vectors for the map: {key, rows}
     this.abort = null;
     this.sid = null;
@@ -116,10 +122,18 @@ export class EngineClient {
 
   async m_status() {
     if (this.env.inSplunk) {
+      // A read still running when Settings switches the baseline must not put the old
+      // baseline's info back: read into locals, and start over if the name changed meanwhile.
+      const name = this.settings.baseline;
       const list = await this.search("| entraprintstate action=list", { phase: "Reading baselines" });
-      this.baselines = list.map((r) => ({ name: r.baseline, sessions: Number(r.sessions), identities: Number(r.identities), saved: Date.parse(r._time) / 1000 }));
-      const have = this.baselines.some((b) => b.name === this.settings.baseline);
-      this.info = have ? JSON.parse((await this.state("action=info", { phase: "Reading the baseline" }))[0].json) : null;
+      const baselines = list.map((r) => ({ name: r.baseline, sessions: Number(r.sessions), identities: Number(r.identities), saved: Date.parse(r._time) / 1000 }));
+      const info = baselines.some((b) => b.name === name) ? JSON.parse((await this.state("action=info", { phase: "Reading the baseline" }))[0].json) : null;
+      const ds = await this.state("action=dataset", { phase: "Reading collected data" });
+      if (this.settings.baseline !== name) return this.m_status();
+      this.baselines = baselines;
+      this.info = info;
+      this.datasets = { baseline: null, live: null };
+      for (const r of ds) this.datasets[r.purpose] = JSON.parse(r.json);
     }
     const i = this.info;
     return {
@@ -127,6 +141,7 @@ export class EngineClient {
                       built_at: i.built * 1000, from: i.from, to: i.to, path: i.path, embedder: i.embedder }
         : { name: this.settings.baseline, sessions: 0, identities: 0 },
       baselines: this.baselines,
+      datasets: this.datasets,
       cfg: i?.cfg || null,
       settings: this.settings,
       tune: this.tuneResult,
@@ -165,13 +180,18 @@ export class EngineClient {
     const s = this.settings;
     // a REST search job needs the leading "search" command unless the search starts with a pipe
     const base = /^\s*(\||search\b)/.test(s.baseSearch) ? s.baseSearch.trim() : `search ${s.baseSearch.trim()}`;
+    const b = q(s.baseline);
     return {
-      baseline: `${base}\n| fields _raw\n| entraprintbaseline baseline=${q(s.baseline)}`,
-      detect: `${base}\n| fields _raw\n| entraprintdetect baseline=${q(s.baseline)} output=ui`,
-      alert: `${base}\n| fields _raw\n| entraprintdetect baseline=${q(s.baseline)} recent=3600 min_risk=3`,
+      collect: (purpose) => `${base}\n| fields _raw\n| entraprintcollect purpose=${purpose} baseline=${b}`,
+      collectBaseline: `${base}\n| fields _raw\n| entraprintcollect purpose=baseline baseline=${b}`,
+      build: `| entraprintstate baseline=${b} action=build mode=replace`,
+      collectLive: `${base}\n| fields _raw\n| entraprintcollect purpose=live baseline=${b}`,
+      detect: `| entraprintstate baseline=${b} action=detect`,
+      baseline: `${base}\n| fields _raw\n| entraprintbaseline baseline=${b}`,
+      alert: `${base}\n| fields _raw\n| entraprintdetect baseline=${b} recent=3600 min_risk=3`,
     };
   }
-  m_getSpl() { return this.spl(); }
+  m_getSpl() { const { collect, ...rest } = this.spl(); return rest; }
 
   /** SPL that finds the raw events of one identity's session */
   rawSpl(entity) {
@@ -179,14 +199,24 @@ export class EngineClient {
     return `${this.settings.baseSearch} ${q(id)}`;
   }
 
-  // ---- baseline
-  async m_buildBaseline({ earliest, latest }) {
-    const rows = await this.search(this.spl().baseline, { earliest, latest, op: "buildBaseline", phase: "Building the baseline in Splunk" });
+  // ---- step 1: collect (Search Splunk)
+  async m_loadSplunk({ purpose, earliest, latest }) {
+    const rows = await this.search(this.spl().collect(purpose), { earliest, latest, op: "loadSplunk", phase: `Searching Splunk for the ${purpose === "baseline" ? "baseline" : "data to analyse"}` });
+    if (!rows.length) throw new Error("entraprintcollect returned no row");
+    const ds = JSON.parse(rows[0].json);
+    ds.source = { ...ds.source, range: [earliest, latest] };
+    this.datasets = { ...this.datasets, [purpose]: ds };
+    for (const w of ds.warnings || []) this.log("warn", w);
+    return ds;
+  }
+
+  // ---- step 2: baseline
+  async m_buildBaseline({ mode = "replace" } = {}) {
+    if (!this.datasets.baseline?.sessions) throw new Error("Search Splunk for the baseline range first");
+    const rows = await this.state(`action=build mode=${mode === "append" ? "append" : "replace"}`, { op: "buildBaseline", phase: mode === "append" ? "Adding to the baseline on the search head" : "Building the baseline on the search head" });
     this.tuneResult = null; this.vectors = null;
-    if (!rows.length) throw new Error("The baseline search returned no row");
-    const r = rows[0];
-    if (!Number(r.sessions)) throw new Error(`No sessions in ${earliest} → ${latest}: check that the base search (${this.settings.baseSearch}) returns Entra sign-in and audit events`);
-    return r;
+    if (!rows.length) throw new Error("The baseline build returned no row");
+    return rows[0];
   }
 
   m_tune({ outlierPct = 0.5, margin = 0.02 } = {}) {
@@ -194,13 +224,18 @@ export class EngineClient {
       .then((rows) => { this.tuneResult = JSON.parse(rows[0].json); this.tuneResult.at *= 1000; return this.tuneResult; });
   }
 
-  // ---- detection
-  async m_detect({ earliest, latest, outlier, cluster } = {}) {
-    let spl = this.spl().detect;
-    if (outlier !== undefined && outlier !== "" && outlier !== null) spl += ` outlier_threshold=${Number(outlier)}`;
-    if (cluster !== undefined && cluster !== "" && cluster !== null) spl += ` cluster_threshold=${Number(cluster)}`;
-    const rows = await this.search(spl, { earliest, latest, op: "detect", phase: "Detecting in Splunk" });
-    return this.buildRun(rows, { earliest, latest });
+  // ---- step 2: detection, on what Search Splunk collected (rescore: again, other thresholds)
+  async m_detect({ outlier, cluster, learn = false, rescore = false } = {}) {
+    if (!this.datasets.live?.sessions) throw new Error("Search Splunk for the range to analyse first");
+    let args = "action=detect";
+    if (learn && !rescore) args += " learn=t";
+    if (outlier !== undefined && outlier !== "" && outlier !== null) args += ` outlier_threshold=${Number(outlier)}`;
+    if (cluster !== undefined && cluster !== "" && cluster !== null) args += ` cluster_threshold=${Number(cluster)}`;
+    const rows = await this.state(args, { op: "detect", phase: rescore ? "Re-scoring on the search head" : "Detecting on the search head" });
+    const run = this.buildRun(rows);
+    if (rescore) run.summary.source = { ...run.summary.source, rescored: true };
+    if (run.summary.learned) { this.vectors = null; this.log("info", `${run.summary.learned} clean sessions added to the baseline`); }
+    return run;
   }
 
   /** rows of entraprintdetect output=ui -> the page's run */
@@ -221,13 +256,14 @@ export class EngineClient {
     const w = (hist.hi - hist.lo) / 40;
     for (const r of results) hist.counts[Math.min(39, Math.max(0, Math.floor((r.nn_score - hist.lo) / w)))]++;
     const at = meta.at * 1000;
+    source = source || { ...(meta.source || {}), range: this.datasets.live?.source?.range };
     this.run = {
       at, baseline: meta.baseline, results, anomalies, thresholds: meta.thresholds, score_hist: hist,
       summary: {
         at, baseline: meta.baseline, records: meta.records, skipped: meta.skipped, sessions: results.length, anomalies: anomalies.length,
         outliers: anomalies.filter((a) => a.types.includes("OUTLIER")).length, clusters: clusters.size,
         identities: new Set(anomalies.map((a) => a.entity)).size, thresholds: meta.thresholds,
-        source,
+        learned: meta.learned || 0, source,
       },
     };
     return this.run;

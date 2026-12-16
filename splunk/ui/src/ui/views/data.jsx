@@ -15,14 +15,42 @@ function TimeRange({ purpose, earliest, latest, onChange }) {
     <div class="fp-row">
       <label class="fp-field">Range
         <select class="fp-input" value={presets.some(([k]) => k === key) ? key : "custom"} onChange={(e) => {
-          if (e.target.value !== "custom") { const [a, b] = e.target.value.split("|"); onChange(a, b); }
+          if (e.target.value !== "custom") { const [a, b] = e.target.value.split("|"); onChange({ earliest: a, latest: b }); }
         }}>
           {presets.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
           <option value="custom">Custom…</option>
         </select>
       </label>
-      <label class="fp-field">Earliest<input value={earliest} onChange={(e) => onChange(e.target.value, latest)} style={{ width: "120px" }} /></label>
-      <label class="fp-field">Latest<input value={latest} onChange={(e) => onChange(earliest, e.target.value)} style={{ width: "120px" }} /></label>
+      {/* on every keystroke (a change event comes only on blur, after a click on Search Splunk
+          has already read the range), and each field reports only itself */}
+      <label class="fp-field">Earliest<input value={earliest} onInput={(e) => onChange({ earliest: e.target.value })} style={{ width: "120px" }} /></label>
+      <label class="fp-field">Latest<input value={latest} onInput={(e) => onChange({ latest: e.target.value })} style={{ width: "120px" }} /></label>
+    </div>
+  );
+}
+
+const kindsText = (kinds) => Object.entries(kinds || {}).map(([k, n]) => `${fmtNum(n)} ${k}`).join(", ");
+
+function DatasetSummary({ ds }) {
+  if (!ds) return null;
+  const src = ds.source || {};
+  const range = src.range ? `${src.range[0] || "all time"} → ${src.range[1] || "now"}` : `${src.earliest ? fmtTime(src.earliest) : "all time"} → ${src.latest ? fmtTime(src.latest) : "now"}`;
+  return (
+    <dl class="fp-kv" style={{ margin: "10px 0" }}>
+      <dt>Loaded</dt><dd><b>{fmtNum(ds.sessions)}</b> sessions from <b>{fmtNum(ds.identities)}</b> identities{ds.kinds && Object.keys(ds.kinds).length ? ` (${kindsText(ds.kinds)})` : ""}</dd>
+      {ds.from && <><dt>Span</dt><dd>{fmtTime(ds.from)} → {fmtTime(ds.to)}</dd></>}
+      <dt>Source</dt><dd>Splunk {range} (job {src.sid || "–"}, {fmtNum(ds.records)} records → {fmtNum(ds.signins)} sign-ins, {fmtNum(ds.audits)} audit events) · searched {fmtWhen((src.saved || src.at) * 1000)}</dd>
+      {ds.warnings?.length > 0 && <><dt>Warnings</dt><dd class="fp-warntext">{ds.warnings.map((w) => <div key={w}>⚠ {w}</div>)}</dd></>}
+    </dl>
+  );
+}
+
+function FromCli({ purpose }) {
+  return (
+    <div class="fp-drop" style={{ textAlign: "left" }}>
+      {purpose === "baseline"
+        ? <>Event Hub JSON files go through the CLI on any machine: <span class="fp-mono">entraprint baseline LOG… --state DIR</span>. Copy <span class="fp-mono">DIR</span> to <span class="fp-mono">$SPLUNK_HOME/var/lib/entraprint/&lt;baseline&gt;/</span> on the search head and it is this page's baseline (the files are the same).</>
+        : <>Analyse files with the CLI against the same baseline: <span class="fp-mono">entraprint detect LOG… --state DIR</span>. The page analyses what Splunk indexed.</>}
     </div>
   );
 }
@@ -32,24 +60,39 @@ export function DataView() {
   const s = status.settings;
   const [range, setRange] = useState({ be: s.baselineEarliest, bl: s.baselineLatest, de: s.detectEarliest, dl: s.detectLatest });
   const [over, setOver] = useState({ outlier: "", cluster: "" });
+  const [learn, setLearn] = useState(!!s.learn);
   const [tuned, setTuned] = useState(status.tune);
   const [spl, setSpl] = useState(null);
   const [built, setBuilt] = useState(null);
   useEffect(() => { engine.call("getSpl").then(setSpl); }, [s.baseSearch, s.baseline]);
   const b = status.baseline;
   const cfg = status.cfg;
+  const dsB = status.datasets?.baseline, dsL = status.datasets?.live;
 
-  const build = async () => {
-    if (b.sessions && !confirm(`Replace the baseline "${b.name}" on the search head? ${b.name === "default" ? "The scheduled alert uses it too." : ""}`)) return;
-    await engine.call("setConfig", { settings: { baselineEarliest: range.be, baselineLatest: range.bl } });
-    const r = await runOp("buildBaseline", { earliest: range.be, latest: range.bl }).catch(() => null);
-    if (r) { setBuilt(r); setTuned(null); toast(`Baseline built: ${fmtNum(Number(r.sessions))} sessions`); }
+  const loadSplunk = async (purpose) => {
+    const [earliest, latest] = purpose === "baseline" ? [range.be, range.bl] : [range.de, range.dl];
+    await engine.call("setConfig", { settings: purpose === "baseline" ? { baselineEarliest: earliest, baselineLatest: latest } : { detectEarliest: earliest, detectLatest: latest } });
+    const r = await runOp("loadSplunk", { purpose, earliest, latest }).catch(() => null);
+    if (r && !r.sessions) toast("No sessions found. Check that the entraprint_base macro (or the base search in Settings) names the index with your Entra ID sign-in logs.", "warn");
+    else if (r) toast(`Loaded ${fmtNum(r.sessions)} sessions from Splunk`);
   };
-  const detect = async () => {
-    await engine.call("setConfig", { settings: { detectEarliest: range.de, detectLatest: range.dl } });
-    const r = await runOp("detect", { earliest: range.de, latest: range.dl, outlier: over.outlier, cluster: over.cluster }).catch(() => null);
-    if (r) { toast(`${r.summary.anomalies} anomalies in ${fmtNum(r.summary.sessions)} sessions`); setTab("overview"); }
+  const build = async (mode) => {
+    if (mode === "replace" && b.sessions && !confirm(`Replace the baseline "${b.name}" on the search head? ${b.name === "default" ? "The scheduled alert uses it too." : ""}`)) return;
+    const r = await runOp("buildBaseline", { mode }).catch(() => null);
+    if (r) {
+      setBuilt(r);
+      if (r.mode === "replace") setTuned(null);
+      toast(r.mode === "append" ? `Baseline extended: ${fmtNum(Number(r.added))} sessions added, ${fmtNum(Number(r.sessions))} in all` : `Baseline built: ${fmtNum(Number(r.sessions))} sessions`);
+    }
   };
+  const detect = async (rescore = false) => {
+    if (!rescore) await engine.call("setConfig", { settings: { learn } });
+    const r = await runOp("detect", { outlier: over.outlier, cluster: over.cluster, learn, rescore }).catch(() => null);
+    if (!r) return;
+    if (rescore) toast("Last run re-scored with the current thresholds");
+    else { toast(`${r.summary.anomalies} anomalies in ${fmtNum(r.summary.sessions)} sessions${r.summary.learned ? ` · ${fmtNum(r.summary.learned)} clean sessions learned` : ""}`); setTab("overview"); }
+  };
+  const splunkOnly = <p class="fp-muted fp-small">{engine.demo ? "In Splunk, search any time range here." : "Open this page inside Splunk Web: the engine runs as Splunk search commands."}</p>;
 
   return (
     <div class="fp-steps">
@@ -62,22 +105,34 @@ export function DataView() {
         </ul>
         <div class="fp-row" style={{ marginTop: "10px" }}><button class="fp-btn primary" type="button" onClick={() => setTab("overview")}>Open the overview</button></div>
       </Card>}
-      <Card title="Baseline · learn normal behaviour" sub="Search historical Entra sign-in and audit logs, cut them into per-identity sessions, and store one fingerprint vector per session, with per-identity profiles, on the search head. entraprintbaseline then tunes the outlier threshold from the baseline itself.">
+      <Card title="Baseline · learn normal behaviour" sub="Pull historical Entra ID sign-in and audit logs, cut them into per-identity sessions and store one fingerprint vector per session, with per-identity profiles, on the search head.">
         <dl class="fp-kv">
           <dt>Baseline</dt><dd><span class="fp-mono">{b.name}</span>{b.name === "default" ? " (the scheduled searches use this one)" : ""} · change it in <button class="fp-link" type="button" onClick={() => setTab("settings")}>Settings</button></dd>
-          <dt>Current</dt><dd>{b.sessions ? <><b>{fmtNum(b.sessions)}</b> sessions · {fmtNum(b.identities)} identities ({Object.entries(b.kinds || {}).map(([k, n]) => `${n} ${k}`).join(", ")}) · saved {fmtWhen(b.built_at)}</> : "none yet"}</dd>
+          <dt>Current baseline</dt><dd>{b.sessions ? <><b>{fmtNum(b.sessions)}</b> sessions ({kindsText(b.kinds)}) · {fmtNum(b.identities)} identities · saved {fmtWhen(b.built_at)}</> : "none yet"}</dd>
           {b.from && <><dt>Covers</dt><dd>{fmtTime(b.from)} → {fmtTime(b.to)}</dd></>}
         </dl>
-        {env.inSplunk ? <>
-          <TimeRange purpose="baseline" earliest={range.be} latest={range.bl} onChange={(a, z) => setRange((r) => ({ ...r, be: a, bl: z }))} />
-          <div class="fp-row" style={{ marginTop: "8px" }}>
-            <button class="fp-btn primary" type="button" onClick={build}>{b.sessions ? "Rebuild baseline" : "Build baseline"}</button>
-            {built && <span class="fp-small fp-muted">{fmtNum(Number(built.records))} records → {fmtNum(Number(built.sessions))} sessions, {fmtNum(Number(built.identities))} identities · outlier threshold {built.outlier_threshold}</span>}
+        <div class="fp-grid cols-2" style={{ marginTop: "12px" }}>
+          <div>
+            <h3>From Splunk</h3>
+            {env.inSplunk ? <>
+              <TimeRange purpose="baseline" earliest={range.be} latest={range.bl} onChange={({ earliest: a, latest: z }) => setRange((r) => ({ ...r, ...(a !== undefined && { be: a }), ...(z !== undefined && { bl: z }) }))} />
+              <div class="fp-row"><button class="fp-btn" type="button" onClick={() => loadSplunk("baseline")}>Search Splunk</button></div>
+            </> : splunkOnly}
           </div>
-        </> : <p class="fp-muted fp-small">{engine.demo ? "In Splunk, build or rebuild the baseline here over any time range." : "Open this page inside Splunk Web: the engine runs as Splunk search commands."}</p>}
+          <div>
+            <h3>From files</h3>
+            <FromCli purpose="baseline" />
+          </div>
+        </div>
+        <DatasetSummary ds={dsB} />
+        {env.inSplunk && <div class="fp-row" style={{ marginTop: "8px" }}>
+          <button class="fp-btn primary" type="button" disabled={!dsB?.sessions} onClick={() => build("replace")}>Build baseline</button>
+          <button class="fp-btn" type="button" disabled={!dsB?.sessions || !b.sessions} onClick={() => build("append")}>Append to baseline</button>
+          {built && <span class="fp-small fp-muted">{built.mode === "append" ? `${fmtNum(Number(built.added))} sessions added (${fmtNum(Number(built.before))} → ${fmtNum(Number(built.sessions))})` : `${fmtNum(Number(built.sessions))} sessions, ${fmtNum(Number(built.identities))} identities · outlier threshold ${built.outlier_threshold}`}</span>}
+        </div>}
       </Card>
 
-      <Card title="Thresholds" sub="OUTLIER = nearest baseline session less similar than the outlier threshold. CLUSTER = sessions from 3+ different identities more similar to each other than the cluster threshold (and with key signals, and no near-exact baseline match). They are saved in the baseline; changing them there needs admin_all_objects. For one run, override them below.">
+      <Card title="Thresholds" sub="OUTLIER = nearest baseline session less similar than the outlier threshold. CLUSTER = sessions from 3+ different identities more similar to each other than the cluster threshold (and with key signals, and no near-exact baseline match). Building a baseline tunes the outlier threshold from the baseline itself; appending keeps it. They are saved in the baseline; changing them there needs admin_all_objects. For one run, override them under Detect.">
         <div class="fp-row">
           <span>Outlier <b>{cfg?.outlier_threshold ?? "–"}</b> · Cluster <b>{cfg?.cluster_threshold ?? "–"}</b></span>
           <button class="fp-btn" type="button" disabled={b.sessions < 10} onClick={async () => { const t = await runOp("tune", {}).catch(() => null); if (t) setTuned(t); }}>Auto-tune from baseline</button>
@@ -90,29 +145,44 @@ export function DataView() {
         </div>
       </Card>
 
-      <Card title="Detect · hunt OUTLIER and CLUSTER sessions" sub="Fingerprint recent sessions against the baseline, find each one's nearest baseline sessions, group near-identical sessions across identities, and triage them. Runs entraprintdetect on the search head; nothing is learned into the baseline.">
-        {env.inSplunk ? <>
-          <TimeRange purpose="live" earliest={range.de} latest={range.dl} onChange={(a, z) => setRange((r) => ({ ...r, de: a, dl: z }))} />
+      <Card title="Detect · hunt OUTLIER and CLUSTER sessions" sub="Fingerprint recent sessions against the baseline, find each one's nearest baseline sessions, group near-identical sessions across identities, and triage them. Runs on the search head.">
+        <div class="fp-grid cols-2">
+          <div>
+            <h3>From Splunk</h3>
+            {env.inSplunk ? <>
+              <TimeRange purpose="live" earliest={range.de} latest={range.dl} onChange={({ earliest: a, latest: z }) => setRange((r) => ({ ...r, ...(a !== undefined && { de: a }), ...(z !== undefined && { dl: z }) }))} />
+              <div class="fp-row"><button class="fp-btn" type="button" onClick={() => loadSplunk("live")}>Search Splunk</button></div>
+            </> : splunkOnly}
+          </div>
+          <div>
+            <h3>From files</h3>
+            <FromCli purpose="live" />
+          </div>
+        </div>
+        <DatasetSummary ds={dsL} />
+        {env.inSplunk && <>
           <div class="fp-row">
             <label class="fp-field">Outlier override<input type="number" step="0.005" min="-1" max="1" placeholder={String(cfg?.outlier_threshold ?? "")} value={over.outlier} onInput={(e) => setOver((o) => ({ ...o, outlier: e.target.value }))} style={{ width: "110px" }} /></label>
             <label class="fp-field">Cluster override<input type="number" step="0.001" min="-1" max="1" placeholder={String(cfg?.cluster_threshold ?? "")} value={over.cluster} onInput={(e) => setOver((o) => ({ ...o, cluster: e.target.value }))} style={{ width: "110px" }} /></label>
           </div>
           <div class="fp-row" style={{ marginTop: "8px" }}>
-            <button class="fp-btn primary" type="button" disabled={!b.sessions} onClick={detect}>Analyse</button>
+            <button class="fp-btn primary" type="button" disabled={!dsL?.sessions || !b.sessions} onClick={() => detect(false)}>Analyse</button>
+            <label class="fp-check"><input type="checkbox" checked={learn} onChange={(e) => setLearn(e.target.checked)} /> fold clean sessions into the baseline afterwards</label>
             {!b.sessions && <span class="fp-muted fp-small">Build a baseline first.</span>}
-            {run && <span class="fp-small fp-muted">last run: {fmtNum(run.summary.sessions)} sessions, {fmtNum(run.summary.anomalies)} anomalies · {run.summary.source.earliest} → {run.summary.source.latest}</span>}
+            {run && dsL?.sessions > 0 && <button class="fp-btn sm" type="button" onClick={() => detect(true)}>Re-score last run</button>}
           </div>
-        </> : <p class="fp-muted fp-small">{engine.demo ? "In Splunk, run detection here over any time range." : "Open this page inside Splunk Web: the engine runs as Splunk search commands."}</p>}
+          {run && <p class="fp-small fp-muted" style={{ margin: "6px 0 0" }}>last run: {fmtNum(run.summary.sessions)} sessions, {fmtNum(run.summary.anomalies)} anomalies{run.summary.learned ? `, ${fmtNum(run.summary.learned)} learned` : ""}{run.summary.source?.range ? ` · ${run.summary.source.range[0]} → ${run.summary.source.range[1]}` : ""}{run.summary.source?.rescored ? " · re-scored" : ""}</p>}
+        </>}
       </Card>
 
-      <Card title="The SPL behind it" sub="The page runs these as your Splunk user. The scheduled searches 'entraprint engine - Baseline' and 'entraprint engine - Anomaly detection' run the same commands; edit the base search in Settings or the entraprint_base macro.">
+      <Card title="The SPL behind it" sub="The page runs these as your Splunk user. Search Splunk keeps the parsed records on the search head for your user (entraprintcollect); Build baseline and Analyse then work on them (entraprintstate), so re-scoring or appending does not search again. The scheduled searches 'entraprint engine - Baseline' and 'entraprint engine - Anomaly detection' do both steps in one search. Edit the base search in Settings or the entraprint_base macro.">
         {spl ? <>
-          <h3>Baseline</h3><pre class="fp-pre">{spl.baseline}</pre>
-          <h3>Detection (this page)</h3><pre class="fp-pre">{spl.detect}</pre>
-          <h3>Hourly alert</h3><pre class="fp-pre">{spl.alert}</pre>
+          <h3>Baseline: Search Splunk, then Build baseline</h3><pre class="fp-pre">{spl.collectBaseline}{"\n\n"}{spl.build}</pre>
+          <h3>Detect: Search Splunk, then Analyse</h3><pre class="fp-pre">{spl.collectLive}{"\n\n"}{spl.detect}</pre>
+          <h3>Scheduled baseline and hourly alert</h3><pre class="fp-pre">{spl.baseline}{"\n\n"}{spl.alert}</pre>
           <div class="fp-row" style={{ marginTop: "8px" }}>
             <CopyButton text={spl.alert} toast={toast} label="Copy alert SPL" />
-            {env.inSplunk && <a class="fp-btn sm" target="_blank" rel="noopener" href={env.searchUrl(spl.alert.replace(" output=ui", ""), range.de, range.dl)}>Open the alert search</a>}
+            {env.inSplunk && <a class="fp-btn sm" target="_blank" rel="noopener" href={env.searchUrl(spl.alert, range.de, range.dl)}>Open the alert search</a>}
           </div>
         </> : "…"}
       </Card>

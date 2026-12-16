@@ -634,7 +634,12 @@ the Python on the search head, so the page, the scheduled alert and the CLI cann
 The page's `engine.js` answers fortiprint's engine calls with searches: `entraprintdetect
 output=ui` returns every session with its fingerprint, signals, sign-in edges, neighbours and
 sparse vector, and the generating command `entraprintstate` reads a saved baseline (statistics,
-sessions, nearest-neighbour queries, tuning, thresholds). The graph and the embedding map are
+sessions, nearest-neighbour queries, tuning, thresholds). The Data tab works as fortiprint's does,
+in two steps: Search Splunk, then Build baseline / Append or Analyse / Re-score. fortiprint
+holds what it searched in the browser between the steps; entraprint's `entraprintcollect`
+keeps the parsed records on the search head, per Splunk user, and `entraprintstate
+action=build|detect` reads them. The records are kept rather than sessions because the
+sessions depend on the configuration: detection cuts them with the baseline's. The graph and the embedding map are
 computed on the page from those rows. The browser holds the last run in memory and its
 preferences, never the baseline. Changing a baseline's thresholds from the page needs
 `admin_all_objects`, because the scheduled alert reads them too.

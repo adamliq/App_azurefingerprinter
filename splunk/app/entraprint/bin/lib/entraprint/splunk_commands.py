@@ -19,6 +19,11 @@ time range: an hourly alert searches 25 hours, so sessions are rebuilt with thei
 and reports only those that ended in the last hour. With ``output=ui`` it returns every
 session instead, as JSON, for the app's page (fingerprint, vector, neighbours, connections).
 
+``entraprintcollect purpose=baseline|live`` is the page's first step, as on fortiprint's page
+(Search Splunk, then Build baseline or Analyse): it keeps the parsed records on the search head
+for the Splunk user and returns what they hold. ``| entraprintstate action=build`` and
+``action=detect`` are the second step, on what was collected (see datasets.py).
+
 ``| entraprintstate`` reads a saved baseline for the page: its statistics, its sessions and
 vectors, threshold tuning, query by example, and (for admins) new thresholds.
 
@@ -39,9 +44,10 @@ from pathlib import Path
 from splunklib.searchcommands import (Configuration, GeneratingCommand, Option, ReportingCommand, dispatch,
                                       validators)
 
+from . import datasets
 from .analyst import analyse_all
 from .config import Config
-from .engine import Records, State, build_baseline, detect, tune as tune_state
+from .engine import Records, State, build_baseline, detect, extend_baseline, tune as tune_state
 from .uidata import state_info, state_sessions, state_tune, ui_rows
 from .vectors import SparseRows, f32
 
@@ -121,6 +127,26 @@ def anomaly_row(a: dict) -> dict:
         "start": _iso(a["start"]),
         "end": _iso(a["end"]),
     }
+
+
+def _user(cmd) -> str:
+    si = getattr(cmd.metadata, "searchinfo", None)
+    return getattr(si, "username", None) or getattr(si, "owner", None) or "nobody"
+
+
+def _dataset_path(cmd, purpose: str) -> Path:
+    return datasets.path(state_root(), _user(cmd), purpose)
+
+
+def _summary_path(p: Path) -> Path:
+    return p.with_name(p.name.replace(".pickle.gz", ".json"))
+
+
+def _baseline_cfg(name: str) -> Config:
+    d = state_dir(name)
+    if (d / "config.json").exists():
+        return Config.from_dict(json.loads((d / "config.json").read_text())["config"])
+    return Config()
 
 
 class _Collecting(ReportingCommand):
@@ -241,6 +267,45 @@ class EntraprintDetectCommand(_Collecting):
                 yield anomaly_row(a)
 
 
+@Configuration(requires_preop=False, run_in_preview=False)
+class EntraprintCollectCommand(_Collecting):
+    """Collect the search's Entra ID records for the entraprint page's next step.
+
+    ##Syntax
+    entraprintcollect purpose=baseline|live [baseline=<string>]
+
+    ##Description
+    Parses the records and keeps them on the search head for the user running the search,
+    replacing what that user collected before for the same purpose. Returns one row: records,
+    sessions, identities, the time span and warnings. The page then builds the baseline from
+    purpose=baseline (| entraprintstate action=build) or analyses purpose=live
+    (| entraprintstate action=detect). Live sessions are counted with <baseline>'s settings.
+    """
+    purpose = Option(require=True, validate=validators.Set(*datasets.PURPOSES))
+    baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
+
+    def work(self, records, skipped):
+        si = self.metadata.searchinfo
+        source = {"kind": "splunk", "sid": getattr(si, "sid", None), "user": _user(self),
+                  "earliest": _num(getattr(si, "earliest_time", None)), "latest": _num(getattr(si, "latest_time", None)),
+                  "at": time.time()}
+        p = _dataset_path(self, self.purpose)
+        datasets.save(p, records, skipped, source)
+        cfg = _baseline_cfg(self.baseline) if self.purpose == "live" else Config()
+        summ = datasets.summary(self.purpose, records, skipped, {**source, "saved": time.time()}, cfg)
+        _summary_path(p).write_text(json.dumps(summ))
+        yield {"_time": source["at"], "purpose": self.purpose, "records": summ["records"], "sessions": summ["sessions"],
+               "identities": summ["identities"], "json": json.dumps(summ)}
+
+
+def _num(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f > 0 else None
+
+
 def _admin(service) -> bool:
     """Does the user running the search hold admin_all_objects (as admin and sc_admin do)?"""
     try:
@@ -267,10 +332,17 @@ class EntraprintStateCommand(GeneratingCommand):
     vector=<col:value,...>, with entity=, scope=any|only|exclude, min_score=, after=,
     before= (epoch seconds). set: outlier_threshold= and/or cluster_threshold= are written
     to the baseline (needs admin_all_objects); the scheduled alert then uses them.
+
+    The page's second step works on what entraprintcollect kept for the user. dataset: one row
+    per purpose collected. build: the baseline from purpose=baseline, mode=replace (tuned
+    unless autotune=f) or mode=append (new sessions only; the thresholds stay). detect: purpose=live
+    against the baseline, as entraprintdetect output=ui, with outlier_threshold= and
+    cluster_threshold= for this run only, and learn=t to add the clean sessions to the baseline.
     """
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
     action = Option(require=False, default="info",
-                    validate=validators.Set("list", "info", "sessions", "session", "tune", "query", "set"))
+                    validate=validators.Set("list", "info", "sessions", "session", "tune", "query", "set",
+                                            "dataset", "build", "detect"))
     text = Option(require=False, default=False, validate=validators.Boolean())
     outlier_pct = Option(require=False, default=0.5, validate=validators.Float(0.0, 50.0))
     margin = Option(require=False, default=0.02, validate=validators.Float(0.0, 0.5))
@@ -284,6 +356,9 @@ class EntraprintStateCommand(GeneratingCommand):
     before = Option(require=False, validate=validators.Float())
     outlier_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     cluster_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
+    mode = Option(require=False, default="replace", validate=validators.Set("replace", "append"))
+    autotune = Option(require=False, default=True, validate=validators.Boolean())
+    learn = Option(require=False, default=False, validate=validators.Boolean())
 
     def _load(self) -> tuple[Path, State]:
         d = state_dir(self.baseline)
@@ -358,6 +433,54 @@ class EntraprintStateCommand(GeneratingCommand):
         yield {"_time": time.time(), "json": json.dumps({"hits": out, "searched": len(st.store),
                                                           "ms": (time.time() - t0) * 1000, "query": {"nnz": len(q)}})}
 
+    def _dataset(self):
+        for purpose in datasets.PURPOSES:
+            sp = _summary_path(_dataset_path(self, purpose))
+            if sp.exists() and _dataset_path(self, purpose).exists():
+                summ = json.loads(sp.read_text())
+                yield {"_time": summ["source"].get("saved"), "purpose": purpose, "json": json.dumps(summ)}
+
+    def _build(self):
+        t0 = time.time()
+        records, skipped, source = datasets.load(_dataset_path(self, "baseline"))
+        d = state_dir(self.baseline)
+        append = self.mode == "append" and (d / "config.json").exists()
+        if append:
+            state = State.load(d)
+            before = len(state.store)
+            added = extend_baseline(state, records.aggs(state.cfg))
+        else:
+            aggs = records.aggs(Config())
+            if not aggs:
+                raise ValueError(f"no Entra ID sign-ins in the {records.records} collected records: "
+                                 f"check the entraprint_base macro and search Splunk again")
+            state, before = build_baseline(aggs, Config()), 0
+            added = len(state.store)
+            if self.autotune and len(state.store) >= 10:
+                state.cfg.outlier_threshold = tune_state(state)["suggested_outlier_threshold"]
+        save_state(state, d)
+        yield {"_time": time.time(), "baseline": self.baseline, "mode": "append" if append else "replace",
+               "records": records.records, "added": added, "before": before, "sessions": len(state.store),
+               "identities": len({m["entity"] for m in state.store.meta}),
+               "outlier_threshold": state.cfg.outlier_threshold, "cluster_threshold": state.cfg.cluster_threshold,
+               "seconds": round(time.time() - t0, 1)}
+
+    def _detect(self):
+        records, skipped, source = datasets.load(_dataset_path(self, "live"))
+        d, state = self._load()
+        saved = (state.cfg.outlier_threshold, state.cfg.cluster_threshold)
+        if self.outlier_threshold is not None:
+            state.cfg.outlier_threshold = self.outlier_threshold
+        if self.cluster_threshold is not None:
+            state.cfg.cluster_threshold = self.cluster_threshold
+        report = analyse_all(detect(records.aggs(state.cfg), state, learn=self.learn, detail=True), "heuristic")
+        if report.get("learned"):
+            # this run's threshold overrides decide what is clean, but are not saved with it
+            state.cfg.outlier_threshold, state.cfg.cluster_threshold = saved
+            save_state(state, d)
+        yield from ui_rows(report, records, skipped, self.baseline,
+                           {"source": source, "learned": report.get("learned", 0)})
+
     def _set(self):
         if self.outlier_threshold is None and self.cluster_threshold is None:
             raise ValueError("set needs outlier_threshold= and/or cluster_threshold=")
@@ -380,5 +503,5 @@ class EntraprintStateCommand(GeneratingCommand):
 
 def main(command: str) -> None:  # pragma: no cover - run by Splunk
     cls = {"entraprintbaseline": EntraprintBaselineCommand, "entraprintdetect": EntraprintDetectCommand,
-           "entraprintstate": EntraprintStateCommand}[command]
+           "entraprintcollect": EntraprintCollectCommand, "entraprintstate": EntraprintStateCommand}[command]
     dispatch(cls, sys.argv, sys.stdin, sys.stdout)

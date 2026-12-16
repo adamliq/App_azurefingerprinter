@@ -1,5 +1,6 @@
 // Drive the entraprint page (fortiprint's UI on the engine's search commands) in Splunk Web
-// with headless Chromium: build a baseline, detect, and open every tab. Writes screenshots
+// with headless Chromium: as on fortiprint's page, Search Splunk then Build baseline (and
+// Append), Search Splunk then Analyse (and Re-score, and learn), and open every tab. Writes screenshots
 // and page.json to OUT, and exits 1 on any failed check or page error.
 //
 //   CUT=<epoch> BASE=http://localhost:8000 SPLUNK_PASSWORD=... OUT=dir node splunk/docker/page.cjs
@@ -61,10 +62,19 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await ranges.getByLabel("Earliest").fill("0");
   await ranges.getByLabel("Latest").fill(String(CUT));
   await ranges.getByLabel("Latest").press("Tab");
-  await page.getByRole("button", { name: /Build baseline/ }).click();
+  await ranges.getByRole("button", { name: "Search Splunk" }).click();
+  await idle(600000);
+  const loadedB = await ranges.textContent();
+  // earliest=0 is all time: the range typed is the range searched
+  check("Search Splunk collects the baseline range (entraprintcollect)", /Loaded\s*710\s*sessions from/.test(loadedB) && /Source\s*Splunk all time →/.test(loadedB), (loadedB.match(/Loaded[^]*?identities[^)]*\)?/) || [""])[0]);
+  await page.getByRole("button", { name: "Build baseline" }).click();
   await idle(600000);
   const built = await page.textContent(".fp-pills");
-  check("builds a baseline in Splunk (entraprintbaseline)", new RegExp(`${NAME}\\s*·\\s*710\\s*sessions`).test(built), `${built.replace(/\s+/g, " ").trim()} | ${await toastText()}`);
+  check("Build baseline from what was collected (entraprintstate action=build)", new RegExp(`${NAME}\\s*·\\s*710\\s*sessions`).test(built), `${built.replace(/\s+/g, " ").trim()} | ${await toastText()}`);
+  await page.getByRole("button", { name: "Append to baseline" }).click();
+  await idle(600000);
+  const appended = await ranges.textContent();
+  check("Append to baseline skips sessions it holds (mode=append)", /0 sessions added \(710 → 710\)/.test(appended), (appended.match(/[\d,]+ sessions added \([^)]*\)/) || [""])[0]);
   await page.getByRole("button", { name: "Auto-tune from baseline" }).click();
   await idle();
   check("auto-tune (entraprintstate action=tune)", /suggested outlier\s*0\.\d+/.test(await page.textContent("main")));
@@ -75,12 +85,16 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await det.getByLabel("Earliest").fill(String(CUT));
   await det.getByLabel("Latest").fill("+10y");
   await det.getByLabel("Latest").press("Tab");
+  await det.getByRole("button", { name: "Search Splunk" }).click();
+  await idle(600000);
+  const loadedL = await det.textContent();
+  check("Search Splunk collects the range to analyse", /Loaded\s*[\d,]+\s*sessions from/.test(loadedL) && !/Loaded\s*0\s/.test(loadedL), (loadedL.match(/Loaded[^]*?identities/) || [""])[0]);
   await page.getByRole("button", { name: "Analyse" }).click();
   await idle(600000);
   await page.waitForSelector(".fp-tiles", { timeout: 30000 });
   const tiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
   const n = Number((tiles["Anomalous sessions"] || "").replace(/,/g, ""));
-  check("detects in Splunk (entraprintdetect output=ui)", n > 20 && (EXPECT === null || n === EXPECT), JSON.stringify(tiles));
+  check("Analyse what was collected (entraprintstate action=detect)", n > 20 && (EXPECT === null || n === EXPECT), JSON.stringify(tiles));
   await page.waitForTimeout(1200);
   check("overview charts render", (await page.$$("main canvas")).length >= 4, `${(await page.$$("main canvas")).length} canvases`);
   await shot("overview");
@@ -144,6 +158,22 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   const saved = await toastText();
   check("thresholds saved to the baseline (entraprintstate action=set)", /saved to the baseline/i.test(saved), saved);
   await shot("settings");
+
+  // re-score the last run with the new threshold, then fold the clean sessions into the baseline
+  await tab("Data & baseline");
+  await page.getByRole("button", { name: "Re-score last run" }).click();
+  await idle(600000);
+  const rescored = await page.textContent("main");
+  check("Re-score last run (same collected data, new thresholds)", /re-scored/.test(rescored), (rescored.match(/last run:[^·]*·[^·]*· re-scored/) || [""])[0]);
+  await page.getByLabel("fold clean sessions into the baseline afterwards").check();
+  await page.getByRole("button", { name: "Analyse" }).click();
+  await idle(600000);
+  const learnt = await toastText();
+  const pill2 = await page.textContent(".fp-pills");
+  const grown = Number((pill2.match(new RegExp(`${NAME}\\s*·\\s*([\\d,]+)\\s*sessions`)) || [0, "0"])[1].replace(/,/g, ""));
+  check("Analyse with learn folds clean sessions into the baseline", /clean sessions learned/.test(learnt) && grown > 710, `${learnt} | baseline ${grown}`);
+  await tab("Data & baseline");
+  await shot("data-after");
 
   // dark mode
   await page.click("button[title='Toggle light/dark']");

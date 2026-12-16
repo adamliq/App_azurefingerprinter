@@ -34,12 +34,17 @@ verdict, signals, catalogue ids and recommended actions.
 3. The overview dashboard lists the anomalous sessions of the chosen time range.
 
 The app opens on the entraprint page (Splunk 10.4 or later; "entraprint (classic)" for older
-versions). It is fortiprint's page on these commands: build a baseline, run detection on any
-time range, and look at the result through an overview, an anomaly list with each session's
-triage, signals, fingerprint, nearest baseline sessions and sign-ins, an identity graph, an
-embedding map and the baseline's vector store. Every analysis runs on the search head; the
-page keeps the last run in memory only. A third command reads a saved baseline for it:
-    | entraprintstate action=list|info|sessions|session|tune|query|set
+versions). It is fortiprint's page on these commands, used the same way. On the Data tab,
+pick a baseline range and press Search Splunk, then Build baseline (or Append to baseline);
+then pick a recent range, press Search Splunk, then Analyse. Look at the result through an
+overview, an anomaly list with each session's triage, signals, fingerprint, nearest baseline
+sessions and sign-ins, an identity graph, an embedding map and the baseline's vector store.
+Every analysis runs on the search head; the page keeps the last run in memory only.
+Search Splunk runs `entraprintcollect purpose=baseline|live`, which keeps the parsed records
+for your Splunk user in $SPLUNK_HOME/var/lib/entraprint/.datasets/. The next step reads them,
+so building, analysing again with other thresholds ("Re-score") or appending does not search
+Splunk again. A fourth command reads a saved baseline and runs those steps:
+    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
 THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.
 

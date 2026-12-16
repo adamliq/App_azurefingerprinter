@@ -19,13 +19,14 @@ def _matrix(st: State):
     return st.store.rows if hasattr(st.store, "rows") else st.store.vectors
 
 
-def ui_rows(report: dict, records: Records, skipped: int, baseline: str):
-    """entraprintdetect output=ui: a "_run" row, then one row per session (JSON)."""
+def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: dict | None = None):
+    """entraprintdetect output=ui: a "_run" row, then one row per session (JSON). ``extra`` adds
+    to the run row (the collected dataset's source, how many clean sessions were learned)."""
     by_id = {a["session_id"]: a for a in report["anomalies"]}
     yield {"session_id": "_run", "json": json.dumps({
         "baseline": baseline, "records": records.records, "skipped": skipped, "sessions": report["sessions"],
         "anomalies": len(by_id), "thresholds": report.get("thresholds"),
-        "score_distribution": report.get("score_distribution"), "at": time.time()})}
+        "score_distribution": report.get("score_distribution"), "at": time.time(), **(extra or {})})}
     for r in report.get("results", []):
         a = by_id.get(r["session_id"])
         if a:
