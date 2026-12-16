@@ -22,7 +22,7 @@ function toGraphology(data, t) {
       attrs = { size: n.anomalous ? 8 : 7, color: t.host, shape: "square", label: n.label, forceLabel: true, z: 3 };
     } else if (n.kind === "session") {
       const k = kindOf(n.types);
-      attrs = { size: k === "normal" ? 4 : 7, color: seriesColor[k], shape: SHAPE[k], label: k === "normal" ? n.label : `${k} ${n.label}`, forceLabel: k !== "normal", z: k === "normal" ? 1 : 4 };
+      attrs = { size: k === "normal" ? 4 : 7, color: seriesColor[k], shape: SHAPE[k], label: k === "normal" ? n.label : `${k} ${n.label}`, forceLabel: false, z: k === "normal" ? 1 : 4 }; // shown on hover, pin or zoom: forced, they pile up
     } else {
       attrs = { size: Math.min(6, 2 + Math.log2(1 + n.fanIn)), color: n.kind === "app" ? t.peerInt : t.peerExt, shape: n.kind === "app" ? "square" : "circle", label: n.label, forceLabel: false, z: 0 };
     }

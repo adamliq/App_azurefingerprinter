@@ -152,7 +152,7 @@ export function rankedBarsOption({ items, valueName = "count", color }) {
 }
 
 /** Host (x) x signal (y) heatmap, sequential single hue; dark mode runs dark -> light. */
-export function heatmapOption({ hosts, kinds, cells }) {
+export function heatmapOption({ hosts, labels = hosts, kinds, cells }) {
   const t = themeVars();
   let max = 1;
   for (const c of cells) if (c[2] > max) max = c[2];
@@ -160,8 +160,8 @@ export function heatmapOption({ hosts, kinds, cells }) {
   return {
     animation: false,
     grid: { left: 8, right: 16, top: 8, bottom: 44, containLabel: true },
-    tooltip: { ...tooltipBase(t), formatter: (p) => `<b>${esc(p.value[2])}</b> session${p.value[2] === 1 ? "" : "s"}<br/>${esc(hosts[p.value[0]])} · ${esc(kinds[p.value[1]])}` },
-    xAxis: { type: "category", data: hosts, ...axisCommon(t), axisLabel: { color: t.text2, rotate: hosts.length > 6 ? 30 : 0, fontSize: 11 }, splitArea: { show: false } },
+    tooltip: { ...tooltipBase(t), formatter: (p) => `<b>${esc(p.value[2])}</b> session${p.value[2] === 1 ? "" : "s"}<br/>${esc(labels[p.value[0]])} · ${esc(kinds[p.value[1]])}` },
+    xAxis: { type: "category", data: labels, ...axisCommon(t), axisLabel: { color: t.text2, rotate: labels.length > 6 ? 30 : 0, fontSize: 11, width: 150, overflow: "truncate" }, splitArea: { show: false } },
     yAxis: { type: "category", data: kinds, inverse: true, ...axisCommon(t) },
     visualMap: { min: 0, max, calculable: false, orient: "horizontal", right: 16, bottom: 0, itemHeight: 100, itemWidth: 10,
       text: [String(max), "0"], inRange: { color: t.dark ? [...ramp].reverse() : ramp }, textStyle: { color: t.text2, fontSize: 11 } },

@@ -70,6 +70,13 @@ export function App({ engine, env }) {
   }, []);
 
   useEffect(() => { if (tab) history.replaceState(null, "", `#${tab}`); }, [tab]);
+  // a new tab starts at its top: Analyse, at the foot of the Data tab, opens the overview
+  const firstTab = useRef(true);
+  useEffect(() => {
+    if (firstTab.current) { firstTab.current = false; return; }
+    const root = document.querySelector(".fp-root");
+    if (root && root.getBoundingClientRect().top < 0) root.scrollIntoView({ block: "start" });
+  }, [tab]);
 
   /** Run a long engine operation with the progress panel + error toast. */
   const runOp = useCallback(async (name, args = {}, { refreshAfter = true, quiet = false } = {}) => {

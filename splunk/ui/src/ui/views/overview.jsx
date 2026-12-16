@@ -16,7 +16,8 @@ export function OverviewView() {
     const byId = new Map();
     for (const r of run.results) {
       let h = byId.get(r.entity);
-      if (!h) { h = { entity: r.entity, sessions: 0, anomalies: 0, risk: 0, minNn: 1 }; byId.set(r.entity, h); }
+      // users are named by their UPN; service principals, managed identities and probes by name
+      if (!h) { h = { entity: r.entity, name: r.kind === "user" ? r.entity : r.display || r.entity, sessions: 0, anomalies: 0, risk: 0, minNn: 1 }; byId.set(r.entity, h); }
       h.sessions++;
       if (r.types.length) { h.anomalies++; h.risk = Math.max(h.risk, r.risk || 0); }
       h.minNn = Math.min(h.minNn, r.nn_score);
@@ -45,7 +46,7 @@ export function OverviewView() {
       if (!clusters.has(a.cluster.id)) clusters.set(a.cluster.id, { ...a.cluster, sessions: [] });
       clusters.get(a.cluster.id).sessions.push(a.session_id);
     }
-    return { ids: hosts, heat: { hosts: idNames, kinds: kinds.map(sigLabel), cells }, clusters: [...clusters.values()] };
+    return { ids: hosts, heat: { hosts: idNames, labels: hot.map((h) => h.name), kinds: kinds.map(sigLabel), cells }, clusters: [...clusters.values()] };
   }, [run]);
 
   if (!status.baseline.sessions) {
@@ -94,9 +95,9 @@ export function OverviewView() {
               actions={<Seg value={idMetric} options={[["anomalies", "By anomalies"], ["risk", "By max risk"]]} onChange={setIdMetric} />}>
           {topIds.length ? (
             <Chart height={Math.max(160, 26 * topIds.length + 40)} label="Identities ranked"
-                   option={rankedBarsOption({ items: topIds.map((h) => ({ label: h.entity, id: h.entity, value: idMetric === "anomalies" ? h.anomalies : h.risk })),
+                   option={rankedBarsOption({ items: topIds.map((h) => ({ label: h.name, id: h.entity, value: idMetric === "anomalies" ? h.anomalies : h.risk })),
                                               valueName: idMetric === "anomalies" ? "anomalous sessions" : "max risk score" })}
-                   onClick={(p) => p.name && showGraph(p.name)} />
+                   onClick={(p) => p.data?.id && showGraph(p.data.id)} />
           ) : <div class="fp-muted">No anomalous identities in this run.</div>}
         </Card>
         <Card title="What made them stand out" sub="Key signals in anomalous sessions, per identity (sessions with the signal).">
