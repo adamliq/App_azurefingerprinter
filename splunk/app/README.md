@@ -136,6 +136,8 @@ below. The commands write these lines to stderr, which Splunk copies into the jo
 while it runs; the page reads that log as it waits. Afterwards each result shows *took N s*, which
 opens to the time of each step.
 
+![The progress panel while a baseline builds: the engine's step, its count, what it found and the steps done](entraprint_progress.png)
+
 The browser keeps only the last run, in page memory (gone on reload), and its preferences
 (baseline name, base search, time ranges, theme) in `localStorage`. The page is the
 `pages/splunk_ui_app.html` view type of Splunk 10.4 and later. On older Splunk, open
