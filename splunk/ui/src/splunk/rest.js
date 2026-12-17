@@ -68,6 +68,23 @@ export class SplunkClient {
     return json;
   }
 
+  /**
+   * The job's search.log as text, or null (best effort: a job that has just started may have
+   * none yet). Custom search commands' stderr lands there while they run, which is how a
+   * long command reports its progress (see waitForJob's onLog).
+   */
+  async jobLog(sid, { signal } = {}) {
+    try {
+      const headers = { "X-Requested-With": "XMLHttpRequest", Accept: "text/plain" };
+      if (this.csrf) headers["X-Splunk-Form-Key"] = this.csrf;
+      const res = await this.fetch(this.ns(`search/jobs/${encodeURIComponent(sid)}/search.log`), { headers, credentials: "same-origin", signal });
+      return res.ok ? await res.text() : null;
+    } catch (e) {
+      if (e?.name === "AbortError") throw e;
+      return null;
+    }
+  }
+
   async createJob(search, { earliest = "-24h", latest = "now", ttl = 900, autoCancel = 120, signal } = {}) {
     // auto_cancel: splunkd cancels the job by itself once nobody has polled it for
     // that long (tab closed, worker gone, or the POST was aborted in flight).
@@ -110,9 +127,12 @@ export class SplunkClient {
    * reported as a SplunkError with finalized = true as soon as it is seen,
    * before any result is read, so the caller can retry with a smaller range.
    */
-  async waitForJob(sid, { onProgress, signal, interval = 750, stopIfFinalized = false } = {}) {
+  async waitForJob(sid, { onProgress, onLog, signal, interval = 750, stopIfFinalized = false } = {}) {
     for (;;) {
+      // the log is read alongside the status, so following it adds no wait
+      const log = onLog ? this.jobLog(sid, { signal }) : null;
       const c = await this.jobStatus(sid, { signal });
+      if (log) { const text = await log; if (text) onLog(text); }
       onProgress?.({ sid, state: c.dispatchState, progress: Number(c.doneProgress || 0), disk: Number(c.diskUsage || 0),
                      events: Number(c.eventCount || 0), scanned: Number(c.scanCount || 0), results: Number(c.resultCount || 0) });
       if (c.isFailed || c.dispatchState === "FAILED") {
@@ -201,10 +221,10 @@ export class SplunkClient {
    * on any failure and discarded once its results are read. With
    * stopIfFinalized a finalized job throws (see waitForJob) instead.
    */
-  async run(search, { earliest, latest, onProgress, onPage, signal, stopIfFinalized = false } = {}) {
+  async run(search, { earliest, latest, onProgress, onLog, onPage, signal, stopIfFinalized = false } = {}) {
     const sid = await this.createJob(search, { earliest, latest, signal });
     try {
-      const st = await this.waitForJob(sid, { onProgress, signal, stopIfFinalized });
+      const st = await this.waitForJob(sid, { onProgress, onLog, signal, stopIfFinalized });
       const total = Number(st.resultCount || 0);
       let got = 0;
       for await (const page of this.resultPages(sid, { total, signal })) {

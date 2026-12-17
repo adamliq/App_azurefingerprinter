@@ -48,6 +48,7 @@ from . import datasets
 from .analyst import analyse_all
 from .config import Config
 from .engine import Records, State, build_baseline, detect, extend_baseline, tune as tune_state
+from .progress import stderr as progress_to_log
 from .uidata import state_info, state_sessions, state_tune, ui_rows
 from .vectors import SparseRows, f32
 
@@ -167,16 +168,25 @@ class _Collecting(ReportingCommand):
             return None
         return t if t > 0 else None
 
+    progress_op = "search"
+
     def reduce(self, events):
         if getattr(self, "_ep_records", None) is None:
             self._ep_records, self._ep_skipped = Records(), 0
+            # progress lines on stderr: Splunk copies them into the job's search.log as they come
+            self.prog = progress_to_log(self.progress_op)
+            self.prog.step("read", "Reading and parsing the search's Entra ID records")
         # parse each chunk as it arrives: only the parsed sign-ins and audit events are kept
         records, skipped = records_from_events(events)
         self._ep_records.add(records)
         self._ep_skipped += skipped
+        r = self._ep_records
+        self.prog.note(records=r.records, signins=len(r.signins), audits=len(r.audits), skipped=self._ep_skipped)
+        self.prog.tick(r.records)
         if not self._finished:
             return
         yield from self.work(self._ep_records, self._ep_skipped)
+        self.prog.finish()
 
     def work(self, records: Records, skipped: int):  # pragma: no cover - overridden
         raise NotImplementedError
@@ -184,6 +194,8 @@ class _Collecting(ReportingCommand):
 
 @Configuration(requires_preop=False, run_in_preview=False)
 class EntraprintBaselineCommand(_Collecting):
+    progress_op = "baseline"
+
     """Build and save an entraprint baseline from the search's Entra ID records.
 
     ##Syntax
@@ -202,20 +214,21 @@ class EntraprintBaselineCommand(_Collecting):
         t0 = time.time()
         d = state_dir(self.baseline)
         cfg = Config()
-        aggs = records.aggs(cfg)
+        aggs = records.aggs(cfg, self.prog)
         if not aggs:
             raise ValueError(f"no Entra ID sign-ins in {records.records} records ({skipped} not JSON): "
                              f"check the entraprint_base macro")
-        state = build_baseline(aggs, cfg)
+        state = build_baseline(aggs, cfg, prog=self.prog)
         row = {"baseline": self.baseline, "records": records.records, "skipped": skipped, "sessions": len(aggs),
                "identities": len({a.entity for a in aggs}), "vectors": len(state.store),
                "first": _iso(aggs[0].start), "last": _iso(max(a.end for a in aggs))}
         if self.tune and len(state.store) >= 10:
-            t = tune_state(state, outlier_pct=self.outlier_pct)
+            t = tune_state(state, outlier_pct=self.outlier_pct, prog=self.prog)
             state.cfg.outlier_threshold = t["suggested_outlier_threshold"]
             row["tuned"] = 1
         row.update({"outlier_threshold": state.cfg.outlier_threshold,
                     "cluster_threshold": state.cfg.cluster_threshold})
+        self.prog.step("save", "Saving the baseline on the search head")
         save_state(state, d)
         row.update({"path": str(d), "seconds": round(time.time() - t0, 1)})
         yield row
@@ -223,6 +236,8 @@ class EntraprintBaselineCommand(_Collecting):
 
 @Configuration(requires_preop=False, run_in_preview=False)
 class EntraprintDetectCommand(_Collecting):
+    progress_op = "detect"
+
     """Score the search's Entra ID sessions against a saved entraprint baseline.
 
     ##Syntax
@@ -253,8 +268,10 @@ class EntraprintDetectCommand(_Collecting):
             state.cfg.outlier_threshold = self.outlier_threshold
         if self.cluster_threshold is not None:
             state.cfg.cluster_threshold = self.cluster_threshold
-        aggs = records.aggs(state.cfg)
-        report = analyse_all(detect(aggs, state, detail=self.output == "ui"), "heuristic")
+        aggs = records.aggs(state.cfg, self.prog)
+        report = detect(aggs, state, detail=self.output == "ui", prog=self.prog)
+        self.prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
+        report = analyse_all(report, "heuristic")
         if self.output == "ui":
             yield from ui_rows(report, records, skipped, self.baseline)
             return
@@ -269,6 +286,8 @@ class EntraprintDetectCommand(_Collecting):
 
 @Configuration(requires_preop=False, run_in_preview=False)
 class EntraprintCollectCommand(_Collecting):
+    progress_op = "collect"
+
     """Collect the search's Entra ID records for the entraprint page's next step.
 
     ##Syntax
@@ -290,9 +309,11 @@ class EntraprintCollectCommand(_Collecting):
                   "earliest": _num(getattr(si, "earliest_time", None)), "latest": _num(getattr(si, "latest_time", None)),
                   "at": time.time()}
         p = _dataset_path(self, self.purpose)
+        self.prog.step("save", f"Keeping {records.records:,} parsed records on the search head for the next step")
         datasets.save(p, records, skipped, source)
         cfg = _baseline_cfg(self.baseline) if self.purpose == "live" else Config()
-        summ = datasets.summary(self.purpose, records, skipped, {**source, "saved": time.time()}, cfg)
+        summ = datasets.summary(self.purpose, records, skipped, {**source, "saved": time.time()}, cfg, self.prog)
+        summ["timing"] = self.prog.summary()
         _summary_path(p).write_text(json.dumps(summ))
         yield {"_time": source["at"], "purpose": self.purpose, "records": summ["records"], "sessions": summ["sessions"],
                "identities": summ["identities"], "json": json.dumps(summ)}
@@ -398,8 +419,12 @@ class EntraprintStateCommand(GeneratingCommand):
                "json": json.dumps({**m, "vector": [[j, v] for j, v in sorted(st.store.rows[i].items())]})}
 
     def _tune(self):
+        prog = progress_to_log("tune")
+        prog.step("load", "Loading the baseline")
         _, st = self._load()
-        yield {"_time": time.time(), "json": json.dumps(state_tune(st, self.outlier_pct, self.margin))}
+        t = state_tune(st, self.outlier_pct, self.margin, prog)
+        prog.finish()
+        yield {"_time": time.time(), "json": json.dumps({**t, "timing": prog.summary()})}
 
     def _query(self):
         _, st = self._load()
@@ -442,44 +467,61 @@ class EntraprintStateCommand(GeneratingCommand):
 
     def _build(self):
         t0 = time.time()
+        prog = progress_to_log("build")
+        prog.step("load", "Loading the records collected by Search Splunk")
         records, skipped, source = datasets.load(_dataset_path(self, "baseline"))
+        prog.note(records=records.records, signins=len(records.signins), audits=len(records.audits))
         d = state_dir(self.baseline)
         append = self.mode == "append" and (d / "config.json").exists()
         if append:
+            prog.step("load-baseline", f"Loading the baseline {self.baseline!r} to append to")
             state = State.load(d)
             before = len(state.store)
-            added = extend_baseline(state, records.aggs(state.cfg))
+            added = extend_baseline(state, records.aggs(state.cfg, prog), prog)
         else:
-            aggs = records.aggs(Config())
+            aggs = records.aggs(Config(), prog)
             if not aggs:
                 raise ValueError(f"no Entra ID sign-ins in the {records.records} collected records: "
                                  f"check the entraprint_base macro and search Splunk again")
-            state, before = build_baseline(aggs, Config()), 0
+            state, before = build_baseline(aggs, Config(), prog=prog), 0
             added = len(state.store)
             if self.autotune and len(state.store) >= 10:
-                state.cfg.outlier_threshold = tune_state(state)["suggested_outlier_threshold"]
+                state.cfg.outlier_threshold = tune_state(state, prog=prog)["suggested_outlier_threshold"]
+        prog.step("save", f"Saving {len(state.store):,} vectors and the identity profiles on the search head")
         save_state(state, d)
+        prog.finish()
         yield {"_time": time.time(), "baseline": self.baseline, "mode": "append" if append else "replace",
                "records": records.records, "added": added, "before": before, "sessions": len(state.store),
                "identities": len({m["entity"] for m in state.store.meta}),
                "outlier_threshold": state.cfg.outlier_threshold, "cluster_threshold": state.cfg.cluster_threshold,
-               "seconds": round(time.time() - t0, 1)}
+               "seconds": round(time.time() - t0, 1), "timing": json.dumps(prog.summary())}
 
     def _detect(self):
+        prog = progress_to_log("detect")
+        prog.step("load", "Loading the collected records and the baseline")
         records, skipped, source = datasets.load(_dataset_path(self, "live"))
+        prog.note(records=records.records, signins=len(records.signins), audits=len(records.audits))
         d, state = self._load()
         saved = (state.cfg.outlier_threshold, state.cfg.cluster_threshold)
         if self.outlier_threshold is not None:
             state.cfg.outlier_threshold = self.outlier_threshold
         if self.cluster_threshold is not None:
             state.cfg.cluster_threshold = self.cluster_threshold
-        report = analyse_all(detect(records.aggs(state.cfg), state, learn=self.learn, detail=True), "heuristic")
+        report = detect(records.aggs(state.cfg, prog), state, learn=self.learn, detail=True, prog=prog)
+        prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
+        report = analyse_all(report, "heuristic")
         if report.get("learned"):
             # this run's threshold overrides decide what is clean, but are not saved with it
+            prog.step("save", f"Saving the baseline with {report['learned']:,} clean sessions added")
             state.cfg.outlier_threshold, state.cfg.cluster_threshold = saved
             save_state(state, d)
-        yield from ui_rows(report, records, skipped, self.baseline,
-                           {"source": source, "learned": report.get("learned", 0)})
+        prog.step("output", f"Returning {report['sessions']:,} sessions to the page")
+        rows = list(ui_rows(report, records, skipped, self.baseline,
+                            {"source": source, "learned": report.get("learned", 0)}))
+        prog.finish()
+        head = json.loads(rows[0]["json"])
+        rows[0]["json"] = json.dumps({**head, "timing": prog.summary()})
+        yield from rows
 
     def _set(self):
         if self.outlier_threshold is None and self.cluster_threshold is None:

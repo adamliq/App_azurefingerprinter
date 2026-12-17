@@ -13,6 +13,7 @@ from .embed import Embedder, get_embedder
 from .catalogue import signal_ids
 from .fingerprint import Fingerprint, fingerprint_agg
 from .graph import edge_table
+from .progress import Progress, silent
 from .sessionize import Session, sessionize
 from .store import NumpyStore
 from .vectors import SparseStore, load_store, make_store, np, percentile, take
@@ -54,10 +55,16 @@ class Records:
                 self._seen.add(("a", a.id))
                 self.audits.append(a)
 
-    def aggs(self, cfg: Config) -> list[SessionAgg]:
+    def aggs(self, cfg: Config, prog: Progress | None = None) -> list[SessionAgg]:
+        prog = silent(prog)
+        prog.step("sessionize", f"Cutting {len(self.signins):,} sign-ins into identity sessions")
         audits = sorted(self.audits, key=lambda a: (a.ts, a.id))
-        aggs = to_aggs(sessionize(self.signins, cfg), cfg, audits)
+        sessions = sessionize(self.signins, cfg)
+        prog.step("aggregate", f"Aggregating {len(sessions):,} sessions and joining {len(audits):,} audit events",
+                  len(sessions))
+        aggs = to_aggs(sessions, cfg, audits)
         aggs.sort(key=lambda s: (s.start, s.entity))
+        prog.note(sessions=len(aggs), identities=len({a.entity for a in aggs}))
         return aggs
 
 
@@ -107,7 +114,8 @@ def _meta(fp: Fingerprint) -> dict:
             "start": fp.start, "signals": [s.kind for s in fp.signals], "text": fp.text}
 
 
-def fingerprint_in_order(aggs: list[SessionAgg], profiles: ProfileStore, cfg: Config) -> list[Fingerprint]:
+def fingerprint_in_order(aggs: list[SessionAgg], profiles: ProfileStore, cfg: Config,
+                         prog: Progress | None = None) -> list[Fingerprint]:
     """Fingerprint sessions in time order, each against the identity history
     *before* it, folding it into ``profiles`` afterwards.
 
@@ -115,33 +123,54 @@ def fingerprint_in_order(aggs: list[SessionAgg], profiles: ProfileStore, cfg: Co
     too: fingerprinting the baseline against final profiles strips every
     novelty signal from it, and ordinary novelty (a new phone, a new
     app, a first trip abroad) then has no neighbour and reads as an outlier."""
+    prog = silent(prog)
     fps = []
     for a in sorted(aggs, key=lambda a: (a.start, a.entity)):
         fps.append(fingerprint_agg(a, profiles, cfg))
         profiles.update(a)
+        prog.tick(len(fps))
     return fps
 
 
-def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "hashing") -> State:
+EMBED_BATCH = 500
+
+
+def _embed_into(store, emb, fps: list[Fingerprint], prog: Progress) -> None:
+    """Embed and store in batches, reporting after each (the rows are the same as in one go)."""
+    for i in range(0, len(fps), EMBED_BATCH):
+        part = fps[i:i + EMBED_BATCH]
+        store.add(emb.embed(part), [_meta(fp) for fp in part])
+        prog.tick(min(i + EMBED_BATCH, len(fps)))
+
+
+def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "hashing",
+                   prog: Progress | None = None) -> State:
     """Fingerprint every session against the history before it (see
     fingerprint_in_order), embed and store."""
+    prog = silent(prog)
     profiles = ProfileStore()
-    fps = fingerprint_in_order(aggs, profiles, cfg)
+    prog.step("fingerprint", "Fingerprinting sessions against each identity's history", len(aggs))
+    fps = fingerprint_in_order(aggs, profiles, cfg, prog)
     emb = get_embedder(embedder_name)
     store = make_store(emb.dim)
-    if fps:
-        store.add(emb.embed(fps), [_meta(fp) for fp in fps])
+    prog.step("embed", f"Embedding fingerprints ({emb.dim}-dimension vectors)", len(fps))
+    _embed_into(store, emb, fps, prog)
     return State(cfg, embedder_name, profiles, store, emb, fingerprints="in-order")
 
 
-def extend_baseline(state: State, aggs: list[SessionAgg]) -> int:
+def extend_baseline(state: State, aggs: list[SessionAgg], prog: Progress | None = None) -> int:
     """Add sessions to a baseline, each fingerprinted against the history before it, as
     build_baseline does; sessions it already holds are skipped. Returns how many were added."""
+    prog = silent(prog)
     known = {m["session_id"] for m in state.store.meta}
     new = [a for a in aggs if a.session_id not in known]
+    prog.note(already_in_baseline=len(aggs) - len(new))
     if new:
-        fps = fingerprint_in_order(new, state.profiles, state.cfg)
-        state.store.add(state.embedder.embed(fps), [_meta(fp) for fp in fps])
+        prog.step("fingerprint", f"Fingerprinting {len(new):,} new sessions ({len(aggs) - len(new):,} already in the baseline)",
+                  len(new))
+        fps = fingerprint_in_order(new, state.profiles, state.cfg, prog)
+        prog.step("embed", "Embedding the new fingerprints", len(fps))
+        _embed_into(state.store, state.embedder, fps, prog)
     return len(new)
 
 
@@ -149,20 +178,30 @@ def _cluster_signals(fp: Fingerprint) -> bool:
     return any(s.severity >= 2 and s.kind != "new_identity" for s in fp.signals)
 
 
-def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bool = False) -> dict:
+def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bool = False,
+           prog: Progress | None = None) -> dict:
     """OUTLIER / CLUSTER hunt. With detail=True the report also has "results": every session
     (anomalous or not) with its fingerprint, signals, sparse vector, connections and nearest
     baseline sessions (any identity, its own history, other identities), for a UI."""
     cfg = state.cfg
-    fps = [fingerprint_agg(a, state.profiles, cfg) for a in aggs]
+    prog = silent(prog)
+    prog.step("fingerprint", "Fingerprinting sessions against each identity's baseline history", len(aggs))
+    fps = []
+    for a in aggs:
+        fps.append(fingerprint_agg(a, state.profiles, cfg))
+        prog.tick(len(fps))
     if not fps:
         return {"sessions": 0, "anomalies": [], **({"results": []} if detail else {})}
+    prog.step("embed", "Embedding fingerprints", len(fps))
     V = state.embedder.embed(fps)
 
-    nn_any = state.store.search(V, k=5 if detail else 3)
+    prog.step("neighbours", f"Nearest baseline sessions ({len(state.store):,} vectors) for each session", len(fps))
+    # NumPy searches every row at once; the sparse store (Splunk) row by row, so it can report
+    batch = not isinstance(V, vectors.SparseRows)
+    nn_any = state.store.search(V, k=5 if detail else 3) if batch else None
     results = []
     for i, fp in enumerate(fps):
-        nn = nn_any[i]
+        nn = nn_any[i] if batch else state.store.search(take(V, i), k=5 if detail else 3)[0]
         own = state.store.search(take(V, i), k=3 if detail else 1, only_entity=fp.entity)[0]
         results.append({
             "fp": fp,
@@ -175,6 +214,7 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
         if detail:
             other = state.store.search(take(V, i), k=3, exclude_entity=fp.entity)[0]
             results[-1]["neighbours"] = {"any": _hits(nn), "same_identity": _hits(own), "other_identities": _hits(other)}
+        prog.tick(i + 1)
 
     # ---- OUTLIER hunt: nothing in the historical baseline looks like this.
     for r in results:
@@ -198,7 +238,8 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
     # signals (if required) and no near-exact match in the baseline: see Config.cluster_max_nn
     eligible = [(not cfg.cluster_require_signals or _cluster_signals(fp)) and r["nn_score"] < cfg.cluster_max_nn
                 for fp, r in zip(fps, results)]
-    for i, j in vectors.pairs_at_least(V, cfg.cluster_threshold):
+    prog.step("clusters", "Comparing live sessions with each other for CLUSTER groups", len(fps))
+    for i, j in vectors.pairs_at_least(V, cfg.cluster_threshold, tick=prog.tick):
         if ents[i] != ents[j] and eligible[i] and eligible[j]:
             parent[find(i)] = find(j)
     groups: dict[int, list[int]] = {}
@@ -250,7 +291,7 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
     learned = 0
     if learn:
         # a session already in the baseline (a re-scored run, an overlapping range) is not added twice
-        learned = extend_baseline(state, [r["session"] for r in results if not r["types"]])
+        learned = extend_baseline(state, [r["session"] for r in results if not r["types"]], prog)
 
     out = {
         "sessions": len(fps),
@@ -314,11 +355,11 @@ def _link_external_apps(anomalies: list[dict], results: list[dict]) -> None:
                                         f"credentials ({agg.display}, registered in tenant {agg.external_owner})"}
 
 
-def tune_scores(state: State) -> tuple[list[float], list[float]]:
+def tune_scores(state: State, prog: Progress | None = None) -> tuple[list[float], list[float]]:
     """Each baseline session's best match elsewhere in the baseline (leave-one-out), and its
     best match among other identities' sessions."""
     if isinstance(state.store, SparseStore):
-        return state.store.loo_cross()
+        return state.store.loo_cross(tick=silent(prog).tick)
     V = state.store.vectors
     ents = np.array([m["entity"] for m in state.store.meta])
     S = V @ V.T
@@ -329,7 +370,7 @@ def tune_scores(state: State) -> tuple[list[float], list[float]]:
     return [float(x) for x in loo], [float(x) for x in cross]
 
 
-def tune(state: State, outlier_pct: float = 0.5, margin: float = 0.02) -> dict:
+def tune(state: State, outlier_pct: float = 0.5, margin: float = 0.02, prog: Progress | None = None) -> dict:
     """Auto-tune the outlier threshold from the baseline's own leave-one-out NN scores.
 
     outlier: the `outlier_pct` percentile of each baseline session's best
@@ -345,7 +386,14 @@ def tune(state: State, outlier_pct: float = 0.5, margin: float = 0.02) -> dict:
     """
     if len(state.store) < 10:
         raise ValueError("need at least 10 baseline sessions to tune")
-    loo, cross = tune_scores(state)
+    prog = silent(prog)
+    prog.step("tune", "Auto-tuning: each baseline session against the rest (leave-one-out)", len(state.store))
+    return tune_from_scores(state, *tune_scores(state, prog), outlier_pct, margin)
+
+
+def tune_from_scores(state: State, loo: list[float], cross: list[float], outlier_pct: float = 0.5,
+                     margin: float = 0.02) -> dict:
+    """tune(), from scores tune_scores() has already computed."""
     return {
         "baseline_sessions": len(state.store),
         "loo_nn": {p: round(percentile(loo, p), 4) for p in (0.5, 1, 5, 50)},

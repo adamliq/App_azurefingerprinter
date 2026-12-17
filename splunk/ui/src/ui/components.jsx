@@ -74,6 +74,19 @@ export function DataTable({ columns, rows, onRowClick, selectedKey, rowKey = (r)
   );
 }
 
+export const fmtSecs = (s) => (s == null ? "–" : s < 10 ? `${Number(s).toFixed(1)} s` : s < 90 ? `${Math.round(s)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`);
+
+/** How long an engine run took, and each of its steps (the timing the Splunk commands return). */
+export function Timing({ timing }) {
+  if (!timing || timing.seconds == null) return null;
+  return (
+    <details class="fp-timing">
+      <summary>took {fmtSecs(timing.seconds)}</summary>
+      <ul class="fp-steps">{(timing.steps || []).map((s) => <li key={s.step}><span>{s.label}</span><span>{fmtSecs(s.seconds)}</span></li>)}</ul>
+    </details>
+  );
+}
+
 export const Empty = ({ title, children }) => <div class="fp-empty"><h2>{title}</h2><div>{children}</div></div>;
 
 export function Seg({ value, options, onChange }) {

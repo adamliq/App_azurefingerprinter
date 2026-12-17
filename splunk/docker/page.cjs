@@ -35,6 +35,27 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     await page.waitForTimeout(300);
     await page.waitForFunction(() => !document.querySelector(".fp-progress"), null, { timeout });
   };
+  // wait like idle(), noting what the progress panel showed: the engine's steps (data-step) and
+  // its texts, and a screenshot of the first panel that shows an engine step
+  const progress = {};
+  const watch = async (op, timeout = 600000) => {
+    const seen = { steps: new Set(), texts: [] };
+    progress[op] = seen;
+    const t0 = Date.now();
+    await page.waitForTimeout(150);
+    while (Date.now() - t0 < timeout) {
+      const p = await page.$(".fp-progress");
+      if (!p) break;
+      const step = await p.$eval("[data-step]", (e) => e.dataset.step).catch(() => null);
+      const text = (await p.textContent().catch(() => "")).replace(/\s+/g, " ").trim();
+      if (step && !seen.steps.size) await p.screenshot({ path: path.join(OUT, `progress-${op}.png`) }).catch(() => {});
+      if (step) seen.steps.add(step);
+      if (text && text !== seen.texts[seen.texts.length - 1]) seen.texts.push(text);
+      await page.waitForTimeout(150);
+    }
+    await idle(timeout);
+    return seen;
+  };
   const toastText = () => page.$$eval(".fp-toast", (ts) => ts.map((t) => t.textContent).join(" | "));
 
   await page.goto(`${BASE}/en-US/account/login`);
@@ -63,12 +84,15 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await ranges.getByLabel("Latest").fill(String(CUT));
   await ranges.getByLabel("Latest").press("Tab");
   await ranges.getByRole("button", { name: "Search Splunk" }).click();
-  await idle(600000);
+  await watch("collect-baseline");
   const loadedB = await ranges.textContent();
   // earliest=0 is all time: the range typed is the range searched
   check("Search Splunk collects the baseline range (entraprintcollect)", /Loaded\s*710\s*sessions from/.test(loadedB) && /Source\s*Splunk all time →/.test(loadedB), (loadedB.match(/Loaded[^]*?identities[^)]*\)?/) || [""])[0]);
   await page.getByRole("button", { name: "Build baseline" }).click();
-  await idle(600000);
+  const pb = await watch("build");
+  check("the progress panel follows the engine's steps while it builds (search.log)", pb.steps.size >= 1, [...pb.steps].join(" → ") || pb.texts.join(" | "));
+  const tookB = await ranges.textContent();
+  check("Search Splunk and Build show how long they took", (tookB.match(/took [\d.]+ s/g) || []).length >= 2, (tookB.match(/took [\d.]+ s/g) || []).join(", "));
   const built = await page.textContent(".fp-pills");
   check("Build baseline from what was collected (entraprintstate action=build)", new RegExp(`${NAME}\\s*·\\s*710\\s*sessions`).test(built), `${built.replace(/\s+/g, " ").trim()} | ${await toastText()}`);
   await page.getByRole("button", { name: "Append to baseline" }).click();
@@ -86,11 +110,13 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await det.getByLabel("Latest").fill("+10y");
   await det.getByLabel("Latest").press("Tab");
   await det.getByRole("button", { name: "Search Splunk" }).click();
-  await idle(600000);
+  await watch("collect-live");
   const loadedL = await det.textContent();
   check("Search Splunk collects the range to analyse", /Loaded\s*[\d,]+\s*sessions from/.test(loadedL) && !/Loaded\s*0\s/.test(loadedL), (loadedL.match(/Loaded[^]*?identities/) || [""])[0]);
   await page.getByRole("button", { name: "Analyse" }).click();
-  await idle(600000);
+  const pa = await watch("detect");
+  const all = Object.entries(progress).map(([k, v]) => `${k}: ${[...v.steps].join("→") || "–"}`).join("; ");
+  check("the progress panel follows the engine's steps on Search Splunk and Analyse too", progress["collect-baseline"].steps.size + progress["collect-live"].steps.size >= 1 && pa.steps.size >= 1, all);
   await page.waitForSelector(".fp-tiles", { timeout: 30000 });
   const tiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
   const n = Number((tiles["Anomalous sessions"] || "").replace(/,/g, ""));
@@ -193,7 +219,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
 
   check("no page errors", !errors.length, errors.join(" | "));
   await browser.close();
-  fs.writeFileSync(path.join(OUT, "page.json"), JSON.stringify({ checks, errors }, null, 1));
+  const prog = Object.fromEntries(Object.entries(progress).map(([k, v]) => [k, { steps: [...v.steps], texts: v.texts }]));
+  fs.writeFileSync(path.join(OUT, "page.json"), JSON.stringify({ checks, errors, progress: prog }, null, 1));
   const failed = checks.filter((c) => !c.ok);
   console.log(`${checks.length - failed.length} of ${checks.length} page checks passed`);
   process.exit(failed.length ? 1 : 0);

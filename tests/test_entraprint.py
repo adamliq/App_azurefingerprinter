@@ -1197,8 +1197,9 @@ def test_aggs_from_records_matches_files(tmp_path):
 
 
 def _chunked(script: Path, args: list[str], raws: list[str], env: dict, chunk: int = 50000,
-             latest: float = 0.0, user: str = "admin") -> list[dict]:
-    """Run a custom search command as Splunk does (search command protocol v2, chunked)."""
+             latest: float = 0.0, user: str = "admin", log: list | None = None) -> list[dict]:
+    """Run a custom search command as Splunk does (search command protocol v2, chunked). The
+    command's stderr (what Splunk copies into search.log) is appended to ``log`` if given."""
     import csv
     import io
     import os
@@ -1228,7 +1229,14 @@ def _chunked(script: Path, args: list[str], raws: list[str], env: dict, chunk: i
         assert "error" not in str(meta.get("inspector", "")).lower(), (meta, p.stderr.decode())
         rows += list(csv.DictReader(io.StringIO(body))) if body else []
     assert p.returncode == 0, p.stderr.decode()
+    if log is not None:
+        log.append(p.stderr.decode())
     return rows
+
+
+def _progress(text: str) -> list[dict]:
+    from entraprint.progress import TAG
+    return [json.loads(ln.split(TAG, 1)[1]) for ln in text.splitlines() if TAG in ln]
 
 
 def test_splunk_commands_match_cli(tmp_path):
@@ -1310,10 +1318,12 @@ def test_splunk_two_step_workflow(tmp_path):
     bin_ = root / "bin"
     braw = [json.dumps(r) for r in iter_records([base])][::-1]
     lraw = [json.dumps(r) for r in iter_records([live])][::-1]
+    log: list[str] = []
     st = lambda *a, user="admin": _chunked(bin_ / "entraprintstate.py", ["baseline=two", *a], [], env,  # noqa: E731
-                                           user=user)
+                                           user=user, log=log)
     collect = lambda purpose, raws, user="admin": _chunked(  # noqa: E731
-        bin_ / "entraprintcollect.py", [f"purpose={purpose}", "baseline=two"], raws, env, chunk=4000, user=user)
+        bin_ / "entraprintcollect.py", [f"purpose={purpose}", "baseline=two"], raws, env, chunk=4000, user=user,
+        log=log)
 
     # nothing collected yet
     assert st("action=dataset") == []
@@ -1328,6 +1338,19 @@ def test_splunk_two_step_workflow(tmp_path):
     one = _chunked(bin_ / "entraprintbaseline.py", ["baseline=one"], braw, env, chunk=4000)[0]
     assert (b["mode"], b["sessions"], b["added"]) == ("replace", "710", "710")
     assert b["outlier_threshold"] == one["outlier_threshold"]
+
+    # progress: each command reports its steps on stderr (search.log) and returns their timing
+    cp, bp = _progress(log[-2]), _progress(log[-1])
+    assert {p["op"] for p in cp} == {"collect"} and cp[-1]["step"] == "done"
+    assert [s[0] for s in cp[-1]["steps"]] == ["read", "save", "sessionize", "aggregate"]
+    assert cp[-1]["records"] == summ["records"] and cp[-1]["sessions"] == 710
+    assert summ["timing"]["seconds"] > 0 and [s["step"] for s in summ["timing"]["steps"]] == [s[0] for s in cp[-1]["steps"]]
+    steps = [s[0] for s in bp[-1]["steps"]]
+    assert {"load", "fingerprint", "embed", "tune", "save"} <= set(steps), steps
+    fp = [p for p in bp if p["step"] == "fingerprint"]
+    assert fp[0]["total"] == 710 and all(p["done"] <= p["total"] for p in fp)
+    timing = json.loads(b["timing"])
+    assert [s["step"] for s in timing["steps"]] == steps
 
     # append: the same sessions again add nothing; the thresholds stay
     a = st("action=build", "mode=append")[0]

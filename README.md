@@ -244,7 +244,8 @@ None of them is flagged.
   * the app's home page: fortiprint's page (overview, anomalies, identity graph, embedding map,
     vector store, light and dark) on those commands, so the baseline stays on the search head.
     It is used the same way: Search Splunk, then Build baseline (or Append); Search Splunk,
-    then Analyse (or Re-score, or fold the clean sessions into the baseline).
+    then Analyse (or Re-score, or fold the clean sessions into the baseline). While each runs,
+    the page shows the engine's step, count, rate and time left, and how long each step took.
     Its source is [`splunk/ui/`](splunk/ui/README.md);
   * an `entraprint_base` macro for your index and sourcetype;
   * an overview dashboard.

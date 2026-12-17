@@ -127,6 +127,15 @@ a threshold override decides what is clean for that run but is not saved. Event 
 through the CLI instead (`entraprint baseline LOG... --state DIR`); copy the state directory to
 `$SPLUNK_HOME/var/lib/entraprint/<baseline>/` to use it here.
 
+**Progress.** While Search Splunk, Build baseline, Append, Analyse, Re-score or Auto-tune run,
+the panel at the bottom right shows the engine's own step (reading records, cutting sessions,
+fingerprinting, embedding, nearest neighbours, clusters, tuning, triage, saving), how far it is
+(done / total, the rate, about how long is left), what it has found so far (records, sign-ins,
+sessions, identities) and the steps done with their seconds, with the Splunk job's own state
+below. The commands write these lines to stderr, which Splunk copies into the job's search.log
+while it runs; the page reads that log as it waits. Afterwards each result shows *took N s*, which
+opens to the time of each step.
+
 The browser keeps only the last run, in page memory (gone on reload), and its preferences
 (baseline name, base search, time ranges, theme) in `localStorage`. The page is the
 `pages/splunk_ui_app.html` view type of Splunk 10.4 and later. On older Splunk, open

@@ -72,3 +72,19 @@ test("pca2 and store statistics", () => {
   assert.equal(st.nnz_histogram.reduce((a, [, c]) => a + c, 0), 40);
   assert.equal(st.posting_hist.counts.reduce((a, b) => a + b, 0), st.dims_used);
 });
+
+test("progress: the newest ENTRAPRINT_PROGRESS line of a search.log", async () => {
+  const { lastProgress } = await import("../src/app/engine.js");
+  const log = [
+    "12-17-2026 10:00:00.100 INFO  SearchParser - PARSING: | entraprintstate action=build",
+    '12-17-2026 10:00:01.000 ERROR ChunkedExternProcessor [1 ChunkedExternProcessorStderrLogger] - stderr: ENTRAPRINT_PROGRESS {"op":"build","step":"load","label":"Loading","done":null,"total":null,"elapsed":0.1,"steps":[]}',
+    '12-17-2026 10:00:02.000 ERROR ChunkedExternProcessor [1 ChunkedExternProcessorStderrLogger] - stderr: ENTRAPRINT_PROGRESS {"op":"build","step":"embed","label":"Embedding","done":300,"total":700,"elapsed":1.5,"steps":[["load","Loading",0.2]],"sessions":700}',
+    "12-17-2026 10:00:02.100 INFO  SearchStatusEnforcer - state=RUNNING",
+  ].join("\n");
+  const p = lastProgress(log);
+  assert.equal(p.step, "embed");
+  assert.equal(p.done, 300);
+  assert.deepEqual(p.steps, [["load", "Loading", 0.2]]);
+  assert.equal(lastProgress("no progress here"), null);
+  assert.equal(lastProgress("ENTRAPRINT_PROGRESS {broken"), null);
+});

@@ -7,7 +7,10 @@ moved from FortiGate hosts to Entra ID identities. fortiprint runs its engine in
 Here the engine stays in Python on the search head, and `src/app/engine.js` answers the same
 `engine.call(name, args)` calls by running the app's search commands. As on fortiprint's page,
 collecting data (Search Splunk) and using it (Build baseline, Append, Analyse, Re-score) are
-separate steps; the collected records stay on the search head, per Splunk user:
+separate steps; the collected records stay on the search head, per Splunk user. While a long
+call runs, `EngineClient.search(…, {follow: true})` also reads the job's `search.log` each poll
+(`rest.js` `jobLog`) and sends the newest `ENTRAPRINT_PROGRESS` line the engine wrote with each
+progress event; `app.jsx` shows its step, count, rate, time left and finished steps:
 
 | Call | Search |
 |---|---|

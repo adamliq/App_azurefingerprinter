@@ -22,6 +22,15 @@ import { buildGraph, columnsLayout, forceLayout } from "./graph.js";
 import { pca2, umapLayout, sparseStats } from "./project.js";
 
 const PREFS_KEY = "entraprint:prefs";
+const PROGRESS_TAG = "ENTRAPRINT_PROGRESS ";
+
+/** The newest progress line the engine wrote to the job's search.log (entraprint/progress.py), or null. */
+export function lastProgress(log) {
+  const at = log.lastIndexOf(PROGRESS_TAG);
+  if (at < 0) return null;
+  const end = log.indexOf("\n", at);
+  try { return JSON.parse(log.slice(at + PROGRESS_TAG.length, end < 0 ? undefined : end)); } catch { return null; }
+}
 export const DEFAULT_SETTINGS = {
   baseline: "default",
   baseSearch: "`entraprint_base`",
@@ -88,16 +97,28 @@ export class EngineClient {
   }
 
   /** Run one search and return its rows. */
-  async search(spl, { earliest, latest, op = "search", phase = "Splunk search" } = {}) {
+  /**
+   * Run one search and return its rows. With follow, the engine's own progress (the step it is
+   * on, its count, the steps done and their seconds) is read from the job's search.log while
+   * it runs and sent with each progress event as `engine`.
+   */
+  async search(spl, { earliest, latest, op = "search", phase = "Splunk search", follow = false } = {}) {
     if (!this.env.inSplunk) throw new Error("Open this page inside Splunk Web: the engine runs as Splunk search commands.");
     const ctl = new AbortController();
     this.abort = ctl;
     const pages = [];
+    let engine = null, job = null;
+    const t0 = Date.now();
+    const emit = (done, total, text) => this._emit({ type: "progress", op, done, total, phase: text, engine, job, wall: (Date.now() - t0) / 1000 });
     try {
       const r = await this.client.run(spl, {
         earliest, latest, signal: ctl.signal, onPage: (p) => pages.push(p),
-        onProgress: (p) => this._progress(op, p.state === "FETCHING" ? p.fetched : Math.round(100 * (p.progress || 0)),
-          p.state === "FETCHING" ? p.results : 100, p.state === "FETCHING" ? "reading results" : `${phase} · ${(p.state || "").toLowerCase()}${p.events ? ` · ${p.events.toLocaleString()} events` : ""}`),
+        onLog: follow ? (log) => { const e = lastProgress(log); if (e) engine = e; } : undefined,
+        onProgress: (p) => {
+          if (p.state !== "FETCHING") job = { state: p.state, events: p.events, scanned: p.scanned, results: p.results, progress: p.progress };
+          emit(p.state === "FETCHING" ? p.fetched : Math.round(100 * (p.progress || 0)),
+            p.state === "FETCHING" ? p.results : 100, p.state === "FETCHING" ? "reading results" : `${phase} · ${(p.state || "").toLowerCase()}${p.events ? ` · ${p.events.toLocaleString()} events` : ""}`);
+        },
       });
       for (const w of r.warnings) this.log("warn", w);
       return rowsOf(pages);
@@ -201,7 +222,7 @@ export class EngineClient {
 
   // ---- step 1: collect (Search Splunk)
   async m_loadSplunk({ purpose, earliest, latest }) {
-    const rows = await this.search(this.spl().collect(purpose), { earliest, latest, op: "loadSplunk", phase: `Searching Splunk for the ${purpose === "baseline" ? "baseline" : "data to analyse"}` });
+    const rows = await this.search(this.spl().collect(purpose), { earliest, latest, op: "loadSplunk", follow: true, phase: `Searching Splunk for the ${purpose === "baseline" ? "baseline" : "data to analyse"}` });
     if (!rows.length) throw new Error("entraprintcollect returned no row");
     const ds = JSON.parse(rows[0].json);
     ds.source = { ...ds.source, range: [earliest, latest] };
@@ -213,14 +234,16 @@ export class EngineClient {
   // ---- step 2: baseline
   async m_buildBaseline({ mode = "replace" } = {}) {
     if (!this.datasets.baseline?.sessions) throw new Error("Search Splunk for the baseline range first");
-    const rows = await this.state(`action=build mode=${mode === "append" ? "append" : "replace"}`, { op: "buildBaseline", phase: mode === "append" ? "Adding to the baseline on the search head" : "Building the baseline on the search head" });
+    const rows = await this.state(`action=build mode=${mode === "append" ? "append" : "replace"}`, { op: "buildBaseline", follow: true, phase: mode === "append" ? "Adding to the baseline on the search head" : "Building the baseline on the search head" });
     this.tuneResult = null; this.vectors = null;
     if (!rows.length) throw new Error("The baseline build returned no row");
-    return rows[0];
+    const r = rows[0];
+    try { r.timing = JSON.parse(r.timing); } catch { r.timing = null; }
+    return r;
   }
 
   m_tune({ outlierPct = 0.5, margin = 0.02 } = {}) {
-    return this.state(`action=tune outlier_pct=${Number(outlierPct)} margin=${Number(margin)}`, { op: "tune", phase: "Tuning on the search head" })
+    return this.state(`action=tune outlier_pct=${Number(outlierPct)} margin=${Number(margin)}`, { op: "tune", follow: true, phase: "Tuning on the search head" })
       .then((rows) => { this.tuneResult = JSON.parse(rows[0].json); this.tuneResult.at *= 1000; return this.tuneResult; });
   }
 
@@ -231,7 +254,7 @@ export class EngineClient {
     if (learn && !rescore) args += " learn=t";
     if (outlier !== undefined && outlier !== "" && outlier !== null) args += ` outlier_threshold=${Number(outlier)}`;
     if (cluster !== undefined && cluster !== "" && cluster !== null) args += ` cluster_threshold=${Number(cluster)}`;
-    const rows = await this.state(args, { op: "detect", phase: rescore ? "Re-scoring on the search head" : "Detecting on the search head" });
+    const rows = await this.state(args, { op: "detect", follow: true, phase: rescore ? "Re-scoring on the search head" : "Detecting on the search head" });
     const run = this.buildRun(rows);
     if (rescore) run.summary.source = { ...run.summary.source, rescored: true };
     if (run.summary.learned) { this.vectors = null; this.log("info", `${run.summary.learned} clean sessions added to the baseline`); }
@@ -263,7 +286,7 @@ export class EngineClient {
         at, baseline: meta.baseline, records: meta.records, skipped: meta.skipped, sessions: results.length, anomalies: anomalies.length,
         outliers: anomalies.filter((a) => a.types.includes("OUTLIER")).length, clusters: clusters.size,
         identities: new Set(anomalies.map((a) => a.entity)).size, thresholds: meta.thresholds,
-        learned: meta.learned || 0, source,
+        learned: meta.learned || 0, timing: meta.timing || null, source,
       },
     };
     return this.run;

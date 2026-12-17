@@ -218,7 +218,8 @@ main("{command}")
 
 # The engine modules the commands need (not the CLI, the generators or the Event Hub consumer).
 ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "datasets", "embed",
-                  "engine", "fingerprint", "graph", "parser", "sessionize", "splunk_commands", "store", "uidata", "vectors")
+                  "engine", "fingerprint", "graph", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
+                  "vectors")
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 
@@ -513,6 +514,10 @@ then pick a recent range, press Search Splunk, then Analyse. Look at the result 
 overview, an anomaly list with each session's triage, signals, fingerprint, nearest baseline
 sessions and sign-ins, an identity graph, an embedding map and the baseline's vector store.
 Every analysis runs on the search head; the page keeps the last run in memory only.
+While Search Splunk, Build baseline, Analyse or Auto-tune run, the progress panel shows the
+engine's own step, its count, rate and time left, and the steps done with their seconds (the
+commands write them to stderr, which Splunk copies into the job's search.log); afterwards each
+result says how long it took, step by step.
 Search Splunk runs `entraprintcollect purpose=baseline|live`, which keeps the parsed records
 for your Splunk user in $SPLUNK_HOME/var/lib/entraprint/.datasets/. The next step reads them,
 so building, analysing again with other thresholds ("Re-score") or appending does not search

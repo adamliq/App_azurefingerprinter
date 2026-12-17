@@ -64,9 +64,10 @@ def load(p: Path) -> tuple[Records, int, dict]:
     return r, body["skipped"], {**body["source"], "saved": body["saved"]}
 
 
-def summary(purpose: str, records: Records, skipped: int, source: dict, cfg: Config | None = None) -> dict:
+def summary(purpose: str, records: Records, skipped: int, source: dict, cfg: Config | None = None,
+            prog=None) -> dict:
     """What the page shows under "Loaded": sessions, identities, span, warnings."""
-    aggs = records.aggs(cfg or Config())
+    aggs = records.aggs(cfg or Config(), prog)
     kinds: dict[str, int] = {}
     for e in {(a.entity, a.kind) for a in aggs}:
         kinds[e[1]] = kinds.get(e[1], 0) + 1

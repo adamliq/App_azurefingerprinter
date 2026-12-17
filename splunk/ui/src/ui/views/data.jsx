@@ -1,6 +1,6 @@
 import { useContext, useState, useEffect } from "preact/hooks";
 import { Ctx } from "../app.jsx";
-import { Card, CopyButton } from "../components.jsx";
+import { Card, CopyButton, Timing } from "../components.jsx";
 import { fmtNum, fmtTime, fmtWhen } from "../format.js";
 
 const PRESETS = {
@@ -39,7 +39,7 @@ function DatasetSummary({ ds }) {
     <dl class="fp-kv" style={{ margin: "10px 0" }}>
       <dt>Loaded</dt><dd><b>{fmtNum(ds.sessions)}</b> sessions from <b>{fmtNum(ds.identities)}</b> identities{ds.kinds && Object.keys(ds.kinds).length ? ` (${kindsText(ds.kinds)})` : ""}</dd>
       {ds.from && <><dt>Span</dt><dd>{fmtTime(ds.from)} → {fmtTime(ds.to)}</dd></>}
-      <dt>Source</dt><dd>Splunk {range} (job {src.sid || "–"}, {fmtNum(ds.records)} records → {fmtNum(ds.signins)} sign-ins, {fmtNum(ds.audits)} audit events) · searched {fmtWhen((src.saved || src.at) * 1000)}</dd>
+      <dt>Source</dt><dd>Splunk {range} (job {src.sid || "–"}, {fmtNum(ds.records)} records → {fmtNum(ds.signins)} sign-ins, {fmtNum(ds.audits)} audit events) · searched {fmtWhen((src.saved || src.at) * 1000)} <Timing timing={ds.timing} /></dd>
       {ds.warnings?.length > 0 && <><dt>Warnings</dt><dd class="fp-warntext">{ds.warnings.map((w) => <div key={w}>⚠ {w}</div>)}</dd></>}
     </dl>
   );
@@ -128,7 +128,7 @@ export function DataView() {
         {env.inSplunk && <div class="fp-row" style={{ marginTop: "8px" }}>
           <button class="fp-btn primary" type="button" disabled={!dsB?.sessions} onClick={() => build("replace")}>Build baseline</button>
           <button class="fp-btn" type="button" disabled={!dsB?.sessions || !b.sessions} onClick={() => build("append")}>Append to baseline</button>
-          {built && <span class="fp-small fp-muted">{built.mode === "append" ? `${fmtNum(Number(built.added))} sessions added (${fmtNum(Number(built.before))} → ${fmtNum(Number(built.sessions))})` : `${fmtNum(Number(built.sessions))} sessions, ${fmtNum(Number(built.identities))} identities · outlier threshold ${built.outlier_threshold}`}</span>}
+          {built && <span class="fp-small fp-muted">{built.mode === "append" ? `${fmtNum(Number(built.added))} sessions added (${fmtNum(Number(built.before))} → ${fmtNum(Number(built.sessions))})` : `${fmtNum(Number(built.sessions))} sessions, ${fmtNum(Number(built.identities))} identities · outlier threshold ${built.outlier_threshold}`} <Timing timing={built.timing} /></span>}
         </div>}
       </Card>
 
@@ -137,7 +137,7 @@ export function DataView() {
           <span>Outlier <b>{cfg?.outlier_threshold ?? "–"}</b> · Cluster <b>{cfg?.cluster_threshold ?? "–"}</b></span>
           <button class="fp-btn" type="button" disabled={b.sessions < 10} onClick={async () => { const t = await runOp("tune", {}).catch(() => null); if (t) setTuned(t); }}>Auto-tune from baseline</button>
           {tuned && <>
-            <span class="fp-muted">suggested outlier <b>{tuned.suggested_outlier_threshold}</b></span>
+            <span class="fp-muted">suggested outlier <b>{tuned.suggested_outlier_threshold}</b> <Timing timing={tuned.timing} /></span>
             <button class="fp-btn sm" type="button" title="Needs admin_all_objects" onClick={() => runOp("setConfig", { cfg: { outlier_threshold: tuned.suggested_outlier_threshold } }).then(() => toast("Saved to the baseline")).catch(() => {})}>Apply to the baseline</button>
             <button class="fp-btn sm" type="button" onClick={() => { setOver((o) => ({ ...o, outlier: String(tuned.suggested_outlier_threshold) })); toast("Set as this page's override for the next run"); }}>Use for the next run</button>
           </>}
@@ -171,7 +171,7 @@ export function DataView() {
             {!b.sessions && <span class="fp-muted fp-small">Build a baseline first.</span>}
             {run && dsL?.sessions > 0 && <button class="fp-btn sm" type="button" onClick={() => detect(true)}>Re-score last run</button>}
           </div>
-          {run && <p class="fp-small fp-muted" style={{ margin: "6px 0 0" }}>last run: {fmtNum(run.summary.sessions)} sessions, {fmtNum(run.summary.anomalies)} anomalies{run.summary.learned ? `, ${fmtNum(run.summary.learned)} learned` : ""}{run.summary.source?.range ? ` · ${run.summary.source.range[0]} → ${run.summary.source.range[1]}` : ""}{run.summary.source?.rescored ? " · re-scored" : ""}</p>}
+          {run && <p class="fp-small fp-muted" style={{ margin: "6px 0 0" }}>last run: {fmtNum(run.summary.sessions)} sessions, {fmtNum(run.summary.anomalies)} anomalies{run.summary.learned ? `, ${fmtNum(run.summary.learned)} learned` : ""}{run.summary.source?.range ? ` · ${run.summary.source.range[0]} → ${run.summary.source.range[1]}` : ""}{run.summary.source?.rescored ? " · re-scored" : ""} <Timing timing={run.summary.timing} /></p>}
         </>}
       </Card>
 

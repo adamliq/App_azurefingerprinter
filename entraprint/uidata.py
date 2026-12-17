@@ -11,7 +11,8 @@ import time
 from pathlib import Path
 
 from .analyst import build_prompt
-from .engine import Records, State, tune as tune_state, tune_scores
+from .engine import Records, State, tune_from_scores, tune_scores
+from .progress import silent
 from .vectors import row_items
 
 
@@ -97,12 +98,15 @@ def state_sessions(st: State, text: bool = False):
         yield row
 
 
-def state_tune(st: State, outlier_pct: float = 0.5, margin: float = 0.02) -> dict:
-    """Threshold tuning with its histograms (entraprintstate action=tune)."""
+def state_tune(st: State, outlier_pct: float = 0.5, margin: float = 0.02, prog=None) -> dict:
+    """Threshold tuning with its histograms (entraprintstate action=tune). The leave-one-out
+    scores are computed once, for the suggestion and the histograms."""
     if len(st.store) < 10:
         raise ValueError("need at least 10 baseline sessions to tune")
-    loo, cross = tune_scores(st)
-    t = tune_state(st, outlier_pct, margin)
+    prog = silent(prog)
+    prog.step("tune", "Each baseline session against the rest (leave-one-out)", len(st.store))
+    loo, cross = tune_scores(st, prog)
+    t = tune_from_scores(st, loo, cross, outlier_pct, margin)
     t.update({"loo_hist": _hist(loo), "cross_hist": _hist(cross), "params": {"outlierPct": outlier_pct,
               "margin": margin}, "at": time.time(), "current": {"outlier": st.cfg.outlier_threshold,
               "cluster": st.cfg.cluster_threshold},

@@ -70,8 +70,9 @@ def take(V, i: int):
     return out
 
 
-def pairs_at_least(V, threshold: float) -> list[tuple[int, int]]:
-    """(i, j), i < j, of rows with cosine >= threshold, in row-major order."""
+def pairs_at_least(V, threshold: float, tick=None) -> list[tuple[int, int]]:
+    """(i, j), i < j, of rows with cosine >= threshold, in row-major order. tick(i) after each
+    row of the sparse path."""
     if not isinstance(V, SparseRows):
         S = V @ V.T
         ii, jj = np.where(np.triu(S, 1) >= threshold)
@@ -90,6 +91,8 @@ def pairs_at_least(V, threshold: float) -> list[tuple[int, int]]:
         out.extend((i, o) for o, parts in sorted(acc.items()) if f32(math.fsum(parts)) >= threshold)
         if threshold <= 0.0:  # rows sharing no column have cosine 0
             out.extend((i, o) for o in range(i + 1, len(V)) if o not in acc)
+        if tick:
+            tick(i + 1)
     return sorted(out)
 
 
@@ -215,8 +218,9 @@ class SparseStore:
             out.append([(s, self.meta[i]) for s, i in scored[:k]])
         return out
 
-    def loo_cross(self) -> tuple[list[float], list[float]]:
-        """Each row's best match among the other rows, and among other identities' rows."""
+    def loo_cross(self, tick=None) -> tuple[list[float], list[float]]:
+        """Each row's best match among the other rows, and among other identities' rows.
+        tick(i) after each row."""
         self._ensure()
         n = len(self.rows)
         ents = [m["entity"] for m in self.meta]
@@ -238,6 +242,8 @@ class SparseStore:
             c = max(c, 0.0) if zero_cross else c
             if math.isfinite(c):
                 cross.append(c)
+            if tick:
+                tick(i + 1)
         return loo, cross
 
     def save(self, directory: Path) -> None:

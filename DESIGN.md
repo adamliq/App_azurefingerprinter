@@ -644,6 +644,18 @@ computed on the page from those rows. The browser holds the last run in memory a
 preferences, never the baseline. Changing a baseline's thresholds from the page needs
 `admin_all_objects`, because the scheduled alert reads them too.
 
+**Progress.** A search job reports only its own state (parsing, running, events scanned), not
+what a custom command is doing, and a chunked command cannot add job messages while it runs.
+But Splunk copies a chunked command's stderr into the job's `search.log` as it is written, and
+the log can be read while the job runs (`GET search/jobs/<sid>/search.log`). So the commands
+report through `entraprint/progress.py`: each step (read, sessionize, aggregate, fingerprint,
+embed, neighbours, clusters, tune, triage, save) writes one `ENTRAPRINT_PROGRESS {json}` line
+when it starts and then at most every half second with its count, the facts known so far
+(records, sessions, identities) and the finished steps with their seconds. The page polls the
+log with the job status every 750 ms and shows the newest line: the step, done / total, the
+rate, the time left, and the steps done. Each command's result also carries the timing
+(`timing`), which the page shows next to the result. The CLI reports nothing (`silent`).
+
 The hourly alert searches 25 hours and reports the sessions that ended in the last hour
 (`recent=3600`). Sessions are therefore rebuilt with their context. A session still running
 at the hour mark is reported again an hour later under the same `session_id`, which the alert's

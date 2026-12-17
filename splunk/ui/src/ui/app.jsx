@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "preact/hooks";
 import { createContext } from "preact";
 import { fmtNum, fmtWhen } from "./format.js";
+import { fmtSecs } from "./components.jsx";
 import { OverviewView } from "./views/overview.jsx";
 import { AnomaliesView } from "./views/anomalies.jsx";
 import { GraphView } from "./views/graph.jsx";
@@ -20,6 +21,53 @@ const OP_LABEL = {
   status: "Reading the baseline", loadSplunk: "Searching Splunk", buildBaseline: "Building baseline", detect: "Detecting anomalies", tune: "Tuning thresholds",
   graph: "Laying out graph", embeddingMap: "Projecting embeddings", setConfig: "Saving thresholds", query: "Searching",
 };
+
+const FACTS = [["records", "records"], ["signins", "sign-ins"], ["audits", "audit events"], ["skipped", "skipped"],
+  ["sessions", "sessions"], ["identities", "identities"], ["baseline_sessions", "in baseline"], ["already_in_baseline", "already in baseline"]];
+
+/** The progress panel: the engine's own step and counts when it reports them (Splunk), else the job status. */
+function ProgressBody({ op }) {
+  const e = op.engine && op.engine.step !== "done" ? op.engine : null;
+  if (!e) {
+    return (
+      <>
+        <div class={`track ${op.total ? "" : "indeterminate"}`}><i style={{ width: op.total ? `${Math.min(100, (100 * op.done) / op.total)}%` : "30%" }} /></div>
+        <div class="fp-small fp-muted">{op.phase}{op.total && op.phase === "reading results" ? ` · ${fmtNum(op.done)} / ${fmtNum(op.total)}` : ""}</div>
+        {op.engine && <StepList steps={op.engine.steps} />}
+      </>
+    );
+  }
+  const stepSecs = Math.max(0.01, e.elapsed - (e.steps || []).reduce((a, s) => a + s[2], 0));
+  const has = e.total > 0 && e.done != null;
+  const rate = has && e.done > 0 ? e.done / stepSecs : 0;
+  const left = rate ? (e.total - e.done) / rate : null;
+  const facts = FACTS.filter(([k]) => e[k] != null).map(([k, l]) => `${fmtNum(e[k])} ${l}`);
+  return (
+    <>
+      <div class="fp-small" data-step={e.step}><b>{e.label}</b>{(e.steps || []).length ? <span class="fp-muted"> · step {(e.steps || []).length + 1}</span> : null}</div>
+      <div class={`track ${has ? "" : "indeterminate"}`}><i style={{ width: has ? `${Math.min(100, (100 * e.done) / e.total)}%` : "30%" }} /></div>
+      <div class="fp-small fp-muted">
+        {has ? `${fmtNum(e.done)} / ${fmtNum(e.total)}${rate ? ` · ${fmtNum(Math.round(rate))}/s` : ""}${left != null ? ` · about ${fmtSecs(left)} left` : ""}`
+          : e.done ? `${fmtNum(e.done)} so far` : "working"}
+        {` · ${fmtSecs(e.elapsed)} in all`}
+      </div>
+      {facts.length > 0 && <div class="fp-small fp-muted">{facts.join(" · ")}</div>}
+      <StepList steps={e.steps} />
+      {op.job && <div class="fp-small fp-muted fp-job">Splunk job {(op.job.state || "").toLowerCase()}{op.job.events ? ` · ${fmtNum(op.job.events)} events` : ""}</div>}
+    </>
+  );
+}
+
+function StepList({ steps }) {
+  if (!steps || !steps.length) return null;
+  const shown = steps.slice(-6);
+  return (
+    <ul class="fp-steps">
+      {steps.length > shown.length && <li class="fp-muted">… {steps.length - shown.length} earlier</li>}
+      {shown.map(([name, label, s]) => <li key={name + s}><span>✓ {label}</span><span>{fmtSecs(s)}</span></li>)}
+    </ul>
+  );
+}
 
 export function App({ engine, env }) {
   const [status, setStatus] = useState(null);
@@ -49,7 +97,7 @@ export function App({ engine, env }) {
   useEffect(() => { try { localStorage.setItem("entraprint:theme", theme); } catch { /* storage blocked */ } }, [theme]);
 
   useEffect(() => engine.on((ev) => {
-    if (ev.type === "progress") setOp((o) => (o ? { ...o, done: ev.done, total: ev.total, phase: ev.phase } : o));
+    if (ev.type === "progress") setOp((o) => (o ? { ...o, done: ev.done, total: ev.total, phase: ev.phase, engine: ev.engine || null, job: ev.job || null, wall: ev.wall } : o));
     if (ev.type === "log") {
       logs.current = [...logs.current.slice(-200), ev];
       if (ev.level === "warn" || ev.level === "error") toast(ev.message, ev.level);
@@ -146,8 +194,7 @@ export function App({ engine, env }) {
             <b>{OP_LABEL[op.name] || op.name}</b>
             <button class="fp-btn sm" type="button" onClick={() => engine.cancel()}>Cancel</button>
           </div>
-          <div class={`track ${op.total ? "" : "indeterminate"}`}><i style={{ width: op.total ? `${Math.min(100, (100 * op.done) / op.total)}%` : "30%" }} /></div>
-          <div class="fp-small fp-muted">{op.phase}{op.total && op.phase === "reading results" ? ` · ${fmtNum(op.done)} / ${fmtNum(op.total)}` : ""}</div>
+          <ProgressBody op={op} />
         </div>
       )}
       <div class="fp-toasts">{toasts.map((t) => <div key={t.id} class={`fp-toast ${t.level}`} role="alert">{t.message}</div>)}</div>
