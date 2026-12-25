@@ -1561,12 +1561,15 @@ def test_threat_ips_block(tmp_path):
         assert (r["verdict"], r["risk_score"], r["findings"]) == (sc["verdict"], sc["risk_score"], sc["findings"])
         assert {k: r[k] for k in sc["profile"]} == sc["profile"]
         # the scan carries the same time lapse of the IP's sign-ins
-        cols = slice(1, 12)
+        cols = slice(1, TL_COLS.index("sessions_started"))
         assert [x[cols] for x in sc["timeline"]["rows"] if x[1]] == [x[cols] for x in r["timeline"]["rows"] if x[1]]
     # blocks: first block, time to block, successes after it
     blocked = [r for r in blk["rows"] if r["blocked"]]
     assert blocked and all(r["time_to_block"] >= 0 and r["block_code"] in BLOCK_CODES for r in blocked)
-    assert t["success_after_block"] == sum(r["success_after_block"] for r in blk["rows"]) + 0
+    assert all(r["success_after_block"] <= r["ip_success_after_block"] for r in blk["rows"])
+    assert all(r["identities_after_block"] <= len({s.entity for s in live.signins if s.ip == r["ip"]
+                                                   and s.error_code in BLOCK_CODES}) for r in blocked)
+    assert t["detected_ips"] >= 1 and sum(t["detected_by"].values()) == t["detected_ips"]
     # time lapse: the columns add up to the row's counts; every bucket inside the row's span
     for r in blk["rows"]:
         tl = r["timeline"]
@@ -1612,12 +1615,17 @@ def test_threat_ips_caps_and_counters(tmp_path, monkeypatch):
 
 def test_threat_ips_baseline_ip_history(tmp_path):
     """The baseline remembers its IPs and networks (state.ext["ipseen"], bounded); a learning run
-    never makes its own IPs returning, so re-scoring gives the same classes; an older baseline falls
-    back to the identities' IPs; an IP scan run has a block for the scanned IP only."""
+    never makes its own IPs (or networks) known, so learning, not learning and re-scoring give the
+    same classes; an older baseline falls back to the identities' IPs; an IP scan run has a block for
+    the scanned IP only."""
     from entraprint import enrich, ipstats
     from entraprint.engine import State, detect
     from entraprint.ipscan import scan
+    plain = _ips_run(tmp_path / "plain")[0]
     blk, state, live, aggs, base = _ips_run(tmp_path, learn=True)
+    classes = {r["ip"]: (r["baseline"], r["seen_ok"]) for r in plain["rows"]}
+    assert {r["ip"]: (r["baseline"], r["seen_ok"]) for r in blk["rows"]} == classes
+    assert {"returning", "new", "new_in_known_net"} <= {c for c, _ in classes.values()}
     seen = state.ext["ipseen"]
     assert set(seen["ips"]) >= {ipstats.norm(s.ip) for s in base.signins}
     assert "203.0.113.0/24" in seen["nets"] and seen["evicted"] == {"ips": 0, "nets": 0}
@@ -1659,3 +1667,85 @@ def test_threat_ips_timeline_step():
     # every step divides the larger ones (the page re-bins exactly)
     steps = [60, 300, 900, 3600, 86400]
     assert all(b % a == 0 for i, a in enumerate(steps) for b in steps[i:])
+
+
+def test_threat_ips_old_baseline_seeded_on_learn(tmp_path):
+    """A baseline that predates its IP history (no ext["ipseen"]): its first learning run seeds the
+    history from the identities' IPs before folding the window in, so no class gets worse, and the
+    source says the history is partial."""
+    from entraprint import enrich
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config()
+    aggs = live.aggs(cfg)
+
+    def run(learn):
+        st = build_baseline(base.aggs(cfg), cfg)
+        st.ext.pop("ipseen")
+        rep = enrich.finish(detect(aggs, st, detail=True, learn=learn),
+                            enrich.Context(cfg, st, aggs, live.signins, learn=learn))
+        return rep["blocks"]["ips"], st
+    old, _ = run(False)
+    learned, st = run(True)
+    assert old["baseline_source"] == "profiles" and learned["baseline_source"] == "profiles+ext"
+    assert st.ext["ipseen"]["seeded"]["ips"] >= 1
+    assert {r["ip"]: r["baseline"] for r in learned["rows"]} == {r["ip"]: r["baseline"] for r in old["rows"]}
+    # and the next run (learning again, from the saved state) keeps them
+    again = enrich.finish(detect(aggs, st), enrich.Context(cfg, st, aggs, live.signins))["blocks"]["ips"]
+    assert {r["ip"]: r["baseline"] for r in again["rows"]} == {r["ip"]: r["baseline"] for r in old["rows"]}
+
+
+def _si(ts, entity, ip, code=0, **kw):
+    from entraprint.parser import SignIn
+    return SignIn(ts=ts, id=f"{entity}-{ts}", category="SignInLogs", kind="user", entity=entity, display=entity,
+                  app_id="a", app="Office", resource_id="r", resource="Graph", ip=ip, asn=64500, country="AU",
+                  client="Browser", interactive=True, error_code=code, **kw)
+
+
+def _ips_block(signins, state=None):
+    from types import SimpleNamespace
+    from entraprint import ipstats
+    ctx = SimpleNamespace(cfg=Config(), mode="full", target=None, signins=signins, state=state, aggs=[], prog=None)
+    return ipstats.build({"anomalies": []}, ctx)
+
+
+def test_threat_ips_success_after_block_is_per_identity():
+    """A block refuses one identity's sign-in, not the IP: on a shared IP, user A's Conditional
+    Access block does not make user B's later success a success after a block; A's own does."""
+    t = 1_800_000_000.0
+    xs = [_si(t, "a@x", "198.51.100.9", 53003), _si(t + 60, "b@x", "198.51.100.9"),
+          _si(t + 120, "b@x", "198.51.100.9"), _si(t + 600, "a@x", "198.51.100.9")]
+    blk = _ips_block(xs)
+    r = blk["rows"][0]
+    assert (r["blocked"], r["block_code"], r["success_after_block"], r["identities_after_block"]) == (1, 53003, 1, 1)
+    assert r["ip_success_after_block"] == 3
+    assert blk["totals"]["success_after_block"] == 1 and blk["totals"]["ip_success_after_block"] == 3
+    assert sum(blk["compare"]["metrics"]["success_after_block"]) == 1
+
+
+def test_threat_ips_days_mode_and_networks():
+    """A window over 2 days is per day; the tiles compare the last 24 h with the 24 h before (not a
+    partial calendar day). IPv6 groups by /48, IPv4-mapped IPv6 as its IPv4 /24; 700016 is app
+    probing, not an unknown account."""
+    from entraprint import ipstats
+    hi = 1_800_000_000.0 - 1_800_000_000.0 % 86400 + 300   # 00:05 UTC
+    xs = [_si(hi - 3 * 86400, "a@x", "2001:db8:1:2::5"), _si(hi - 30 * 3600, "a@x", "2001:db8:1:ff::9"),
+          _si(hi - 3600, "a@x", "::ffff:192.0.2.7", 700016), _si(hi, "b@x", "192.0.2.8", 50034)]
+    blk = _ips_block(xs)
+    assert blk["unit"] == "day" and len(blk["series"]["sign_ins"]) == blk["buckets"] == 4
+    cmp = blk["compare"]
+    assert cmp["mode"] == "days" and cmp["ranges"] == [[hi - 2 * 86400, hi - 86400], [hi - 86400, hi]]
+    assert cmp["metrics"]["sign_ins"] == [1, 2] and cmp["labels"] == ["previous 24 h", "last 24 h"]
+    assert ipstats.net_of("2001:db8:1:2::5") == ipstats.net_of("2001:db8:1:ff::9") == "2001:db8:1::/48"
+    assert ipstats.norm("::ffff:192.0.2.7") == "192.0.2.7" and ipstats.net_of("::ffff:192.0.2.7") == "192.0.2.0/24"
+    assert ipstats.net_of("::") == ipstats.net_of("::1") == ipstats.net_of("127.0.0.1") == ""
+    rows = {r["ip"]: r for r in blk["rows"]}
+    assert set(rows) == {"2001:db8:1:2::5", "2001:db8:1:ff::9", "192.0.2.7", "192.0.2.8"}
+    assert ipstats.error_class(700016) == "unknown_app" and ipstats.error_class(50034) == "unknown_account"
+    c = ipstats.TL_COLS
+    assert sum(x[c.index("err_unknown_app")] for x in rows["192.0.2.7"]["timeline"]["rows"]) == 1
+    assert sum(x[c.index("err_unknown_account")] for x in rows["192.0.2.8"]["timeline"]["rows"]) == 1

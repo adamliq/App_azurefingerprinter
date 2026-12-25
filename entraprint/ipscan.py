@@ -34,8 +34,12 @@ NEEDS_HISTORY = {"new_identity", "rare_network", "rare_app", "dormant_identity",
 
 
 def normalise_ip(ip: str) -> str:
-    """The IP as the parser keeps it (compressed IPv6, no zone); ValueError if it is not one."""
-    return str(ipaddress.ip_address(str(ip).strip().split("%", 1)[0]))
+    """The IP as the parser keeps it (compressed IPv6, no zone), an IPv4-mapped IPv6 address
+    (::ffff:a.b.c.d) as its IPv4 address; ValueError if it is not one."""
+    a = ipaddress.ip_address(str(ip).strip().split("%", 1)[0])
+    if a.version == 6 and a.ipv4_mapped is not None:
+        a = a.ipv4_mapped
+    return str(a)
 
 
 _INTERNAL = [ipaddress.ip_network(n) for n in (

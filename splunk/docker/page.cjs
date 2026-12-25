@@ -154,6 +154,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("Threat IPs: tiles (client IPs, likely malicious, new vs the page's baseline)", Number(itiles["Client IPs"]) > 20 && Number(itiles["Likely malicious"]) > 0
     && Number(itiles["New vs baseline"]) > 0 && !/predates its IP history/.test(await page.textContent(".fp-ips")), JSON.stringify(itiles));
   check("Threat IPs: series and attack-type charts", (await page.$$(".fp-ips canvas")).length >= 4);
+  check("Threat IPs: success after block is per blocked identity; time to detect says how many on the first sign-in",
+    /by an identity after its own block/.test(await page.textContent(".fp-ips-tiles"))
+    && (!("Time to detect" in itiles) || /risky IPs: first sign-in to the first carrying a detection signal; \d+ on their first/.test(await page.textContent(".fp-ips-tiles"))));
   const ipFirst = await page.locator(".fp-ips .fp-table tbody tr").first().locator("td").nth(1).textContent();
   check("Threat IPs: the enumeration agent is the riskiest IP", ipFirst === "192.0.2.140", ipFirst);
   await page.locator(".fp-ips-tiles .fp-tile-btn", { hasText: "Likely malicious" }).click();

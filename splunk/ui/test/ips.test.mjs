@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { allowedSteps, bucketSummary, csvCell, delta, filterIpRows, ipRowsCsv, rebin, stepLabel, timelineCsv } from "../src/app/ips.js";
 
 const COLS = ["i", "sign_ins", "succeeded", "failed", "interrupted", "blocked", "err_password", "err_mfa", "err_ca",
-  "err_lockout", "err_unknown_account", "err_other", "sessions_started", "sessions_active", "anomalous_started", "max_risk"];
+  "err_lockout", "err_unknown_account", "err_unknown_app", "err_other", "sessions_started", "sessions_active", "anomalous_started", "max_risk"];
 const row = (ip, o = {}) => ({ ip, net: "", asns: [13335], hosting: [], locations: [["Sydney, AU", 1]], identity_list: [["Jane", "jane@contoso.com", "user", 1]],
   attack_types: [], aggressiveness: "focused", baseline: "returning", threat_verdict: "benign", anomalous_sessions: 0, blocked: 0, success_after_block: 0,
   sign_ins: 1, first: 1797253467, last: 1797253467, ...o });
@@ -38,9 +38,9 @@ test("Threat IPs: deltas carry a direction and a percentage", () => {
 
 // a time lapse of 1-minute buckets over 30 minutes: two active buckets and a session spanning them
 const tl = { step: 60, t0: 1797253440, nb: 30, rows: [
-  [0, 5, 3, 2, 0, 1, 2, 0, 0, 0, 0, 0, 1, 1, 1, 9],
-  [4, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
-  [29, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 3],
+  [0, 5, 3, 2, 0, 1, 2, 0, 0, 0, 0, 0, 0, 1, 1, 1, 9],
+  [4, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+  [29, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 3],
 ] };
 
 test("time lapse: re-binning sums counts, keeps the peak of active sessions and the maximum risk", () => {

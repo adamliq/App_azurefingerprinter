@@ -13,17 +13,20 @@ verdict and risk, and their ATT&CK techniques.
 
 "Seen before" needs IP history, which ``ProfileStore`` keeps only per identity and only for
 successful sign-ins. ``remember`` keeps a bounded set of every IP and /24 (IPv4) or /48 (IPv6)
-the baseline saw, with first and last sign-in, in ``state.ext["ipseen"]``. ``engine.build_baseline``
-and ``engine.extend_baseline`` (Append, and the clean sessions a learning run folds in) call it,
-so it is saved whenever the baseline is. An IP is *returning* when the set saw it before its first
-sign-in in the window: sessions a learning run has just folded in never make their own IP
-returning, and re-scoring the same window gives the same classes.
+the baseline saw, with exact first and last sign-in, in ``state.ext["ipseen"]``.
+``engine.build_baseline`` and ``engine.extend_baseline`` (Append, and the clean sessions a learning
+run folds in) call it, so it is saved whenever the baseline is; an older baseline is ``seed``ed
+from its identities' IPs first. An IP is *returning* when the set saw it before its first sign-in
+in the window, and in a *known network* when the set saw its network before the window started,
+so the sessions a learning run has just folded in make neither their own IP nor each other's
+known: a learning run, a run without learning and a re-score of the window give the same classes.
 
 Everything is pure Python, bounded and JSON-ready: every cap has a counter.
 """
 from __future__ import annotations
 
 import ipaddress
+from bisect import bisect_left, bisect_right
 import math
 from collections import Counter, defaultdict
 
@@ -46,12 +49,13 @@ SHARED_MIN_IDENTITIES = 5     # identities succeeding from one IP: an office, VP
 # (50053), a disabled account (50057), and Conditional Access or security defaults blocking it.
 BLOCK_CODES = frozenset({50053, 50057} | set(CA_BLOCK_CODES))
 PASSWORD_CODES = frozenset({50126, 7000215, 7000222})
-ERROR_CLASSES = ("password", "mfa", "ca", "lockout", "unknown_account", "other")
+ERROR_CLASSES = ("password", "mfa", "ca", "lockout", "unknown_account", "unknown_app", "other")
 
 # columns of a time-lapse row (the first is the bucket index)
 TL_COLS = ("i", "sign_ins", "succeeded", "failed", "interrupted", "blocked", "err_password", "err_mfa", "err_ca",
-           "err_lockout", "err_unknown_account", "err_other", "sessions_started", "sessions_active",
-           "anomalous_started", "max_risk")
+           "err_lockout", "err_unknown_account", "err_unknown_app", "err_other", "sessions_started",
+           "sessions_active", "anomalous_started", "max_risk")
+_C = {c: i for i, c in enumerate(TL_COLS)}
 TL_STEPS = (60, 300, 900, 3600, 86400)
 
 
@@ -65,8 +69,10 @@ def error_class(code: int) -> str:
         return "ca"
     if code == 50053:
         return "lockout"
-    if code in UNKNOWN_ACCOUNT_CODES or code == 700016:
+    if code in UNKNOWN_ACCOUNT_CODES:
         return "unknown_account"
+    if code == 700016:  # the application was not found: app probing, and the password was right
+        return "unknown_app"
     return "other"
 
 
@@ -87,10 +93,15 @@ def norm(ip: str) -> str:
 
 
 def net_of(ip: str) -> str:
-    """The IP's /24 (IPv4) or /48 (IPv6), or "" for text that is not an address."""
+    """The IP's /24 (IPv4, also for an IPv4-mapped IPv6 address) or /48 (IPv6), or "" for text that
+    is not an address and for the unspecified and loopback addresses."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
+        return ""
+    if a.version == 6 and a.ipv4_mapped is not None:
+        a = a.ipv4_mapped
+    if a.is_unspecified or a.is_loopback:
         return ""
     return str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 48}", strict=False))
 
@@ -106,58 +117,108 @@ def _evict(d: dict, cap: int) -> int:
     return len(drop)
 
 
+IPSEEN_VERSION = 2
+
+
+def _new_ipseen() -> dict:
+    return {"version": IPSEEN_VERSION, "ips": {}, "nets": {}, "evicted": {"ips": 0, "nets": 0},
+            "caps": {"ips": IPSEEN_MAX, "nets": NETSEEN_MAX}, "seeded": None}
+
+
+def _fold(d: dict, k: str, first: float, last: float, ok: float | None) -> None:
+    v = d.get(k)
+    if v is None:
+        d[k] = [first, last, ok]
+        return
+    v[0], v[1] = min(v[0], first), max(v[1], last)
+    if ok is not None and (v[2] is None or ok < v[2]):
+        v[2] = ok
+
+
+def seed(state) -> bool:
+    """Give a baseline that predates its IP history (no ``ext["ipseen"]``) one, seeded from what it
+    already knows: every identity's successful IPs and their networks, at time 0 (no times are
+    kept). ``engine.extend_baseline`` calls it *before* folding new sessions into the profiles, so
+    the seed is the baseline's own history only. ``seeded`` records it and Seen reports the source
+    "profiles+ext", so the page still says the history is partial. False if nothing was done."""
+    ext = getattr(state, "ext", None)
+    if ext is None or "ipseen" in ext:
+        return False
+    d = ext["ipseen"] = _new_ipseen()
+    n = 0
+    for p in state.profiles.identities.values():
+        for ip in p.ips:
+            k = norm(ip)
+            if not k:
+                continue
+            n += 1
+            _fold(d["ips"], k, 0.0, float(p.last_seen or 0), 0.0)
+            if net_of(k):
+                _fold(d["nets"], net_of(k), 0.0, float(p.last_seen or 0), 0.0)
+    d["seeded"] = {"from": "profiles", "ips": len(d["ips"]), "nets": len(d["nets"])}
+    for key in ("ips", "nets"):
+        d["evicted"][key] += _evict(d[key], d["caps"][key])
+    return True
+
+
 def remember(state, aggs) -> None:
     """Fold the IPs and networks of ``aggs`` (baseline sessions) into ``state.ext["ipseen"]``:
-    ``ips`` and ``nets`` map to ``[first, last, ok]`` (ok: a sign-in from it succeeded), capped at
-    IPSEEN_MAX / NETSEEN_MAX by evicting the oldest last sign-in; ``evicted`` counts them."""
-    ext = state.ext.setdefault("ipseen", {"version": 1, "ips": {}, "nets": {}, "evicted": {"ips": 0, "nets": 0},
-                                          "caps": {"ips": IPSEEN_MAX, "nets": NETSEEN_MAX}})
+    ``ips`` and ``nets`` map to ``[first, last, first_ok]``: the first and last sign-in from it and
+    the first sign-in of a session from it that succeeded there (None if none did), as exact epoch
+    seconds, so that ``Seen.classify`` can tell the window's own sessions, which a learning run has
+    just folded in, from history. Capped at IPSEEN_MAX / NETSEEN_MAX by evicting the oldest last
+    sign-in; ``evicted`` counts them."""
+    ext = state.ext.get("ipseen")
+    if ext is None or ext.get("version") != IPSEEN_VERSION:
+        ext = state.ext["ipseen"] = _new_ipseen()
     for key, f in (("ips", norm), ("nets", lambda x: net_of(norm(x)))):
         d = ext[key]
         for a in aggs:
             for e in a.edges:
                 k = f(e.ip)
-                if not k:
-                    continue
-                ok = 1 if e.successes else 0
-                v = d.get(k)
-                if v is None:
-                    d[k] = [int(e.first), int(math.ceil(e.last)), ok]
-                else:
-                    v[0], v[1], v[2] = min(v[0], int(e.first)), max(v[1], int(math.ceil(e.last))), v[2] or ok
+                if k:
+                    _fold(d, k, float(e.first), float(e.last), float(e.first) if e.successes else None)
         ext["evicted"][key] += _evict(d, ext["caps"][key])
 
 
 class Seen:
     """Was an IP, or its network, seen by the baseline before a time? ``source`` says from what:
-    "ext" (``remember``), "profiles" (an older baseline: the identities' successful IPs and their
-    networks, without times, so a learning run's own IPs count as seen), or None (no baseline: "not_compared")."""
+    "ext" (``remember``), "profiles+ext" (``seed``: an older baseline's identities' IPs, then
+    ``remember``), "profiles" (an older baseline never extended: the identities' successful IPs and
+    their networks, without times), or None (no baseline: "not_compared")."""
 
     def __init__(self, state) -> None:
         self.source, self.ips, self.nets = None, {}, {}
         if state is None:
             return
         ext = (getattr(state, "ext", None) or {}).get("ipseen")
-        if ext:
-            self.source, self.ips, self.nets = "ext", ext.get("ips", {}), ext.get("nets", {})
+        if ext and ext.get("version") == IPSEEN_VERSION:
+            self.source = "profiles+ext" if ext.get("seeded") else "ext"
+            self.ips, self.nets = ext.get("ips", {}), ext.get("nets", {})
             return
         self.source = "profiles"
         for p in state.profiles.identities.values():
             for ip in p.ips:
                 k = norm(ip)
-                self.ips[k] = [0, 0, 1]
+                self.ips[k] = [0.0, 0.0, 0.0]
                 if net_of(k):
-                    self.nets[net_of(k)] = [0, 0, 1]
+                    self.nets[net_of(k)] = [0.0, 0.0, 0.0]
 
-    def classify(self, ip: str, first: float) -> tuple[str, bool | None]:
-        """("returning" | "new_in_known_net" | "new" | "not_compared", the IP signed in successfully before)."""
+    def classify(self, ip: str, first: float, start: float) -> tuple[str, bool | None]:
+        """("returning" | "new_in_known_net" | "new" | "not_compared", a session from the IP
+        succeeded before). ``first``: the IP's first sign-in in the window; ``start``: the window's.
+
+        Returning: the history saw the IP before its first sign-in here. A known network: the
+        history saw a sign-in from it before the window started (not merely before this IP's: the
+        window's own sessions, folded in by a learning run, must not make each other known). Both
+        compare exact times, so a learning run and a re-score of the same window agree."""
         if self.source is None:
             return "not_compared", None
         v = self.ips.get(ip)
         if v is not None and v[0] < first:
-            return "returning", bool(v[2])
+            return "returning", v[2] is not None and v[2] < first
         n = self.nets.get(net_of(ip))
-        if n is not None and n[0] < first:
+        if n is not None and n[0] < min(first, start):
             return "new_in_known_net", False
         return "new", False
 
@@ -198,26 +259,26 @@ def ip_timeline(signins: list, spans: list[tuple]) -> dict | None:
         return r
     for x in signins:
         r = row(math.floor(x.ts / g) - k0)
-        r[1] += 1
+        r[_C["sign_ins"]] += 1
         if x.success:
-            r[2] += 1
+            r[_C["succeeded"]] += 1
         elif x.error_code in INTERRUPT_CODES:
-            r[4] += 1
+            r[_C["interrupted"]] += 1
         else:
-            r[3] += 1
-            r[6 + ERROR_CLASSES.index(error_class(x.error_code))] += 1
+            r[_C["failed"]] += 1
+            r[_C["err_" + error_class(x.error_code)]] += 1
         if x.error_code in BLOCK_CODES:
-            r[5] += 1
+            r[_C["blocked"]] += 1
     for a, b, anomalous, risk in spans:
         i, j = math.floor(a / g) - k0, math.floor(b / g) - k0
         r = row(i)
-        r[12] += 1
+        r[_C["sessions_started"]] += 1
         if anomalous:
-            r[14] += 1
+            r[_C["anomalous_started"]] += 1
         if risk is not None:
-            r[15] = max(r[15], int(risk))
+            r[_C["max_risk"]] = max(r[_C["max_risk"]], int(risk))
         for m in range(i, j + 1):
-            row(m)[13] += 1
+            row(m)[_C["sessions_active"]] += 1
     return {"step": g, "t0": k0 * g, "nb": nb, "first": first, "last": last,
             "rows": [rows[i] for i in sorted(rows)]}
 
@@ -248,11 +309,12 @@ def _window_unit(lo: float, hi: float) -> tuple[str, int, int, int]:
 
 
 def _compare_ranges(lo: float, hi: float) -> dict:
-    """The two ranges whose totals the tiles compare: the last two UTC days of a window longer
-    than a day and a half, else the window's halves."""
+    """The two ranges whose totals the tiles compare: the last 24 hours of a window longer than a
+    day and a half and the 24 hours before them, else the window's halves. (Not calendar days: the
+    last UTC day of a window is usually partial, and can be minutes long.)"""
     if hi - lo > 1.5 * 86400:
-        d = math.floor(hi / 86400) * 86400
-        return {"mode": "days", "labels": ["previous day", "last day"], "ranges": [[d - 86400, d], [d, hi]]}
+        return {"mode": "days", "labels": ["previous 24 h", "last 24 h"],
+                "ranges": [[hi - 2 * 86400, hi - 86400], [hi - 86400, hi]]}
     mid = (lo + hi) / 2
     return {"mode": "halves", "labels": ["first half", "second half"], "ranges": [[lo, mid], [mid, hi]]}
 
@@ -304,7 +366,7 @@ def build(report: dict, ctx) -> dict:
 
     all_ts = [x.ts for xs in by_ip.values() for x in xs]
     lo, hi = min(all_ts), max(all_ts)
-    rows = [_row(ip, xs, sess.get(ip, []), anomalies, implicated, seen, cfg) for ip, xs in by_ip.items()]
+    rows = [_row(ip, xs, sess.get(ip, []), anomalies, implicated, seen, cfg, lo) for ip, xs in by_ip.items()]
 
     # ---- totals, series, compare
     unit, sec, k0, nb = _window_unit(lo, hi)
@@ -319,6 +381,7 @@ def build(report: dict, ctx) -> dict:
         lm = r["threat_verdict"] == "likely_malicious"
         is_new = r["baseline"] in ("new", "new_in_known_net")
         buckets, sides = set(), set()
+        fb = _block_firsts(xs) if r["first_block"] is not None else {}
         for x in xs:
             i = math.floor(x.ts / sec) - k0
             buckets.add(i)
@@ -335,7 +398,7 @@ def build(report: dict, ctx) -> dict:
                 series["blocked"][i] += 1
                 if sd is not None:
                     metrics["blocked"][sd] += 1
-            if r["first_block"] is not None and x.success and x.ts > r["first_block"] and sd is not None:
+            if x.success and x.entity in fb and x.ts > fb[x.entity] and sd is not None:
                 metrics["success_after_block"][sd] += 1
         for i in buckets:
             series["ips"][i] += 1
@@ -355,6 +418,7 @@ def build(report: dict, ctx) -> dict:
     verdicts = Counter(r["threat_verdict"] for r in rows)
     classes = Counter(r["baseline"] for r in rows)
     lm_rows = [r for r in rows if r["threat_verdict"] == "likely_malicious"]
+    risky_detected = [r for r in rows if r["time_to_detect"] is not None and r["threat_verdict"] != "benign"]
     attack = defaultdict(lambda: [0, 0])
     for r in rows:
         for t, n in r["attack_types"]:
@@ -371,9 +435,12 @@ def build(report: dict, ctx) -> dict:
         "spray": sum(1 for r in rows if r["aggressiveness"] == "spray"),
         "success_after_block": sum(r["success_after_block"] for r in rows),
         "success_after_block_ips": sum(1 for r in rows if r["success_after_block"]),
+        "ip_success_after_block": sum(r["ip_success_after_block"] for r in rows),
         "malicious_blocked": [sum(1 for r in lm_rows if r["blocked"]), len(lm_rows)],
-        "median_time_to_detect": _median([r["time_to_detect"] for r in rows if r["time_to_detect"] is not None
-                                          and r["threat_verdict"] != "benign"]),
+        "median_time_to_detect": _median([r["time_to_detect"] for r in risky_detected]),
+        "detected_ips": len(risky_detected),
+        "detected_on_first_sign_in": sum(1 for r in risky_detected if r["time_to_detect"] == 0),
+        "detected_by": dict(Counter(r["detected_by"] for r in risky_detected)),
         "median_time_to_block": _median([r["time_to_block"] for r in rows if r["time_to_block"] is not None
                                          and r["threat_verdict"] != "benign"]),
         "sign_ins_without_ip": no_ip,
@@ -420,8 +487,28 @@ def build(report: dict, ctx) -> dict:
     }
 
 
-def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen, cfg) -> dict:
+def _block_firsts(xs: list) -> dict:
+    """identity -> its first blocked sign-in from the IP. An Entra block refuses one sign-in of one
+    identity (a lockout of an account, a Conditional Access policy on a user, device or app), not
+    the IP: other identities signing in from it afterwards got past nothing."""
+    out: dict[str, float] = {}
+    for x in xs:
+        if x.error_code in BLOCK_CODES and x.entity not in out:
+            out[x.entity] = x.ts
+    return out
+
+
+def _signal(x) -> bool:
+    """Does this sign-in carry, on its own, something a detection keys on: a failure or block, an
+    Identity Protection risk, a legacy client, a failed Conditional Access policy."""
+    return ((not x.success and x.error_code not in INTERRUPT_CODES) or x.error_code in BLOCK_CODES
+            or x.risk_level in ("medium", "high") or bool(x.risk_events) or x.client in LEGACY_CLIENTS
+            or bool(x.ca_failed))
+
+
+def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen, cfg, start: float) -> dict:
     xs = sorted(xs, key=lambda x: x.ts)
+    ts = [x.ts for x in xs]
     p = profile_of(xs, ip, cfg)
     found = findings(p, cfg)
     verdict, risk = verdict_of(found)
@@ -429,7 +516,9 @@ def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen,
     hours = {math.floor(x.ts / 3600) for x in xs}
     blocks = [x for x in xs if x.error_code in BLOCK_CODES]
     first_block = blocks[0].ts if blocks else None
-    after = [x for x in xs if first_block is not None and x.success and x.ts > first_block]
+    fb = _block_firsts(xs)
+    after = [x for x in xs if x.success and x.entity in fb and x.ts > fb[x.entity]]
+    after_ip = sum(1 for x in xs if first_block is not None and x.success and x.ts > first_block)
     legacy = sum(1 for x in xs if x.client in LEGACY_CLIENTS)
 
     # sessions with a sign-in from the IP; the anomalous ones and those the IP brought
@@ -449,7 +538,10 @@ def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen,
         if imp:
             implicated_n += 1
             threat = _worse(threat, v)
-            detected.append(f)
+            # detected at the session's first sign-in from the IP that carries a signal; a session
+            # flagged for what it is as a whole (a new network, travel) at its first sign-in here
+            lo_i, hi_i = bisect_left(ts, f), bisect_right(ts, l)
+            detected.append(next((x.ts for x in xs[lo_i:hi_i] if x.entity == a.entity and _signal(x)), f))
             for t in res.get("attack_techniques", []):
                 techniques[t] += 1
             for c in res.get("catalogue", []):
@@ -458,8 +550,9 @@ def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen,
                         "start": f, "verdict": v[0], "risk": v[1], "types": an.get("types", []), "implicated": imp})
     flagged.sort(key=lambda s: (-VERDICT_RANK.get(s["verdict"], 0), -s["risk"], s["start"]))
 
-    # time to detect: the IP's first sign-in to the first that entraprint flagged (a session it
-    # brought), Entra ID Protection rated risky, or (threat list) its first sign-in
+    # time to detect: the IP's first sign-in to the earliest of: the first sign-in carrying a signal
+    # in a flagged session the IP brought (entraprint), one Entra ID Protection rated risky, or
+    # (threat list) its first sign-in
     by = []
     if detected:
         by.append((min(detected), "entraprint"))
@@ -484,7 +577,7 @@ def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen,
         aggr = "shared"
     else:
         aggr = "focused"
-    baseline, seen_ok = seen.classify(ip, first)
+    baseline, seen_ok = seen.classify(ip, first, start)
     att, att_more = _capped(techniques)
     cat, cat_more = _capped(catalogue, 12)
     tl = ip_timeline(xs, spans)
@@ -509,6 +602,7 @@ def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen,
         "blocked": len(blocks), "first_block": first_block, "block_code": blocks[0].error_code if blocks else None,
         "time_to_block": round(first_block - first, 1) if blocks else None,
         "success_after_block": len(after), "identities_after_block": len({x.entity for x in after}),
+        "ip_success_after_block": after_ip,
         "timeline": tl,
     }
 

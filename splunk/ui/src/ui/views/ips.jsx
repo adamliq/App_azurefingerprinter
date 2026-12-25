@@ -57,6 +57,7 @@ export function ThreatIpsView() {
   const notes = [];
   if (block.target) notes.push(`An IP scan run: only ${block.target} is listed, from the sessions with a sign-in from it.`);
   if (block.baseline_source === "profiles") notes.push("This baseline predates its IP history: \"seen before\" uses the identities' successful IPs and their networks. Build or append to the baseline to record every IP.");
+  if (block.baseline_source === "profiles+ext") notes.push("This baseline's IP history began after it was built: IPs from before then are known from the identities' successful IPs only, without times.");
   if (block.baseline_source === null) notes.push("No baseline: IPs are not compared with what was seen before.");
   if (block.other.ips) notes.push(`${fmtNum(block.other.ips)} other IPs (${fmtNum(block.other.sign_ins)} sign-ins) are counted but not listed: every anomalous IP and the ${fmtNum(block.caps.top)} busiest others are.`);
   if (block.other.anomalous_ips) notes.push(`${fmtNum(block.other.anomalous_ips)} anomalous IPs beyond the cap of ${fmtNum(block.caps.anomalous_max)} are in that count.`);
@@ -69,7 +70,7 @@ export function ThreatIpsView() {
     { key: "threat_verdict", label: "Verdict", sort: (r) => r.threat_risk + 100 * ({ likely_malicious: 2, suspicious: 1 }[r.threat_verdict] || 0), render: (r) => <Verdict verdict={r.threat_verdict} /> },
     { key: "sign_ins", label: "Sign-ins", num: true, render: (r) => fmtNum(r.sign_ins) },
     { key: "failures", label: "Failed", num: true, render: (r) => fmtNum(r.failures) },
-    { key: "blocked", label: "Blocked", num: true, render: (r) => (r.blocked ? <span class="fp-nowrap" title={`first block: error ${r.block_code}${r.success_after_block ? `; ${r.success_after_block} successful sign-ins after it` : ""}`}>{fmtNum(r.blocked)}{r.success_after_block ? <b class="fp-warnnum"> · {fmtNum(r.success_after_block)} ok after</b> : ""}</span> : "") },
+    { key: "blocked", label: "Blocked", num: true, render: (r) => (r.blocked ? <span class="fp-nowrap" title={`first block: error ${r.block_code}${r.success_after_block ? `; ${r.success_after_block} successful sign-ins by blocked identities after their block` : ""}`}>{fmtNum(r.blocked)}{r.success_after_block ? <b class="fp-warnnum"> · {fmtNum(r.success_after_block)} ok after</b> : ""}</span> : "") },
     { key: "identities", label: "Identities", num: true, sort: (r) => r.identities + r.account_names_tried, render: (r) => <>{fmtNum(r.identities)}{r.account_names_tried ? <span class="fp-muted" title="unknown account names tried"> +{fmtNum(r.account_names_tried)}?</span> : ""}</> },
     { key: "baseline", label: "Baseline", render: (r) => <span class={`fp-tag base-${r.baseline}`}>{BASELINE_LABEL[r.baseline] || r.baseline}</span> },
     { key: "anomalous_sessions", label: "Anomalous", num: true, render: (r) => (r.anomalous_sessions ? <span title={`${r.implicated_sessions} brought by this IP`}>{fmtNum(r.anomalous_sessions)}</span> : "") },
@@ -107,8 +108,10 @@ export function ThreatIpsView() {
           active={filter === "blocked"} onClick={() => toggle("blocked")} />
         <Tile label="Malicious blocked" value={`${fmtNum(t.malicious_blocked[0])}/${fmtNum(t.malicious_blocked[1])}`} note="likely-malicious IPs blocked at least once" />
         <Tile label="Time to block" value={t.median_time_to_block === null ? "never" : fmtSpan(t.median_time_to_block)} note="median, risky IPs: first sign-in to the first block" />
-        <Tile label="Time to detect" value={t.median_time_to_detect === null ? "–" : fmtSpan(t.median_time_to_detect)} note="median, risky IPs: first sign-in to the first flagged one" />
-        <Tile label="Success after block" value={fmtNum(t.success_after_block)} delta={<Delta pair={m.success_after_block} labels={labels} />} note={`from ${fmtNum(t.success_after_block_ips)} IPs`}
+        {t.detected_ips > 0 && <Tile label="Time to detect" value={fmtSpan(t.median_time_to_detect)}
+          note={`median of ${fmtNum(t.detected_ips)} risky IPs: first sign-in to the first carrying a detection signal; ${fmtNum(t.detected_on_first_sign_in)} on their first`} />}
+        <Tile label="Success after block" value={fmtNum(t.success_after_block)} delta={<Delta pair={m.success_after_block} labels={labels} />}
+          note={`from ${fmtNum(t.success_after_block_ips)} IPs, by an identity after its own block`}
           active={filter === "after_block"} onClick={() => toggle("after_block")} />
       </div>
       {notes.length > 0 && <div class="fp-ips-notes">{notes.map((n) => <div key={n} class="fp-small fp-warntext">{n}</div>)}</div>}

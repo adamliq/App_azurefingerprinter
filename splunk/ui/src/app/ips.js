@@ -5,7 +5,7 @@ export const VERDICT_RANK = { benign: 0, suspicious: 1, likely_malicious: 2 };
 export const BASELINE_LABEL = { returning: "returning", new_in_known_net: "new in known net", new: "new", not_compared: "not compared" };
 export const AGGR_LABEL = { spray: "spray", shared: "shared", focused: "focused" };
 export const ERROR_LABEL = { password: "wrong password or secret", mfa: "MFA denied or failed", ca: "Conditional Access",
-  lockout: "smart lockout", unknown_account: "unknown account or app", other: "other" };
+  lockout: "smart lockout", unknown_account: "unknown account", unknown_app: "unknown app (password right)", other: "other" };
 
 /** The run's Threat IPs block, or null (a run from before the feature). */
 export const ipsBlock = (run) => run?.x?.ips || null;
@@ -127,7 +127,7 @@ export function timelineCsv(binned) {
 export function ipRowsCsv(rows) {
   const cols = ["ip", "threat_verdict", "threat_risk", "verdict", "risk_score", "sign_ins", "successes", "failures", "interrupts", "blocked",
     "identities", "account_names_tried", "baseline", "aggressiveness", "sessions", "anomalous_sessions", "attack_types", "asns", "hosting",
-    "first", "last", "active_days", "time_to_detect", "time_to_block", "success_after_block"];
+    "first", "last", "active_days", "time_to_detect", "time_to_block", "success_after_block", "ip_success_after_block"];
   const v = (r, c) => (c === "attack_types" ? r.attack_types.map((a) => a[0]).join("; ") : c === "asns" ? r.asns.map((a) => `AS${a}`).join("; ")
     : c === "hosting" ? r.hosting.join("; ") : c === "first" || c === "last" ? new Date(r[c] * 1000).toISOString() : r[c]);
   return [cols.join(","), ...rows.map((r) => cols.map((c) => csvCell(v(r, c))).join(","))].join("\n");

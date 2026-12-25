@@ -95,6 +95,11 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("Threat IPs: tiles show the block's totals", tv["Client IPs"] === String(ips.totals.ips) && tv["Likely malicious"] === String(ips.totals.likely_malicious)
       && Number(tv["Likely malicious"]) > 0 && tv["Malicious blocked"] === `${ips.totals.malicious_blocked[0]}/${ips.totals.malicious_blocked[1]}`, JSON.stringify(tv));
     check("Threat IPs: a delta against the first half", /vs first half/.test(await page.textContent(".fp-ips-tiles")));
+    check("Threat IPs: success after block counts the blocked identities only, time to detect counts first-sign-in detections",
+      tv["Success after block"] === String(ips.totals.success_after_block) && ips.totals.success_after_block <= ips.totals.ip_success_after_block
+      && /by an identity after its own block/.test(await page.textContent(".fp-ips-tiles"))
+      && (ips.totals.detected_ips ? new RegExp(`median of ${ips.totals.detected_ips} risky IPs.*${ips.totals.detected_on_first_sign_in} on their first`).test(await page.textContent(".fp-ips-tiles")) : !("Time to detect" in tv)),
+      JSON.stringify(tv));
     check("Threat IPs: three series charts and the attack-type chart", (await page.$$(".fp-ips canvas")).length >= 4);
     const firstIp = () => page.locator(".fp-ips .fp-table tbody tr").first().locator("td").nth(1).textContent();
     check("Threat IPs: the enumeration agent is the first row", (await firstIp()) === "192.0.2.140" && ips.rows[0].ip === "192.0.2.140");

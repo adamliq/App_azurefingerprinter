@@ -276,8 +276,10 @@ None of them is flagged.
 
 ### Threat IPs
 
-Every detection run (CLI `detect`, `entraprintdetect`, the page's Analyse) also writes a report
-block `ips`: one row per client IP of the window, from the raw sign-ins.
+Every detection run on raw sign-in logs (CLI `detect` on log files, `entraprintdetect`, the page's
+Analyse) also writes a report block `ips`: one row per client IP of the window, from the raw
+sign-ins. A CLI `detect` on an aggregate file (`entraprint export` output) has no sign-ins, so
+its block is `{"available": false}`.
 
 * **Per IP:** sign-ins, successes, failures, interrupts; the identities and their kinds, and the
   unknown account names tried; first and last seen, active days and hours; the networks,
@@ -285,21 +287,24 @@ block `ips`: one row per client IP of the window, from the raw sign-ins.
 * **Against the baseline:** *new*, *new in a known network* (its /24 or /48 was seen) or
   *returning*. The baseline keeps a bounded IP history for this (`ext/ipseen.json`, 50,000 IPs
   and 20,000 networks, oldest dropped first); a baseline built before it falls back to the
-  identities' successful IPs.
+  identities' successful IPs, and its first Append or learning run seeds the history from them.
+  A learning run gives the same classes as a run without learning (the window's own sessions
+  never count as history for it).
 * **Threat:** the IP's own verdict and score, computed exactly as the IP scan computes them,
   and the worst verdict and highest risk of the anomalous sessions it brought (a session counts
   unless the identity's history already has that IP). Its ATT&CK techniques and catalogue ids,
   and whether it sprays (failures for 5 or more identities or names), is shared (5 or more
   identities succeed: an office, VPN or proxy) or is focused.
-* **Response:** when entraprint, Identity Protection or the threat list first flagged it (time to
-  detect), when Entra first blocked it (50053 lockout, 50057 disabled, 53003 and the other
-  Conditional Access blocks; time to block), and the successful sign-ins and identities after
-  that first block.
+* **Response:** when entraprint (the first sign-in carrying a signal in a flagged session),
+  Identity Protection or the threat list first flagged it (time to detect), when Entra first
+  blocked it (50053 lockout, 50057 disabled, 53003 and the other Conditional Access blocks; time
+  to block), and the successful sign-ins after a block by an identity that was itself blocked
+  (an Entra block refuses one identity's sign-in, not the IP; the IP-wide count is kept too).
 * **Time lapse:** each listed IP's sign-ins by outcome and error class, per bucket of 1 minute
   to 1 day (at most 400 buckets), with the sessions active and the anomalous ones starting.
 
-The window has totals, per-hour or per-day series, and the change between its halves (or the
-previous day and the last). The rows are every anomalous IP plus the `Config.ips_top` (200)
+The window has totals, per-hour or per-day series, and the change between its halves (or, for
+a window over a day and a half, the last 24 hours and the 24 before them). The rows are every anomalous IP plus the `Config.ips_top` (200)
 busiest others; the rest are summed as *other*.
 
 * CLI: `entraprint detect` prints the top threat IPs; the block is in the JSON report.

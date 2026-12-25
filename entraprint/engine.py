@@ -177,6 +177,9 @@ def extend_baseline(state: State, aggs: list[SessionAgg], prog: Progress | None 
     prog = silent(prog)
     known = {m["session_id"] for m in state.store.meta}
     new = [a for a in aggs if a.session_id not in known]
+    from . import ipstats
+    if new:
+        ipstats.seed(state)  # a baseline that predates its IP history: seed it before the profiles grow
     prog.note(already_in_baseline=len(aggs) - len(new))
     if new:
         prog.step("fingerprint", f"Fingerprinting {len(new):,} new sessions ({len(aggs) - len(new):,} already in the baseline)",
@@ -184,7 +187,6 @@ def extend_baseline(state: State, aggs: list[SessionAgg], prog: Progress | None 
         fps = fingerprint_in_order(new, state.profiles, state.cfg, prog)
         prog.step("embed", "Embedding the new fingerprints", len(fps))
         _embed_into(state.store, state.embedder, fps, prog)
-        from . import ipstats
         ipstats.remember(state, new)
     return len(new)
 

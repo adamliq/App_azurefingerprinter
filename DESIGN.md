@@ -789,19 +789,44 @@ and moved from WAF requests to Entra sign-ins. `entraprint/ipstats.py` is a POST
 * *Blocked* is Entra's own refusal: 50053 (lockout), 50057 (disabled), and the Conditional
   Access block codes (`CA_BLOCK_CODES`). webprint used the WAF action; Entra has no WAF, and a
   failed password (50126) is a failure, not a block. Time to block runs from the IP's first
-  sign-in to its first block; *successes after block* counts what still got through.
-* Time to detect is the IP's first sign-in to the earliest of: an anomalous session's sign-in
-  from it, Identity Protection's risk on one of its sign-ins, or a threat-list hit.
+  sign-in to its first block.
+* *Successes after block* is per identity, unlike webprint's. A WAF block stops the IP; an Entra
+  block refuses one sign-in of one identity (a lockout locks an account, a Conditional Access
+  policy judges a user's device or app), and the colleagues behind the same office or VPN IP
+  sign in normally afterwards. So a success counts only when the same identity was blocked from
+  the IP earlier; the IP-wide count is kept as `ip_success_after_block`.
+* Time to detect is the IP's first sign-in to the earliest of: in an anomalous session the IP
+  implicates, the first sign-in from it that carries a signal on its own (a failure or block,
+  Identity Protection risk, a legacy client, a failed Conditional Access policy), or the
+  session's first sign-in from it when the session was flagged as a whole (a new network,
+  travel); Identity Protection's risk on one of its sign-ins; or a threat-list hit. A spray's
+  first sign-in already fails, so most attacking IPs are detected on their first sign-in
+  (0 s): the tile gives the count, and is hidden when nothing was detected. It measures the
+  evidence, not when a scheduled run noticed it.
+* 700016 (application not found) is its own error class, `unknown_app`: Entra checks it after
+  the password, so it is app probing with a right password, not account enumeration (50034).
+* The tiles compare the window's halves, or, for a window over a day and a half, the last 24
+  hours with the 24 hours before them (not calendar days: the last UTC day is usually partial).
+* IPv4-mapped IPv6 addresses count as their IPv4 address (and its /24); the unspecified and
+  loopback addresses have no network.
 
 **Baseline comparison.** `ProfileStore` keeps only each identity's successful IPs, with no times
 and no global set, so it cannot say whether an IP was ever seen, even failing. `ipstats.remember`
-keeps `state.ext["ipseen"]` (persisted as `ext/ipseen.json`): first and last sign-in and the
-success count per IP and per /24 or /48, capped at 50,000 IPs and 20,000 networks, dropping the
-oldest last sign-in first and counting what was dropped. It is filled by `build_baseline` and
-`extend_baseline`. Learning runs inside `detect()` before the enrich steps, so an IP is
-*returning* only when the history saw it before its first sign-in in the window. Without the
-history (a baseline from before this version), the identities' successful IPs and their networks
-stand in, and the block says `baseline_source: "profiles"`.
+keeps `state.ext["ipseen"]` (persisted as `ext/ipseen.json`, version 2): per IP and per /24 or
+/48, the first and last sign-in and the first sign-in of a session from it that succeeded there
+(null if none did), as exact epoch seconds; capped at 50,000 IPs and 20,000 networks, dropping
+the oldest last sign-in first and counting what was dropped. It is filled by `build_baseline`
+and `extend_baseline`. Learning runs inside `detect()` before the enrich steps, so the history
+already holds the window's clean sessions when the step reads it. Exact times keep them out: an
+IP is *returning* only when the history saw it before its first sign-in in the window (and
+*seen_ok* only when a success came before it), and a network is *known* only when the history
+saw it before the window started, so the window's IPs cannot make each other known. A learning
+run, a run without learning and a re-score of the same window give the same classes (tested).
+Without the history (a baseline from before this version), the identities' successful IPs and
+their networks stand in, and the block says `baseline_source: "profiles"`. The first Append or
+learning run on such a baseline seeds the history from them (`ipstats.seed`, at time 0, before
+the new sessions reach the profiles) and then adds the new sessions, so its long-standing IPs
+stay known; the block then says `"profiles+ext"` and the page notes the history is partial.
 
 **Bounds.** Splunk runs the step in Python 3.13 without NumPy, on the search head, so everything is
 pure Python and capped: rows are every anomalous IP (up to 2,000) plus `Config.ips_top` (200)
