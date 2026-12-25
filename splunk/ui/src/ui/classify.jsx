@@ -28,9 +28,9 @@ function Steps({ outcome }) {
 
 /** The two-part class chip: intent | outcome. compact: the short labels (table cells); stacked: the
  * outcome under the intent (narrow columns, e.g. the IP scan's sessions, where side by side widens the table). */
-export function ClassChip({ cls, compact = false, stacked = false }) {
+export function ClassChip({ cls, compact = false, stacked = false, title: own = null }) {
   if (!cls) return <span class="fp-muted">–</span>;
-  const title = `${classText(cls)} (${cls.confidence} confidence)\n${(cls.why || []).join("\n")}\nrules: ${cls.rule}`;
+  const title = own || `${classText(cls)} (${cls.confidence} confidence)\n${(cls.why || []).join("\n")}\nrules: ${cls.rule}`;
   return (
     <span class={stacked ? "fp-class stack" : "fp-class"} data-intent={cls.intent} data-outcome={cls.outcome} data-testid="class-chip" title={title}>
       <span class="ci">{!compact && <IntentIcon intent={cls.intent} />}{compact ? INTENT_SHORT[cls.intent] || cls.intent : intentLabel(cls.intent)}</span>

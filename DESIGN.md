@@ -1853,3 +1853,27 @@ Module `entraprint/archetypes.py`; Config `archetype_*`, `emerging_*`, `vanished
 * The synthetic tenant gained no scenario: its planted sprays and recon form the emerging groups,
   and the tests make a vanished archetype by removing one identity from the live window (adding a
   baseline-only identity would have changed the counts other features' tests rely on).
+
+## Where campaigns, classes and archetypes meet
+
+The three wave-2 features stay independent in the engine (three POST steps in the order
+campaigns, classify, archetypes; none reads another's output) and meet on the page only, in
+`splunk/ui/src/app/crosslinks.js`, from the per-session keys `campaign`, `class` and `archetype`:
+
+* **Campaigns list their members' classes.** Each campaign row shows the worst class of its members
+  (first by intent, attack first, then by the furthest outcome, as `classSortKey` sorts); the detail
+  names the worst class and counts the members per class, and the member table has a Class column.
+* **Archetypes name their campaigns.** An archetype's detail lists the campaigns whose members are
+  in it, with how many sessions they share.
+* **Threat IPs name the campaign of an IP** under the address (from the campaigns' IP lists, at most
+  two ids and a count), and the id opens the campaign.
+* **The header search finds campaigns and archetypes**: text matches a campaign by id, label,
+  identity, pattern or technique (`filterCampaigns`) and an archetype by id or label; an address or
+  range finds the campaigns with an IP in it. A campaign or archetype id typed whole also matches
+  its sessions ("campaign", "archetype" in the Matched column).
+* **Graph presets**: *Campaign members* (`campaign: "*"`, any campaign), *Intent: attack* and *Known
+  pattern matched* (`patternMatched`: an attack or abuse known-pattern match; also a checkbox in the
+  filters panel). This closes the wave-1 note above about a known-pattern preset.
+* **Export**: the Report JSON already carries every `run.x` block, so `campaigns`, `classes` and
+  `archetypes` round-trip; the demo check asserts it.
+

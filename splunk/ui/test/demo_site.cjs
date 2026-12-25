@@ -104,6 +104,10 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const ns = await page.locator("[data-testid=archetype-sessions] tbody tr.clickable").count();
     check("an archetype lists its sessions and its top features", ns >= 3 && (await page.locator("[data-testid=archetype-features] tbody tr").count()) >= 3
       && /Nearest pattern/.test(await page.textContent("[data-testid=archetype-detail]")), `${ns} sessions`);
+    // crosslinks.js: the archetype names the campaigns its sessions are in
+    const ac = page.locator("section[data-section=emerging] [data-testid=archetype-campaigns]");
+    check("an emerging archetype names the campaigns that share its sessions", (await ac.count()) === 1 && /K-[0-9A-F]{8}/.test(await ac.textContent()),
+      (await ac.count()) ? await ac.textContent() : "none");
     await page.locator("[data-testid=archetype-sessions] tbody tr.clickable").first().click();
     const sa = "section[data-section=emerging] [data-testid=session-archetype]";
     await page.waitForSelector(sa);
@@ -497,7 +501,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       && (ips.totals.detected_ips ? new RegExp(`median of ${ips.totals.detected_ips} risky IPs.*${ips.totals.detected_on_first_sign_in} on their first`).test(await page.textContent(".fp-ips-tiles")) : !("Time to detect" in tv)),
       JSON.stringify(tv));
     check("Threat IPs: three series charts and the attack-type chart", (await page.$$(".fp-ips canvas")).length >= 4);
-    const firstIp = () => page.locator(".fp-ips .fp-table tbody tr").first().locator("td").nth(1).textContent();
+    const firstIp = () => page.locator(".fp-ips .fp-table tbody tr").first().locator("td").nth(1).locator(".fp-mono").first().textContent();
     check("Threat IPs: the enumeration agent is the first row", (await firstIp()) === "192.0.2.140" && ips.rows[0].ip === "192.0.2.140");
     const count = () => page.textContent(".fp-ips-count");
     check("Threat IPs: every kept row listed", new RegExp(`^${ips.rows_kept} of ${ips.rows_kept} IPs shown`).test(await count()), await count());
@@ -681,6 +685,61 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.locator(".fp-card", { hasText: "Remembered by the baseline" }).getByRole("button", { name: "Load" }).click();
     await page.waitForSelector("text=The static demo remembers no campaign");
     check("Campaigns: the demo explains remembered campaigns", true);
+
+    // where campaigns, classes, archetypes, Threat IPs, search and the graph meet (src/app/crosslinks.js)
+    check("Campaigns: each row shows the worst class of its members", (await page.locator(".fp-camps [data-testid=campaign-worst-class]").count()) === camps.campaigns.length);
+    await page.fill(".fp-camps input[type=search]", "jane.citizen");
+    await page.locator(".fp-camps .fp-table tbody tr").first().click();
+    const det2 = page.locator("[data-testid=campaign-detail]");
+    await det2.waitFor();
+    const ctext = (await det2.locator("[data-testid=campaign-classes]").count()) ? await det2.locator("[data-testid=campaign-classes]").textContent() : "";
+    check("Campaign detail: the worst class and the members' classes", /Worst class/.test(ctext) && /Attack/.test(ctext)
+      && (await det2.locator(".fp-table tbody [data-testid=class-chip]").count()) >= 1, ctext.slice(0, 200));
+    await det2.scrollIntoViewIfNeeded();
+    await shot("campaign-classes");
+    await tab("Threat IPs");
+    await page.waitForSelector(".fp-ips .fp-table tbody tr");
+    const ipc = page.locator("[data-testid=ip-campaign]");
+    check("Threat IPs: rows name the campaign of their IP", (await ipc.count()) >= 1, String(await ipc.count()));
+    if (await ipc.count()) {
+      const cid = (await ipc.first().locator("button").first().textContent()).trim();
+      await ipc.first().locator("button").first().click();
+      await page.waitForSelector("[data-testid=campaign-detail]");
+      check("Threat IPs: the campaign link opens the campaign", (await page.getAttribute("[data-testid=campaign-detail]", "data-campaign")) === cid, cid);
+    }
+    await page.fill("[data-testid=search-box]", deep.id);
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("[data-testid=search-campaigns] tbody tr");
+    check("search a campaign id: the campaign and its sessions", (await page.locator("[data-testid=search-campaigns] tbody tr").count()) === 1
+      && Number(await page.getAttribute("[data-search-total]", "data-search-total")) === deep.sessions, await page.getAttribute("[data-search-total]", "data-search-total"));
+    await shot("search-campaign");
+    await page.locator("[data-testid=search-campaigns] tbody tr").first().click();
+    await page.waitForSelector("[data-testid=campaign-detail]");
+    check("search: a campaign opens on the Campaigns tab", (await page.getAttribute("[data-testid=campaign-detail]", "data-campaign")) === deep.id);
+    await page.fill("[data-testid=search-box]", "N1");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("[data-testid=search-archetypes] tbody tr");
+    check("search an archetype id: the archetype and its sessions", /N1/.test(await page.textContent("[data-testid=search-archetypes]"))
+      && Number(await page.getAttribute("[data-search-total]", "data-search-total")) >= 3);
+    await page.locator("[data-testid=search-archetypes] tbody tr").first().click();
+    await page.waitForSelector("section[data-section=emerging] [data-testid=archetype-detail]");
+    check("search: an archetype opens on the Patterns tab", /^N1 /.test(await page.locator("section[data-section=emerging] .fp-card", { has: page.locator("[data-testid=archetype-detail]") }).locator("h2, .fp-card-head").first().textContent()),
+      await page.locator("section[data-section=emerging] .fp-card", { has: page.locator("[data-testid=archetype-detail]") }).locator("h2, .fp-card-head").first().textContent());
+    // the graph presets of wave 2: campaign members, attack intent, a known attack pattern
+    await tab("Identity graph");
+    await page.waitForSelector("[data-preset=campaign]");
+    const presetCounts = {};
+    for (const k of ["campaign", "attack", "pattern"]) {
+      await page.locator(`[data-preset=${k}]`).click();
+      await page.waitForTimeout(600); await idle();
+      const m = (await page.textContent(".fp-gf-status")).match(/([\d,]+) of ([\d,]+) sessions match/);
+      presetCounts[k] = m ? Number(m[1].replace(/,/g, "")) : -1;
+      if (k === "campaign") await shot("graph-campaign-members");
+      await page.locator(`[data-preset=${k}]`).click();
+      await page.waitForTimeout(400); await idle();
+    }
+    check("graph presets: campaign members, attack intent, known pattern matched", presetCounts.campaign === camps.sessions_in_campaigns
+      && presetCounts.attack > 0 && presetCounts.pattern > 0, JSON.stringify(presetCounts));
   }
 
   await tab("Data & baseline");
@@ -702,7 +761,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const rep = await save("Report JSON");
     const doc = JSON.parse(rep.text);
     check("export the run as Report JSON (versioned, with run.x blocks)", doc.format === "entraprint-run" && doc.version === 1 && /^\d+\.\d+\.\d+/.test(doc.engine)
-      && doc.exported_at && doc.run.results.length === 129 && doc.run.meta.baseline === "default" && ["patterns", "cisa", "ips", "lookup", "escontext"].every((k) => doc.run.blocks[k]) && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
+      && doc.exported_at && doc.run.results.length === 129 && doc.run.meta.baseline === "default" && ["patterns", "cisa", "ips", "lookup", "escontext", "campaigns", "classes", "archetypes"].every((k) => doc.run.blocks[k]) && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
       && doc.run.meta.engine && doc.run.meta.score_distribution, // the _run row as the engine sent it, not rebuilt
       `${rep.name} ${(rep.text.length / 1048576).toFixed(1)} MB, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
     const jl = await save("Results JSONL");

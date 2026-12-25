@@ -5,6 +5,8 @@ import { SessionCampaign } from "./campaigns.jsx";
 import { fmtNum, fmtTime } from "../format.js";
 import { lookup, rawSearch, scannable } from "../../app/lookup.js";
 import { CisaBadge } from "../cisa.jsx";
+import { StageChips } from "../killchain.jsx";
+import { archetypeSection } from "../../app/crosslinks.js";
 import { ContextPanel, sessionValues } from "../escontext.jsx";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe", source: "source network" };
@@ -121,6 +123,25 @@ export function SearchView() {
               { key: "patterns", label: "Known patterns", sort: (r) => r.patterns?.[0]?.[0] || "", render: (r) => <span class="fp-small">{(r.patterns || []).map((p) => p[0]).join(", ") || "–"}</span> },
             ]} /></div>
           {found.threatIps.more > 0 && <p class="fp-small fp-muted">{fmtNum(found.threatIps.more)} more not listed.</p>}
+        </Card>
+      )}
+      {(found.campaigns?.rows.length > 0 || found.archetypes?.rows.length > 0) && (
+        <Card title="Campaigns and archetypes" sub="The run's campaigns and archetypes the query names (an id, a label, an identity, an IP or range in a campaign). Click one to open it.">
+          {found.campaigns.rows.length > 0 && <div data-testid="search-campaigns"><DataTable rows={found.campaigns.rows} rowKey={(c) => c.id} maxHeight={240}
+            onRowClick={(c) => { setFocus((f) => ({ ...f, campaign: c.id })); setTab("campaigns"); }} columns={[
+              { key: "id", label: "Campaign", sort: (c) => c.id, render: (c) => <><span class="fp-mono fp-small">{c.id}</span> {c.label}</> },
+              { key: "max_risk", label: "Risk", num: true, render: (c) => <Risk score={c.max_risk} /> },
+              { key: "worst_verdict", label: "Worst verdict", render: (c) => <Verdict verdict={c.worst_verdict} /> },
+              { key: "stages", label: "Kill chain", sort: (c) => c.kill_chain.stages.length, render: (c) => <StageChips campaign={c} /> },
+              { key: "sessions", label: "Sessions", num: true, render: (c) => fmtNum(c.sessions) },
+            ]} />{found.campaigns.more > 0 && <p class="fp-small fp-muted">{fmtNum(found.campaigns.more)} more not listed.</p>}</div>}
+          {found.archetypes.rows.length > 0 && <div data-testid="search-archetypes" style={{ marginTop: found.campaigns.rows.length ? "10px" : 0 }}><DataTable rows={found.archetypes.rows} rowKey={(a) => a.id} maxHeight={240}
+            onRowClick={(a) => { const s = archetypeSection(a); if (!s) { toast(`${a.id} is in no section of the Patterns tab: it had too few sessions in this run to compare`, "warn"); return; }
+              setFocus((f) => ({ ...f, archetype: { id: a.id, section: s } })); setTab("patterns"); }} columns={[
+              { key: "id", label: "Archetype", sort: (a) => a.id, render: (a) => <><span class="fp-mono fp-small">{a.id}</span> {a.label}</> },
+              { key: "status", label: "Status", render: (a) => <span class={`fp-tag arch-${a.status}`}>{a.status}</span> },
+              { key: "sessions", label: "Sessions in this run", num: true, render: (a) => fmtNum(a.sessions ?? 0) },
+            ]} />{found.archetypes.more > 0 && <p class="fp-small fp-muted">{fmtNum(found.archetypes.more)} more not listed.</p>}</div>}
         </Card>
       )}
       <div class="fp-grid cols-2" style={{ gridTemplateColumns: "minmax(0, 3fr) minmax(0, 2fr)" }}>

@@ -8,6 +8,7 @@ import { ipSeriesOption } from "../ipcharts.js";
 import { IpMetrics, IpTimelapse } from "../iptl.jsx";
 import { CisaBadge, CisaIp } from "../cisa.jsx";
 import { ContextPanel } from "../escontext.jsx";
+import { campaignsByIp } from "../../app/crosslinks.js";
 import { AGGR_LABEL, BASELINE_LABEL, delta, filterIpRows, fmtSpan, ipRowsCsv, ipsBlock } from "../../app/ips.js";
 
 /** "▲ +12 (+40%) vs first half": the arrow and the sign carry the direction, not colour alone. */
@@ -46,6 +47,7 @@ export function ThreatIpsView() {
     if (focus.ipsOpen) setFocus((f) => ({ ...f, ipsOpen: null }));
   }, [focus.ipsOpen, block]);
   const rows = useMemo(() => filterIpRows(block?.rows, { filter, verdict, q }), [block, filter, verdict, q]);
+  const campsByIp = useMemo(() => campaignsByIp(run), [run]); // campaigns.py: the campaigns an IP is in
 
   if (!run) return <Empty title="No detection run yet">Analyse recent sign-ins on <button class="fp-link" type="button" onClick={() => setTab("data")}>Data &amp; baseline</button>.</Empty>;
   if (!block) return <Empty title="This run has no Threat IPs">It was made before the Threat IPs step existed: analyse again on Data &amp; baseline.</Empty>;
@@ -69,7 +71,10 @@ export function ThreatIpsView() {
   const columns = [
     { key: "threat_risk", label: "Risk", num: true, render: (r) => <Risk score={r.threat_risk} /> },
     { key: "ip", label: "IP", sort: (r) => r.ip, render: (r) => <><span class="fp-mono" title={`${r.asns.map((a) => `AS${a}`).join(", ")}${r.hosting.length ? ` · ${r.hosting.join(", ")}` : ""}`}>{r.ip}</span>
-      {r.cisa?.strength && <div><CisaBadge cisa={r.cisa} /></div>}</> },
+      {r.cisa?.strength && <div><CisaBadge cisa={r.cisa} /></div>}
+      {(campsByIp.get(r.ip) || []).length > 0 && <div class="fp-small fp-nowrap" data-testid="ip-campaign">{campsByIp.get(r.ip).slice(0, 2).map((id, i) => <span key={id}>{i ? " " : ""}
+        <button class="fp-link fp-mono" type="button" title="Open the campaign" onClick={(e) => { e.stopPropagation(); setFocus((f) => ({ ...f, campaign: id })); setTab("campaigns"); }}>{id}</button></span>)}
+        {campsByIp.get(r.ip).length > 2 ? ` +${campsByIp.get(r.ip).length - 2}` : ""}</div>}</> },
     { key: "threat_verdict", label: "Verdict", sort: (r) => r.threat_risk + 100 * ({ likely_malicious: 2, suspicious: 1 }[r.threat_verdict] || 0), render: (r) => <Verdict verdict={r.threat_verdict} /> },
     { key: "sign_ins", label: "Sign-ins", num: true, render: (r) => fmtNum(r.sign_ins) },
     { key: "failures", label: "Failed", num: true, render: (r) => fmtNum(r.failures) },

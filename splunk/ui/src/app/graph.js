@@ -17,6 +17,12 @@ export const NO_FILTER = { type: "any", kinds: [], verdicts: [], minRisk: 0, sig
   intent: "" }; // the session's class intent (classify.py), "" for any
 // archetypes (entraprint/archetypes.py): an archetype id ("A03", "N1") keeps the sessions placed in it
 NO_FILTER.archetype = "";
+// known patterns (patternrun.py): only sessions whose best known-pattern match is an attack-family pattern
+NO_FILTER.patternMatched = false;
+/** campaign "*": the members of any campaign (the "Campaign members" preset); an id: the members of that one */
+export const ANY_CAMPAIGN = "*";
+/** a session's known-pattern matches that count for the "Known pattern matched" preset: not the benign family */
+export const attackPatterns = (r) => (r.patterns || []).filter((p) => p.family !== "benign");
 
 /** true when f narrows nothing */
 export const filterIsEmpty = (f) => !f || Object.entries(NO_FILTER).every(([k, v]) => JSON.stringify(f[k] ?? v) === JSON.stringify(v));
@@ -41,7 +47,8 @@ export function filterSessions(results, f = NO_FILTER) {
     if (f.failedOnly && !(r.edges || []).some((e) => e.failed > 0)) return false;
     if (f.from != null && r.start < f.from) return false;
     if (f.to != null && r.start > f.to) return false;
-    if (f.campaign && r.campaign !== f.campaign) return false; // campaigns.py: the members of one campaign
+    if (f.campaign && (f.campaign === ANY_CAMPAIGN ? !r.campaign : r.campaign !== f.campaign)) return false; // campaigns.py: the members of one (or any) campaign
+    if (f.patternMatched && !attackPatterns(r).length) return false;
     if (f.archetype && r.archetype?.id !== f.archetype) return false;
     if (text) {
       const hay = [r.entity, r.display, r.session_id, ...(r.edges || []).flatMap((e) => [e.ip, e.app, e.resource, e.location, e.client, e.asn ? `as${e.asn}` : ""])];
@@ -217,6 +224,9 @@ export const PRESETS = [
   ["cluster", "CLUSTER members", { type: "CLUSTER" }],
   ["failed", "Failed sign-ins", { failedOnly: true }],
   ["workload", "Workload identities", { kinds: ["sp", "mi"] }],
+  ["campaign", "Campaign members", { campaign: ANY_CAMPAIGN }],
+  ["attack", "Intent: attack", { intent: "attack" }],
+  ["pattern", "Known pattern matched", { patternMatched: true }],
   ["clear", "Clear", null],
 ];
 const presetPatch = (key) => PRESETS.find((p) => p[0] === key)?.[2];
@@ -254,6 +264,8 @@ export function filterCounts(sessions) {
     for (const k of new Set(r.signal_kinds || (r.signals || []).map((x) => x.kind))) if (k !== "new_identity") sig.set(k, (sig.get(k) || 0) + 1);
     if ((r.edges || []).some((e) => e.failed > 0)) out.failed++;
     if (r.class) out.intents[r.class.intent] = (out.intents[r.class.intent] || 0) + 1;
+    if (r.campaign) out.campaigns = (out.campaigns || 0) + 1;
+    if (attackPatterns(r).length) out.patternMatched = (out.patternMatched || 0) + 1;
   }
   out.signals = [...sig.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   // archetypes: [[id, label, n, emerging]] (emerging first, then most sessions)

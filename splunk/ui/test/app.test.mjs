@@ -56,7 +56,7 @@ test("graph presets toggle their keys; Clear resets; active filters are counted"
   assert.ok(presetActive(f, "workload"));
   assert.equal(activeCount({ ...f, from: 1, to: 2 }), 2); // a time window counts once
   assert.ok(presetActive(applyPreset(f, "clear"), "clear"));
-  assert.deepEqual(PRESETS.map((p) => p[1]), ["Likely malicious", "Suspicious or worse", "Anomalous", "CLUSTER members", "Failed sign-ins", "Workload identities", "Clear"]);
+  assert.deepEqual(PRESETS.map((p) => p[1]), ["Likely malicious", "Suspicious or worse", "Anomalous", "CLUSTER members", "Failed sign-ins", "Workload identities", "Campaign members", "Intent: attack", "Known pattern matched", "Clear"]);
   assert.deepEqual(structFilter({ ...f, showApps: false }), { ...NO_FILTER, showApps: false });
   // the Verdict checkboxes build the array in their own order: the preset still shows as on, and pressing it turns it off
   const byBoxes = { ...NO_FILTER, verdicts: ["likely_malicious", "suspicious"] };
@@ -738,4 +738,46 @@ test("archetypes: sections, members and the graph filter", () => {
   assert.equal(filterSessions(results, NO_FILTER).length, 4);
   assert.deepEqual(filterCounts(results.map((r) => ({ ...r, kind: "user", edges: [] }))).archetypes, [["N1", "label N1", 2, true], ["A01", "label A01", 1, false]]);
   assert.equal(activeCount({ ...NO_FILTER, archetype: "N1" }), 1);
+});
+
+// ---- where the wave-2 features meet (src/app/crosslinks.js): campaigns x class x archetypes, search, presets
+test("crosslinks: a campaign's classes, an archetype's campaigns, IPs' campaigns, search and presets", async () => {
+  const X = await import("../src/app/crosslinks.js");
+  const { lookup } = await import("../src/app/lookup.js");
+  const G = await import("../src/app/graph.js");
+  const cls = (intent, outcome) => ({ intent, outcome, confidence: "high", why: [], rule: "r" });
+  const results = [
+    { session_id: "s1", entity: "a@x", types: ["OUTLIER"], start: 1, campaign: "K-1", class: cls("attack", "attempted"), archetype: { id: "N1", label: "spray", emerging: true },
+      patterns: [{ id: "p", name: "Password spray", family: "attack", score: 0.8 }] },
+    { session_id: "s2", entity: "b@x", types: ["OUTLIER"], start: 2, campaign: "K-1", class: cls("attack", "acted"), archetype: { id: "N1", label: "spray", emerging: true }, patterns: [] },
+    { session_id: "s3", entity: "c@x", types: [], start: 3, class: cls("benign", "succeeded"), archetype: { id: "A01", label: "office work" },
+      patterns: [{ id: "b", name: "Ordinary user", family: "benign", score: 0.9 }] },
+  ];
+  const k1 = { id: "K-1", label: "spray from one host", max_risk: 9, worst_verdict: "likely_malicious", sessions: 2, members: [], identities: { targeted: [], compromised: [] },
+    ips: [{ ip: "192.0.2.7", network: "192.0.2.0/24", asn: 64500 }], patterns: [], attack: [], links: [], user_agents: [], kill_chain: { stages: [] } };
+  const run = { results, x: { campaigns: { campaigns: [k1] },
+    archetypes: { available: true, archetypes: [{ id: "A01", label: "office work", status: "stable", similarity: 0.99 }], emerging: [{ id: "N1", label: "spray", status: "new" }] } } };
+  const k = X.campaignClasses(run, k1);
+  assert.deepEqual(k.worst, { intent: "attack", outcome: "acted" });
+  assert.equal(k.classified, 2);
+  assert.deepEqual(X.campaignsOfArchetype(run, "N1"), [{ id: "K-1", label: "spray from one host", sessions: 2 }]);
+  assert.deepEqual(X.campaignsOfArchetype(run, "A01"), []);
+  assert.deepEqual(X.campaignsByIp(run).get("192.0.2.7"), ["K-1"]);
+  assert.equal(X.archetypeSection({ status: "new" }), "emerging");
+  assert.equal(X.archetypeSection({ status: "stable", similarity: null }), null);
+  // the header search: a campaign by id, label or address; an archetype by id or label; their sessions by id
+  let f = lookup(run, "k-1");
+  assert.deepEqual([f.campaigns.rows.map((c) => c.id), f.rows.map((x) => x.r.session_id).sort()], [["K-1"], ["s1", "s2"]]);
+  assert.deepEqual(lookup(run, "192.0.2.0/24").campaigns.rows.map((c) => c.id), ["K-1"]);
+  f = lookup(run, "office");
+  assert.deepEqual([f.archetypes.rows.map((a) => a.id), f.campaigns.rows.length], [["A01"], 0]);
+  assert.deepEqual(lookup(run, "a01").rows.map((x) => x.r.why ?? x.why), [["archetype"]]);
+  // the graph presets: campaign members, attack intent, a known attack / abuse pattern
+  const sids = (key) => G.filterSessions(results, G.applyPreset({ ...G.NO_FILTER }, key)).map((r) => r.session_id);
+  assert.deepEqual(sids("campaign"), ["s1", "s2"]);
+  assert.deepEqual(sids("attack"), ["s1", "s2"]);
+  assert.deepEqual(sids("pattern"), ["s1"]);
+  assert.ok(G.presetActive({ ...G.NO_FILTER, campaign: G.ANY_CAMPAIGN }, "campaign") && !G.presetActive({ ...G.NO_FILTER, campaign: "K-1" }, "campaign"));
+  const c = G.filterCounts(results.map((r) => ({ ...r, kind: "user", edges: [] })));
+  assert.deepEqual([c.campaigns, c.patternMatched], [2, 1]);
 });

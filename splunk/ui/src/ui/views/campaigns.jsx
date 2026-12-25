@@ -6,6 +6,9 @@ import { Card, DataTable, Empty, Risk, Seg, Verdict } from "../components.jsx";
 import { CisaBadge } from "../cisa.jsx";
 import { KillChain, StageChips } from "../killchain.jsx";
 import { download, fmtNum, fmtTime } from "../format.js";
+import { ClassChip } from "../classify.jsx";
+import { campaignClasses } from "../../app/crosslinks.js";
+import { classSortKey, classText } from "../../app/classify.js";
 import { STAGES, campaignById, campaignOf, campaignsBlock, campaignsCsv, filterCampaigns, fmtElapsed, ipRow, membersOf, progressionText } from "../../app/campaigns.js";
 
 const STATUS = [["all", "All"], ["new", "New"], ["continuing", "Continuing"]];
@@ -59,7 +62,7 @@ export function CampaignsView() {
   const columns = [
     { key: "max_risk", label: "Risk", num: true, render: (r) => <Risk score={r.max_risk} /> },
     { key: "id", label: "Campaign", sort: (r) => r.label, render: (r) => <><span class="fp-mono fp-small">{r.id}</span><div class="fp-camp-label">{r.label}</div></> },
-    { key: "worst_verdict", label: "Worst verdict", sort: (r) => r.max_risk + 100 * ({ likely_malicious: 2, suspicious: 1 }[r.worst_verdict] || 0), render: (r) => <Verdict verdict={r.worst_verdict} /> },
+    { key: "worst_verdict", label: "Worst verdict", sort: (r) => r.max_risk + 100 * ({ likely_malicious: 2, suspicious: 1 }[r.worst_verdict] || 0), render: (r) => <><Verdict verdict={r.worst_verdict} /><WorstClass run={run} c={r} /></> },
     { key: "stages", label: "Kill chain", sort: (r) => r.kill_chain.stages.length, render: (r) => <StageChips campaign={r} /> },
     { key: "sessions", label: "Sessions", num: true, render: (r) => fmtNum(r.sessions) },
     { key: "identities", label: "Identities", num: true, sort: (r) => r.identities.targeted_total,
@@ -137,6 +140,7 @@ function RememberedCard({ engine, toast }) {
 function CampaignDetail({ c, block, onClose, innerRef }) {
   const { run, openSession, setFocus, setTab, scanIp } = useContext(Ctx);
   const members = membersOf(run, c);
+  const classes = campaignClasses(run, c);
   const showGraph = () => { setFocus((f) => ({ ...f, graphFilter: { campaign: c.id }, graphScope: "anomalies" })); setTab("graph"); };
   const openIp = (ip) => { setFocus((f) => ({ ...f, ipsOpen: ip })); setTab("ips"); };
   const id = c.identities;
@@ -154,6 +158,8 @@ function CampaignDetail({ c, block, onClose, innerRef }) {
         {fmtNum(c.sessions)} sessions of {fmtNum(id.targeted_total)} identities from {fmtNum(c.ips_total)} IPs, {fmtTime(c.first_seen)} → {fmtTime(c.last_seen)}.
         {" "}<Verdict verdict={c.worst_verdict} /> risk {c.max_risk}/10{c.cisa?.strength ? <> · <CisaBadge cisa={c.cisa} /></> : null}
       </p>
+      {classes.worst && <p class="sub" data-testid="campaign-classes">Worst class <WorstClass run={run} c={c} inline />{" "}
+        <span class="fp-small fp-muted">members: {classes.cells.map(([k, n]) => `${classText({ intent: k.split("/")[0], outcome: k.split("/")[1] })} ${fmtNum(n)}`).join(", ")}</span></p>}
       <h3>Kill chain</h3>
       <KillChain campaign={c} />
       <div class="fp-grid fp-camp-grid">
@@ -164,6 +170,7 @@ function CampaignDetail({ c, block, onClose, innerRef }) {
             { key: "verdict", label: "Verdict", sort: (r) => r.analysis?.risk_score ?? r.risk ?? 0, render: (r) => <Verdict verdict={r.analysis?.verdict || r.verdict} /> },
             { key: "entity", label: "Identity", sort: (r) => r.display || r.entity, render: (r) => <span title={r.entity}>{r.display || r.entity}</span> },
             { key: "start", label: "Start (UTC)", render: (r) => fmtTime(r.start).slice(5, 19) },
+            { key: "class", label: "Class", sort: (r) => classSortKey(r.class), render: (r) => <ClassChip cls={r.class} compact /> },
             { key: "pattern", label: "Known pattern", sort: (r) => r.patterns?.[0]?.name || r.pattern || "", render: (r) => r.patterns?.[0]?.name || r.pattern || <span class="fp-muted">–</span> },
           ]} />
           {c.members_more > 0 && members.length <= c.members.length && <p class="fp-small fp-muted">+{fmtNum(c.members_more)} more sessions</p>}
@@ -205,6 +212,14 @@ function CampaignDetail({ c, block, onClose, innerRef }) {
       </div>
     </section>
   );
+}
+
+/** The worst class of a campaign's member sessions (classify.py): the first by intent, then the furthest outcome. */
+function WorstClass({ run, c, inline = false }) {
+  const k = campaignClasses(run, c);
+  if (!k.worst) return null;
+  const chip = <ClassChip cls={k.worst} compact title={`Worst class of the members: ${classText(k.worst)}\n${k.cells.map(([x, n]) => `${x} ${n}`).join("\n")}`} />;
+  return inline ? chip : <div class="fp-class-line" data-testid="campaign-worst-class">{chip}</div>;
 }
 
 /** The session panel's line about the session's campaign (Anomalies and Search tabs). */

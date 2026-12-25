@@ -48,6 +48,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `src/app/patterns.js` | the known-pattern library's rows, sessions and definitions for the Patterns tab |
 | `src/app/classify.js` | two-axis classification: labels, the class filter and its URL hash, the matrix rows |
 | `src/app/archetypes.js` | archetypes (emerging, vanished, drift) for the Patterns tab's sections |
+| `src/app/crosslinks.js` | where campaigns, classes and archetypes meet: a campaign's member classes and worst class, an archetype's campaigns, the campaigns of an IP, what the header search finds among campaigns and archetypes |
 | `src/app/project.js` | PCA, exact cosine kNN and UMAP for the embedding map; store statistics |
 | `src/app/transfer.js` | export and import formats: Report JSON (`entraprint-run` v1, the Python twin is `entraprint/transfer.py`), JSONL, CSV, config JSON and its diff, baseline JSON; `src/ui/views/transfer.jsx` is the Data tab's card and the read-only banner |
 | `src/splunk/rest.js` | Splunk REST search client (fortiprint's, unchanged) |

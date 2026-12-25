@@ -5,6 +5,7 @@ import { useContext, useEffect, useMemo, useState } from "preact/hooks";
 import { Ctx } from "../app.jsx";
 import { Card, DataTable, Empty, FamilyTag, Risk, SessionPanel, TypeBadges, Verdict } from "../components.jsx";
 import { fmtNum, fmtScore, fmtTime } from "../format.js";
+import { campaignsOfArchetype } from "../../app/crosslinks.js";
 import { STATUS_LABELS, archetypeBlock, featureRows, membersOf, pct, sectionRows, summaryText } from "../../app/archetypes.js";
 
 export function StatusTag({ status, drifting }) {
@@ -51,6 +52,8 @@ function ArchetypeDetail({ a, which, block, onSession, selectedSid }) {
   const { run, setFocus, setTab, openPattern } = useContext(Ctx);
   const members = useMemo(() => membersOf(run, a.id, block), [run, a.id, block]);
   const feats = featureRows(a);
+  const camps = useMemo(() => campaignsOfArchetype(run, a.id), [run, a.id]);
+  const openCampaign = (id) => { setFocus((f) => ({ ...f, campaign: id })); setTab("campaigns"); };
   const showInGraph = () => { setFocus((f) => ({ ...f, graphFilter: { archetype: a.id }, graphScope: "all" })); setTab("graph"); };
   const sessionCols = [
     { key: "risk", label: "Risk", num: true, sort: (r) => r.analysis?.risk_score ?? r.risk ?? -1, render: (r) => (r.analysis || r.risk != null ? <Risk score={r.analysis?.risk_score ?? r.risk} /> : <span class="fp-muted">–</span>) },
@@ -79,6 +82,9 @@ function ArchetypeDetail({ a, which, block, onSession, selectedSid }) {
         <dt>Nearest pattern</dt><dd>{a.pattern
           ? <><button class="fp-link" type="button" onClick={() => openPattern(a.pattern.id)}>{a.pattern.name}</button> <FamilyTag family={a.pattern.family} /> <span class="fp-muted fp-small">best match of {pct(a.pattern.share)} of {a.pattern.source === "baseline" ? "its baseline exemplars" : "its sessions"}, mean score {Number(a.pattern.score).toFixed(2)}</span></>
           : <span class="fp-muted">none scored well</span>}</dd>
+        {camps.length > 0 && <><dt>Campaigns</dt><dd data-testid="archetype-campaigns">{camps.map((c, i) => <span key={c.id}>{i ? ", " : ""}
+          <button class="fp-link" type="button" onClick={() => openCampaign(c.id)} title={c.label}><span class="fp-mono">{c.id}</span></button>
+          <span class="fp-muted fp-small"> ({fmtNum(c.sessions)} shared)</span></span>)}</dd></>}
         {a.nearest && <><dt>Nearest baseline archetype</dt><dd><span class="fp-mono">{a.nearest.id}</span> {a.nearest.label} <span class="fp-muted">(similarity {fmtScore(a.nearest.sim)})</span></dd></>}
         {a.similarity !== null && a.similarity !== undefined && <><dt>Centre similarity</dt><dd>{fmtScore(a.similarity)} (drift below {fmtScore(block.thresholds?.drift_max_cos)})</dd></>}
         {a.z !== null && a.z !== undefined && a.status !== "new" && <><dt>Volume z</dt><dd>{Number(a.z).toFixed(1)}</dd></>}

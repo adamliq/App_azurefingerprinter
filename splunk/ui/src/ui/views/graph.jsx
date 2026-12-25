@@ -10,7 +10,7 @@ import { themeVars, kindOf } from "../charts.jsx";
 import { fmtNum, fmtScore, fmtWhen, download } from "../format.js";
 import { graphCanvas, canvasBlob, maxScale } from "../graphExport.js";
 import { sigLabel } from "../signals.js";
-import { NO_FILTER, filterIsEmpty, structFilter, activeCount, PRESETS, presetActive, applyPreset, filterCounts, scopeSessions,
+import { ANY_CAMPAIGN, NO_FILTER, filterIsEmpty, structFilter, activeCount, PRESETS, presetActive, applyPreset, filterCounts, scopeSessions,
   graphMatch, hideCounts, statusText, nodeRows, linkRows, NODE_COLS, LINK_COLS, toCsv, sortRows, dimsSomething } from "../../app/graph.js";
 import { toLocalInput, fromLocalInput } from "./data.jsx";
 import { INTENTS, intentLabel } from "../../app/classify.js";
@@ -55,7 +55,7 @@ function GraphFilters({ f, set, c, onClear }) {
   return (
     <div class="fp-graph-filters" id="fp-graph-filters" role="group" aria-label="Graph filters">
       {f.campaign && <div class="fp-row" data-testid="graph-campaign-filter">
-        <span class="fp-small">Members of campaign <b class="fp-mono">{f.campaign}</b> only</span>
+        <span class="fp-small">{f.campaign === ANY_CAMPAIGN ? <>Members of any campaign only{cnt(c.campaigns || 0)}</> : <>Members of campaign <b class="fp-mono">{f.campaign}</b> only</>}</span>
         <button class="fp-btn sm" type="button" onClick={() => set({ campaign: "" })}>Clear campaign</button>
       </div>}
       <div class="fp-row">
@@ -104,6 +104,7 @@ function GraphFilters({ f, set, c, onClear }) {
         <span class="fp-small fp-muted" style={{ marginLeft: "8px" }}>Verdict:</span>
         {VERDICTS.map(([v, l]) => <label key={v} class="fp-check"><input type="checkbox" checked={vShown(v)} onChange={() => toggleVerdict(v)} /> {l}{cnt(c.verdicts[v])}</label>)}
         <label class="fp-check" style={{ marginLeft: "8px" }}><input type="checkbox" checked={f.failedOnly} onChange={(e) => set({ failedOnly: e.target.checked })} /> with failed sign-ins{cnt(c.failed)}</label>
+        <label class="fp-check" title="the session's known-pattern matches include an attack or abuse pattern"><input type="checkbox" checked={!!f.patternMatched} onChange={(e) => set({ patternMatched: e.target.checked })} /> known attack pattern{cnt(c.patternMatched || 0)}</label>
       </div>
       <div class="fp-row">
         <span class="fp-small fp-muted">Show:</span>
@@ -265,7 +266,8 @@ function sessionFilterText(f) {
   if (f.archetype) out.push(`archetype ${f.archetype}`);
   if (f.failedOnly) out.push("failed sign-ins");
   if (f.from != null || f.to != null) out.push("start window");
-  if (f.campaign) out.push(`campaign ${f.campaign}`);
+  if (f.campaign) out.push(f.campaign === ANY_CAMPAIGN ? "campaign members" : `campaign ${f.campaign}`);
+  if (f.patternMatched) out.push("known attack pattern");
   return out.join(", ");
 }
 function structFilterText(f) {
