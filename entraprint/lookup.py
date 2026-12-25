@@ -15,10 +15,10 @@ Every list is capped (``CAPS``) and the rest counted, never dropped silently.
 """
 from __future__ import annotations
 
-import ipaddress
 from collections import defaultdict
 
 from .enrich import step
+from .target import ip_value
 
 VERSION = 1
 # ips: a spray session can use hundreds of addresses, and a capped one could fall out of a
@@ -27,9 +27,10 @@ CAPS = {"ips": 1024, "apps": 32, "app_ids": 32, "object_ids": 4}
 
 
 def norm_ip(ip: str) -> str:
-    """The address as the page's search normalises it (compressed IPv6, lower case, no zone)."""
+    """The address as ipscan keeps it (compressed IPv6, lower case, no zone, an IPv4-mapped IPv6
+    address as its IPv4 address), so the search finds what Threat IPs and the scans show."""
     try:
-        return str(ipaddress.ip_address(str(ip).strip().split("%", 1)[0]))
+        return str(ip_value(ip))
     except ValueError:
         return str(ip)
 

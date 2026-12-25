@@ -74,6 +74,41 @@ def report_from_rows(rows, label: str | None = None, by: str = "cli", at: float 
     return out
 
 
+# What a Report JSON over MAX_BYTES gives up, in order, until it fits: (description, which sessions,
+# keys). The page opens a session without them (transfer.js fills the defaults): it loses the
+# vector search ("similar sessions") and the neighbour list for those sessions, nothing else.
+SLIM_STEPS = (
+    ("vectors and neighbours of non-anomalous sessions", False, ("vector", "neighbours")),
+    ("fingerprint text of non-anomalous sessions", False, ("fingerprint",)),
+    ("vectors and neighbours of anomalies", True, ("vector", "neighbours")),
+)
+
+
+def dumps_report(doc: dict, limit: int | None = None) -> tuple[str, list[str]]:
+    """The Report JSON text, at most ``limit`` (default MAX_BYTES) bytes so the page and
+    ``load_report`` accept it: when it is larger, drop SLIM_STEPS in order (``run.meta.slimmed``
+    lists what went) and return (text, those steps). ReportError if it is still too large."""
+    limit = MAX_BYTES if limit is None else limit
+    dump = lambda d: json.dumps(d, separators=(",", ":"), default=str)  # noqa: E731
+    text = dump(doc)
+    done: list[str] = []
+    for what, anomalous, keys in SLIM_STEPS:
+        if len(text.encode("utf-8")) <= limit:
+            return text, done
+        for r in doc["run"]["results"]:
+            if bool(r.get("types")) == anomalous:
+                for k in keys:
+                    r.pop(k, None)
+        done.append(what)
+        doc["run"]["meta"]["slimmed"] = list(done)
+        text = dump(doc)
+    size = len(text.encode("utf-8"))
+    if size > limit:
+        raise ReportError(f"the report is {size:,} bytes even without {', '.join(done)}; the page reads at most "
+                          f"{limit:,}: analyse a shorter window or fewer identities")
+    return text, done
+
+
 def config_doc(cfg_dict: dict, baseline: str, page: dict | None = None, by: str = "cli") -> dict:
     """A config JSON: a baseline's configuration (``Config.to_dict()``) and optional page preferences."""
     return envelope(CONFIG_FORMAT, by, baseline=baseline, cfg=cfg_dict, page=page or {})

@@ -140,9 +140,11 @@ def seed(state) -> bool:
     already knows: every identity's successful IPs and their networks, at time 0 (no times are
     kept). ``engine.extend_baseline`` calls it *before* folding new sessions into the profiles, so
     the seed is the baseline's own history only. ``seeded`` records it and Seen reports the source
-    "profiles+ext", so the page still says the history is partial. False if nothing was done."""
+    "profiles+ext", so the page still says the history is partial. An ``ipseen`` of another
+    IPSEEN_VERSION counts as missing (``remember`` would otherwise start it again from nothing and
+    the baseline's IP history would be lost). False if nothing was done."""
     ext = getattr(state, "ext", None)
-    if ext is None or "ipseen" in ext:
+    if ext is None or (ext.get("ipseen") or {}).get("version") == IPSEEN_VERSION:
         return False
     d = ext["ipseen"] = _new_ipseen()
     n = 0

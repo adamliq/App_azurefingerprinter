@@ -132,6 +132,17 @@ def parse_one(item: str, min_prefix: Mapping[int, int] = MIN_PREFIX):
     return net, None
 
 
+def ip_value(ip):
+    """The address of ``ip`` as a log writes it (no zone; an IPv4-mapped IPv6 address,
+    ::ffff:a.b.c.d, as its IPv4 address): the one normalisation every module shares
+    (ipscan.normalise_ip, ipstats, lookup, escontext, the scan targets). ValueError if it is
+    not an address."""
+    a = ipaddress.ip_address(str(ip).strip().split("%", 1)[0])
+    if a.version == 6 and a.ipv4_mapped is not None:
+        a = a.ipv4_mapped
+    return a
+
+
 def _sort_key(net) -> tuple:
     return (net.version, int(net.network_address), net.prefixlen)
 
@@ -213,7 +224,7 @@ class Target:
     def which(self, ip: str) -> str | None:
         """The first range (normalised text) that holds the address, or None."""
         try:
-            a = ipaddress.ip_address(str(ip).strip().split("%", 1)[0])
+            a = ip_value(ip)
         except ValueError:
             return None
         for c, n in zip(self.cidrs, self._nets):
@@ -225,7 +236,7 @@ class Target:
         """Every range (normalised text) that holds the address: targets can overlap (a range
         and an address inside it), and each target's breakdown counts what it holds."""
         try:
-            a = ipaddress.ip_address(str(ip).strip().split("%", 1)[0])
+            a = ip_value(ip)
         except ValueError:
             return []
         return [c for c, n in zip(self.cidrs, self._nets) if a.version == n.version and a in n]

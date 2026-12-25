@@ -1970,10 +1970,11 @@ def test_threat_ips_timeline_step():
     assert all(b % a == 0 for i, a in enumerate(steps) for b in steps[i:])
 
 
-def test_threat_ips_old_baseline_seeded_on_learn(tmp_path):
-    """A baseline that predates its IP history (no ext["ipseen"]): its first learning run seeds the
-    history from the identities' IPs before folding the window in, so no class gets worse, and the
-    source says the history is partial."""
+@pytest.mark.parametrize("stale", [False, True])
+def test_threat_ips_old_baseline_seeded_on_learn(tmp_path, stale):
+    """A baseline that predates its IP history (no ext["ipseen"], or one of another version): its
+    first learning run seeds the history from the identities' IPs before folding the window in, so
+    no class gets worse, and the source says the history is partial."""
     from entraprint import enrich
     from entraprint.engine import Records, build_baseline, detect
     from entraprint.parser import iter_records
@@ -1986,7 +1987,10 @@ def test_threat_ips_old_baseline_seeded_on_learn(tmp_path):
 
     def run(learn):
         st = build_baseline(base.aggs(cfg), cfg)
-        st.ext.pop("ipseen")
+        if stale:
+            st.ext["ipseen"]["version"] = -1
+        else:
+            st.ext.pop("ipseen")
         rep = enrich.finish(detect(aggs, st, detail=True, learn=learn),
                             enrich.Context(cfg, st, aggs, live.signins, learn=learn))
         return rep["blocks"]["ips"], st
@@ -2414,6 +2418,22 @@ def test_cli_ui_report_is_the_pages_report_json(demo_data, tmp_path):
         assert int(out.stdout.strip()) == 1 + len(doc["run"]["blocks"]) + 129
     # every block arrives whole, also those uidata.block_rows cut into parts (Threat IPs, patterns)
     assert all(isinstance(v, dict) for v in doc["run"]["blocks"].values()) and {"ips", "patterns", "cisa"} <= set(doc["run"]["blocks"])
+    # over the page's limit: the CLI drops vectors (non-anomalous sessions first) so the file still
+    # opens, and says so; when even that is not enough it writes nothing and exits with the reason
+    from entraprint import transfer
+    full = ui.stat().st_size
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(transfer, "MAX_BYTES", full - 50_000)
+        small = tmp_path / "small.json"
+        assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--ui-report", str(small)]) == 2
+        sd = load_report(small)
+        assert small.stat().st_size <= transfer.MAX_BYTES and sd["run"]["meta"]["slimmed"]
+        assert all(r.get("vector") for r in sd["run"]["results"] if r["types"])
+        assert not any("vector" in r for r in sd["run"]["results"] if not r["types"])
+        mp.setattr(transfer, "MAX_BYTES", 100_000)
+        with pytest.raises(SystemExit, match="--ui-report not written"):
+            main(["detect", str(d / "live.jsonl"), "--state", str(st), "--ui-report", str(tmp_path / "none.json")])
+        assert not (tmp_path / "none.json").exists()
 
 
 def test_report_from_rows_keeps_blocks_and_config_doc():
@@ -2901,3 +2921,32 @@ def test_archetypes_feature_counters_are_bounded_while_folding():
     ar._tidy(a)
     assert len(a["features"]) <= ar.FEATURES_KEEP and a["features"]["kind:user"] == 5000 and a["features_more"] > 0
     assert len(model["features"]) == 10001  # below GLOBAL_FEATURES x TRIM_FACTOR: not trimmed yet
+
+
+def test_ipv4_mapped_addresses_scan_search_and_es_alike(tmp_path):
+    """A sign-in logged as ::ffff:a.b.c.d is the IPv4 address everywhere: a single scan, a scan of
+    several addresses, a range scan, the search index and the ES context scope."""
+    from entraprint import escontext, ipscan, lookup
+    from entraprint.engine import Records
+    from entraprint.ipscan import scan
+    from entraprint.parser import iter_records
+    from entraprint.target import Target
+    _, live = generate(tmp_path, seed=7)
+    mapped = tmp_path / "mapped.jsonl"
+    mapped.write_text(Path(live).read_text().replace('"192.0.2.140"', '"::ffff:192.0.2.140"'))
+    plain_recs, mapped_recs = Records(), Records()
+    plain_recs.add(iter_records([live]))
+    mapped_recs.add(iter_records([mapped]))
+    assert any(s.ip == "::ffff:192.0.2.140" for s in mapped_recs.signins)
+    pa, ma = plain_recs.aggs(Config()), mapped_recs.aggs(Config())
+    for t in ("192.0.2.140", "192.0.2.140, 192.0.2.160/30", "192.0.2.0/24"):
+        p = scan(pa, plain_recs.signins, t)["scan"]
+        m = scan(ma, mapped_recs.signins, t)["scan"]
+        assert m["profile"]["sign_ins"] == p["profile"]["sign_ins"] > 0, t
+        assert len(m["sessions"]) == len(p["sessions"]) and m["risk_score"] == p["risk_score"], t
+    assert Target.parse("192.0.2.0/24").all_which("::ffff:192.0.2.140") == ["192.0.2.0/24"]
+    assert lookup.norm_ip("::ffff:192.0.2.140") == escontext.canonical_ip("::ffff:192.0.2.140") \
+        == ipscan.normalise_ip("::ffff:192.0.2.140") == "192.0.2.140"
+    sc = escontext.scope([{"session_id": "s", "entity": "a@x", "kind": "user", "types": ["X"], "risk": 9}],
+                         {"s": ["::ffff:192.0.2.140", "::ffff:10.0.0.1"]})
+    assert "192.0.2.140" in sc["ips"] and not any("ffff" in x for x in sc["ips"])

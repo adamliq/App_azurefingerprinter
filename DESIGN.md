@@ -1404,7 +1404,10 @@ step 9), adapted to a page whose engine runs on the Splunk search head.
   `source` and an IP scan's `ip` when the row has none), `blocks` the `_x:<name>` rows (`report["blocks"]`, the page's `run.x`), `results` the session
   rows. The page writes it from the run it holds (`src/app/transfer.js` `reportFromRun`); the CLI
   writes it with `detect --ui-report FILE` (`entraprint/transfer.py` `report_from_rows`), on the
-  same path as Splunk (parsed records, `detect(detail=True)`, `enrich.finish`). Opening a file goes
+  same path as Splunk (parsed records, `detect(detail=True)`, `enrich.finish`), at most
+  `transfer.MAX_BYTES` (the page's limit): `transfer.dumps_report` drops `SLIM_STEPS` in order
+  (vectors and neighbours of non-anomalous sessions, their fingerprint text, then the anomalies'
+  vectors), records them in `meta.slimmed`, and refuses to write a file that still does not fit. Opening a file goes
   back through `rowsFromReport` and the same `EngineClient.buildRun` as a live run, so a feature
   that adds a block or a per-session key (`uidata.ANOMALY_UI_KEYS`) is exported and imported with
   no change here. `risk` and `signal_kinds`, which `buildRun` derives, are not written.

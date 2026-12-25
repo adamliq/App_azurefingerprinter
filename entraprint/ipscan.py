@@ -35,7 +35,7 @@ from .engine import State, detect
 from .fingerprint import _threat_hits, fingerprint_agg
 from .graph import edge_table
 from .progress import Progress, silent
-from .target import NOT_EVALUATED, PARTIAL, WITHOUT_BASELINE, Target
+from .target import NOT_EVALUATED, PARTIAL, WITHOUT_BASELINE, Target, ip_value
 
 VERDICT_RANK = {"benign": 0, "suspicious": 1, "likely_malicious": 2}
 MAX_ADDRESSES = 256       # per-address rows of a multi-target scan (the riskiest first; the rest counted)
@@ -47,10 +47,7 @@ NEEDS_HISTORY = {"new_identity", "rare_network", "rare_app", "dormant_identity",
 def normalise_ip(ip: str) -> str:
     """The IP as the parser keeps it (compressed IPv6, no zone), an IPv4-mapped IPv6 address
     (::ffff:a.b.c.d) as its IPv4 address; ValueError if it is not one."""
-    a = ipaddress.ip_address(str(ip).strip().split("%", 1)[0])
-    if a.version == 6 and a.ipv4_mapped is not None:
-        a = a.ipv4_mapped
-    return str(a)
+    return str(ip_value(ip))
 
 
 _INTERNAL = [ipaddress.ip_network(n) for n in (
@@ -62,7 +59,7 @@ def is_internal(ip: str) -> bool:
     """RFC 1918, carrier-grade NAT, loopback, link-local and unique-local addresses (not the
     documentation ranges, which Python's is_private also counts)."""
     try:
-        a = ipaddress.ip_address(ip)
+        a = ip_value(ip)
     except ValueError:
         return False
     return any(a.version == n.version and a in n for n in _INTERNAL)

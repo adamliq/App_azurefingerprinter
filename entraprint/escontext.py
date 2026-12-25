@@ -25,6 +25,7 @@ import hashlib
 import ipaddress
 
 from . import enrich
+from .target import ip_value
 
 VERSION = 1
 FEED_MAX = 1000             # entries a run-scoped feed may hold (the option is refused above it)
@@ -50,9 +51,10 @@ def is_global(net) -> bool:
 
 
 def canonical_ip(s) -> str | None:
-    """The canonical text of an IPv4 or IPv6 address, or None."""
+    """The canonical text of an IPv4 or IPv6 address (an IPv4-mapped IPv6 address as its IPv4
+    address: ES notables and ip_intel hold the IPv4 text), or None."""
     try:
-        return str(ipaddress.ip_address(str(s).strip()))
+        return str(ip_value(s))
     except ValueError:
         return None
 

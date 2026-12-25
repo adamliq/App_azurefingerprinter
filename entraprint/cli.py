@@ -382,15 +382,22 @@ def cmd_detect(a):
         print(f"\nFull report: {a.report}")
     if a.ui_report:
         # the page's Report JSON (transfer.py): Data > Import opens it read-only
-        from .transfer import report_from_rows
+        from . import transfer
         from .uidata import ui_rows
         n = parsed.records if parsed else 0
         rows = ui_rows(report, type("R", (), {"records": n})(), 0, Path(a.state).name,
                        {"source": {"files": [Path(p).name for p in _expand(a.logs)][:50], "cli": True},
                         "learned": report.get("learned", 0)})
-        doc = report_from_rows(rows, label=Path(a.ui_report).stem)
-        Path(a.ui_report).write_text(json.dumps(doc, separators=(",", ":"), default=str))
-        print(f"Report for the page: {a.ui_report} (Data > Import in the entraprint app)")
+        doc = transfer.report_from_rows(rows, label=Path(a.ui_report).stem)
+        try:
+            text, slimmed = transfer.dumps_report(doc, transfer.MAX_BYTES)
+        except transfer.ReportError as e:
+            sys.exit(f"entraprint: --ui-report not written: {e}")
+        Path(a.ui_report).write_text(text, encoding="utf-8")
+        size = len(text.encode("utf-8"))
+        print(f"Report for the page: {a.ui_report}, {size / 1e6:.1f} MB (Data > Import in the entraprint app)")
+        if slimmed:
+            print(f"  over the page's {transfer.MAX_BYTES / 1e6:.0f} MB limit, so it leaves out the {'; '.join(slimmed)}")
     if a.learn:
         cfg.pattern_file = saved_patterns
         state.save(Path(a.state))

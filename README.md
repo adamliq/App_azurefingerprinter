@@ -307,7 +307,8 @@ None of them is flagged.
   CSV, the baseline (statistics and session list) and the configuration as JSON; an exported
   report reopens read-only, and a config JSON is compared and its safe keys applied.
   `entraprint detect LOGS --state state --ui-report run.json` writes the same Report JSON from
-  the CLI. See [Export and import](#export-and-import).
+  the CLI (at most the page's 64 MB: a larger run leaves out the session vectors, non-anomalous
+  sessions first, and says so). See [Export and import](#export-and-import).
 * **Archetypes**: unsupervised behaviour kinds. The baseline's sessions are grouped by their
   vectors, with no labels, into archetypes named from their features ("service principal, client
   secret, AS8075 Microsoft Azure, svc-monitoring, Log Analytics API"). Each run reports what is
