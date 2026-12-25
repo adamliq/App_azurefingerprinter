@@ -38,8 +38,7 @@ def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: 
         "score_distribution": report.get("score_distribution"), "at": time.time(), **(extra or {})})}
     # report-level blocks of the enrich steps (enrich.py): the page's run.x[name]
     for name, data in (report.get("blocks") or {}).items():
-        yield {"session_id": f"_x:{name}", "json": json.dumps({"session_id": f"_x:{name}", "block": data},
-                                                              separators=(",", ":"))}
+        yield from block_rows(name, data)
     for r in report.get("results", []):
         a = by_id.get(r["session_id"])
         if a:
@@ -48,6 +47,26 @@ def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: 
                  "privileged": a.get("privileged"), "features": a.get("features"),
                  "prompt": build_prompt(a, atype), **{k: a[k] for k in ANOMALY_UI_KEYS if k in a}}
         yield {"_time": r["start"], "session_id": r["session_id"], "json": json.dumps(r, separators=(",", ":"))}
+
+
+# a block's JSON longer than this goes to the page in several rows (a Splunk field, and the CSV
+# of the chunked protocol, should stay well under 128 KB)
+BLOCK_PART = 60_000
+
+
+def block_rows(name: str, data):
+    """The rows of one report block: {"block": data}, or, when its JSON is longer than
+    BLOCK_PART, consecutive rows {"part": i, "parts": n, "text": <slice of the JSON>} that the
+    page joins in part order (engine.js buildRun)."""
+    sid = f"_x:{name}"
+    text = json.dumps(data, separators=(",", ":"))
+    if len(text) <= BLOCK_PART:
+        yield {"session_id": sid, "json": json.dumps({"session_id": sid, "block": data}, separators=(",", ":"))}
+        return
+    parts = [text[i:i + BLOCK_PART] for i in range(0, len(text), BLOCK_PART)]
+    for i, t in enumerate(parts):
+        yield {"session_id": sid, "json": json.dumps({"session_id": sid, "part": i, "parts": len(parts), "text": t},
+                                                     separators=(",", ":"))}
 
 
 def _hist(values: list[float], bins: int = 40, lo: float | None = None, hi: float = 1.0) -> dict:

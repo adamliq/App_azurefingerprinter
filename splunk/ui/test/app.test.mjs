@@ -162,3 +162,13 @@ test("CISA: filter by strength, categories text, ids and the run line", async ()
   assert.match(cisaRunText({ enabled: true, hits: { records: 4, sessions: 2, by_strength: { strong: 2, medium: 0, weak: 0 }, ips: 1, identities: 2 } }),
     /^CISA ARTEX: 4 records in 2 sessions \(2 strong, 0 medium, 0 weak\), 1 IP, 2 identities$/);
 });
+
+test("IP scan: a long _ipscan result arrives in parts and is joined in part order", async () => {
+  const { scanHead } = await import("../src/app/engine.js");
+  const scan = { ip: "192.0.2.1", sessions: [{ session_id: "a" }] };
+  assert.deepEqual(scanHead([{ session_id: "_ipscan", json: JSON.stringify(scan) }]), scan);
+  const text = JSON.stringify(scan), cut = 7;
+  const rows = [text.slice(cut), text.slice(0, cut)].map((t, i) => ({ session_id: "_ipscan", json: JSON.stringify({ part: 1 - i, parts: 2, text: t }) }));
+  assert.deepEqual(scanHead([rows[1], rows[0]]), scan);
+  assert.throws(() => scanHead([rows[1]]), /incomplete/);
+});

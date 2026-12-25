@@ -55,6 +55,19 @@ export class DemoEngine extends EngineClient {
 
   async m_buildBaseline() { throw new Error(SPLUNK_ONLY); }
 
+  /** the IPs whose scans entraprint demo-site computed (the riskiest Threat IPs rows) */
+  demoScanIps() { return Object.keys(this.data?.ipscans || {}); }
+
+  async m_ipScan({ ip }) {
+    await this.load();
+    const scan = this.data.ipscans?.[String(ip || "").trim()];
+    if (!scan) throw new Error(`The static demo has the scans of ${this.demoScanIps().join(", ")} only. In Splunk, any IP can be scanned.`);
+    this.ipScanResult = { scan, runRows: null };
+    return this.ipScanResult.scan;
+  }
+
+  m_openIpScanRun() { throw new Error(SPLUNK_ONLY); }
+
   m_setConfig({ settings, cfg } = {}) {
     if (cfg) throw new Error(SPLUNK_ONLY);
     if (settings?.baseline && settings.baseline !== this.info.baseline) throw new Error("The demo has one baseline, \"default\".");

@@ -244,6 +244,8 @@ class Config:
     pattern_file: str = ""            # JSON patterns that override / extend the built-in library
     pattern_min_score: float = 0.5    # a session's match is kept from this score
     pattern_top_k: int = 3            # matches kept per session
+    # --- Threat IPs (ipstats.py) ----------------------------------------------
+    ips_top: int = 200                # non-anomalous IPs listed by sign-ins (every anomalous IP is listed)
 
     def to_dict(self) -> dict:
         return asdict(self)

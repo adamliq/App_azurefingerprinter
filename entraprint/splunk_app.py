@@ -182,12 +182,14 @@ comment1 = Build the baseline "default" from the last 30 days.
 related = entraprintdetect
 
 [entraprintdetect-command]
-syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)?
+syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)? (output=(alert|ui|ips))?
 shortdesc = Scores Entra ID sessions against an entraprint baseline and returns the anomalous ones.
-description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals, catalogue ids and known patterns (top_pattern, patterns). recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range.
+description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals, catalogue ids and known patterns (top_pattern, patterns). recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range. output=ips returns one row per client IP instead (Threat IPs: sign-ins, outcomes, blocks, baseline class, anomalous sessions, ATT&CK, time to detect and to block).
 usage = public
 example1 = `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
 comment1 = The anomalous sessions that ended in the last hour.
+example2 = `entraprint_base` earliest=-24h | fields _raw | entraprintdetect output=ips min_risk=7
+comment2 = The client IPs of the last day whose threat risk is 7 or more.
 related = entraprintbaseline
 
 [entraprintcollect-command]
@@ -237,6 +239,7 @@ ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "
                   "cisa",
                   "cisa_c261455",
                   "cisa_report",
+                  "ipstats",
                   )
 ENGINE_MODULES += ("patterns", "patternrun")    # known-pattern library
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
@@ -567,6 +570,9 @@ Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: 
 with a sign-in from one IP, with or without the baseline. The graph has filters (session type,
 identity kind, risk, signal, IP / app / identity text, time) and exports a high-definition PNG or
 JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have a date and time picker.
+The Threat IPs tab ranks every client IP of the last run: sign-ins, failures, Entra blocks,
+new or returning against the baseline, anomalous sessions, ATT&CK, time to detect and to block,
+and a time lapse per IP. The same rows come from `entraprintdetect output=ips [min_risk=N]`.
 A fourth command reads a saved baseline and runs those steps:
     | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect|patterns
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
@@ -596,7 +602,7 @@ By hand:
     `entraprint_base` earliest=-24h | fields _raw | entraprintdetect
 
 entraprintdetect options: baseline=<name>, recent=<seconds>, min_risk=<0-10>,
-outlier_threshold=<n>, cluster_threshold=<n>. The commands keep every session of the search
+outlier_threshold=<n>, cluster_threshold=<n>, output=alert|ui|ips. The commands keep every session of the search
 in memory on the search head: about 9 KB per record in testing (130 MB at the peak for 9,185
 records), so a month of a million sign-ins needs about 9 GB. Shorten the baseline window if
 that is too much. The baseline directory has the same files as the CLI's

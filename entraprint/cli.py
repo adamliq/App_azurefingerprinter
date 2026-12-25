@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .aggregate import SessionAgg
 from .enrich import Context, finish
+from .ipstats import summary_lines
 from .config import Config
 from .engine import State, build_baseline, detect, to_aggs, tune
 from .fingerprint import fingerprint_agg
@@ -306,6 +307,10 @@ def cmd_detect(a):
         print(f"    > {an['summary'][:300]}")
         if an.get("catalogue"):
             print(f"    catalogue: {', '.join(an['catalogue'])}")
+    ips = summary_lines(report.get("blocks", {}).get("ips"))
+    if ips:
+        print("\n--- Top threat IPs ---")
+        print("\n".join(ips))
     if a.report:
         Path(a.report).write_text(json.dumps(report, indent=2, default=str))
         print(f"\nFull report: {a.report}")

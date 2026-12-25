@@ -1011,3 +1011,92 @@ the switch read-only.
 
 **AppInspect.** The compiled table holds addresses, so `check_hostnames_and_ips` warns about
 `bin/lib/entraprint/cisa_c261455.py`. They are detection data and never contacted.
+
+## Threat IPs
+
+Ported from webprint's Threat IPs tab (its DESIGN.md section 25 and splunk/DESIGN.md section 23)
+and moved from WAF requests to Entra sign-ins. `entraprint/ipstats.py` is a POST enrich step
+(`@step("post", "ips")`) that writes the report block `ips`; the page reads it as `run.x.ips`.
+
+**Where the numbers come from.**
+
+* IP counts come from the raw sign-ins (`Context.signins`), not from sessions: probe sessions
+  (`probe:AS<n>`) duplicate validation failures, and a session can span several IPs. Sessions
+  only give the session counts and the time lapse's sessions active (first to last sign-in from
+  the IP).
+* The per-IP verdict is the IP scan's: `ipscan.profile_of` and `findings`, then `verdict_of`. The
+  same IP gets the same verdict in both tabs. The row's threat verdict and risk are the worse of
+  that and the anomalous sessions it implicates. `profile_of` includes the IP's CISA entry
+  (`cisa.ip_profile`, from its own sign-ins), so a listed address's `cisa_ioc` finding counts in
+  both, by its `weight`.
+* A long IP scan (many sessions, each with its patterns, CISA block and triage) leaves
+  `entraprintipscan` as several `_ipscan` rows of `{part, parts, text}`, cut at
+  `uidata.BLOCK_PART` as a long report block is; the page joins them (`engine.js` `scanHead`).
+* An anomalous session implicates an IP unless the identity's baseline profile already has
+  that IP as a successful one: a user's anomalous session from home does not make the home
+  router a threat IP. Probe sessions always implicate theirs.
+* *Blocked* is Entra's own refusal: 50053 (lockout), 50057 (disabled), and the Conditional
+  Access block codes (`CA_BLOCK_CODES`). webprint used the WAF action; Entra has no WAF, and a
+  failed password (50126) is a failure, not a block. Time to block runs from the IP's first
+  sign-in to its first block.
+* *Successes after block* is per identity, unlike webprint's. A WAF block stops the IP; an Entra
+  block refuses one sign-in of one identity (a lockout locks an account, a Conditional Access
+  policy judges a user's device or app), and the colleagues behind the same office or VPN IP
+  sign in normally afterwards. So a success counts only when the same identity was blocked from
+  the IP earlier; the IP-wide count is kept as `ip_success_after_block`.
+* Time to detect is the IP's first sign-in to the earliest of: in an anomalous session the IP
+  implicates, the first sign-in from it that carries a signal on its own (a failure or block,
+  Identity Protection risk, a legacy client, a failed Conditional Access policy), or the
+  session's first sign-in from it when the session was flagged as a whole (a new network,
+  travel); Identity Protection's risk on one of its sign-ins; or a threat-list hit. A spray's
+  first sign-in already fails, so most attacking IPs are detected on their first sign-in
+  (0 s): the tile gives the count, and is hidden when nothing was detected. It measures the
+  evidence, not when a scheduled run noticed it.
+* 700016 (application not found) is its own error class, `unknown_app`: Entra checks it after
+  the password, so it is app probing with a right password, not account enumeration (50034).
+* The tiles compare the window's halves, or, for a window over a day and a half, the last 24
+  hours with the 24 hours before them (not calendar days: the last UTC day is usually partial).
+* IPv4-mapped IPv6 addresses count as their IPv4 address (and its /24); the unspecified and
+  loopback addresses have no network.
+
+**Baseline comparison.** `ProfileStore` keeps only each identity's successful IPs, with no times
+and no global set, so it cannot say whether an IP was ever seen, even failing. `ipstats.remember`
+keeps `state.ext["ipseen"]` (persisted as `ext/ipseen.json`, version 2): per IP and per /24 or
+/48, the first and last sign-in and the first sign-in of a session from it that succeeded there
+(null if none did), as exact epoch seconds; capped at 50,000 IPs and 20,000 networks, dropping
+the oldest last sign-in first and counting what was dropped. It is filled by `build_baseline`
+and `extend_baseline`. Learning runs inside `detect()` before the enrich steps, so the history
+already holds the window's clean sessions when the step reads it. Exact times keep them out: an
+IP is *returning* only when the history saw it before its first sign-in in the window (and
+*seen_ok* only when a success came before it), and a network is *known* only when the history
+saw it before the window started, so the window's IPs cannot make each other known. A learning
+run, a run without learning and a re-score of the same window give the same classes (tested).
+Without the history (a baseline from before this version), the identities' successful IPs and
+their networks stand in, and the block says `baseline_source: "profiles"`. The first Append or
+learning run on such a baseline seeds the history from them (`ipstats.seed`, at time 0, before
+the new sessions reach the profiles) and then adds the new sessions, so its long-standing IPs
+stay known; the block then says `"profiles+ext"` and the page notes the history is partial.
+
+**Bounds.** Splunk runs the step in Python 3.13 without NumPy, on the search head, so everything is
+pure Python and capped: rows are every anomalous IP (up to 2,000) plus `Config.ips_top` (200)
+busiest others, with the rest summed as *other*. Each row lists at most 8 items per list, 20
+flagged sessions and 400 time-lapse buckets (1 minute to 1 day, doubled until it fits). The
+time lapse stores only buckets with activity, as rows of `timeline.cols`, and stops at 40,000
+points over the block, in row order (`timeline_omitted` on the rest). The demo's block is about
+200 KB.
+
+**Splunk transport.** A block's JSON can be longer than Splunk's 131,072-character CSV field
+limit for chunked commands, so `uidata.block_rows` sends a block over 60,000 characters as
+several `_x:<name>` rows (`part`, `parts`, `text`) and `engine.js` joins them in order. Every
+block benefits, not only `ips`.
+
+**What differs from webprint.**
+
+* No JavaScript engine: webprint computes the tab in the browser as well. Here the page only
+  reads the block (as with every other engine output), so the demo's precomputed IP scans for
+  the riskiest IPs stand in for live scans.
+* Blocks are Entra error codes rather than WAF actions, and spraying counts identities and
+  unknown account names, not URLs.
+* The IP history is in the baseline (`ext`), since sign-in logs carry no per-IP reputation.
+* *Shared* (5 or more identities succeed from the IP) replaces webprint's crawler and bot
+  classes: in a tenant that is an office, VPN or proxy.

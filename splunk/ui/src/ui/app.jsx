@@ -11,11 +11,12 @@ import { DataView } from "./views/data.jsx";
 import { SettingsView } from "./views/settings.jsx";
 import { IpScanView } from "./views/ipscan.jsx";
 import { PatternsView } from "./views/patterns.jsx";
+import { ThreatIpsView } from "./views/ips.jsx";
 
 export const Ctx = createContext(null);
 
 const TABS = [
-  ["overview", "Overview"], ["anomalies", "Anomalies"], ["patterns", "Patterns"], ["graph", "Identity graph"], ["map", "Embedding map"],
+  ["overview", "Overview"], ["anomalies", "Anomalies"], ["patterns", "Patterns"], ["ips", "Threat IPs"], ["graph", "Identity graph"], ["map", "Embedding map"],
   ["vdb", "Vector DB"], ["data", "Data & baseline"], ["ipscan", "IP scan"], ["settings", "Settings"],
 ];
 
@@ -148,7 +149,12 @@ export function App({ engine, env }) {
   const showGraph = useCallback((entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }, []);
   const openPattern = useCallback((id) => { setFocus((f) => ({ ...f, pattern: id })); setTab("patterns"); }, []);
 
-  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, focus, setFocus, setTab, logs, theme };
+  // Threat IPs: "Scan this IP" pre-fills the IP scan tab; "Show in graph" sets the graph's text filter
+  const scanIp = useCallback((ip) => { setFocus((f) => ({ ...f, scanIp: ip })); setTab("ipscan"); }, []);
+  const graphText = useCallback((text) => { setFocus((f) => ({ ...f, graphFilter: { text } })); setTab("graph"); }, []);
+  useEffect(() => { if (tab !== "graph") setFocus((f) => (f.graphFilter ? { ...f, graphFilter: null } : f)); }, [tab]);
+
+  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, scanIp, graphText, focus, setFocus, setTab, logs, theme };
   const anomalies = run?.anomalies?.length || 0;
 
   return (
@@ -184,6 +190,7 @@ export function App({ engine, env }) {
             {tab === "overview" && <OverviewView />}
             {tab === "anomalies" && <AnomaliesView />}
             {tab === "patterns" && <PatternsView />}
+            {tab === "ips" && <ThreatIpsView />}
             {tab === "graph" && <GraphView />}
             {tab === "map" && <MapView />}
             {tab === "vdb" && <VectorDbView />}

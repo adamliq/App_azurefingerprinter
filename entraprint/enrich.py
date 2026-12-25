@@ -34,6 +34,7 @@ POST: list[tuple[str, Callable]] = []
 STEP_MODULES: tuple[str, ...] = (
     "patternrun",      # known-pattern library (PRE: the analyst reads the top attack pattern)
     "cisa_report",
+    "ipstats",
 )
 
 

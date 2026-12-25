@@ -136,6 +136,125 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   check("tuning", /Suggested OUTLIER\s*0\.8198/.test(await page.textContent("main")));
   await shot("vdb");
 
+  // ---- Threat IPs: tiles, series, the top-IP table, the drawer with the time lapse, scan and graph
+  {
+    // the block as the engine wrote it (in parts: uidata.block_rows), to compare with what the page shows
+    const ips = await page.evaluate(async () => {
+      const d = await (await fetch("demo/data.json")).json();
+      const parts = d.run.filter((r) => r.session_id === "_x:ips").sort((a, b) => a.part - b.part);
+      return JSON.parse(parts.map((p) => p.text).join(""));
+    });
+    await tab("Threat IPs");
+    await page.waitForSelector(".fp-ips-tiles");
+    await page.waitForTimeout(600);
+    const tv = await page.$$eval(".fp-ips-tiles .fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+    check("Threat IPs: tiles show the block's totals", tv["Client IPs"] === String(ips.totals.ips) && tv["Likely malicious"] === String(ips.totals.likely_malicious)
+      && Number(tv["Likely malicious"]) > 0 && tv["Malicious blocked"] === `${ips.totals.malicious_blocked[0]}/${ips.totals.malicious_blocked[1]}`, JSON.stringify(tv));
+    check("Threat IPs: a delta against the first half", /vs first half/.test(await page.textContent(".fp-ips-tiles")));
+    check("Threat IPs: success after block counts the blocked identities only, time to detect counts first-sign-in detections",
+      tv["Success after block"] === String(ips.totals.success_after_block) && ips.totals.success_after_block <= ips.totals.ip_success_after_block
+      && /by an identity after its own block/.test(await page.textContent(".fp-ips-tiles"))
+      && (ips.totals.detected_ips ? new RegExp(`median of ${ips.totals.detected_ips} risky IPs.*${ips.totals.detected_on_first_sign_in} on their first`).test(await page.textContent(".fp-ips-tiles")) : !("Time to detect" in tv)),
+      JSON.stringify(tv));
+    check("Threat IPs: three series charts and the attack-type chart", (await page.$$(".fp-ips canvas")).length >= 4);
+    const firstIp = () => page.locator(".fp-ips .fp-table tbody tr").first().locator("td").nth(1).textContent();
+    check("Threat IPs: the enumeration agent is the first row", (await firstIp()) === "192.0.2.140" && ips.rows[0].ip === "192.0.2.140");
+    const count = () => page.textContent(".fp-ips-count");
+    check("Threat IPs: every kept row listed", new RegExp(`^${ips.rows_kept} of ${ips.rows_kept} IPs shown`).test(await count()), await count());
+    await page.locator(".fp-ips-tiles .fp-tile-btn", { hasText: "Likely malicious" }).click();
+    check("Threat IPs: the likely-malicious tile filters the table", (await count()).startsWith(`${ips.totals.likely_malicious} of `), await count());
+    await page.locator(".fp-ips-tiles .fp-tile-btn", { hasText: "Likely malicious" }).click();
+    await page.getByRole("button", { name: "Success after block", exact: true }).click();
+    check("Threat IPs: filter success after a block", (await count()).startsWith(`${ips.totals.success_after_block_ips} of `), await count());
+    await page.getByRole("button", { name: "All", exact: true }).click();
+    await page.locator(".fp-ips th", { hasText: "Sign-ins" }).click();
+    const busiest = [...ips.rows].sort((a, b) => b.sign_ins - a.sign_ins)[0].ip;
+    check("Threat IPs: sort by sign-ins", (await firstIp()) === busiest, busiest);
+    await page.locator(".fp-ips th", { hasText: "Risk" }).click();
+    await shot("threat-ips");
+    await page.fill(".fp-ips input[type=search]", "192.0.2.140");
+
+    // the drawer: metrics, time lapse (chart, cursor, play, table, CSV)
+    await page.locator(".fp-ips .fp-table tbody tr").first().click();
+    const dlg = page.getByRole("dialog", { name: "Threat IP 192.0.2.140" });
+    await dlg.waitFor();
+    await page.waitForTimeout(600);
+    const dtext = await dlg.textContent();
+    check("Threat IPs drawer: metrics of the IP", /Likely malicious/.test(dtext) && /spray/.test(dtext) && /unknown account names tried/.test(dtext) && /Password Spraying/.test(dtext), dtext.slice(0, 200));
+    check("Threat IPs drawer: anomalous sessions listed", (await dlg.locator("tbody tr[title='Open in Anomalies']").count()) === Math.min(20, ips.rows[0].anomalous_sessions));
+    await page.keyboard.press("Escape");
+    // the time lapse of the AiTM replay host: 15-minute buckets over its day
+    const tlIp = "192.0.2.150";
+    const tlRow = ips.rows.find((r) => r.ip === tlIp);
+    await page.fill(".fp-ips input[type=search]", tlIp);
+    await page.locator(".fp-ips .fp-table tbody tr").first().click();
+    const dlg2 = page.getByRole("dialog", { name: `Threat IP ${tlIp}` });
+    await dlg2.waitFor();
+    await page.waitForTimeout(600);
+    check("Threat IPs drawer: the time lapse chart", (await dlg2.locator("canvas").count()) >= 1
+      && new RegExp(`${tlRow.timeline.rows.length} of ${tlRow.timeline.nb} buckets of 15 min have activity`).test(await dlg2.textContent()));
+    const cur = () => dlg2.locator(".fp-tl-readout").getAttribute("data-cursor");
+    await dlg2.getByRole("button", { name: "Step forward" }).click();
+    check("time lapse: Step moves the cursor", (await cur()) === "1");
+    const r1 = await dlg2.locator(".fp-tl-readout").textContent();
+    await dlg2.getByRole("button", { name: "▶ Play" }).click();
+    await page.waitForTimeout(1600);
+    await dlg2.getByRole("button", { name: "❚❚ Pause" }).click();
+    const c2 = Number(await cur());
+    check("time lapse: Play advances, Pause stops", c2 >= 2 && (await dlg2.locator(".fp-tl-readout").textContent()) !== r1, `cursor ${c2}`);
+    await page.waitForTimeout(800);
+    check("time lapse: paused stays", Number(await cur()) === c2);
+    const scrub = dlg2.locator("input[type=range]");
+    await scrub.focus();
+    await page.keyboard.press("End");
+    check("time lapse: the scrubber reaches the last bucket and says when", /UTC$/.test((await scrub.getAttribute("aria-valuetext")) || "") && Number(await cur()) === Number(await scrub.getAttribute("max")));
+    await scrub.fill(String(Math.floor(tlRow.timeline.nb / 2)));
+    await page.waitForTimeout(300);
+    await shot("threat-ips-drawer");
+    await dlg2.getByRole("button", { name: "Table" }).click();
+    const nb = Number(await scrub.getAttribute("max")) + 1;
+    check("time lapse: the table lists every bucket, the cursor's marked", (await dlg2.locator(".fp-timelapse tbody tr").count()) === nb
+      && (await dlg2.locator(".fp-timelapse tbody tr[aria-current='true']").count()) === 1, `${nb} buckets`);
+    await shot("threat-ips-drawer-table");
+    const [tdl] = await Promise.all([page.waitForEvent("download"), dlg2.getByRole("button", { name: "Download CSV" }).click()]);
+    const tfile = path.join(OUT, "timelapse.csv");
+    await tdl.saveAs(tfile);
+    const csv = fs.readFileSync(tfile, "utf8").split("\n");
+    check("time lapse: CSV download", /\.192\.0\.2\.150\.timelapse\.csv$/.test(tdl.suggestedFilename()) && csv[0].startsWith("bucket_start_utc,bucket_seconds,sign_ins,") && csv.length === nb + 1,
+      `${tdl.suggestedFilename()} ${csv.length - 1} rows`);
+    await dlg2.locator("select[aria-label='Bucket size']").selectOption({ index: 1 });
+    check("time lapse: a coarser bucket", Number(await scrub.getAttribute("max")) + 1 < nb);
+    await page.keyboard.press("Escape");
+    check("Threat IPs drawer: Esc closes it", (await page.getByRole("dialog").count()) === 0);
+
+    // Show in graph: the graph's text filter
+    await page.locator(".fp-ips .fp-table tbody tr").first().click();
+    await page.getByRole("dialog").getByRole("button", { name: "Show in graph" }).click();
+    await idle();
+    await page.waitForSelector(".fp-graph canvas");
+    check("Show in graph: sets the graph's text filter", (await page.inputValue(".fp-graph-filters input[type=search]")) === tlIp);
+    await page.waitForTimeout(1200);
+    await shot("threat-ips-graph");
+
+    // Scan this IP: pre-fills the IP scan tab; the demo has the scan, with the same time lapse
+    await tab("Threat IPs");
+    await page.fill(".fp-ips input[type=search]", tlIp);
+    await page.locator(".fp-ips .fp-table tbody tr").first().click();
+    await page.getByRole("dialog").getByRole("button", { name: "Scan this IP" }).click();
+    await page.waitForSelector("text=Scan one IP address");
+    check("Scan this IP: pre-fills the IP scan tab", (await page.inputValue("main input.fp-mono")) === tlIp);
+    await page.getByRole("button", { name: "Scan IP" }).click();
+    await page.waitForSelector("[data-ipverdict]");
+    await page.waitForTimeout(600);
+    check("IP scan: the scan's verdict equals the Threat IPs row's", (await page.getAttribute("[data-ipverdict]", "data-ipverdict")) === tlRow.verdict);
+    check("IP scan: the time lapse of the scanned IP", (await page.locator(".fp-ipscan-tl canvas").count()) === 1
+      && new RegExp(`of ${tlRow.timeline.nb} buckets of 15 min have activity`).test(await page.textContent(".fp-ipscan-tl")));
+    await shot("ipscan-timelapse");
+    await tab("Identity graph");
+    await idle();
+    check("the graph's text filter from Threat IPs is dropped once the graph is left", (await page.inputValue(".fp-graph-filters input[type=search]")) === "");
+  }
+
   await tab("Data & baseline");
   await page.waitForSelector("text=Copy alert SPL");
   check("demo explained", /About this demo/.test(await page.textContent("main")));
@@ -167,6 +286,14 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await tab("Patterns");
   await page.waitForSelector("[data-testid=pattern-sessions] tbody tr");
   await shot("patterns-dark");
+  await tab("Threat IPs");
+  await page.waitForTimeout(800);
+  await shot("threat-ips-dark");
+  await page.locator(".fp-ips .fp-table tbody tr").first().click();
+  await page.waitForTimeout(800);
+  check("Threat IPs drawer in dark", (await page.getByRole("dialog").count()) === 1);
+  await shot("threat-ips-drawer-dark");
+  await page.keyboard.press("Escape");
 
   check("no page errors", !errors.length, errors.join(" | "));
   await browser.close();

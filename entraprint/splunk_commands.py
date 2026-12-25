@@ -50,7 +50,7 @@ from .config import Config
 from .engine import Records, State, build_baseline, detect, extend_baseline, tune as tune_state
 from .ipscan import normalise_ip, scan as ip_scan
 from .progress import stderr as progress_to_log
-from .uidata import state_info, state_sessions, state_tune, ui_rows
+from .uidata import BLOCK_PART, state_info, state_sessions, state_tune, ui_rows
 from .vectors import SparseRows, f32
 
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -102,6 +102,23 @@ def save_state(state: State, d: Path) -> None:
 
 def _iso(t: float) -> str:
     return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ip_row(r: dict) -> dict:
+    """One Threat IPs row (ipstats.py) as a Splunk result: the metrics as fields, all of it in json."""
+    return {
+        "_time": r["last"], "ip": r["ip"], "threat_verdict": r["threat_verdict"], "threat_risk": r["threat_risk"],
+        "verdict": r["verdict"], "risk_score": r["risk_score"], "sign_ins": r["sign_ins"], "successes": r["successes"],
+        "failures": r["failures"], "interrupts": r["interrupts"], "blocked": r["blocked"],
+        "identities": r["identities"], "account_names_tried": r["account_names_tried"], "baseline": r["baseline"],
+        "aggressiveness": r["aggressiveness"], "sessions": r["sessions"], "anomalous_sessions": r["anomalous_sessions"],
+        "worst_verdict": r["worst_verdict"], "max_risk": r["max_risk"],
+        "attack_techniques": [t for t, _ in r["attack_types"]], "asns": [f"AS{a}" for a in r["asns"]],
+        "hosting": r["hosting"], "locations": [x for x, _ in r["locations"]], "first_seen": _iso(r["first"]),
+        "last_seen": _iso(r["last"]), "active_days": r["active_days"], "time_to_detect": r["time_to_detect"],
+        "time_to_block": r["time_to_block"], "success_after_block": r["success_after_block"],
+        "findings": [f["text"] for f in r["findings"]], "json": json.dumps(r, separators=(",", ":")),
+    }
 
 
 def anomaly_row(a: dict) -> dict:
@@ -253,21 +270,24 @@ class EntraprintDetectCommand(_Collecting):
 
     ##Syntax
     entraprintdetect [baseline=<string>] [recent=<int>] [outlier_threshold=<number>]
-    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui]
+    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui|ips]
 
     ##Description
     Returns one row per OUTLIER or CLUSTER session with the analyst's risk score (0-10),
     verdict, signals and catalogue ids. recent=<seconds> keeps only sessions that ended in
     the last <seconds> of the search's time range (0, the default, keeps them all).
     output=ui returns a summary row (session_id="_run") and one row per session, anomalous
-    or not, with everything about it as JSON in the field "json".
+    or not, with everything about it as JSON in the field "json". output=ips returns one row per
+    client IP of the Threat IPs block (every anomalous IP and the busiest others, ipstats.py),
+    with its metrics as fields and the whole row, time lapse included, in "json"; min_risk
+    keeps the IPs whose threat risk is at least that.
     """
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
     recent = Option(require=False, default=0, validate=validators.Integer(0))
     outlier_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     cluster_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     min_risk = Option(require=False, default=0, validate=validators.Integer(0, 10))
-    output = Option(require=False, default="alert", validate=validators.Set("alert", "ui"))
+    output = Option(require=False, default="alert", validate=validators.Set("alert", "ui", "ips"))
 
     def match_cisa(self) -> bool:
         try:
@@ -291,6 +311,11 @@ class EntraprintDetectCommand(_Collecting):
         report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, self.prog))
         if self.output == "ui":
             yield from ui_rows(report, records, skipped, self.baseline)
+            return
+        if self.output == "ips":
+            for r in (report.get("blocks", {}).get("ips") or {}).get("rows", []):
+                if r["threat_risk"] >= self.min_risk:
+                    yield ip_row(r)
             return
         anomalies = report["anomalies"]
         if self.recent and aggs:
@@ -393,9 +418,15 @@ class EntraprintIpscanCommand(_Collecting):
                                                    records.audits, self.prog, mode="ipscan", target={"ip": ip}))
             rows = list(ui_rows(report, records, skipped, self.baseline, {"source": head["source"], "ip": ip}))
         head["timing"] = self.prog.summary()
-        yield {"_time": head["at"], "session_id": "_ipscan", "ip": ip, "verdict": head["verdict"],
-               "risk_score": head["risk_score"], "sessions": len(head["sessions"]),
-               "json": json.dumps(head, separators=(",", ":"))}
+        first = {"_time": head["at"], "session_id": "_ipscan", "ip": ip, "verdict": head["verdict"],
+                 "risk_score": head["risk_score"], "sessions": len(head["sessions"])}
+        # a long scan (many sessions, each with its patterns, CISA block and triage) comes in parts
+        # of at most BLOCK_PART characters, as a long report block does; the page joins them
+        text = json.dumps(head, separators=(",", ":"))
+        parts = [text[i:i + BLOCK_PART] for i in range(0, len(text), BLOCK_PART)] or [text]
+        for i, t in enumerate(parts):
+            yield {**(first if i == 0 else {"session_id": "_ipscan"}),
+                   "json": t if len(parts) == 1 else json.dumps({"part": i, "parts": len(parts), "text": t})}
         yield from rows
 
 

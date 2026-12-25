@@ -82,6 +82,17 @@ function csvCell(v) {
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+/** The scan of entraprintipscan's "_ipscan" rows: one row with the JSON, or, for a long scan,
+ * rows of {part, parts, text} slices joined in part order (as a long report block is). */
+export function scanHead(heads) {
+  const first = JSON.parse(heads[0].json);
+  if (first.parts === undefined) return first;
+  const texts = [];
+  for (const h of heads) { const p = JSON.parse(h.json); texts[p.part] = p.text; }
+  if (texts.filter((t) => t !== undefined).length !== first.parts) throw new Error("entraprintipscan's result arrived incomplete");
+  return JSON.parse(texts.join(""));
+}
+
 export class EngineClient {
   constructor(env) {
     this.env = env;
@@ -240,11 +251,11 @@ export class EngineClient {
     if (!IP_RE.test(ip)) throw new Error("Enter an IPv4 or IPv6 address");
     const rows = await this.search(this.spl().ipscan(ip, compare), { earliest, latest, op: "ipScan", follow: true,
       phase: `Searching Splunk for ${ip} and the identities that used it` });
-    const head = rows.find((r) => r.session_id === "_ipscan");
-    if (!head) throw new Error("entraprintipscan returned no row");
-    const scan = JSON.parse(head.json);
+    const heads = rows.filter((r) => r.session_id === "_ipscan");
+    if (!heads.length) throw new Error("entraprintipscan returned no row");
+    const scan = scanHead(heads);
     scan.source = { ...scan.source, range: [earliest, latest] };
-    this.ipScanResult = { scan, runRows: compare ? rows.filter((r) => r !== head) : null };
+    this.ipScanResult = { scan, runRows: compare ? rows.filter((r) => r.session_id !== "_ipscan") : null };
     return scan;
   }
   m_getIpScan() { return this.ipScanResult?.scan || null; }
@@ -312,7 +323,15 @@ export class EngineClient {
     // report-level blocks of the engine's enrich steps (entraprint/enrich.py): rows "_x:<name>"
     const isBlock = (r) => typeof r.session_id === "string" && r.session_id.startsWith("_x:");
     const x = {};
-    for (const r of rows.filter(isBlock)) x[r.session_id.slice(3)] = JSON.parse(r.json).block;
+    const parts = {}; // a long block comes in several rows (uidata.block_rows): joined in part order
+    for (const r of rows.filter(isBlock)) {
+      const b = JSON.parse(r.json), name = r.session_id.slice(3);
+      if (b.parts === undefined) x[name] = b.block;
+      else (parts[name] ||= [])[b.part] = b.text;
+    }
+    for (const [name, p] of Object.entries(parts)) {
+      try { x[name] = JSON.parse(p.join("")); } catch { this.log("warn", `The ${name} block arrived incomplete (${p.filter((t) => t !== undefined).length} parts)`); }
+    }
     const results = jsonRows(rows.filter((r) => r !== head && !isBlock(r))).sort((a, b) => a.start - b.start);
     for (const r of results) {
       r.risk = r.analysis?.risk_score ?? 0;

@@ -35,8 +35,12 @@ NEEDS_HISTORY = {"new_identity", "rare_network", "rare_app", "dormant_identity",
 
 
 def normalise_ip(ip: str) -> str:
-    """The IP as the parser keeps it (compressed IPv6, no zone); ValueError if it is not one."""
-    return str(ipaddress.ip_address(str(ip).strip().split("%", 1)[0]))
+    """The IP as the parser keeps it (compressed IPv6, no zone), an IPv4-mapped IPv6 address
+    (::ffff:a.b.c.d) as its IPv4 address; ValueError if it is not one."""
+    a = ipaddress.ip_address(str(ip).strip().split("%", 1)[0])
+    if a.version == 6 and a.ipv4_mapped is not None:
+        a = a.ipv4_mapped
+    return str(a)
 
 
 _INTERNAL = [ipaddress.ip_network(n) for n in (
@@ -70,7 +74,12 @@ def sessions_from(aggs: list[SessionAgg], ip: str) -> list[SessionAgg]:
 def profile(signins, ip: str, cfg: Config, audits=()) -> dict:
     """What the IP itself did, from its own sign-ins, each counted once (attempts for account
     names that do not exist have no identity: they are counted as names tried)."""
-    mine = [x for x in signins if _same(x.ip, ip)]
+    return profile_of([x for x in signins if _same(x.ip, ip)], ip, cfg, audits)
+
+
+def profile_of(mine: list, ip: str, cfg: Config, audits=()) -> dict:
+    """``profile`` from the IP's own sign-ins, already selected (ipstats.py groups every IP of a
+    window in one pass and calls this per IP, so a Threat IPs row and an IP scan agree)."""
     first = min((x.ts for x in mine), default=None)
     last = max((x.ts for x in mine), default=None)
     idents: dict[str, str] = {}
@@ -111,6 +120,9 @@ def profile(signins, ip: str, cfg: Config, audits=()) -> dict:
         "threat_list": bool(cfg.threat_ips and _threat_hits({ip}, cfg.threat_ips)), "private": is_internal(ip),
         # CISA rule indicators of the IP's own sign-ins and audit events (cisa.ip_profile), or None
         "cisa": cisa.ip_profile(mine, audits, ip, _same) if getattr(cfg, "cisa", True) else None,
+        # distinct values beyond the lists above (the lists are capped)
+        "more": {"apps": max(0, len(apps) - 8), "resources": max(0, len(res) - 8), "clients": max(0, len(clients) - 8),
+                 "error_codes": max(0, len(errors) - 12), "locations": max(0, len(places) - 5)},
     }
 
 
@@ -149,6 +161,13 @@ def findings(p: dict, cfg: Config) -> list[dict]:
     if not p["sign_ins"]:
         add(0, "No sign-in from this IP in the range searched")
     return f
+
+
+def verdict_of(found: list[dict]) -> tuple[str, int]:
+    """The IP's own verdict and risk (0-10) from its findings: the sum of their weights (a finding's
+    ``weight``, else its display severity: a strong CISA hit shows as 3, high, and weighs 4)."""
+    score = max(0, min(10, sum(f.get("weight", f["severity"]) for f in found)))
+    return ("likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"), score
 
 
 def _signals(fp) -> list[dict]:
@@ -192,8 +211,9 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
     prog.step("select", f"Keeping the sessions with a sign-in from {ip}", len(aggs))
     sel = sessions_from(aggs, ip)
     prog.note(ip_sessions=len(sel))
+    mine = [x for x in signins if _same(x.ip, ip)]
     out = {"ip": ip, "compare": state is not None, "sessions_scanned": len(aggs),
-           "profile": profile(signins, ip, cfg, audits), "sessions": []}
+           "profile": profile_of(mine, ip, cfg, audits), "sessions": []}
     report = None
     # every session from the IP is scored against the known-pattern library before the analyst
     # triages it, so its verdict and reasons can name the pattern (as enrich's PRE step does for runs)
@@ -252,9 +272,7 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
             signal_count[k] += 1
     # the IP is judged on what came from it; a session's verdict can come from its other IPs
     out["findings"] = findings(out["profile"], cfg)
-    score = max(0, min(10, sum(f.get("weight", f["severity"]) for f in out["findings"])))
-    out["verdict"] = "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
-    out["risk_score"] = score
+    out["verdict"], out["risk_score"] = verdict_of(out["findings"])
     out["worst_session"] = ({"verdict": worst["verdict"], "risk_score": worst["risk_score"]} if worst else None)
     out["session_verdicts"] = dict(Counter(s["analysis"]["verdict"] for s in out["sessions"]))
     out["session_kinds"] = dict(kinds)
@@ -262,6 +280,13 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
     out["anomalies"] = sum(1 for s in out["sessions"] if s["types"])
     if state is not None:
         out["thresholds"] = {"outlier": cfg.outlier_threshold, "cluster": cfg.cluster_threshold}
+    # the IP's time lapse, as a Threat IPs row has it (ipstats.ip_timeline): a session is anomalous
+    # when detect flagged it (with a baseline) and carries its triage risk either way
+    from .ipstats import TL_COLS, ip_timeline
+    out["timeline"] = ip_timeline(sorted(mine, key=lambda x: x.ts), [
+        (s["from_ip"]["first"], s["from_ip"]["last"], bool(s["types"]), s["analysis"]["risk_score"])
+        for s in out["sessions"]])
+    out["timeline_cols"] = list(TL_COLS)
     return {"scan": out, "report": report, "aggs": sel}
 
 
