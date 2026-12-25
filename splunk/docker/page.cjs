@@ -83,7 +83,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   // a baseline of its own
   await tab("Settings");
   await page.getByLabel("Baseline name").fill(NAME);
-  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await page.locator(".fp-card", { has: page.getByLabel("Baseline name") }).getByRole("button", { name: "Save", exact: true }).click();
   await page.waitForSelector("text=Saved (in this browser)", { timeout: 60000 });
   check("settings switch the baseline", new RegExp(`baseline\\s*${NAME}\\s*· not built`).test(await page.textContent(".fp-pills")));
   await tab("Data & baseline");
