@@ -2,6 +2,8 @@ import { useContext, useState, useEffect, useRef } from "preact/hooks";
 import { Fragment } from "preact";
 import { Ctx } from "../app.jsx";
 import { Card } from "../components.jsx";
+import { CisaRulesCard } from "../cisa.jsx";
+import { EsContextSettings } from "../escontext.jsx";
 
 // [key, label, help] - the baseline's configuration (entraprint/config.py), shown read-only:
 // the baseline is built with it, and a change means rebuilding with the CLI or a new release.
@@ -42,7 +44,7 @@ const GROUPS = [
 const show = (v) => (Array.isArray(v) ? (v.length ? v.join(", ") : "–") : typeof v === "boolean" ? (v ? "yes" : "no") : v ?? "–");
 
 export function SettingsView() {
-  const { engine, env, status, refresh, runOp, toast } = useContext(Ctx);
+  const { engine, env, status, run, refresh, runOp, toast } = useContext(Ctx);
   const s = status.settings;
   const [baseline, setBaseline] = useState(s.baseline);
   const [baseSearch, setBaseSearch] = useState(s.baseSearch);
@@ -89,13 +91,15 @@ export function SettingsView() {
         {cfg ? <div class="fp-row">
           <label class="fp-field">OUTLIER threshold<input type="number" step="0.005" min="-1" max="1" value={th.outlier} onInput={(e) => setTh((t) => ({ ...t, outlier: e.target.value }))} style={{ width: "110px" }} /></label>
           <label class="fp-field">CLUSTER threshold<input type="number" step="0.001" min="-1" max="1" value={th.cluster} onInput={(e) => setTh((t) => ({ ...t, cluster: e.target.value }))} style={{ width: "110px" }} /></label>
-          <button class="fp-btn" type="button" style={{ alignSelf: "flex-end" }} onClick={() => {
+          <button class="fp-btn" type="button" style={{ alignSelf: "flex-end" }} disabled={!!status.imported} title={status.imported ? "An imported report is open (read-only)" : undefined} onClick={() => {
             const o = Number(th.outlier), c = Number(th.cluster);
             if (th.outlier === "" || th.cluster === "" || !Number.isFinite(o) || !Number.isFinite(c) || Math.abs(o) > 1 || Math.abs(c) > 1) { toast("Thresholds are numbers from -1 to 1", "error"); return; }
             runOp("setConfig", { cfg: { outlier_threshold: o, cluster_threshold: c } }).then(() => toast("Thresholds saved to the baseline")).catch(() => {});
           }}>Save to the baseline</button>
         </div> : <p class="fp-muted fp-small">No baseline yet.</p>}
       </Card>
+
+      <EsContextSettings />
 
       {cfg && GROUPS.map(([title, sub, fields]) => (
         <Card key={title} title={title} sub={sub}>
@@ -105,6 +109,8 @@ export function SettingsView() {
         </Card>
       ))}
       {cfg && <details class="fp-details"><summary>Every setting of the baseline (JSON)</summary><pre class="fp-pre">{JSON.stringify(cfg, null, 2)}</pre></details>}
+
+      <CisaRulesCard Card={Card} info={status.cisa || (run?.x?.cisa ? { enabled: run.x.cisa.enabled, table: run.x.cisa.table } : null)} />
 
       <Card title="About this page" sub="The page is fortiprint's UI on entraprint's Python engine: every analysis runs in Splunk.">
         <dl class="fp-kv">

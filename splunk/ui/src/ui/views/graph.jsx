@@ -5,18 +5,37 @@ import Graph from "graphology";
 import Sigma from "sigma";
 import { sdfCircle, sdfDiamond, sdfTriangle, sdfSquare } from "sigma/rendering";
 import { Ctx } from "../app.jsx";
-import { Card, Empty, Seg, TypeBadges } from "../components.jsx";
+import { Card, DataTable, Empty, Seg, TypeBadges, Verdict } from "../components.jsx";
 import { themeVars, kindOf } from "../charts.jsx";
 import { fmtNum, fmtScore, fmtWhen, download } from "../format.js";
 import { graphCanvas, canvasBlob, maxScale } from "../graphExport.js";
 import { sigLabel } from "../signals.js";
-import { NO_FILTER, filterIsEmpty } from "../../app/graph.js";
+import { NO_FILTER, filterIsEmpty, structFilter, activeCount, PRESETS, presetActive, applyPreset, filterCounts, scopeSessions,
+  graphMatch, hideCounts, statusText, nodeRows, linkRows, NODE_COLS, LINK_COLS, toCsv, sortRows, dimsSomething } from "../../app/graph.js";
 import { toLocalInput, fromLocalInput } from "./data.jsx";
 
 const KINDS = [["user", "users"], ["sp", "service principals"], ["mi", "managed identities"], ["probe", "probes"]];
 
-/** The graph's filters: which sessions to draw, and which IP / app nodes. */
-function GraphFilters({ f, set, signals, data, onClear }) {
+const VERDICTS = [["likely_malicious", "likely malicious"], ["suspicious", "suspicious"], ["benign", "benign"]];
+const cnt = (n) => ` (${fmtNum(n || 0)})`;
+
+/** Is WebGL2 there (the graph canvas needs it; the Table view does not)? Probed once: browsers cap live WebGL contexts, so the probe's is released. */
+let gl2 = null;
+export function hasWebGL2() {
+  if (gl2 === null) {
+    try {
+      const gl = document.createElement("canvas").getContext("webgl2");
+      gl2 = !!gl;
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+    } catch { gl2 = false; }
+  }
+  return gl2;
+}
+/** Forced colours (Windows high contrast): the canvas cannot follow them, so the Table view opens first. */
+export const forcedColors = () => { try { return matchMedia("(forced-colors: active)").matches; } catch { return false; } };
+
+/** The graph's filters: which sessions to draw (or highlight), and which IP / app nodes. c: per-option counts over the scope. */
+function GraphFilters({ f, set, c, onClear }) {
   const kinds = new Set(f.kinds);
   // no kind ticked off means all kinds; ticking all back on is "all" again
   const shown = (k) => !kinds.size || kinds.has(k);
@@ -24,15 +43,21 @@ function GraphFilters({ f, set, signals, data, onClear }) {
     const next = KINDS.map(([x]) => x).filter((x) => (x === k ? !shown(x) : shown(x)));
     set({ kinds: next.length === KINDS.length || !next.length ? [] : next });
   };
+  const verdicts = new Set(f.verdicts);
+  const vShown = (v) => !verdicts.size || verdicts.has(v);
+  const toggleVerdict = (v) => {
+    const next = VERDICTS.map(([x]) => x).filter((x) => (x === v ? !vShown(x) : vShown(x)));
+    set({ verdicts: next.length === VERDICTS.length || !next.length ? [] : next });
+  };
   const [text, setText] = useState(f.text);
   useEffect(() => setText(f.text), [f.text]);
   return (
-    <div class="fp-graph-filters" role="group" aria-label="Graph filters">
+    <div class="fp-graph-filters" id="fp-graph-filters" role="group" aria-label="Graph filters">
       <div class="fp-row">
         <label class="fp-field">Sessions
           <select class="fp-input" aria-label="Sessions" value={f.type} onChange={(e) => set({ type: e.target.value })}>
-            <option value="any">all in scope</option><option value="anomalous">anomalous only</option>
-            <option value="OUTLIER">OUTLIER</option><option value="CLUSTER">CLUSTER</option><option value="normal">normal only</option>
+            <option value="any">all in scope{cnt(c.type.any)}</option><option value="anomalous">anomalous only{cnt(c.type.anomalous)}</option>
+            <option value="OUTLIER">OUTLIER{cnt(c.type.OUTLIER)}</option><option value="CLUSTER">CLUSTER{cnt(c.type.CLUSTER)}</option><option value="normal">normal only{cnt(c.type.normal)}</option>
           </select>
         </label>
         <label class="fp-field">Min risk
@@ -41,7 +66,7 @@ function GraphFilters({ f, set, signals, data, onClear }) {
         <label class="fp-field">Signal
           <select class="fp-input" value={f.signal} onChange={(e) => set({ signal: e.target.value })} style={{ maxWidth: "220px" }}>
             <option value="">any</option>
-            {signals.map(([k, n]) => <option key={k} value={k}>{sigLabel(k)} ({n})</option>)}
+            {c.signals.map(([k, n]) => <option key={k} value={k}>{sigLabel(k)} ({fmtNum(n)})</option>)}
           </select>
         </label>
         <label class="fp-field">Contains (IP, app, identity, location, AS…)
@@ -57,16 +82,69 @@ function GraphFilters({ f, set, signals, data, onClear }) {
       </div>
       <div class="fp-row">
         <span class="fp-small fp-muted">Identities:</span>
-        {KINDS.map(([k, l]) => <label key={k} class="fp-check"><input type="checkbox" checked={shown(k)} onChange={() => toggleKind(k)} /> {l}</label>)}
-        <span class="fp-small fp-muted" style={{ marginLeft: "8px" }}>Show:</span>
+        {KINDS.map(([k, l]) => <label key={k} class="fp-check"><input type="checkbox" checked={shown(k)} onChange={() => toggleKind(k)} /> {l}{cnt(c.kinds[k])}</label>)}
+        <span class="fp-small fp-muted" style={{ marginLeft: "8px" }}>Verdict:</span>
+        {VERDICTS.map(([v, l]) => <label key={v} class="fp-check"><input type="checkbox" checked={vShown(v)} onChange={() => toggleVerdict(v)} /> {l}{cnt(c.verdicts[v])}</label>)}
+        <label class="fp-check" style={{ marginLeft: "8px" }}><input type="checkbox" checked={f.failedOnly} onChange={(e) => set({ failedOnly: e.target.checked })} /> with failed sign-ins{cnt(c.failed)}</label>
+      </div>
+      <div class="fp-row">
+        <span class="fp-small fp-muted">Show:</span>
         <label class="fp-check"><input type="checkbox" checked={f.showIps} onChange={(e) => set({ showIps: e.target.checked })} /> IP addresses</label>
         <label class="fp-check"><input type="checkbox" checked={f.showApps} onChange={(e) => set({ showApps: e.target.checked })} /> apps and resources</label>
         <label class="fp-check">shared by ≥ <input class="fp-input" type="number" min="1" max="100" value={f.minShared} style={{ width: "56px" }} onInput={(e) => set({ minShared: Math.max(1, Number(e.target.value) || 1) })} /> identities</label>
-        <label class="fp-check"><input type="checkbox" checked={f.failedOnly} onChange={(e) => set({ failedOnly: e.target.checked })} /> with failed sign-ins</label>
         <span style={{ flex: 1 }} />
-        {data && <span class="fp-small fp-muted" data-matched={data.matched}>{fmtNum(data.matched)} of {fmtNum(data.inScope)} sessions match</span>}
+        <span class="fp-small fp-muted">Counts are sessions in scope before filtering.</span>
         <button class="fp-btn sm" type="button" disabled={filterIsEmpty(f)} onClick={onClear}>Clear filters</button>
       </div>
+    </div>
+  );
+}
+
+/** The Table view: the shown nodes or links, CSV download. Always available; the default without WebGL2 or under forced colours. */
+const TABLE_CAP = 2000;
+function GraphTable({ data, match, mode, onOpen, toast, fileBase }) {
+  const [tab, setTab] = useState("nodes");
+  const [all, setAll] = useState(false);
+  const [sort, setSort] = useState(null);
+  // sorted here, over every row, before the cap: DataTable would sort only the rows it is given
+  const rows = useMemo(() => {
+    const r = tab === "nodes" ? nodeRows(data, match, { all }) : linkRows(data, match, { all });
+    return sort ? sortRows(r, sort.key, sort.dir) : r;
+  }, [data, match, tab, all, sort]);
+  const total = tab === "nodes" ? data.nodes.length : data.edges.length;
+  const shownN = match ? (tab === "nodes" ? match.counts.nodes : match.counts.edges) : total;
+  const csv = () => {
+    const name = `${fileBase}-${tab}.csv`;
+    download(name, toCsv(tab === "nodes" ? NODE_COLS : LINK_COLS, rows), "text/csv");
+    toast(`Saved ${name}: ${fmtNum(rows.length)} ${tab === "nodes" ? "nodes" : "links"}`);
+  };
+  const cols = tab === "nodes" ? [
+    { key: "kind", label: "Kind" },
+    { key: "label", label: "Label", render: (r) => <span class="fp-mono" style={{ wordBreak: "break-all" }}>{r.label}</span> },
+    { key: "identityKind", label: "Identity kind" },
+    { key: "type", label: "Session type", render: (r) => (r.type ? <TypeBadges types={r.type === "normal" ? [] : r.type.split("+")} /> : "") },
+    { key: "verdict", label: "Verdict", render: (r) => (r.verdictKey ? <Verdict verdict={r.verdictKey} /> : "") },
+    { key: "risk", label: "Risk", num: true }, { key: "start", label: "Start (UTC)" }, { key: "links", label: "Links", num: true },
+    ...(all && mode === "dim" ? [{ key: "shown", label: "Shown" }] : []),
+  ] : [
+    { key: "a", label: "From", render: (r) => <span class="fp-mono" style={{ wordBreak: "break-all" }}>{r.a}</span> }, { key: "ak", label: "Kind" },
+    { key: "kind", label: "Link" }, { key: "b", label: "To", render: (r) => <span class="fp-mono" style={{ wordBreak: "break-all" }}>{r.b}</span> }, { key: "bk", label: "Kind" },
+    { key: "signIns", label: "Sign-ins", num: true }, { key: "failed", label: "Failed", num: true },
+    ...(all && mode === "dim" ? [{ key: "shown", label: "Shown" }] : []),
+  ];
+  const what = tab === "nodes" ? "nodes" : "links";
+  return (
+    <div class="fp-graph-table" data-testid="graph-table">
+      <div class="fp-row" style={{ margin: "0 0 8px" }}>
+        <Seg label="Table rows" value={tab} options={[["nodes", "Nodes"], ["links", "Links"]]} onChange={(v) => { setTab(v); setSort(null); }} />
+        {mode === "dim" && <label class="fp-check"><input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} /> list dimmed {what} too</label>}
+        <span class="fp-small fp-muted" data-table-rows={rows.length}>Showing {fmtNum(shownN)} of {fmtNum(total)} {what}{all && mode === "dim" ? ` (${fmtNum(rows.length)} listed with the dimmed ones)` : ""}
+          {rows.length > TABLE_CAP ? ` · the first ${fmtNum(TABLE_CAP)} rows${sort ? " in this sort order" : ""} here (sorting covers every row), every row in the CSV` : ""}</span>
+        <span style={{ flex: 1 }} />
+        <button class="fp-btn sm" type="button" onClick={csv}>Download CSV</button>
+      </div>
+      <DataTable columns={cols} rows={rows.length > TABLE_CAP ? rows.slice(0, TABLE_CAP) : rows} rowKey={(r) => r.key} maxHeight={600}
+        sort={sort} onSort={setSort} onRowClick={(r) => onOpen(r.session_id)} isClickable={(r) => !!r.session_id} />
     </div>
   );
 }
@@ -87,15 +165,21 @@ function toGraphology(data, t) {
     } else {
       attrs = { size: Math.min(6, 2 + Math.log2(1 + n.fanIn)), color: n.kind === "app" ? t.peerInt : t.peerExt, shape: n.kind === "app" ? "square" : "circle", label: n.label, forceLabel: false, z: 0 };
     }
-    g.addNode(n.key, { ...attrs, x, y, data: n });
+    g.addNode(n.key, { ...attrs, z0: attrs.z, dimmed: false, x, y, data: n });
   }
   const edgeColor = { owns: t.axis, flow: t.grid, similar: t.s3 };
-  for (const e of data.edges) {
-    if (!g.hasNode(e.source) || !g.hasNode(e.target) || g.hasEdge(e.source, e.target)) continue;
+  data.edges.forEach((e, i) => {
+    if (!g.hasNode(e.source) || !g.hasNode(e.target) || g.hasEdge(e.source, e.target)) return;
     const size = e.kind === "similar" ? 1.6 : e.kind === "owns" ? 0.8 : Math.min(3, 0.4 + (e.weight || 1) * 0.5);
-    g.addEdge(e.source, e.target, { size, color: e.kind === "flow" && e.data?.failed ? t.serious : edgeColor[e.kind], kind: e.kind, data: e });
-  }
+    g.addEdge(e.source, e.target, { size, color: e.kind === "flow" && e.failed ? t.serious : edgeColor[e.kind], kind: e.kind, data: e, i, dimmed: false });
+  });
   return g;
+}
+
+/** Dim mode: grey what the filter does not match (graphology attributes, so the image export carries them too). */
+function applyDim(g, match) {
+  g.updateEachNodeAttributes((k, a) => { const d = !!match && !match.nodes.has(k); return d === a.dimmed ? a : { ...a, dimmed: d, z: d ? -1 : a.z0 }; });
+  g.updateEachEdgeAttributes((k, a) => { const d = !!match && !match.edges.has(a.i); return d === a.dimmed ? a : { ...a, dimmed: d }; });
 }
 
 function NodeInfo({ graph, node, onOpen, onEntity, onClose }) {
@@ -150,16 +234,21 @@ function NodeInfo({ graph, node, onOpen, onEntity, onClose }) {
 
 const SCOPE_TEXT = { anomalies: "anomalous identities", all: "all identities", entity: "one identity" };
 
-/** What the filters narrow, in words, for the image's caption. */
-function filterText(f) {
+/** What the filters narrow, in words, for the image's caption: the session part, then the structural part (which IPs / apps are drawn). */
+function sessionFilterText(f) {
   const out = [];
   if (f.type !== "any") out.push(f.type === "anomalous" ? "anomalous sessions" : f.type === "normal" ? "normal sessions" : `${f.type} sessions`);
   if (f.kinds.length) out.push(f.kinds.join("/"));
+  if (f.verdicts?.length) out.push(f.verdicts.map((v) => v.replace("_", " ")).join("/"));
   if (f.minRisk) out.push(`risk ≥ ${f.minRisk}`);
   if (f.signal) out.push(`signal ${sigLabel(f.signal)}`);
   if (f.text) out.push(`"${f.text}"`);
   if (f.failedOnly) out.push("failed sign-ins");
   if (f.from != null || f.to != null) out.push("start window");
+  return out.join(", ");
+}
+function structFilterText(f) {
+  const out = [];
   if (!f.showIps) out.push("no IPs");
   if (!f.showApps) out.push("no apps");
   if (f.minShared > 1) out.push(`shared by ≥ ${f.minShared}`);
@@ -167,7 +256,8 @@ function filterText(f) {
 }
 
 /** Download the graph as a high-definition PNG or JPEG (graphExport.js). */
-function ExportImage({ sigma, run, scope, entity, filter, counts, onClose, toast }) {
+function ExportImage({ sigma, run, scope, entity, filter, counts, dimmed, dropped = 0, onClose, toast }) {
+  // dimmed: the Dim mode counts, only when something is greyed
   const [o, setO] = useState({ scale: 4, format: "png", view: "current", labels: "screen", background: "theme", caption: true });
   const [busy, setBusy] = useState(false);
   const set = (patch) => setO((x) => ({ ...x, ...patch }));
@@ -179,16 +269,20 @@ function ExportImage({ sigma, run, scope, entity, filter, counts, onClose, toast
     setBusy(true);
     try {
       const t = themeVars();
-      const f = filterText(filter);
+      // Dim greys what the session part of the filter leaves out; the structural part removes nodes in both modes
+      const fs = sessionFilterText(filter), ft = structFilterText(filter);
+      const parts = [fs && (dimmed ? `dimmed outside ${fs}` : fs), ft].filter(Boolean).join(", ");
       const caption = o.caption ? [
-        `entraprint identity graph · ${SCOPE_TEXT[scope]}${scope === "entity" && entity ? ` ${entity}` : ""}${f ? ` · ${f}` : ""}`,
+        `entraprint identity graph · ${SCOPE_TEXT[scope]}${scope === "entity" && entity ? ` ${entity}` : ""}${parts ? ` · ${parts}` : ""}`,
         `${fmtNum(counts.identity || 0)} identities · ${fmtNum(counts.session || 0)} sessions · ${fmtNum(counts.ip || 0)} IPs · ${fmtNum(counts.app || 0)} apps · baseline ${run.baseline} · run ${fmtWhen(run.at)}${run.summary?.ip ? ` · sessions from IP ${run.summary.ip}` : ""}`,
+        ...(dimmed ? [statusText(dimmed, { mode: "dim", dropped, fmt: fmtNum })] : []),
       ] : [];
       const legend = o.caption ? [
         { label: "Identity", color: t.host, shape: "square" }, { label: "Normal session", color: t.s1 },
         { label: "OUTLIER session", color: t.s2, shape: "diamond" }, { label: "CLUSTER session", color: t.s3, shape: "triangle" },
         { label: "Application / resource", color: t.peerInt, shape: "square" }, { label: "IP address", color: t.peerExt },
         { label: "Failed sign-ins", color: t.serious, shape: "line" }, { label: "Same cluster", color: t.s3, shape: "line" },
+        ...(dimmed ? [{ label: "Filtered out (dimmed)", color: t.grid }] : []),
       ] : [];
       const bg = o.background === "transparent" && o.format === "png" ? "transparent" : t.surface;
       const img = await graphCanvas(sigma, { scale, view: o.view, labels: o.labels, background: bg, caption, legend, text: t.text, muted: t.text2 });
@@ -208,13 +302,13 @@ function ExportImage({ sigma, run, scope, entity, filter, counts, onClose, toast
     <div class="fp-graph-export" role="dialog" aria-label="Export image">
       <div class="fp-card-head"><b>Export image</b><button class="fp-iconbtn" type="button" onClick={onClose} aria-label="Close">✕</button></div>
       <div class="fp-field">Resolution
-        <Seg value={String(scale)} options={[...new Set([1, 2, 4, 8].filter((x) => x <= cap).concat(cap < 8 ? [cap] : []))].sort((a, b) => a - b).map((x) => [String(x), `${x}×`])} onChange={(v) => set({ scale: Number(v) })} />
+        <Seg label="Resolution" value={String(scale)} options={[...new Set([1, 2, 4, 8].filter((x) => x <= cap).concat(cap < 8 ? [cap] : []))].sort((a, b) => a - b).map((x) => [String(x), `${x}×`])} onChange={(v) => set({ scale: Number(v) })} />
         <span class="fp-small fp-muted" data-export-size>about {fmtNum(dim.width * scale)} × {fmtNum(Math.round((dim.height + (o.caption ? 82 : 0)) * scale))} px{cap < 8 ? ` (this GPU draws up to ${cap}×)` : ""}</span>
       </div>
-      <div class="fp-field">Format<Seg value={o.format} options={[["png", "PNG"], ["jpeg", "JPEG"]]} onChange={(v) => set({ format: v })} /></div>
-      <div class="fp-field">View<Seg value={o.view} options={[["current", "As on screen"], ["whole", "Whole graph"]]} onChange={(v) => set({ view: v })} /></div>
-      <div class="fp-field">Labels<Seg value={o.labels} options={[["screen", "As on screen"], ["all", "Every label"]]} onChange={(v) => set({ labels: v })} /></div>
-      {o.format === "png" && <div class="fp-field">Background<Seg value={o.background} options={[["theme", "Page colour"], ["transparent", "Transparent"]]} onChange={(v) => set({ background: v })} /></div>}
+      <div class="fp-field">Format<Seg label="Format" value={o.format} options={[["png", "PNG"], ["jpeg", "JPEG"]]} onChange={(v) => set({ format: v })} /></div>
+      <div class="fp-field">View<Seg label="Image view" value={o.view} options={[["current", "As on screen"], ["whole", "Whole graph"]]} onChange={(v) => set({ view: v })} /></div>
+      <div class="fp-field">Labels<Seg label="Labels" value={o.labels} options={[["screen", "As on screen"], ["all", "Every label"]]} onChange={(v) => set({ labels: v })} /></div>
+      {o.format === "png" && <div class="fp-field">Background<Seg label="Background" value={o.background} options={[["theme", "Page colour"], ["transparent", "Transparent"]]} onChange={(v) => set({ background: v })} /></div>}
       <label class="fp-check"><input type="checkbox" checked={o.caption} onChange={(e) => set({ caption: e.target.checked })} /> caption and legend below the graph</label>
       <div class="fp-row" style={{ marginTop: "10px" }}>
         <button class="fp-btn primary" type="button" disabled={busy || !sigma} onClick={go}>{busy ? "Rendering…" : "Download"}</button>
@@ -225,14 +319,20 @@ function ExportImage({ sigma, run, scope, entity, filter, counts, onClose, toast
 
 export function GraphView() {
   const { run, runOp, focus, setFocus, openSession, toast, setTab, theme } = useContext(Ctx);
-  const [scope, setScope] = useState(focus.graphEntity ? "entity" : "anomalies");
+  const [scope, setScope] = useState(focus.graphEntity ? "entity" : focus.graphScope || "anomalies");
   const [entity, setEntity] = useState(focus.graphEntity || "");
   const [layout, setLayout] = useState("force");
   const [maxSessions, setMaxSessions] = useState(1500);
   const [data, setData] = useState(null);
   const [selected, setSelected] = useState(null);
   const [search, setSearch] = useState("");
-  const [glError, setGlError] = useState(null);
+  const [glError, setGlError] = useState(() => (hasWebGL2() ? null : "This browser has no WebGL2 (often a virtual desktop without a GPU)."));
+  const forced = useMemo(() => forcedColors(), []);
+  // the Table view is always there; it opens first when the canvas cannot be drawn or cannot follow forced colours
+  const [view, setView] = useState(() => (forced || !hasWebGL2() ? "table" : "graph"));
+  const [mode, setMode] = useState("hide");
+  // a filter from another tab (Search, Threat IPs: focus.graphFilter) opens the panel, so it shows what narrows the graph
+  const [panel, setPanel] = useState(() => !!focus.graphFilter);
   const [exporting, setExporting] = useState(false);
   const [filter, setFilter] = useState(() => ({ ...NO_FILTER, ...(focus.graphFilter || {}) }));
   const setF = (patch) => setFilter((f) => ({ ...f, ...patch }));
@@ -241,6 +341,7 @@ export function GraphView() {
   const graphRef = useRef(null);
   const selectedRef = useRef(null);
   const highlightRef = useRef(null);
+  const showCanvas = view === "graph" && !glError;
 
   const identities = useMemo(() => {
     if (!run) return [];
@@ -249,11 +350,15 @@ export function GraphView() {
     return [...m.values()].sort((a, b) => b.anomalies - a.anomalies || (a.entity < b.entity ? -1 : 1));
   }, [run]);
 
+  // Hide draws (and lays out) only the matching sessions; Dim draws the whole scope and greys the rest
+  const drawFilter = (f, m) => (m === "dim" ? structFilter(f) : f);
   const draw = async (opts = {}) => {
     const sc = opts.scope ?? scope, en = opts.entity ?? entity;
     if (sc === "entity" && !en) { toast("Pick an identity first", "warn"); return; }
     try {
-      const d = await runOp("graph", { scope: sc, entity: en, layout: opts.layout ?? layout, maxSessions, filter: opts.filter ?? filter }, { refreshAfter: false });
+      const ff = opts.filter ?? filter, m = opts.mode ?? mode;
+      // Dim: when max sessions cuts the scope, the matching sessions are drawn first
+      const d = await runOp("graph", { scope: sc, entity: en, layout: opts.layout ?? layout, maxSessions, filter: drawFilter(ff, m), prefer: m === "dim" ? ff : null }, { refreshAfter: false });
       setSelected(null);
       setData(d);
       if (d.dropped) toast(`Showing ${fmtNum(d.sessions)} sessions; ${fmtNum(d.dropped)} more were left out (raise the limit or narrow the scope)`, "warn");
@@ -265,28 +370,34 @@ export function GraphView() {
     if (!run) return;
     if (focus.graphEntity) { setScope("entity"); setEntity(focus.graphEntity); draw({ scope: "entity", entity: focus.graphEntity }); setFocus((f) => ({ ...f, graphEntity: null })); }
     else if (!data) draw();
+    // a request from the Search tab (graphFilter, graphScope) is read once, when the view opens
+    if (focus.graphFilter || focus.graphScope) setFocus((f) => ({ ...f, graphFilter: null, graphScope: null }));
   }, [run?.at, focus.graphEntity]);
 
-  // a filter change redraws (after a pause, so typing a number does not lay out each digit)
+  // a change of what is drawn redraws (after a pause, so typing a number does not lay out each digit);
+  // in Dim mode a change of the session filter only re-greys the drawn graph
   const fkey = JSON.stringify(filter);
+  // (Dim with the cap cutting the scope: the filter decides which sessions are drawn, so it redraws too)
+  const dkey = JSON.stringify(drawFilter(filter, mode)) + (mode === "dim" && data?.dropped ? fkey : "");
   const firstFilter = useRef(true);
   useEffect(() => {
     if (firstFilter.current) { firstFilter.current = false; return; }
     if (!run) return;
     const t = setTimeout(() => draw({ filter }), 350);
     return () => clearTimeout(t);
-  }, [fkey]);
-  const signals = useMemo(() => {
-    const c = new Map();
-    for (const r of run?.results || []) for (const k of new Set(r.signal_kinds || [])) if (k !== "new_identity") c.set(k, (c.get(k) || 0) + 1);
-    return [...c.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
-  }, [run]);
+  }, [dkey]);
 
-  // (re)build the sigma renderer whenever the data or the theme changes
+  const counts0 = useMemo(() => (run ? filterCounts(scopeSessions(run, scope, entity)) : null), [run, scope, entity]);
+  const match = useMemo(() => (data && mode === "dim" ? graphMatch(data, run.results, filter, scopeSessions(run, scope, entity)) : null), [data, mode, fkey]);
+  const dimmedCounts = match && dimsSomething(match.counts) ? match.counts : null;
+  const status = data ? (match ? match.counts : hideCounts(data)) : null;
+
+  // (re)build the sigma renderer whenever the data, the theme or the view changes
   useEffect(() => {
-    if (!data || !container.current) return;
+    if (!data || !container.current || view !== "graph" || !hasWebGL2()) return;
     const t = themeVars();
     const g = toGraphology(data, t);
+    applyDim(g, match);
     graphRef.current = g;
     let s;
     try {
@@ -296,13 +407,13 @@ export function GraphView() {
           nodes: {
             x: { attribute: "x" }, y: { attribute: "y" },
             shape: { attribute: "shape", defaultValue: "circle" },
-            size: (a, st) => (st.isHovered ? a.size * 1.35 : a.size),
-            color: (a, st, gs) => (gs.hasHighlighted && !st.isHighlighted ? t.grid : a.color),
+            size: (a, st) => (st.isHovered ? a.size * 1.35 : a.dimmed ? a.size * 0.8 : a.size),
+            color: (a, st, gs) => (a.dimmed || (gs.hasHighlighted && !st.isHighlighted) ? t.grid : a.color),
             zIndex: { attribute: "z", defaultValue: 0 },
             label: { attribute: "label" },
-            labelColor: (a, st, gs) => (gs.hasHighlighted && !st.isHighlighted ? t.text2 : t.text),
+            labelColor: (a, st, gs) => (a.dimmed || (gs.hasHighlighted && !st.isHighlighted) ? t.text2 : t.text),
             labelSize: 11,
-            labelVisibility: (a, st, gs) => (st.isHovered || st.isHighlighted ? "visible" : gs.hasHighlighted ? "hidden" : a.forceLabel ? "visible" : "auto"),
+            labelVisibility: (a, st, gs) => (st.isHovered || st.isHighlighted ? "visible" : gs.hasHighlighted || a.dimmed ? "hidden" : a.forceLabel ? "visible" : "auto"),
             backdropVisibility: (a, st) => (st.isHovered ? "visible" : "hidden"),
             backdropColor: t.surface,
             visibility: (a, st) => (st.isHidden ? "hidden" : "visible"),
@@ -311,8 +422,8 @@ export function GraphView() {
           },
           edges: {
             size: { attribute: "size", defaultValue: 1 },
-            color: (a, st, gs) => (gs.hasHighlighted && !st.isHighlighted ? t.grid : a.color),
-            opacity: (a, st, gs) => (gs.hasHighlighted && !st.isHighlighted ? 0.25 : a.kind === "flow" ? 0.8 : 1),
+            color: (a, st, gs) => (a.dimmed || (gs.hasHighlighted && !st.isHighlighted) ? t.grid : a.color),
+            opacity: (a, st, gs) => (st.isHighlighted ? 1 : a.dimmed ? 0.18 : gs.hasHighlighted ? 0.25 : a.kind === "flow" ? 0.8 : 1),
             depth: (a, st) => (st.isHighlighted ? "topEdges" : "edges"),
           },
         },
@@ -320,6 +431,7 @@ export function GraphView() {
       });
     } catch (e) {
       setGlError(e.message || String(e));
+      setView("table");
       return;
     }
     setGlError(null);
@@ -339,8 +451,11 @@ export function GraphView() {
     s.on("doubleClickNode", ({ node }) => { const d = g.getNodeAttribute(node, "data"); if (d.kind === "session") openSession(d.session_id); });
     s.on("clickStage", () => { selectedRef.current = null; setSelected(null); highlight(null); });
     highlightRef.current = highlight;
-    return () => { s.kill(); sigma.current = null; };
-  }, [data, theme]);
+    return () => { s.kill(); sigma.current = null; graphRef.current = null; };
+  }, [data, theme, view]);
+
+  // Dim: re-grey the drawn graph in place (no new layout)
+  useEffect(() => { if (graphRef.current) applyDim(graphRef.current, match); }, [match]);
 
   const findNode = (text) => {
     const g = graphRef.current, s = sigma.current;
@@ -357,40 +472,60 @@ export function GraphView() {
   if (!run) return <Empty title="No detection run yet">The graph shows the last detection run. Analyse sign-ins on <button class="fp-link" type="button" onClick={() => setTab("data")}>Data &amp; baseline</button>.</Empty>;
 
   const counts = data ? data.nodes.reduce((m, n) => { m[n.kind] = (m[n.kind] || 0) + 1; return m; }, {}) : {};
+  const nActive = activeCount(filter);
+  const statusLine = status ? statusText(status, { mode: match ? "dim" : "hide", dropped: data.dropped, fmt: fmtNum }) : "";
+  const fileBase = `entraprint-graph-${run.baseline}-${new Date(run.at).toISOString().slice(0, 16).replace(/[-:]/g, "")}`;
   return (
-    <Card title="Identity graph" sub="Identities (dark squares) own sessions; sessions connect to the IP addresses they signed in from (circles) and the applications and resources they used (light squares); red links carry failed sign-ins. OUTLIER sessions are diamonds, CLUSTER sessions triangles, joined to their look-alikes on other identities. Hover to trace, click to pin, double-click a session to open it. Scroll zooms inside the graph.">
+    <Card title="Identity graph" sub="Identities (dark squares) own sessions; sessions connect to the IP addresses they signed in from (circles) and the applications and resources they used (light squares); red links carry failed sign-ins. OUTLIER sessions are diamonds, CLUSTER sessions triangles, joined to their look-alikes on other identities. Hover to trace, click to pin, double-click a session to open it. Scroll zooms inside the graph. The Table view lists the same nodes and links.">
       <div class="fp-row" style={{ marginBottom: "10px" }}>
-        <Seg value={scope} options={[["anomalies", "Anomalous identities"], ["all", "All identities"], ["entity", "One identity"]]} onChange={(v) => { setScope(v); if (v !== "entity") draw({ scope: v }); else if (entity) draw({ scope: v }); }} />
+        <Seg label="Scope" value={scope} options={[["anomalies", "Anomalous identities"], ["all", "All identities"], ["entity", "One identity"]]} onChange={(v) => { setScope(v); if (v !== "entity") draw({ scope: v }); else if (entity) draw({ scope: v }); }} />
         {scope === "entity" && (
           <select class="fp-input" value={entity} aria-label="Identity" onChange={(e) => { setEntity(e.target.value); draw({ scope: "entity", entity: e.target.value }); }}>
             <option value="">Pick an identity…</option>
             {identities.map((h) => <option key={h.entity} value={h.entity}>{h.display && h.display !== h.entity ? `${h.display} (${h.entity})` : h.entity}{h.anomalies ? ` (${h.anomalies} anomalous)` : ""}</option>)}
           </select>
         )}
-        <Seg value={layout} options={[["force", "Force"], ["columns", "Columns"]]} onChange={(v) => { setLayout(v); draw({ layout: v }); }} />
+        <Seg label="Layout" value={layout} options={[["force", "Force"], ["columns", "Columns"]]} onChange={(v) => { setLayout(v); draw({ layout: v }); }} />
         <label class="fp-check">max sessions <input class="fp-input" type="number" min="50" max="20000" step="50" value={maxSessions} style={{ width: "80px" }} onChange={(e) => setMaxSessions(Number(e.target.value) || 1500)} /></label>
         <button class="fp-btn sm" type="button" onClick={() => draw()}>Redraw</button>
         <span style={{ flex: 1 }} />
-        <form onSubmit={(e) => { e.preventDefault(); findNode(search); }} class="fp-row">
+        {showCanvas && <form onSubmit={(e) => { e.preventDefault(); findNode(search); }} class="fp-row">
           <input class="fp-input" type="search" placeholder="Find IP, app, identity or session" value={search} onInput={(e) => setSearch(e.target.value)} aria-label="Find node" />
           <button class="fp-btn sm" type="submit">Find</button>
-        </form>
-        <button class="fp-btn sm" type="button" onClick={() => sigma.current?.getCamera().animatedReset()}>Fit</button>
-        <button class="fp-btn sm" type="button" disabled={!data || !!glError} onClick={() => setExporting((x) => !x)} aria-expanded={exporting ? "true" : "false"}>Export image</button>
+        </form>}
+        {showCanvas && <button class="fp-btn sm" type="button" onClick={() => sigma.current?.getCamera().animatedReset()}>Fit</button>}
+        {showCanvas && <button class="fp-btn sm" type="button" disabled={!data} onClick={() => setExporting((x) => !x)} aria-expanded={exporting ? "true" : "false"}>Export image</button>}
+        <span class="fp-small fp-muted" aria-hidden="true">View</span>
+        <Seg label="View" value={view} options={glError ? [["table", "Table"]] : [["graph", "Graph"], ["table", "Table"]]} onChange={(v) => { setView(v); setExporting(false); }} />
       </div>
-      <GraphFilters f={filter} set={setF} signals={signals} data={data} onClear={() => setFilter({ ...NO_FILTER })} />
-      <div class="fp-graph" ref={container}>
-        {glError && <div class="fp-empty"><h2>The graph needs WebGL2</h2>{glError}</div>}
-        {!data && !glError && <div class="fp-empty">Laying out…</div>}
-        {data && !data.sessions && !glError && <div class="fp-empty">No session matches the filters.</div>}
-        {exporting && sigma.current && <ExportImage sigma={sigma.current} run={run} scope={scope} entity={entity} filter={filter} counts={counts}
+      <div class="fp-row fp-gf-bar">
+        <span class="fp-row fp-gf-presets" role="group" aria-label="Filter presets">
+          {PRESETS.map(([k, l]) => <button key={k} class="fp-btn sm" type="button" data-preset={k} aria-pressed={k !== "clear" && presetActive(filter, k) ? "true" : "false"}
+            disabled={k === "clear" && filterIsEmpty(filter)} onClick={() => setFilter((f) => applyPreset(f, k))}>{l}</button>)}
+        </span>
+        <span style={{ flex: 1 }} />
+        <span class="fp-small fp-muted" aria-hidden="true">Filtered-out nodes</span>
+        <Seg label="Filtered-out nodes" value={mode} options={[["hide", "Hide"], ["dim", "Dim"]]} onChange={setMode} />
+        <button class="fp-btn sm" type="button" aria-expanded={panel ? "true" : "false"} aria-controls="fp-graph-filters" onClick={() => setPanel((x) => !x)}>
+          {panel ? "▾" : "▸"} Filters ({nActive} active)</button>
+      </div>
+      {panel && counts0 && <GraphFilters f={filter} set={setF} c={counts0} onClear={() => setFilter({ ...NO_FILTER })} />}
+      <p class="fp-small fp-gf-status" role="status" aria-live="polite" data-matched={status ? status.matched : undefined} data-mode={match ? "dim" : "hide"}>{statusLine}</p>
+      {glError && <div class="fp-warntext fp-small fp-gf-note">The graph needs WebGL2: {glError} It is shown as a table instead.</div>}
+      {forced && view === "table" && !glError && <div class="fp-warntext fp-small fp-gf-note" data-testid="graph-forced">Forced colours are on, so the graph opens as a table. Choose Graph above to see the canvas.</div>}
+      {view === "table" || glError ? (data ? <GraphTable data={data} match={match} mode={match ? "dim" : "hide"} onOpen={openSession} toast={toast} fileBase={fileBase} />
+        : <div class="fp-empty">Laying out…</div>) : (
+      <div class="fp-graph" ref={container} role="img" aria-label={data ? `Graph of ${fmtNum(data.nodes.length)} nodes and ${fmtNum(data.edges.length)} links. The Table view lists them.` : "Graph (laying out)"}>
+        {!data && <div class="fp-empty">Laying out…</div>}
+        {data && !data.sessions && <div class="fp-empty">No session matches the filters.</div>}
+        {exporting && sigma.current && <ExportImage sigma={sigma.current} run={run} scope={scope} entity={entity} filter={filter} counts={counts} dimmed={dimmedCounts} dropped={data.dropped}
           onClose={() => setExporting(false)} toast={toast} />}
         {graphRef.current && selected && <NodeInfo graph={graphRef.current} node={selected} onOpen={openSession}
           onClose={() => { selectedRef.current = null; setSelected(null); highlightRef.current?.(null); }}
           onEntity={(h) => { setScope("entity"); setEntity(h); draw({ scope: "entity", entity: h }); }} />}
-      </div>
+      </div>)}
       <div class="fp-row" style={{ justifyContent: "space-between", marginTop: "8px" }}>
-        <div class="fp-legend">
+        {showCanvas ? <div class="fp-legend">
           <span class="k"><span class="sw sq" style={{ background: "var(--host-node)" }} />Identity</span>
           <span class="k"><span class="sw" style={{ background: "var(--series-1)" }} />Normal session</span>
           <span class="k"><span class="sw diamond" style={{ background: "var(--series-2)" }} />OUTLIER session</span>
@@ -399,7 +534,8 @@ export function GraphView() {
           <span class="k"><span class="sw" style={{ background: "var(--peer-ext)", width: "8px", height: "8px" }} />IP address</span>
           <span class="k"><span class="sw line" style={{ background: "var(--serious)" }} />Failed sign-ins</span>
           <span class="k"><span class="sw line" style={{ background: "var(--series-3)" }} />Same cluster</span>
-        </div>
+          {dimmedCounts && <span class="k"><span class="sw" style={{ background: "var(--grid)" }} />Filtered out (dimmed)</span>}
+        </div> : <span />}
         {data && <span class="fp-small fp-muted">{fmtNum(counts.identity || 0)} identities · {fmtNum(counts.session || 0)} sessions · {fmtNum(counts.ip || 0)} IPs · {fmtNum(counts.app || 0)} apps · {fmtNum(data.edges.length)} edges</span>}
       </div>
     </Card>

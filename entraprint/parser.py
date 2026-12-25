@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator
 
+from . import cisa as _cisa
 from .catalogue import audit_findings, target_keys
 from .config import (AUDIT_CATEGORIES, CA_REPORT_ONLY_HITS, INTERRUPT_CODES, MFA_INTERRUPT_CODES,
                      SIGNIN_CATEGORIES, TRUSTED_NETWORK_TYPES, UNKNOWN_ACCOUNT_CODES, VALIDATION_CODES,
@@ -86,6 +87,8 @@ class SignIn:
     token_id: str = ""       # uniqueTokenIdentifier (joins Graph activity logs' SignInActivityId)
     transfer: str = ""       # originalTransferMethod: deviceCodeFlow | authenticationTransfer | none
     agent_type: str = ""     # agent.agentType for Entra Agent ID sign-ins
+    cisa: str = ""           # CISA rule indicator ids of the raw record (cisa.py), never the matched text
+    user_id: str = ""        # users: the object id (userId), for the page's search box
 
     @property
     def validation(self) -> str:
@@ -156,8 +159,10 @@ def _kind(rec: dict, p: dict) -> str | None:
     return None
 
 
-def record_to_signin(rec: dict) -> SignIn | None:
-    """One diagnostic-settings record (or one Graph signIn) -> SignIn. Other records -> None."""
+def record_to_signin(rec: dict, cisa=True) -> SignIn | None:
+    """One diagnostic-settings record (or one Graph signIn) -> SignIn. Other records -> None.
+    ``cisa`` (True, False or a cisa.Matcher): match the raw record against the CISA indicator
+    table before fields are dropped, keeping only the ids (SignIn.cisa)."""
     if not isinstance(rec, dict):
         return None
     p = rec.get("properties")
@@ -274,6 +279,8 @@ def record_to_signin(rec: dict) -> SignIn | None:
         mfa_skipped=mfa_skipped, sid=p.get("sessionId") or "", token_id=p.get("uniqueTokenIdentifier") or "",
         transfer=p.get("originalTransferMethod") or "",
         agent_type=(agent.get("agentType") or "") if agent.get("agentType") not in (None, "notAgentic") else "",
+        cisa=_cisa.record_ids(_cisa.matcher(cisa), rec, "aad_signin") if cisa else "",
+        user_id=(p.get("userId") or "") if kind == "user" else "",
     )
 
 
@@ -317,16 +324,17 @@ def iter_records(paths: Iterable[str | Path]) -> Iterator[dict]:
                     yield from records_from_body(line)
 
 
-def read_signins(paths: Iterable[str | Path]) -> Iterator[SignIn]:
+def read_signins(paths: Iterable[str | Path], cisa=True) -> Iterator[SignIn]:
     """Yield sign-ins from Event Hub captures / exports, de-duplicated on sign-in id."""
-    return signins_from_records(iter_records(paths))
+    return signins_from_records(iter_records(paths), cisa)
 
 
-def signins_from_records(records: Iterable[dict]) -> Iterator[SignIn]:
+def signins_from_records(records: Iterable[dict], cisa=True) -> Iterator[SignIn]:
     """Sign-ins from diagnostic records (e.g. Splunk events' _raw), de-duplicated on sign-in id."""
     seen: set[tuple[str, str]] = set()
+    cisa = _cisa.matcher(cisa)
     for rec in records:
-        s = record_to_signin(rec)
+        s = record_to_signin(rec, cisa)
         if s is None:
             continue
         if s.id:
@@ -353,11 +361,15 @@ class AuditEvent:
     user_agent: str = ""
     findings: tuple = ()        # catalogue.audit_findings: what modifiedProperties show got weaker
     target_keys: tuple = ()     # catalogue.target_keys: identities changed, to link with their sign-ins
+    cisa: str = ""              # CISA rule indicator ids of the raw record (cisa.py)
 
     def to_dict(self) -> dict:
-        return {"ts": self.ts, "activity": self.activity, "targets": list(self.targets), "ip": self.ip,
-                "result": self.result, "user_agent": self.user_agent, "actor": self.actor,
-                "findings": [dict(f, ids=list(f["ids"])) for f in self.findings]}
+        d = {"ts": self.ts, "activity": self.activity, "targets": list(self.targets), "ip": self.ip,
+             "result": self.result, "user_agent": self.user_agent, "actor": self.actor,
+             "findings": [dict(f, ids=list(f["ids"])) for f in self.findings]}
+        if getattr(self, "cisa", ""):
+            d["cisa"] = self.cisa
+        return d
 
 
 def _audit_targets(resources) -> tuple[str, ...]:
@@ -388,8 +400,9 @@ def _audit_targets(resources) -> tuple[str, ...]:
     return tuple(dict.fromkeys(out + names))
 
 
-def record_to_audit(rec: dict) -> AuditEvent | None:
-    """A diagnostic-settings AuditLogs record (or a Graph directoryAudit) -> AuditEvent."""
+def record_to_audit(rec: dict, cisa=True) -> AuditEvent | None:
+    """A diagnostic-settings AuditLogs record (or a Graph directoryAudit) -> AuditEvent.
+    ``cisa`` as for record_to_signin (AuditEvent.cisa)."""
     if not isinstance(rec, dict):
         return None
     if rec.get("category") and rec["category"] not in AUDIT_CATEGORIES:
@@ -415,20 +428,22 @@ def record_to_audit(rec: dict) -> AuditEvent | None:
                       ts=ts, id=p.get("id") or rec.get("correlationId") or "", activity=activity, actor=actor,
                       actor_display=display, ip=ip or rec.get("callerIpAddress") or "", targets=targets,
                       result=str(p.get("result") or rec.get("resultType") or ""),
-                      user_agent=p.get("userAgent") or "")
+                      user_agent=p.get("userAgent") or "",
+                      cisa=_cisa.record_ids(_cisa.matcher(cisa), rec, "aad_audit") if cisa else "")
 
 
-def read_audits(paths: Iterable[str | Path]) -> list[AuditEvent]:
+def read_audits(paths: Iterable[str | Path], cisa=True) -> list[AuditEvent]:
     """AuditLogs records from the same Event Hub captures as the sign-ins, de-duplicated on id."""
-    return audits_from_records(iter_records(paths))
+    return audits_from_records(iter_records(paths), cisa)
 
 
-def audits_from_records(records: Iterable[dict]) -> list[AuditEvent]:
+def audits_from_records(records: Iterable[dict], cisa=True) -> list[AuditEvent]:
     """AuditLogs events from diagnostic records, de-duplicated on id, in time order."""
     seen: set[str] = set()
     out = []
+    cisa = _cisa.matcher(cisa)
     for rec in records:
-        a = record_to_audit(rec)
+        a = record_to_audit(rec, cisa)
         if a is None:
             continue
         if a.id:

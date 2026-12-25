@@ -10,17 +10,29 @@ import { VectorDbView } from "./views/vdb.jsx";
 import { DataView } from "./views/data.jsx";
 import { SettingsView } from "./views/settings.jsx";
 import { IpScanView } from "./views/ipscan.jsx";
+import { PatternsView } from "./views/patterns.jsx";
+import { ThreatIpsView } from "./views/ips.jsx";
+import { SearchView } from "./views/search.jsx";
+import { SearchBox, TargetBanner } from "./searchbox.jsx";
+import { ImportBanner } from "./views/transfer.jsx";
 
 export const Ctx = createContext(null);
 
 const TABS = [
-  ["overview", "Overview"], ["anomalies", "Anomalies"], ["graph", "Identity graph"], ["map", "Embedding map"],
-  ["vdb", "Vector DB"], ["data", "Data & baseline"], ["ipscan", "IP scan"], ["settings", "Settings"],
+  ["overview", "Overview"], ["anomalies", "Anomalies"], ["patterns", "Patterns"], ["ips", "Threat IPs"], ["graph", "Identity graph"], ["map", "Embedding map"],
+  ["vdb", "Vector DB"], ["data", "Data & baseline"], ["ipscan", "IP scan"],
+  ["search", "Search"],
+  ["settings", "Settings"],
 ];
+// the location hash: "#<tab>", or "#search?q=<query>" (the search box's last query)
+const hashTab = () => { const t = location.hash.slice(1).split("?")[0]; return TABS.some(([k]) => k === t) ? t : null; };
+const hashQuery = () => { const m = /^#search\?q=(.*)$/.exec(location.hash); try { return m ? decodeURIComponent(m[1]) : ""; } catch { return ""; } };
 
 const OP_LABEL = {
   status: "Reading the baseline", loadSplunk: "Searching Splunk", buildBaseline: "Building baseline", detect: "Detecting anomalies", tune: "Tuning thresholds",
   ipScan: "Scanning IP", openIpScanRun: "Opening the IP's sessions", graph: "Laying out graph", embeddingMap: "Projecting embeddings", setConfig: "Saving thresholds", query: "Searching",
+  exportRun: "Exporting the run", importReport: "Opening the report", leaveImport: "Leaving the imported report", exportBaseline: "Exporting the baseline",
+  exportConfig: "Exporting the configuration", previewConfig: "Comparing the config file", applyConfig: "Applying the config file",
 };
 
 const FACTS = [["records", "records"], ["signins", "sign-ins"], ["audits", "audit events"], ["skipped", "skipped"],
@@ -73,7 +85,8 @@ function StepList({ steps }) {
 export function App({ engine, env }) {
   const [status, setStatus] = useState(null);
   const [run, setRun] = useState(null);
-  const [tab, setTab] = useState(() => (location.hash.slice(1) && TABS.some(([k]) => k === location.hash.slice(1)) ? location.hash.slice(1) : null));
+  const [tab, setTab] = useState(hashTab);
+  const [searchQuery, setSearchQuery] = useState(hashQuery);
   const [op, setOp] = useState(null); // {name, done, total, phase}
   const [toasts, setToasts] = useState([]);
   const [fatal, setFatal] = useState(null);
@@ -86,7 +99,7 @@ export function App({ engine, env }) {
   });
   // charts read CSS custom properties while rendering, so flip the attribute first
   const setTheme = useCallback((t) => { document.querySelector(".fp-root")?.setAttribute("data-theme", t); setThemeState(t); }, []);
-  const [focus, setFocus] = useState({ session: null, graphEntity: null });
+  const [focus, setFocus] = useState({ session: null, graphEntity: null, pattern: null });
   const logs = useRef([]);
 
   const toast = useCallback((message, level = "info") => {
@@ -118,7 +131,7 @@ export function App({ engine, env }) {
       (e) => setFatal(e.message)).finally(() => setOp(null));
   }, []);
 
-  useEffect(() => { if (tab) history.replaceState(null, "", `#${tab}`); }, [tab]);
+  useEffect(() => { if (tab) history.replaceState(null, "", tab === "search" && searchQuery ? `#search?q=${encodeURIComponent(searchQuery)}` : `#${tab}`); }, [tab, searchQuery]);
   // a new tab starts at its top: Analyse, at the foot of the Data tab, opens the overview
   const firstTab = useRef(true);
   useEffect(() => {
@@ -145,14 +158,23 @@ export function App({ engine, env }) {
 
   const openSession = useCallback((sid) => { setFocus((f) => ({ ...f, session: sid })); setTab("anomalies"); }, []);
   const showGraph = useCallback((entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }, []);
+  const openPattern = useCallback((id) => { setFocus((f) => ({ ...f, pattern: id })); setTab("patterns"); }, []);
 
-  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, focus, setFocus, setTab, logs, theme };
+  // Threat IPs: "Scan this IP" pre-fills the IP scan tab; "Show in graph" sets the graph's text filter
+  const scanIp = useCallback((ip) => { setFocus((f) => ({ ...f, scanIp: ip })); setTab("ipscan"); }, []);
+  const graphText = useCallback((text) => { setFocus((f) => ({ ...f, graphFilter: { text } })); setTab("graph"); }, []);
+  useEffect(() => { if (tab !== "graph") setFocus((f) => (f.graphFilter ? { ...f, graphFilter: null } : f)); }, [tab]);
+
+  const search = useCallback((q) => { setSearchQuery(q); setTab("search"); }, []);
+
+  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search };
   const anomalies = run?.anomalies?.length || 0;
 
   return (
     <Ctx.Provider value={ctx}>
       <header class="fp-header">
         <div class="fp-brand">entraprint<small>behaviour fingerprinting · Entra ID sign-ins and audit logs</small></div>
+        <SearchBox onSearch={search} value={searchQuery} />
         <div class="fp-pills">
           {status && <>
             {engine.demo
@@ -179,13 +201,18 @@ export function App({ engine, env }) {
         {fatal ? <div class="fp-empty"><h2>entraprint could not {engine.demo ? "load the demo" : "read its baseline"}</h2><pre class="fp-pre" style={{ textAlign: "left" }}>{fatal}</pre></div>
           : !status ? <div class="fp-empty">Reading the baseline from the search head…</div> : (
           <>
+            <ImportBanner />
+            {run?.summary?.target && tab !== "ipscan" && <TargetBanner target={run.summary.target} sessions={run.summary.sessions} onOpenScan={() => setTab("ipscan")} />}
             {tab === "overview" && <OverviewView />}
             {tab === "anomalies" && <AnomaliesView />}
+            {tab === "patterns" && <PatternsView />}
+            {tab === "ips" && <ThreatIpsView />}
             {tab === "graph" && <GraphView />}
             {tab === "map" && <MapView />}
             {tab === "vdb" && <VectorDbView />}
             {tab === "data" && <DataView />}
             {tab === "ipscan" && <IpScanView />}
+            {tab === "search" && <SearchView />}
             {tab === "settings" && <SettingsView />}
           </>
         )}

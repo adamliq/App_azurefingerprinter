@@ -4,6 +4,8 @@
 // and the embedding map work as in Splunk; building a baseline, detecting and saving
 // thresholds need Splunk and say so.
 import { EngineClient } from "./engine.js";
+import { parseTargets, splitItems } from "./target.js";
+import { DEFAULTS as ES_DEFAULTS } from "./escontext.js";
 
 const SPLUNK_ONLY = "This is the static demo: it shows one detection run, computed with entraprint on a synthetic tenant. Building baselines, detecting and saving thresholds run in Splunk, in the entraprint app.";
 
@@ -54,6 +56,39 @@ export class DemoEngine extends EngineClient {
   }
 
   async m_buildBaseline() { throw new Error(SPLUNK_ONLY); }
+
+  /** the IP scans data.json holds (entraprint/demo_site.py DEMO_SCANS): [{query, compare}] */
+  demoScans() { return (this.data?.ipscans || []).map(({ query, compare }) => ({ query, compare })); }
+
+  /** an IP scan, answered from data.json when it holds that target (same ranges) and baseline choice */
+  async m_ipScan({ ip, compare = true }) {
+    await this.load();
+    const t = parseTargets(splitItems(String(ip || "")));
+    if (t.errors.length) return super.m_ipScan({ ip }); // the same validation message as in Splunk
+    const key = t.cidrs.join(",");
+    const hit = (this.data.ipscans || []).find((d) => d.compare === !!compare && parseTargets(splitItems(d.query)).cidrs.join(",") === key);
+    if (!hit) {
+      throw new Error(`The demo holds the scans of ${this.demoScans().map((d) => `${d.query}${d.compare ? "" : " (without a baseline)"}`).join("; ")}. Scanning any other address or range runs in Splunk.`);
+    }
+    const scan = { ...hit.scan, source: { kind: "demo", range: ["demo", "day"] } };
+    const runRows = hit.rows.length ? [{ session_id: "_run", json: JSON.stringify(hit.rows[0]) }, ...hit.rows.slice(1).map((r) => ({ session_id: r.session_id, json: JSON.stringify(r) }))] : null;
+    this.ipScanResult = { scan, runRows };
+    return scan;
+  }
+
+  // Splunk ES context: no Splunk, so every source reads "not available in the demo"
+  esDemo() {
+    const na = { available: false, reason: "demo" };
+    return { demo: true, es: { present: false, version: null }, plan: "raw", macro: "missing", sources: { notables: na, risk: na, threat_activity: na, ip_intel: na } };
+  }
+  m_contextSettings() { return { settings: { ...ES_DEFAULTS }, probe: this.esDemo(), inSplunk: false, demo: true }; }
+  m_setContextSettings() { throw new Error(SPLUNK_ONLY); }
+  m_contextProbe() { return this.esDemo(); }
+  m_context() {
+    const na = { status: "not_available", reason: "demo" };
+    return { enabled: false, demo: true, sources: { notables: na, risk: na, threat_activity: na, ip_intel: na }, ips: {}, users: {} };
+  }
+  m_runContext() { return { enabled: false, demo: true }; }
 
   m_setConfig({ settings, cfg } = {}) {
     if (cfg) throw new Error(SPLUNK_ONLY);

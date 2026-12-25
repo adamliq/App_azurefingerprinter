@@ -1,0 +1,1 @@
+{"threat_match_value": "192.0.2.140", "threat_collection": "ip_intel", "threat_match_field": "src"}

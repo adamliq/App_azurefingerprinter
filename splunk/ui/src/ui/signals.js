@@ -16,6 +16,7 @@ const LABEL = {
   volume_spike: "volume spike", changed_then_used: "changed, then used", risky_protocol: "phishable/legacy token flow",
   unusual_hour: "unusual hour", config_weakening: "security config weakened", credential_validation: "credential validation",
   novel_resource: "new resource", risky_change: "risky directory change", risky_sign_in: "Entra risky sign-in",
+  cisa_ioc: "CISA ARTEX indicator",
 };
 export const SIGNAL_HELP = {};
 export const sigLabel = (k) => LABEL[k] || String(k).replace(/_/g, " ");

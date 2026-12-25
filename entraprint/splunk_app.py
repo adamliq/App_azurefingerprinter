@@ -182,12 +182,14 @@ comment1 = Build the baseline "default" from the last 30 days.
 related = entraprintdetect
 
 [entraprintdetect-command]
-syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)?
+syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)? (output=(alert|ui|ips))? (threat_ips=<string>)?
 shortdesc = Scores Entra ID sessions against an entraprint baseline and returns the anomalous ones.
-description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals and catalogue ids. recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range.
+description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals, catalogue ids and known patterns (top_pattern, patterns). recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range. output=ips returns one row per client IP instead (Threat IPs: sign-ins, outcomes, blocks, baseline class, anomalous sessions, ATT&CK, time to detect and to block). threat_ips="a,b,c/24" adds threat-intelligence IPs or CIDRs for this run only.
 usage = public
 example1 = `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
 comment1 = The anomalous sessions that ended in the last hour.
+example2 = `entraprint_base` earliest=-24h | fields _raw | entraprintdetect output=ips min_risk=7
+comment2 = The client IPs of the last day whose threat risk is 7 or more.
 related = entraprintbaseline
 
 [entraprintcollect-command]
@@ -200,9 +202,9 @@ comment1 = Collect 30 days for a baseline; | entraprintstate action=build then b
 related = entraprintstate
 
 [entraprintstate-command]
-syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect))?
+syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips))? (threat_ips=<string>)?
 shortdesc = Reads a saved entraprint baseline: statistics, sessions, tuning, query by example, thresholds.
-description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>) work on what entraprintcollect kept.
+description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>, threat_ips=<list> for this run only) work on what entraprintcollect kept; action=ips lists its IPs. action=patterns lists the known-pattern library the baseline uses.
 usage = public
 example1 = | entraprintstate action=info
 comment1 = Statistics of the baseline "default", as JSON.
@@ -210,11 +212,13 @@ related = entraprintbaseline entraprintdetect
 
 [entraprintipscan-command]
 syntax = entraprintipscan ip=<string> (compare=<bool>)? (baseline=<string>)?
-shortdesc = Scans one IP address: every Entra ID session with a sign-in from it, with or without a baseline.
-description = Returns a row (session_id=_ipscan) with the IP's profile, findings, verdict and every session from it triaged. compare=t (the default) also scores the sessions against the baseline and adds entraprintdetect output=ui rows; compare=f needs no baseline.
+shortdesc = Scans one IP address, or up to 16 addresses and CIDR ranges: every Entra ID session with a sign-in from them, with or without a baseline.
+description = Returns a row (session_id=_ipscan) with the IP's profile, findings, verdict and every session from it triaged. compare=t (the default) also scores the sessions against the baseline and adds entraprintdetect output=ui rows; compare=f needs no baseline. ip= takes one address, or up to 16 addresses and ranges separated by commas (IPv4 /16 or narrower, IPv6 /48 or narrower); several add a combined verdict and a breakdown per range and per address seen.
 usage = public
 example1 = `entraprint_base` earliest=-7d | fields _raw | entraprintipscan ip=$ip$ compare=f
 comment1 = What the address in the dashboard token $ip$ did in the last 7 days, without a baseline (the page also searches only the identities that used it first).
+example2 = `entraprint_base` earliest=-7d | fields _raw | entraprintipscan ip="192.0.2.160/30,192.0.2.140" compare=f
+comment2 = Four addresses of a range and one more, with a combined verdict and a row per address seen.
 related = entraprintdetect entraprintcollect
 """
 
@@ -232,8 +236,18 @@ main("{command}")
 
 # The engine modules the commands need (not the CLI, the generators or the Event Hub consumer).
 ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "datasets", "embed",
-                  "engine", "enrich", "fingerprint", "graph", "ipscan", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
-                  "vectors")
+                  "engine", "enrich",
+                  "escontext",
+                  "fingerprint", "graph", "ipscan", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
+                  "vectors",
+                  "cisa",
+                  "cisa_c261455",
+                  "cisa_report",
+                  "ipstats",
+                  "lookup",
+                  "target",
+                  )
+ENGINE_MODULES += ("patterns", "patternrun")    # known-pattern library
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 
@@ -364,6 +378,29 @@ CLASSIC_BOOT = r"""// Loads the entraprint page bundle into the classic dashboar
 """
 
 
+CISA_NOTICE = """\
+------------------------------------------------------------------------------
+Third-party data: cisa-261455
+------------------------------------------------------------------------------
+CISA Sigma rule 261455 r1v1 "Detects ARTEX Framework IOCs and TTPs" (TLP:CLEAR)
+Author:    CISA (Cybersecurity and Infrastructure Security Agency)
+Source:    https://github.com/cisagov/Detection_Rules/blob/develop/Sigma_Rules/2026/ARTEX/CISA_SIGMA_261455_r1v1_ARTEX_TLP_CLEAR
+sha256:    96969c4fa87c60628847d2c47c1352b588de9ca61674187b0eff39a9bf7a0767 (the rule file)
+Retrieved: 2026-12-18
+
+This app carries data derived from the rule: the compiled indicator table
+bin/lib/entraprint/cisa_c261455.py (table c261455; its digest is shown in the page's
+Settings > CISA ARTEX indicators card). The indicator values (addresses, domains, hashes, tool
+names, user agents) are detection data: the engine matches them against sign-in and audit log
+fields and never contacts them. The rule itself is not shipped and not executed.
+
+Licence: the cisagov/Detection_Rules repository has no LICENSE file. The rule is likely in the
+public domain as a work of the United States Government (17 U.S.C. 105), and TLP:CLEAR permits
+unrestricted disclosure. It is used unmodified, with this attribution to CISA. This notice does
+not imply endorsement by CISA.
+"""
+
+
 def ui_files() -> dict[str, str]:
     """The built page and its third-party notices."""
     js, notices = UI_DIST / f"{APP}.js", UI_DIST / "THIRD-PARTY-NOTICES.txt"
@@ -374,7 +411,7 @@ def ui_files() -> dict[str, str]:
         f"default/data/ui/views/{APP}_classic.xml": CLASSIC_VIEW,
         "appserver/static/classic_boot.js": CLASSIC_BOOT,
         f"appserver/static/pages/{APP}.js": js.read_text(encoding="ascii"),
-        "THIRD-PARTY-NOTICES.txt": notices.read_text(encoding="utf-8"),
+        "THIRD-PARTY-NOTICES.txt": notices.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + CISA_NOTICE,
     }
 
 
@@ -536,20 +573,58 @@ Search Splunk runs `entraprintcollect purpose=baseline|live`, which keeps the pa
 for your Splunk user in $SPLUNK_HOME/var/lib/entraprint/.datasets/. The next step reads them,
 so building, analysing again with other thresholds ("Re-score") or appending does not search
 Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: every session
-with a sign-in from one IP, with or without the baseline. The graph has filters (session type,
+with a sign-in from one IP, with or without the baseline; it also takes up to 16 addresses and
+CIDR ranges (IPv4 /16 or narrower, IPv6 /48 or narrower), separated by commas, and adds a
+combined verdict and a row per range and per address seen. The search box in the page's header
+("/" focuses it) looks an address, a range, an identity, an object or app id, a session id or an
+application up in the open run; it computes nothing new. The graph has filters (session type,
 identity kind, risk, signal, IP / app / identity text, time) and exports a high-definition PNG or
 JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have a date and time picker.
+The Threat IPs tab ranks every client IP of the last run: sign-ins, failures, Entra blocks,
+new or returning against the baseline, anomalous sessions, ATT&CK, time to detect and to block,
+and a time lapse per IP. The same rows come from `entraprintdetect output=ips [min_risk=N]`.
+Splunk ES context (Settings > Splunk ES context, off by default): for the run's IPs and users the
+page shows what Enterprise Security knows (notables, the risk index, threat_activity, the ip_intel
+lookup), as your Splunk user, in the session panel, the IP scan and an "ES context" column. Only
+ip_intel can change a verdict: before Analyse the window's IPs are looked up and the guarded entries
+are passed as threat_ips= for that run only. The app declares no ES dependency.
+The graph's filters hide or dim (Dim keeps the layout and greys what does not match), with
+presets (Likely malicious, Suspicious or worse, Anomalous, CLUSTER members, Failed sign-ins,
+Workload identities), per-option counts, and a Table view of the shown nodes or links with CSV.
+The Data tab exports the open run (Report JSON, Results JSONL, CSV), the baseline and the
+configuration, and reopens an exported Report JSON read-only (also one written by
+`entraprint detect --ui-report FILE`); a config JSON dropped there is compared, and only its
+thresholds (admin_all_objects) and the page's time ranges are applied.
 A fourth command reads a saved baseline and runs those steps:
-    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
+    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
-THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.
+Known patterns: every session is also scored against a library of 28 named Entra behaviours
+(password spray, MFA fatigue, adversary-in-the-middle replay, device-code and consent phishing,
+legacy-protocol abuse, workload credential abuse, privileged role changes, and benign ones such as
+a scheduled workload or an ordinary user), each with evidence lines, ATT&CK ids and catalogue ids.
+The page's Patterns tab lists them with their counts; entraprintdetect rows carry top_pattern and
+patterns; `| entraprintstate action=patterns` lists the library (a baseline built with
+`entraprint baseline --patterns FILE` carries the operator's own patterns).
+THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js, and the CISA
+data in bin/lib/entraprint/cisa_c261455.py (rule 261455, TLP:CLEAR).
+
+CISA ARTEX indicators: the engine matches every raw sign-in and audit record against CISA's
+Sigma rule 261455 (ARTEX framework IOCs, TLP:CLEAR), compiled into a table shipped in
+bin/lib/entraprint/. Only the matched indicator ids are kept, never the log text. A strong or
+medium hit adds the CISA anomaly type and a risk factor; a weak one (a listed address alone)
+is context and never an anomaly on its own. The page shows a CISA filter and badge on
+Anomalies, each session's CISA block, the hits of an IP scan, and the table's provenance,
+sha256 and digest in Settings. entraprintdetect rows have cisa_strength and cisa_ids.
+`| entraprintstate action=set cisa=f` turns matching off for a baseline (on by default).
+The table holds addresses, so AppInspect's check_hostnames_and_ips warns about it: they are
+detection data and never contacted.
 
 By hand:
     `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
     `entraprint_base` earliest=-24h | fields _raw | entraprintdetect
 
 entraprintdetect options: baseline=<name>, recent=<seconds>, min_risk=<0-10>,
-outlier_threshold=<n>, cluster_threshold=<n>. The commands keep every session of the search
+outlier_threshold=<n>, cluster_threshold=<n>, output=alert|ui|ips, threat_ips="<IPs or CIDRs>" (this run only). The commands keep every session of the search
 in memory on the search head: about 9 KB per record in testing (130 MB at the peak for 9,185
 records), so a month of a million sign-ins needs about 9 GB. Shorten the baseline window if
 that is too much. The baseline directory has the same files as the CLI's

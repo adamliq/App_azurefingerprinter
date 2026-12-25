@@ -1,5 +1,6 @@
 // Open the static demo (docs/, as GitHub Pages serves it) in headless Chromium and check every tab.
 //   python3 -m http.server -d docs 8765 &   URL=http://localhost:8765/ OUT=shots node splunk/ui/test/demo_site.cjs
+// UI_REPORT=<file from `entraprint detect --ui-report`> also opens a CLI-written report.
 const { chromium } = require("playwright");
 const fs = require("fs");
 const path = require("path");
@@ -24,7 +25,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.goto(URL);
   await page.waitForSelector(".fp-tiles", { timeout: 60000 });
   const tiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
-  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "70" && tiles["Sessions analysed"] === "127", JSON.stringify(tiles));
+  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "72" && tiles["Sessions analysed"] === "129", JSON.stringify(tiles));
   check("demo pill", /demo\s*synthetic tenant/.test(await page.textContent(".fp-pills")));
   await page.waitForTimeout(1000);
   check("overview charts", (await page.$$("main canvas")).length >= 4);
@@ -34,12 +35,81 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.locator(".fp-table tbody tr.clickable").first().click();
   await page.waitForSelector("text=Triage (heuristic)");
   check("anomaly detail", /Same identity/.test(await page.textContent("main")));
+  {
+    // Splunk ES context: the demo has no Splunk, so the session panel says so for every source
+    const es = page.locator("[data-testid=es-ctx-demo]");
+    await es.waitFor({ timeout: 10000 });
+    const states = await es.locator("[data-es-source]").evaluateAll((ls) => ls.map((l) => `${l.dataset.esSource}:${l.dataset.status}`));
+    const txt = await es.textContent();
+    check("ES context in the session panel: not available in the demo", states.length === 4 && states.every((x) => x.endsWith(":not_available"))
+      && /not available in the demo/.test(txt) && !/\b0 notables\b/.test(txt), states.join(", "));
+    check("no ES context column in the demo", !(await page.locator(".fp-table th", { hasText: "ES context" }).count()));
+    await es.scrollIntoViewIfNeeded();
+    await page.locator(".fp-tile, .fp-sig").first().count();
+    await page.screenshot({ path: path.join(OUT, "es-context-panel.png"), clip: await es.boundingBox().then((b) => ({ x: Math.max(0, b.x - 12), y: Math.max(0, b.y - 12), width: b.width + 24, height: b.height + 24 })) });
+  }
   await shot("anomalies");
   const nb = page.locator(".fp-nb .fp-link").first();
   const id = await nb.textContent();
   await nb.click();
   await page.waitForSelector("text=baseline (search head)");
   check("baseline neighbour", (await page.textContent("main")).includes(id), id);
+
+  // known-pattern library (entraprint/patternrun.py): the anomaly's panel lists its matches
+  await tab("Anomalies");
+  await page.locator(".fp-table tbody tr.clickable").first().click();
+  await page.waitForSelector("[data-testid=session-patterns]");
+  check("anomaly panel shows its known patterns", (await page.locator("[data-testid=session-patterns] .fp-pattern").count()) >= 1
+    && /\+|−/.test(await page.evaluate(() => getComputedStyle(document.querySelector(".fp-evidence li"), "::before").content)));
+  // the best pattern is a second line under the top signal, and the table still fits its card
+  const atab = await page.evaluate(() => {
+    const w = document.querySelector(".fp-table-wrap");
+    return { lines: document.querySelectorAll("[data-testid=anomaly-pattern]").length, fits: w.scrollWidth <= w.clientWidth + 1,
+             missing: [...document.querySelectorAll("[data-testid=session-patterns] .fp-evidence li.missing")].map((li) => li.textContent) };
+  });
+  check("anomalies table names the best pattern and fits", atab.lines >= 10 && atab.fits, `${atab.lines} lines, fits ${atab.fits}`);
+  check("missing evidence states the threshold, not a contradiction", atab.missing.every((t) => !/^not: /.test(t)), atab.missing.slice(0, 2).join(" | "));
+  await tab("Patterns");
+  await page.waitForSelector("[data-testid=pattern-library] tbody tr");
+  const lib = await page.$$eval("[data-testid=pattern-library] tbody tr", (rs) => rs.map((r) => [...r.querySelectorAll("td")].map((td) => td.textContent.trim())));
+  const row = (name) => lib.find((r) => r[0].startsWith(name)) || [];
+  check("patterns tab lists the library with counts", lib.length >= 18 && lib.length <= 28 && Number(row("Password spray")[2]) > 0
+    && Number(row("Spray over residential proxies")[2]) === 12 && Number(row("Device-code phishing")[2]) >= 1 && /T1528/.test(row("Device-code phishing")[6]),
+    `${lib.length} patterns; spray ${row("Password spray").slice(2, 6).join("/")}`);
+  check("library has attack and benign families", lib.some((r) => r[1] === "attack") && lib.some((r) => r[1] === "benign"));
+  await page.locator("[data-testid=pattern-library] tbody tr", { hasText: "Device-code phishing" }).click();
+  await page.waitForSelector("[data-testid=pattern-definition]");
+  const ps = page.locator("[data-testid=pattern-sessions] tbody tr.clickable");
+  check("a pattern lists its sessions", (await ps.count()) >= 1 && /Ruby Kelly/.test(await page.textContent("[data-testid=pattern-sessions]")));
+  await ps.filter({ hasText: "Ruby Kelly" }).first().click();
+  await page.waitForSelector("main [data-testid=session-patterns] [data-pattern=device_code_phishing]");
+  check("opening one shows the session panel with the pattern's evidence",
+    /redeemed from a new IP/.test(await page.textContent("[data-pattern=device_code_phishing]")) && /Triage \(heuristic\)/.test(await page.textContent("main")));
+  check("the analyst names the pattern", /Known pattern: Device-code phishing/.test(await page.textContent("main")));
+  await page.locator("main .fp-seg button", { hasText: "Benign" }).click();
+  check("family filter", (await page.$$eval("[data-testid=pattern-library] tbody tr", (rs) => rs.every((r) => /benign/.test(r.textContent)))));
+  await page.locator("main .fp-seg button", { hasText: "All" }).click();
+  await shot("patterns");
+  await tab("Anomalies");
+  {
+    // CISA ARTEX indicators: the type filter, the badge, the session block and its rule link
+    await page.locator(".fp-seg button", { hasText: /^CISA$/ }).click();
+    const n = await page.locator(".fp-table tbody tr.clickable").count();
+    const badges = await page.locator(".fp-table tbody .fp-badge.cisa-strong").count();
+    check("CISA filter: the planted ARTEX sessions, each with a strong CISA badge", n === 2 && badges === 2, `${n} rows, ${badges} badges`);
+    await page.locator(".fp-table tbody tr.clickable").first().click();
+    await page.waitForSelector(".fp-cisa");
+    const blk = await page.textContent(".fp-cisa");
+    const href = await page.getAttribute(".fp-cisa a", "href");
+    check("CISA session block: strength, categories, ids, rule source", /CISA strong/.test(blk) && /ua \d+/.test(blk) && /c261455:280@a/.test(blk)
+      && /c261455@[0-9a-f]{12}/.test(blk) && /^https:\/\/github\.com\/cisagov\//.test(href || ""), blk.replace(/\s+/g, " ").slice(0, 160));
+    check("CISA hits of the run", /CISA ARTEX: \d+ records in 2 sessions \(2 strong/.test(await page.textContent("[data-cisa-run]")));
+    await shot("cisa");
+    await page.locator(".fp-seg button", { hasText: /^Any type$/ }).click();
+    await page.selectOption("select[aria-label='CISA indicators']", "weak");
+    check("CISA strength filter (weak: none in the demo)", (await page.locator(".fp-table tbody tr.clickable").count()) === 0);
+    await page.selectOption("select[aria-label='CISA indicators']", "any");
+  }
 
   await tab("Identity graph");
   await idle();
@@ -62,10 +132,168 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       `${dl.suggestedFilename()} ${w} × ${h} px, ${(png.length / 1048576).toFixed(1)} MB`);
   }
 
+  {
+    // filter presets, Dim mode, the filters panel, the Table view and its CSV
+    const status = () => page.textContent(".fp-gf-status");
+    const nums = (t) => (t.match(/[\d,]+/g) || []).map((x) => Number(x.replace(/,/g, "")));
+    await page.locator("[data-preset=malicious]").click();
+    await page.waitForTimeout(600); await idle();
+    const hid = await status();
+    const [hn, , hm, hs] = nums(hid);
+    check("graph preset Likely malicious (Hide draws only the matching sessions)", /^Showing [\d,]+ nodes and [\d,]+ links · [\d,]+ of [\d,]+ sessions match/.test(hid) && hm > 0 && hm < hs
+      && (await page.getAttribute("[data-preset=malicious]", "aria-pressed")) === "true", hid);
+    await page.locator(".fp-gf-bar").getByRole("button", { name: "Dim", exact: true }).click();
+    await page.waitForTimeout(800); await idle();
+    await page.waitForTimeout(1200);
+    const dimmed = await status();
+    const d = nums(dimmed);
+    check("graph Dim keeps every node: Highlighting N of M nodes and K of L links · X of Y sessions match",
+      /^Highlighting [\d,]+ of [\d,]+ nodes and [\d,]+ of [\d,]+ links · [\d,]+ of [\d,]+ sessions match/.test(dimmed) && d[0] === hn && d[1] > d[0] && d[2] < d[3] && d[4] === hm && d[5] > d[4], dimmed);
+    await shot("graph-dim");
+    const before = fs.readFileSync(path.join(OUT, "graph-export.png"));
+    await page.getByRole("button", { name: "Export image" }).click();
+    const dlg = page.locator(".fp-graph-export");
+    await dlg.getByRole("button", { name: "2×" }).click();
+    const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 120000 }), dlg.getByRole("button", { name: "Download" }).click()]);
+    const file = path.join(OUT, "graph-export-dim.png");
+    await dl.saveAs(file);
+    const png = fs.readFileSync(file);
+    check("graph image export in Dim mode (dimmed nodes, status in the caption)", png.slice(1, 4).toString() === "PNG" && !png.equals(before) && png.readUInt32BE(20) > before.readUInt32BE(20), `${png.readUInt32BE(16)} × ${png.readUInt32BE(20)} px`);
+    const toggle = page.locator(".fp-gf-bar").getByRole("button", { name: /^. Filters \(\d+ active\)$/ });
+    const tl = await toggle.textContent();
+    await toggle.click();
+    const panelText = await page.textContent(".fp-graph-filters");
+    const opts = await page.$$eval(".fp-graph-filters select[aria-label=Sessions] option", (os) => os.map((o) => o.textContent));
+    check("graph Filters (1 active) panel with per-option counts", /Filters \(1 active\)/.test(tl) && /OUTLIER \(\d+\)/.test(opts.join("|")) && /likely malicious \(\d+\)/.test(panelText) && /users \(\d+\)/.test(panelText), `${tl} | ${opts.join("|")}`);
+    await shot("graph-filters");
+    await toggle.click();
+    await page.getByRole("button", { name: "Table", exact: true }).click();
+    await page.waitForSelector("[data-testid=graph-table] .fp-table tbody tr");
+    const rowsN = await page.$$eval("[data-testid=graph-table] .fp-table tbody tr", (r) => r.length);
+    const sessRow = await page.textContent("[data-testid=graph-table] .fp-table tbody");
+    check("graph Table view lists the highlighted nodes (kind, label, session type, verdict, risk, start, links)", rowsN === d[0] && /Likely malicious/.test(sessRow)
+      && (await page.$$eval("[data-testid=graph-table] thead th", (t) => t.map((x) => x.textContent.replace(/[ ▲▼]+$/, "")).join("|"))).startsWith("Kind|Label|Identity kind|Session type|Verdict|Risk|Start (UTC)|Links"), `${rowsN} rows, ${d[0]} highlighted`);
+    await shot("graph-table");
+    {
+      // sorting covers every row (before the 2,000-row cap); only session rows are clickable / focusable
+      const tbl = page.locator("[data-testid=graph-table]");
+      await tbl.locator("thead th", { hasText: /^Risk/ }).click();
+      const first = await tbl.locator(".fp-table tbody tr").first().locator("td").allTextContents();
+      const risks = await tbl.locator(".fp-table tbody tr td:nth-child(6)").allTextContents();
+      const maxRisk = Math.max(...risks.map((x) => Number(x) || 0));
+      const focusable = await tbl.locator(".fp-table tbody tr[tabindex]").count();
+      const sessions = await tbl.locator(".fp-table tbody tr", { hasText: /^session/ }).count();
+      const named = await page.getByRole("group", { name: "Filtered-out nodes" }).count();
+      check("graph Table sorts by risk; only session rows are focusable; labelled switches", first[0] === "session" && Number(first[5]) === maxRisk && maxRisk > 0
+        && focusable === sessions && sessions > 0 && focusable < rowsN && named === 1, `first ${first[0]} risk ${first[5]} (max ${maxRisk}), ${focusable} focusable of ${rowsN}, ${sessions} sessions`);
+    }
+    await page.locator("[data-testid=graph-table]").getByRole("button", { name: "Links", exact: true }).click();
+    const linksN = await page.$$eval("[data-testid=graph-table] .fp-table tbody tr", (r) => r.length);
+    const [csvDl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download CSV" }).click()]);
+    const csvFile = path.join(OUT, "graph-links.csv");
+    await csvDl.saveAs(csvFile);
+    const lines = fs.readFileSync(csvFile, "utf8").trim().split(/\r\n/);
+    check("graph Table Links and CSV download", linksN === d[2] && lines.length === linksN + 1 && lines[0].startsWith("From,From kind,Link,To,To kind,Sign-ins,Failed"), `${linksN} links, ${lines.length} CSV lines, ${csvDl.suggestedFilename()}`);
+    await page.getByRole("button", { name: "Graph", exact: true }).click();
+    await page.locator("[data-preset=clear]").click();
+    await page.locator(".fp-gf-bar").getByRole("button", { name: "Hide", exact: true }).click();
+    await page.waitForTimeout(600); await idle();
+    const cleared = nums(await status());
+    check("graph presets clear", cleared[2] === cleared[3] && (await page.getAttribute("[data-preset=malicious]", "aria-pressed")) === "false", await status());
+  }
+
+  {
+    // the header search box: "/" focuses it, Enter searches the open run, Escape clears
+    await page.locator("main").click({ position: { x: 5, y: 5 } });
+    await page.keyboard.press("/");
+    check("search box: / focuses it", await page.evaluate(() => document.activeElement?.dataset?.testid === "search-box"));
+    await page.keyboard.type("192.0.2.140");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("[data-testid=search-view]");
+    const total = Number(await page.getAttribute("[data-search-total]", "data-search-total"));
+    const main = (await page.textContent("main")).replace(/\s+/g, " ");
+    check("search an address: its sessions with verdicts, and its /24", total >= 5 && /Likely malicious/.test(main) && /Same \/24: 192\.0\.2\.0\/24/.test(main)
+      && (await page.evaluate(() => location.hash)) === "#search?q=192.0.2.140", `${total} sessions`);
+    await page.waitForSelector("text=Triage (heuristic)");
+    check("search: a result opens in the session panel", /Key signals/.test(await page.textContent("main")));
+    await shot("search");
+    // a range lists each address seen in it
+    await page.fill("[data-testid=search-box]", "192.0.2.160/30");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: 192.0.2.160/30");
+    const rangeTotal = Number(await page.getAttribute("[data-search-total]", "data-search-total"));
+    check("search a CIDR range", rangeTotal >= 4 && /Addresses of the range in the run \(4\)/.test(await page.textContent("main")), `${rangeTotal} sessions`);
+    // an identity by display name, and a service principal by part of its id
+    await page.fill("[data-testid=search-box]", "jane.citizen");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: jane.citizen");
+    check("search an identity", Number(await page.getAttribute("[data-search-total]", "data-search-total")) >= 1 && /UPN/.test(await page.textContent("main")));
+    await page.fill("[data-testid=search-box]", "Key Vault");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: Key Vault");
+    check("search an application", Number(await page.getAttribute("[data-search-total]", "data-search-total")) >= 1 && /application|resource/.test(await page.textContent("main")));
+    // a bad range is refused inline, and Escape clears the box
+    await page.fill("[data-testid=search-box]", "10.0.0.0/4");
+    await page.press("[data-testid=search-box]", "Enter");
+    check("search: a too-broad range is refused inline", /too broad/.test(await page.textContent("[data-testid=search-box-error]")));
+    await page.press("[data-testid=search-box]", "Escape");
+    check("search: Escape clears", (await page.inputValue("[data-testid=search-box]")) === "");
+    // show in graph: the graph opens filtered on the address
+    await page.fill("[data-testid=search-box]", "192.0.2.140");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: 192.0.2.140");
+    await page.getByRole("button", { name: "Show in graph" }).click();
+    await idle();
+    await page.waitForSelector(".fp-graph canvas");
+    const gtext = await page.inputValue(".fp-graph-filters input[type=search]").catch(() => "");
+    check("search: show in graph (text filter)", gtext === "192.0.2.140", gtext);
+    // scan this IP: the IP scan tab, filled in; the demo answers the scans it holds
+    await page.fill("[data-testid=search-box]", "192.0.2.140");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: 192.0.2.140");
+    await page.getByRole("button", { name: "Scan this IP" }).click();
+    check("search: scan this IP opens the IP scan tab filled in", (await page.inputValue("[data-testid=ipscan-input]")) === "192.0.2.140");
+    await page.fill("[data-testid=ipscan-input]", "192.0.2.140, 10.0.0.0/8");
+    check("IP scan: a too-broad range is refused", /too broad/.test(await page.textContent("[data-testid=ipscan-error]")));
+    const demoList = await page.locator("[data-testid=demo-scans] li").allTextContents();
+    check("IP scan: the demo lists its scans one per line, each with or without the baseline",
+      demoList.length >= 3 && demoList.every((t) => /(with the baseline|without a baseline)$/.test(t.trim())) && demoList[0].startsWith("192.0.2.140, 192.0.2.160/30"), demoList.join(" | "));
+    await page.fill("[data-testid=ipscan-input]", "192.0.2.140, 192.0.2.160/30");
+    await page.getByRole("button", { name: "Scan IP" }).click();
+    await idle();
+    await page.waitForSelector("text=Per target");
+    const ipv = await page.getAttribute("[data-ipverdict]", "data-ipverdict");
+    const banner = (await page.textContent("[data-testid=target-banner]")).replace(/\s+/g, " ");
+    const perTarget = await page.locator(".fp-card:has-text('Per target') .fp-table").first().locator("tbody tr").count();
+    check("IP scan of several targets: combined verdict, banner, a row per target and per address",
+      ipv === "likely_malicious" && /Targeted scan: 192\.0\.2\.140, 192\.0\.2\.160\/30/.test(banner) && perTarget === 2 && /Addresses seen \(5\)/.test(await page.textContent("main")), `${ipv}, ${perTarget} targets | ${banner.slice(0, 120)}`);
+    await page.locator(".fp-table tbody tr.clickable").first().click();
+    check("IP scan of several targets: session detail lists the sign-ins from them", /Sign-ins from/.test(await page.textContent(".fp-ipsession"))
+      && !/Only in the session's longer edge list/.test(await page.textContent(".fp-ipsession")));
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot("ipscan-multi");
+    await page.getByRole("button", { name: "Open in Overview & Anomalies" }).click();
+    await idle();
+    await page.waitForSelector(".fp-tiles");
+    check("the scan opened as the run keeps the targeted-scan banner", await page.isVisible("[data-testid=target-banner]"));
+    // without a baseline: the banner says what is not available
+    await tab("IP scan");
+    await page.fill("[data-testid=ipscan-input]", "192.0.2.160/30");
+    await page.getByLabel("without a baseline").check();
+    await page.getByRole("button", { name: "Scan IP" }).click();
+    await idle();
+    await page.waitForSelector("[data-testid=target-banner-nobaseline]");
+    check("IP scan of a range without a baseline", /No baseline/.test(await page.textContent("[data-testid=target-banner]")) && (await page.getAttribute("[data-ipverdict]", "data-ipverdict")) !== null);
+    // back to the demo run for the rest
+    await tab("Data & baseline");
+    await page.goto(URL);
+    await page.waitForSelector(".fp-tiles", { timeout: 60000 });
+  }
+
 
   await tab("Embedding map");
   await idle();
-  check("embedding map", /baseline 710 of 710 · live 127 of 127/.test(await page.textContent("main")));
+  check("embedding map", /baseline 710 of 710 · live 129 of 129/.test(await page.textContent("main")));
   await page.getByRole("button", { name: "UMAP" }).click();
   await idle();
   await page.waitForTimeout(800);
@@ -80,16 +308,312 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   check("tuning", /Suggested OUTLIER\s*0\.8198/.test(await page.textContent("main")));
   await shot("vdb");
 
+  // ---- Threat IPs: tiles, series, the top-IP table, the drawer with the time lapse, scan and graph
+  {
+    // the block as the engine wrote it (in parts: uidata.block_rows), to compare with what the page shows
+    const ips = await page.evaluate(async () => {
+      const d = await (await fetch("demo/data.json")).json();
+      const parts = d.run.filter((r) => r.session_id === "_x:ips").sort((a, b) => a.part - b.part);
+      return JSON.parse(parts.map((p) => p.text).join(""));
+    });
+    await tab("Threat IPs");
+    await page.waitForSelector(".fp-ips-tiles");
+    await page.waitForTimeout(600);
+    const tv = await page.$$eval(".fp-ips-tiles .fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+    check("Threat IPs: tiles show the block's totals", tv["Client IPs"] === String(ips.totals.ips) && tv["Likely malicious"] === String(ips.totals.likely_malicious)
+      && Number(tv["Likely malicious"]) > 0 && tv["Malicious blocked"] === `${ips.totals.malicious_blocked[0]}/${ips.totals.malicious_blocked[1]}`, JSON.stringify(tv));
+    check("Threat IPs: a delta against the first half", /vs first half/.test(await page.textContent(".fp-ips-tiles")));
+    check("Threat IPs: success after block counts the blocked identities only, time to detect counts first-sign-in detections",
+      tv["Success after block"] === String(ips.totals.success_after_block) && ips.totals.success_after_block <= ips.totals.ip_success_after_block
+      && /by an identity after its own block/.test(await page.textContent(".fp-ips-tiles"))
+      && (ips.totals.detected_ips ? new RegExp(`median of ${ips.totals.detected_ips} risky IPs.*${ips.totals.detected_on_first_sign_in} on their first`).test(await page.textContent(".fp-ips-tiles")) : !("Time to detect" in tv)),
+      JSON.stringify(tv));
+    check("Threat IPs: three series charts and the attack-type chart", (await page.$$(".fp-ips canvas")).length >= 4);
+    const firstIp = () => page.locator(".fp-ips .fp-table tbody tr").first().locator("td").nth(1).textContent();
+    check("Threat IPs: the enumeration agent is the first row", (await firstIp()) === "192.0.2.140" && ips.rows[0].ip === "192.0.2.140");
+    const count = () => page.textContent(".fp-ips-count");
+    check("Threat IPs: every kept row listed", new RegExp(`^${ips.rows_kept} of ${ips.rows_kept} IPs shown`).test(await count()), await count());
+    await page.locator(".fp-ips-tiles .fp-tile-btn", { hasText: "Likely malicious" }).click();
+    check("Threat IPs: the likely-malicious tile filters the table", (await count()).startsWith(`${ips.totals.likely_malicious} of `), await count());
+    await page.locator(".fp-ips-tiles .fp-tile-btn", { hasText: "Likely malicious" }).click();
+    await page.getByRole("button", { name: "Success after block", exact: true }).click();
+    check("Threat IPs: filter success after a block", (await count()).startsWith(`${ips.totals.success_after_block_ips} of `), await count());
+    await page.getByRole("button", { name: "All", exact: true }).click();
+    await page.locator(".fp-ips th", { hasText: "Sign-ins" }).click();
+    const busiest = [...ips.rows].sort((a, b) => b.sign_ins - a.sign_ins)[0].ip;
+    check("Threat IPs: sort by sign-ins", (await firstIp()) === busiest, busiest);
+    await page.locator(".fp-ips th", { hasText: "Risk" }).click();
+    await shot("threat-ips");
+    await page.fill(".fp-ips input[type=search]", "192.0.2.140");
+
+    // the drawer: metrics, time lapse (chart, cursor, play, table, CSV)
+    await page.locator(".fp-ips .fp-table tbody tr").first().click();
+    const dlg = page.getByRole("dialog", { name: "Threat IP 192.0.2.140" });
+    await dlg.waitFor();
+    await page.waitForTimeout(600);
+    const dtext = await dlg.textContent();
+    check("Threat IPs drawer: metrics of the IP", /Likely malicious/.test(dtext) && /spray/.test(dtext) && /unknown account names tried/.test(dtext) && /Password Spraying/.test(dtext), dtext.slice(0, 200));
+    check("Threat IPs drawer: anomalous sessions listed", (await dlg.locator("tbody tr[title='Open in Anomalies']").count()) === Math.min(20, ips.rows[0].anomalous_sessions));
+    await page.keyboard.press("Escape");
+    // the time lapse of the AiTM replay host: 15-minute buckets over its day
+    const tlIp = "192.0.2.150";
+    const tlRow = ips.rows.find((r) => r.ip === tlIp);
+    await page.fill(".fp-ips input[type=search]", tlIp);
+    await page.locator(".fp-ips .fp-table tbody tr").first().click();
+    const dlg2 = page.getByRole("dialog", { name: `Threat IP ${tlIp}` });
+    await dlg2.waitFor();
+    await page.waitForTimeout(600);
+    check("Threat IPs drawer: the time lapse chart", (await dlg2.locator("canvas").count()) >= 1
+      && new RegExp(`${tlRow.timeline.rows.length} of ${tlRow.timeline.nb} buckets of 15 min have activity`).test(await dlg2.textContent()));
+    const cur = () => dlg2.locator(".fp-tl-readout").getAttribute("data-cursor");
+    await dlg2.getByRole("button", { name: "Step forward" }).click();
+    check("time lapse: Step moves the cursor", (await cur()) === "1");
+    const r1 = await dlg2.locator(".fp-tl-readout").textContent();
+    await dlg2.getByRole("button", { name: "▶ Play" }).click();
+    await page.waitForTimeout(1600);
+    await dlg2.getByRole("button", { name: "❚❚ Pause" }).click();
+    const c2 = Number(await cur());
+    check("time lapse: Play advances, Pause stops", c2 >= 2 && (await dlg2.locator(".fp-tl-readout").textContent()) !== r1, `cursor ${c2}`);
+    await page.waitForTimeout(800);
+    check("time lapse: paused stays", Number(await cur()) === c2);
+    const scrub = dlg2.locator("input[type=range]");
+    await scrub.focus();
+    await page.keyboard.press("End");
+    check("time lapse: the scrubber reaches the last bucket and says when", /UTC$/.test((await scrub.getAttribute("aria-valuetext")) || "") && Number(await cur()) === Number(await scrub.getAttribute("max")));
+    await scrub.fill(String(Math.floor(tlRow.timeline.nb / 2)));
+    await page.waitForTimeout(300);
+    await shot("threat-ips-drawer");
+    await dlg2.getByRole("button", { name: "Table" }).click();
+    const nb = Number(await scrub.getAttribute("max")) + 1;
+    check("time lapse: the table lists every bucket, the cursor's marked", (await dlg2.locator(".fp-timelapse tbody tr").count()) === nb
+      && (await dlg2.locator(".fp-timelapse tbody tr[aria-current='true']").count()) === 1, `${nb} buckets`);
+    await shot("threat-ips-drawer-table");
+    const [tdl] = await Promise.all([page.waitForEvent("download"), dlg2.getByRole("button", { name: "Download CSV" }).click()]);
+    const tfile = path.join(OUT, "timelapse.csv");
+    await tdl.saveAs(tfile);
+    const csv = fs.readFileSync(tfile, "utf8").split("\n");
+    check("time lapse: CSV download", /\.192\.0\.2\.150\.timelapse\.csv$/.test(tdl.suggestedFilename()) && csv[0].startsWith("bucket_start_utc,bucket_seconds,sign_ins,") && csv.length === nb + 1,
+      `${tdl.suggestedFilename()} ${csv.length - 1} rows`);
+    await dlg2.locator("select[aria-label='Bucket size']").selectOption({ index: 1 });
+    check("time lapse: a coarser bucket", Number(await scrub.getAttribute("max")) + 1 < nb);
+    await page.keyboard.press("Escape");
+    check("Threat IPs drawer: Esc closes it", (await page.getByRole("dialog").count()) === 0);
+
+    // Show in graph: the graph's text filter
+    await page.locator(".fp-ips .fp-table tbody tr").first().click();
+    await page.getByRole("dialog").getByRole("button", { name: "Show in graph" }).click();
+    await idle();
+    await page.waitForSelector(".fp-graph canvas");
+    check("Show in graph: sets the graph's text filter", (await page.inputValue(".fp-graph-filters input[type=search]")) === tlIp);
+    await page.waitForTimeout(1200);
+    await shot("threat-ips-graph");
+
+    // Scan this IP: pre-fills the IP scan tab; the demo has the scan, with the same time lapse
+    await tab("Threat IPs");
+    await page.fill(".fp-ips input[type=search]", tlIp);
+    await page.locator(".fp-ips .fp-table tbody tr").first().click();
+    await page.getByRole("dialog").getByRole("button", { name: "Scan this IP" }).click();
+    await page.waitForSelector("[data-testid=ipscan-input]");
+    check("Scan this IP: pre-fills the IP scan tab", (await page.inputValue("[data-testid=ipscan-input]")) === tlIp);
+    await page.locator("input[name=ipcmp]").first().check();   // the demo's Threat IPs scans are with the baseline
+    await page.getByRole("button", { name: "Scan IP" }).click();
+    await page.waitForSelector("[data-ipverdict]");
+    await page.waitForTimeout(600);
+    check("IP scan: the scan's verdict equals the Threat IPs row's", (await page.getAttribute("[data-ipverdict]", "data-ipverdict")) === tlRow.verdict);
+    check("IP scan: the time lapse of the scanned IP", (await page.locator(".fp-ipscan-tl canvas").count()) === 1
+      && new RegExp(`of ${tlRow.timeline.nb} buckets of 15 min have activity`).test(await page.textContent(".fp-ipscan-tl")));
+    await shot("ipscan-timelapse");
+    await tab("Identity graph");
+    await idle();
+    check("the graph's text filter from Threat IPs is dropped once the graph is left", /Filters \(0 active\)/.test(await page.locator(".fp-gf-bar").getByRole("button", { name: /Filters \(\d+ active\)$/ }).textContent()));
+  }
+
   await tab("Data & baseline");
   await page.waitForSelector("text=Copy alert SPL");
   check("demo explained", /About this demo/.test(await page.textContent("main")));
   await shot("data");
+
+  // export and import (Data > Export and import; src/app/transfer.js)
+  {
+    const card = page.locator(".fp-card", { has: page.locator("[data-testid=export-card]") });
+    await card.scrollIntoViewIfNeeded();
+    await shot("data-export");
+    const save = async (button, name) => {
+      const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), card.getByRole("button", { name: button, exact: true }).click()]);
+      const file = path.join(OUT, name || dl.suggestedFilename());
+      await dl.saveAs(file);
+      return { file, name: dl.suggestedFilename(), text: fs.readFileSync(file, "utf8") };
+    };
+    const rep = await save("Report JSON");
+    const doc = JSON.parse(rep.text);
+    check("export the run as Report JSON (versioned, with run.x blocks)", doc.format === "entraprint-run" && doc.version === 1 && /^\d+\.\d+\.\d+/.test(doc.engine)
+      && doc.exported_at && doc.run.results.length === 129 && doc.run.meta.baseline === "default" && ["patterns", "cisa", "ips", "lookup", "escontext"].every((k) => doc.run.blocks[k]) && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
+      && doc.run.meta.engine && doc.run.meta.score_distribution, // the _run row as the engine sent it, not rebuilt
+      `${rep.name} ${(rep.text.length / 1048576).toFixed(1)} MB, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
+    const jl = await save("Results JSONL");
+    const lines = jl.text.trim().split("\n");
+    check("export Results JSONL (one session per line)", lines.length === 129 && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
+    const csv = await save("CSV");
+    const rows = csv.text.trim().split("\r\n");
+    check("export CSV (one row per session, key columns)", rows.length === 130 && rows[0].endsWith(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
+    const bl = JSON.parse((await save("Baseline JSON")).text);
+    check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === 710 && bl.sessions.length === 710, `${bl.sessions.length} sessions`);
+    const cf = await save("Config JSON");
+    const cfg = JSON.parse(cf.text);
+    check("export the configuration", cfg.format === "entraprint-config" && typeof cfg.cfg.outlier_threshold === "number" && cfg.page.detectEarliest !== undefined, cf.name);
+
+    // a bad file is refused with the reason
+    const bad = path.join(OUT, "bad-report.json");
+    fs.writeFileSync(bad, JSON.stringify({ ...doc, version: 2 }));
+    await page.setInputFiles("[data-testid=import-file]", bad);
+    await page.waitForSelector(".fp-toast.error", { timeout: 10000 });
+    check("an unreadable report is refused with the reason", /newer entraprint \(format version 2\)/.test(await page.textContent(".fp-toasts")));
+
+    // reopen the exported report, read-only, with a banner on every tab
+    await page.setInputFiles("[data-testid=import-file]", rep.file);
+    await page.waitForSelector("[data-testid=import-banner]", { timeout: 30000 });
+    await page.waitForSelector(".fp-tiles");
+    const t2 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+    const banner = await page.textContent("[data-testid=import-banner]");
+    check("import a Report JSON: it opens read-only with a banner", t2["Anomalous sessions"] === "72" && t2["Sessions analysed"] === "129"
+      && banner.includes(`Imported report (read-only): ${rep.name}, analysed`) && /baseline\s*default/.test(banner), banner.replace(/\s+/g, " ").slice(0, 140));
+    await shot("import-banner");
+    await tab("Anomalies");
+    const onAnomalies = await page.$("[data-testid=import-banner]");
+    await page.locator(".fp-table tbody tr.clickable").first().click();
+    await page.waitForSelector("text=Triage (heuristic)");
+    await tab("IP scan");
+    const onIpScan = await page.$("[data-testid=import-banner]"); // the demo has no Scan IP button (page.cjs checks it in Splunk)
+    await tab("Data & baseline");
+    const tuneOff = await page.getByRole("button", { name: "Auto-tune from baseline" }).isDisabled();
+    check("the banner is on every tab, and actions that need Splunk are off", !!onAnomalies && !!onIpScan && tuneOff, `tune off ${tuneOff}`);
+
+    // a config JSON: the diff, then only the safe keys
+    const cfgFile = path.join(OUT, "config-import.json");
+    fs.writeFileSync(cfgFile, JSON.stringify({ ...cfg, cfg: { ...cfg.cfg, outlier_threshold: 0.85, idle_gap: 3600 }, page: { ...cfg.page, detectEarliest: "-7d@d", baseSearch: "index=other" } }));
+    await page.setInputFiles("[data-testid=import-file]", cfgFile);
+    await page.waitForSelector("[data-testid=config-diff]");
+    const diff = await page.textContent("[data-testid=config-diff]");
+    const applyBtn = page.getByRole("button", { name: /^Apply \d+ setting/ });
+    check("import a config JSON shows the diff, with what is not applied and why", /outlier_threshold/.test(diff) && /static demo cannot save thresholds/.test(diff)
+      && /idle_gap[^]*fixed when the baseline is built/.test(diff) && /SPL from a file is never saved/.test(diff) && (await applyBtn.textContent()).includes("Apply 1 setting"), diff.replace(/\s+/g, " ").slice(0, 200));
+    const asis = await page.$$eval("[data-testid=config-diff] h3 .fp-asis", (els) => els.map((e) => [e.textContent, getComputedStyle(e).textTransform]));
+    check("the config diff shows the file and baseline names as they are", asis.length === 2 && asis.every(([, t]) => t === "none") && asis[0][0] === "config-import.json", JSON.stringify(asis));
+    await page.locator("[data-testid=config-diff]").scrollIntoViewIfNeeded();
+    await shot("config-diff");
+    await applyBtn.click();
+    await page.waitForSelector("text=Applied detectEarliest");
+    check("apply only the safe keys (page time range)", await page.evaluate(() => JSON.parse(localStorage.getItem("entraprint:prefs")).detectEarliest === "-7d@d"));
+
+    // a report written by the CLI (entraprint detect --ui-report FILE) opens the same way
+    if (process.env.UI_REPORT) {
+      await page.setInputFiles("[data-testid=import-file]", process.env.UI_REPORT);
+      await page.waitForFunction(() => /written by the entraprint CLI/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
+      const t3 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+      check("a CLI report (detect --ui-report) opens read-only", t3["Sessions analysed"] === "129", JSON.stringify(t3));
+      await tab("Data & baseline");
+    }
+
+    // leave the imported report: the demo run is back
+    await page.getByRole("button", { name: "Leave imported report" }).click();
+    await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
+    check("leave the imported report", !(await page.getByRole("button", { name: "Auto-tune from baseline" }).isDisabled()));
+
+    // the Anomalies tab's CSV holds the rows its table shows, filters applied
+    await tab("Anomalies");
+    await page.locator(".fp-seg button", { hasText: "CLUSTER" }).first().click();
+    const shown = await page.$$eval(".fp-table tbody tr.clickable", (trs) => trs.length);
+    const [adl] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), page.getByRole("button", { name: "Export CSV" }).click()]);
+    const afile = path.join(OUT, adl.suggestedFilename());
+    await adl.saveAs(afile);
+    const arows = fs.readFileSync(afile, "utf8").trim().split("\r\n").slice(1);
+    check("Anomalies > Export CSV holds the filtered table's rows", arows.length === shown && shown > 0 && arows.every((r) => r.includes("CLUSTER")) && /filtered\.csv$/.test(afile), `${arows.length} rows, ${shown} shown`);
+    await page.locator(".fp-seg button", { hasText: "Any type" }).first().click();
+    await tab("Data & baseline");
+  }
   await tab("Settings");
+  {
+    const card = page.locator(".fp-card", { has: page.locator("h2", { hasText: "CISA ARTEX indicators" }) });
+    const t = await card.textContent();
+    check("Settings: CISA table card (provenance, sha256, TLP, digest, counts, matching on)", /TLP:CLEAR/.test(t)
+      && /96969c4fa87c60628847d2c47c1352b588de9ca61674187b0eff39a9bf7a0767/.test(t) && /c261455@[0-9a-f]{12}/.test(t)
+      && /454 · 4 shared-egress addresses/.test(t) && /ip 209/.test(t) && (await card.locator("[data-cisa-enabled]").getAttribute("data-cisa-enabled")) === "on",
+      t.replace(/\s+/g, " ").slice(0, 160));
+    await card.scrollIntoViewIfNeeded();
+    await shot("settings-cisa");
+  }
+  {
+    const card = page.locator("[data-testid=es-settings]");
+    await card.waitFor({ timeout: 10000 });
+    const t = await card.textContent();
+    check("ES context settings card: not available in the demo, everything off", /not available in the demo/.test(t)
+      && !(await page.isChecked("[data-testid=es-enabled]")) && await page.isDisabled("[data-testid=es-enabled]") && !(await card.locator("[data-testid=es-save]").count()), t.slice(0, 80));
+    await card.scrollIntoViewIfNeeded();
+    await shot("es-settings");
+    await page.click("button[title='Toggle light/dark']");
+    await page.waitForTimeout(300);
+    await shot("es-settings-dark");
+    await page.click("button[title='Toggle light/dark']");
+    await page.evaluate(() => window.scrollTo(0, 0));
+  }
   await shot("settings");
   await page.click("button[title='Toggle light/dark']");
+  await page.locator(".fp-card", { has: page.locator("h2", { hasText: "CISA ARTEX indicators" }) }).scrollIntoViewIfNeeded();
+  await shot("settings-cisa-dark");
+  await tab("Anomalies");
+  await page.locator(".fp-seg button", { hasText: /^CISA$/ }).click();
+  await page.locator(".fp-table tbody tr.clickable").first().click();
+  await page.waitForSelector(".fp-cisa");
+  await shot("cisa-dark");
+  await page.locator(".fp-seg button", { hasText: /^Any type$/ }).click();
   await tab("Overview");
   await page.waitForTimeout(1000);
   await shot("overview-dark");
+  await tab("Patterns");
+  // the IP scan checks reload the page (page.goto), which drops the pattern picked earlier: pick it again
+  if (!(await page.$("[data-testid=pattern-definition]"))) await page.locator("[data-testid=pattern-library] tbody tr", { hasText: "Device-code phishing" }).click();
+  await page.waitForSelector("[data-testid=pattern-sessions] tbody tr");
+  await shot("patterns-dark");
+  await tab("Threat IPs");
+  await page.waitForTimeout(800);
+  await shot("threat-ips-dark");
+  await page.locator(".fp-ips .fp-table tbody tr").first().click();
+  await page.waitForTimeout(800);
+  check("Threat IPs drawer in dark", (await page.getByRole("dialog").count()) === 1);
+  await shot("threat-ips-drawer-dark");
+  await page.keyboard.press("Escape");
+  await page.fill("[data-testid=search-box]", "192.0.2.160/30");
+  await page.press("[data-testid=search-box]", "Enter");
+  await page.waitForSelector("[data-testid=search-view]");
+  await page.waitForTimeout(500);
+  await shot("search-dark");
+  await tab("Identity graph");
+  await idle();
+  await page.waitForSelector(".fp-graph canvas");
+  await page.locator("[data-preset=suspicious]").click();
+  await page.locator(".fp-gf-bar").getByRole("button", { name: "Dim", exact: true }).click();
+  await page.waitForTimeout(800); await idle();
+  await page.waitForTimeout(1200);
+  check("graph Dim in the dark theme", /^Highlighting /.test(await page.textContent(".fp-gf-status")), await page.textContent(".fp-gf-status"));
+  await shot("graph-dim-dark");
+  await page.getByRole("button", { name: "Table", exact: true }).click();
+  await page.waitForSelector("[data-testid=graph-table] .fp-table tbody tr");
+  await shot("graph-table-dark");
+  {
+    // the export card and the import banner in the dark theme
+    await tab("Data & baseline");
+    const card = page.locator(".fp-card", { has: page.locator("[data-testid=export-card]") });
+    const rep = path.join(OUT, fs.readdirSync(OUT).find((f) => /^entraprint-run-default-\d{12}\.json$/.test(f)));
+    await page.setInputFiles("[data-testid=import-file]", rep);
+    await page.waitForSelector("[data-testid=import-banner]");
+    await page.waitForTimeout(800);
+    await shot("import-banner-dark");
+    await tab("Data & baseline");
+    await card.scrollIntoViewIfNeeded();
+    await shot("data-export-dark");
+    await page.getByRole("button", { name: "Leave imported report" }).click();
+    await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
+  }
 
   check("no page errors", !errors.length, errors.join(" | "));
   await browser.close();

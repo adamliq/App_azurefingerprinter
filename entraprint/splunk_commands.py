@@ -44,13 +44,14 @@ from pathlib import Path
 from splunklib.searchcommands import (Configuration, GeneratingCommand, Option, ReportingCommand, dispatch,
                                       validators)
 
-from . import datasets
+from . import datasets, escontext
 from .enrich import Context, finish
 from .config import Config
 from .engine import Records, State, build_baseline, detect, extend_baseline, tune as tune_state
-from .ipscan import normalise_ip, scan as ip_scan
+from .ipscan import scan as ip_scan
+from .target import Target, TargetError
 from .progress import stderr as progress_to_log
-from .uidata import state_info, state_sessions, state_tune, ui_rows
+from .uidata import BLOCK_PART, state_info, state_sessions, state_tune, ui_rows
 from .vectors import SparseRows, f32
 
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -104,6 +105,26 @@ def _iso(t: float) -> str:
     return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def ip_row(r: dict) -> dict:
+    """One Threat IPs row (ipstats.py) as a Splunk result: the metrics as fields, all of it in json."""
+    return {
+        "_time": r["last"], "ip": r["ip"], "threat_verdict": r["threat_verdict"], "threat_risk": r["threat_risk"],
+        "verdict": r["verdict"], "risk_score": r["risk_score"], "sign_ins": r["sign_ins"], "successes": r["successes"],
+        "failures": r["failures"], "interrupts": r["interrupts"], "blocked": r["blocked"],
+        "identities": r["identities"], "account_names_tried": r["account_names_tried"], "baseline": r["baseline"],
+        "aggressiveness": r["aggressiveness"], "sessions": r["sessions"], "anomalous_sessions": r["anomalous_sessions"],
+        "worst_verdict": r["worst_verdict"], "max_risk": r["max_risk"],
+        "attack_techniques": [t for t, _ in r["attack_types"]], "asns": [f"AS{a}" for a in r["asns"]],
+        "hosting": r["hosting"], "locations": [x for x, _ in r["locations"]], "first_seen": _iso(r["first"]),
+        "last_seen": _iso(r["last"]), "active_days": r["active_days"], "time_to_detect": r["time_to_detect"],
+        "time_to_block": r["time_to_block"], "success_after_block": r["success_after_block"],
+        "findings": [f["text"] for f in r["findings"]],
+        # the IP's CISA ARTEX hits (its own sign-ins) and the known patterns its sessions were named
+        "cisa_strength": (r.get("cisa") or {}).get("strength") or None, "patterns": [k for k, _ in r.get("patterns") or ()],
+        "json": json.dumps(r, separators=(",", ":")),
+    }
+
+
 def anomaly_row(a: dict) -> dict:
     an = a["analysis"]
     c = a.get("cluster") or {}
@@ -126,6 +147,11 @@ def anomaly_row(a: dict) -> dict:
         "attack_techniques": an.get("attack_techniques") or [],
         "recommended_actions": an.get("recommended_actions") or [],
         "privileged": int(bool(a.get("privileged"))),
+        # the known-pattern library (patternrun.py): best match first, "name (score, confidence)"
+        "top_pattern": (a.get("patterns") or [{}])[0].get("id"),
+        "patterns": [f"{p['name']} ({p['score']:.2f}, {p['confidence']})" for p in a.get("patterns") or ()],
+        "cisa_strength": (a.get("cisa") or {}).get("strength") or None,
+        "cisa_ids": (a.get("cisa") or {}).get("ids") or [],
         "start": _iso(a["start"]),
         "end": _iso(a["end"]),
     }
@@ -173,7 +199,7 @@ class _Collecting(ReportingCommand):
 
     def reduce(self, events):
         if getattr(self, "_ep_records", None) is None:
-            self._ep_records, self._ep_skipped = Records(), 0
+            self._ep_records, self._ep_skipped = Records(self.match_cisa()), 0
             # progress lines on stderr: Splunk copies them into the job's search.log as they come
             self.prog = progress_to_log(self.progress_op)
             self.prog.step("read", "Reading and parsing the search's Entra ID records")
@@ -188,6 +214,11 @@ class _Collecting(ReportingCommand):
             return
         yield from self.work(self._ep_records, self._ep_skipped)
         self.prog.finish()
+
+    def match_cisa(self) -> bool:
+        """Match the CISA table while parsing (about 4x the parse time). On, except where the
+        command reads a saved baseline that turned matching off (entraprintstate cisa=f)."""
+        return True
 
     def work(self, records: Records, skipped: int):  # pragma: no cover - overridden
         raise NotImplementedError
@@ -243,21 +274,33 @@ class EntraprintDetectCommand(_Collecting):
 
     ##Syntax
     entraprintdetect [baseline=<string>] [recent=<int>] [outlier_threshold=<number>]
-    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui]
+    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui|ips] [threat_ips=<list>]
 
     ##Description
     Returns one row per OUTLIER or CLUSTER session with the analyst's risk score (0-10),
     verdict, signals and catalogue ids. recent=<seconds> keeps only sessions that ended in
     the last <seconds> of the search's time range (0, the default, keeps them all).
     output=ui returns a summary row (session_id="_run") and one row per session, anomalous
-    or not, with everything about it as JSON in the field "json".
+    or not, with everything about it as JSON in the field "json". output=ips returns one row per
+    client IP of the Threat IPs block (every anomalous IP and the busiest others, ipstats.py),
+    with its metrics as fields and the whole row, time lapse included, in "json"; min_risk
+    keeps the IPs whose threat risk is at least that.
+    threat_ips="a,b,c/24" adds IPs or CIDRs (global; IPv4 at least /16, IPv6 at least /32;
+    at most 1000) to the baseline's threat-intelligence list for this run only.
     """
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
     recent = Option(require=False, default=0, validate=validators.Integer(0))
     outlier_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     cluster_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     min_risk = Option(require=False, default=0, validate=validators.Integer(0, 10))
-    output = Option(require=False, default="alert", validate=validators.Set("alert", "ui"))
+    output = Option(require=False, default="alert", validate=validators.Set("alert", "ui", "ips"))
+    threat_ips = Option(require=False)
+
+    def match_cisa(self) -> bool:
+        try:
+            return bool(getattr(_baseline_cfg(self.baseline), "cisa", True))
+        except Exception:  # a missing or unreadable baseline: work() reports it
+            return True
 
     def work(self, records, skipped):
         d = state_dir(self.baseline)
@@ -269,12 +312,19 @@ class EntraprintDetectCommand(_Collecting):
             state.cfg.outlier_threshold = self.outlier_threshold
         if self.cluster_threshold is not None:
             state.cfg.cluster_threshold = self.cluster_threshold
+        feed = _run_feed(self.threat_ips, state.cfg)
         aggs = records.aggs(state.cfg, self.prog)
         report = detect(aggs, state, detail=self.output == "ui", prog=self.prog)
         self.prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
-        report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, self.prog))
+        report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, self.prog,
+                                        data=feed))
         if self.output == "ui":
             yield from ui_rows(report, records, skipped, self.baseline)
+            return
+        if self.output == "ips":
+            for r in (report.get("blocks", {}).get("ips") or {}).get("rows", []):
+                if r["threat_risk"] >= self.min_risk:
+                    yield ip_row(r)
             return
         anomalies = report["anomalies"]
         if self.recent and aggs:
@@ -320,25 +370,29 @@ class EntraprintCollectCommand(_Collecting):
                "identities": summ["identities"], "json": json.dumps(summ)}
 
 
-def _ip(v: str) -> str:
+def _target(v: str) -> Target:
+    """ip=: one address, or up to 16 addresses and CIDR ranges separated by commas."""
     try:
-        return normalise_ip(v)
-    except ValueError as e:
-        raise ValueError(f"ip={v!r} is not an IPv4 or IPv6 address") from e
+        return Target.parse(v)
+    except TargetError as e:
+        raise ValueError(f"ip: {e}") from e
 
 
 @Configuration(requires_preop=False, run_in_preview=False)
 class EntraprintIpscanCommand(_Collecting):
     progress_op = "ipscan"
 
-    """Scan one IP address: every session with a sign-in from it, with or without a baseline.
+    """Scan one IP address, or up to 16 addresses and CIDR ranges: every session with a sign-in
+    from them, with or without a baseline.
 
     ##Syntax
-    entraprintipscan ip=<ip> [compare=<bool>] [baseline=<string>]
+    entraprintipscan ip=<ip>[,<ip or cidr>...] [compare=<bool>] [baseline=<string>]
 
     ##Description
     Cuts the search's Entra ID records into sessions and keeps those with a sign-in from ip,
-    whole. Returns a row session_id="_ipscan" with the IP's profile (identities, outcomes,
+    whole. ip is one address, or up to 16 addresses and ranges (IPv4 /16 or narrower, IPv6 /48
+    or narrower) separated by commas; several give a combined verdict and a breakdown per range
+    and per address seen. Returns a row session_id="_ipscan" with the IP's profile (identities, outcomes,
     error codes, apps, clients, networks, locations), its findings and verdict, and every
     session triaged. compare=t (the default) also scores the sessions against <baseline>
     (OUTLIER, CLUSTER, nearest baseline sessions) and adds the rows of entraprintdetect
@@ -350,8 +404,11 @@ class EntraprintIpscanCommand(_Collecting):
     compare = Option(require=False, default=True, validate=validators.Boolean())
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
 
+    match_cisa = EntraprintDetectCommand.match_cisa
+
     def work(self, records, skipped):
-        ip = _ip(self.ip)
+        target = _target(self.ip)
+        ip = target.label
         state = None
         if self.compare:
             d = state_dir(self.baseline)
@@ -361,7 +418,7 @@ class EntraprintIpscanCommand(_Collecting):
             state = State.load(d)
         cfg = state.cfg if state is not None else _baseline_cfg(self.baseline)
         aggs = records.aggs(cfg, self.prog)
-        out = ip_scan(aggs, records.signins, ip, state, cfg, self.prog)
+        out = ip_scan(aggs, records.signins, target, state, cfg, self.prog, audits=records.audits)
         si = self.metadata.searchinfo
         head = {**out["scan"], "baseline": self.baseline if state is not None else None, "records": records.records,
                 "skipped": skipped, "at": time.time(),
@@ -372,13 +429,37 @@ class EntraprintIpscanCommand(_Collecting):
         if out["report"] is not None:
             self.prog.step("output", f"Returning {out['report']['sessions']:,} sessions to the page")
             report = finish(out["report"], Context(state.cfg, state, out.get("aggs") or [], records.signins,
-                                                   records.audits, self.prog, mode="ipscan", target={"ip": ip}))
+                                                   records.audits, self.prog, mode="ipscan",
+                                                   target={"ip": ip, "cidrs": list(target.cidrs)}))
             rows = list(ui_rows(report, records, skipped, self.baseline, {"source": head["source"], "ip": ip}))
         head["timing"] = self.prog.summary()
-        yield {"_time": head["at"], "session_id": "_ipscan", "ip": ip, "verdict": head["verdict"],
-               "risk_score": head["risk_score"], "sessions": len(head["sessions"]),
-               "json": json.dumps(head, separators=(",", ":"))}
+        first = {"_time": head["at"], "session_id": "_ipscan", "ip": ip, "verdict": head["verdict"],
+                 "risk_score": head["risk_score"], "sessions": len(head["sessions"])}
+        # a long scan (many sessions, each with its patterns, CISA block and triage) comes in parts
+        # of at most BLOCK_PART characters, as a long report block does; the page joins them
+        text = json.dumps(head, separators=(",", ":"))
+        parts = [text[i:i + BLOCK_PART] for i in range(0, len(text), BLOCK_PART)] or [text]
+        for i, t in enumerate(parts):
+            yield {**(first if i == 0 else {"session_id": "_ipscan"}),
+                   "json": t if len(parts) == 1 else json.dumps({"part": i, "parts": len(parts), "text": t})}
         yield from rows
+
+
+def _run_feed(text, cfg: Config, learn: bool = False) -> dict:
+    """threat_ips=<a,b,c/24>: the run-scoped threat-intelligence feed (the page's ip_intel pre-pass,
+    escontext.py). Validated and bounded; added to cfg.threat_ips for this run only. Refused with
+    learn=t, so a feed never reaches the baseline. Returns the enrich Context's data."""
+    if text is None:
+        return {}
+    feed = escontext.parse_feed(text)
+    if feed and learn:
+        raise ValueError("threat_ips is run-scoped: it cannot be combined with learn=t")
+    static = list(cfg.threat_ips)
+    cfg.threat_ips = escontext.run_threat_ips(static, feed)
+    return {"ti_feed": feed, "ti_static": len(static)}
+
+
+IPS_MAX = 5000  # entraprintstate action=ips
 
 
 def _num(v) -> float | None:
@@ -414,18 +495,25 @@ class EntraprintStateCommand(GeneratingCommand):
     margin). query: the k nearest baseline sessions to session_id=<baseline session> or
     vector=<col:value,...>, with entity=, scope=any|only|exclude, min_score=, after=,
     before= (epoch seconds). set: outlier_threshold= and/or cluster_threshold= are written
-    to the baseline (needs admin_all_objects); the scheduled alert then uses them.
+    to the baseline (needs admin_all_objects); the scheduled alert then uses them. cisa=f|t
+    turns CISA rule indicator matching off or on for that baseline.
 
     The page's second step works on what entraprintcollect kept for the user. dataset: one row
     per purpose collected. build: the baseline from purpose=baseline, mode=replace (tuned
     unless autotune=f) or mode=append (new sessions only; the thresholds stay). detect: purpose=live
     against the baseline, as entraprintdetect output=ui, with outlier_threshold= and
-    cluster_threshold= for this run only, and learn=t to add the clean sessions to the baseline.
+    cluster_threshold= for this run only, and learn=t to add the clean sessions to the baseline;
+    threat_ips="a,b,c/24" adds threat-intelligence IPs or CIDRs for this run only (not with learn=t).
+    ips: the distinct IPs of what was collected for purpose=live, with their sign-ins (at most
+    5000, the most used first; "cut" counts the rest), for the page's ip_intel pre-pass.
+
+    patterns: one row per pattern of the known-pattern library the baseline uses (the built-in
+    library, merged with the baseline's pattern_file when it has one), with its definition as JSON.
     """
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
     action = Option(require=False, default="info",
                     validate=validators.Set("list", "info", "sessions", "session", "tune", "query", "set",
-                                            "dataset", "build", "detect"))
+                                            "dataset", "build", "detect", "patterns", "ips"))
     text = Option(require=False, default=False, validate=validators.Boolean())
     outlier_pct = Option(require=False, default=0.5, validate=validators.Float(0.0, 50.0))
     margin = Option(require=False, default=0.02, validate=validators.Float(0.0, 0.5))
@@ -442,6 +530,8 @@ class EntraprintStateCommand(GeneratingCommand):
     mode = Option(require=False, default="replace", validate=validators.Set("replace", "append"))
     autotune = Option(require=False, default=True, validate=validators.Boolean())
     learn = Option(require=False, default=False, validate=validators.Boolean())
+    cisa = Option(require=False, validate=validators.Boolean())
+    threat_ips = Option(require=False)
 
     def _load(self) -> tuple[Path, State]:
         d = state_dir(self.baseline)
@@ -460,6 +550,27 @@ class EntraprintStateCommand(GeneratingCommand):
             meta = json.loads((d / "vectors_meta.json").read_text())
             yield {"_time": (d / "config.json").stat().st_mtime, "baseline": d.name, "sessions": len(meta),
                    "identities": len({m["entity"] for m in meta}), "path": str(d)}
+
+    def _patterns(self):
+        from .patterns import LIBRARY_VERSION, library_version, load_library
+        cfg = _baseline_cfg(self.baseline)  # the config only: no need to load profiles and vectors
+        err = None
+        try:
+            defs = load_library(cfg)
+        except (OSError, ValueError) as e:  # as patternrun.score_report: fall back to the built-in library
+            err = f"pattern file {cfg.pattern_file}: {e}"
+            defs = load_library(None)
+        ver = library_version(defs)
+        source = (cfg.pattern_file or None) if err is None else None
+        for d_ in defs:
+            row = {"_time": time.time(), "pattern": d_.id, "name": d_.name, "family": d_.family,
+                   "kinds": list(d_.kinds), "mitre": list(d_.mitre), "catalogue": list(d_.catalogue),
+                   "max_confidence": d_.max_confidence, "note": d_.note, "version": ver,
+                   "builtin": int(ver == LIBRARY_VERSION), "source": source or "",
+                   "json": json.dumps(d_.to_dict(), separators=(",", ":"))}
+            if err:
+                row["error"] = err
+            yield row
 
     def _info(self):
         d, st = self._load()
@@ -527,6 +638,18 @@ class EntraprintStateCommand(GeneratingCommand):
                 summ = json.loads(sp.read_text())
                 yield {"_time": summ["source"].get("saved"), "purpose": purpose, "json": json.dumps(summ)}
 
+    def _ips(self):
+        """The distinct IPs of the collected live data, the most used first (the ip_intel pre-pass)."""
+        records, _, source = datasets.load(_dataset_path(self, "live"))
+        n: dict[str, int] = {}
+        for si in records.signins:
+            if si.ip:
+                n[si.ip] = n.get(si.ip, 0) + 1
+        ips = sorted(n, key=lambda k: (-n[k], k))
+        cap = IPS_MAX
+        yield {"_time": time.time(), "json": json.dumps({"ips": [[k, n[k]] for k in ips[:cap]], "total": len(ips),
+                                                          "cut": max(0, len(ips) - cap), "source": source})}
+
     def _build(self):
         t0 = time.time()
         prog = progress_to_log("build")
@@ -569,15 +692,18 @@ class EntraprintStateCommand(GeneratingCommand):
             state.cfg.outlier_threshold = self.outlier_threshold
         if self.cluster_threshold is not None:
             state.cfg.cluster_threshold = self.cluster_threshold
+        static_ti = list(state.cfg.threat_ips)
+        feed = _run_feed(self.threat_ips, state.cfg, bool(self.learn))
         aggs = records.aggs(state.cfg, prog)
         report = detect(aggs, state, learn=self.learn, detail=True, prog=prog)
         prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
         report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, prog,
-                                        learn=bool(self.learn)))
+                                        learn=bool(self.learn), data=feed))
         if report.get("learned"):
             # this run's threshold overrides decide what is clean, but are not saved with it
             prog.step("save", f"Saving the baseline with {report['learned']:,} clean sessions added")
             state.cfg.outlier_threshold, state.cfg.cluster_threshold = saved
+            state.cfg.threat_ips = static_ti  # a run-scoped feed is never saved (it is refused with learn anyway)
             save_state(state, d)
         prog.step("output", f"Returning {report['sessions']:,} sessions to the page")
         rows = list(ui_rows(report, records, skipped, self.baseline,
@@ -588,8 +714,8 @@ class EntraprintStateCommand(GeneratingCommand):
         yield from rows
 
     def _set(self):
-        if self.outlier_threshold is None and self.cluster_threshold is None:
-            raise ValueError("set needs outlier_threshold= and/or cluster_threshold=")
+        if self.outlier_threshold is None and self.cluster_threshold is None and self.cisa is None:
+            raise ValueError("set needs outlier_threshold=, cluster_threshold= and/or cisa=")
         if not _admin(self.service):
             raise ValueError("changing a baseline's thresholds needs the admin_all_objects capability")
         d = state_dir(self.baseline)
@@ -600,11 +726,13 @@ class EntraprintStateCommand(GeneratingCommand):
             conf["config"]["outlier_threshold"] = self.outlier_threshold
         if self.cluster_threshold is not None:
             conf["config"]["cluster_threshold"] = self.cluster_threshold
+        if self.cisa is not None:   # CISA rule indicator matching (Config.cisa)
+            conf["config"]["cisa"] = bool(self.cisa)
         tmp = d / f".config.json.{os.getpid()}"
         tmp.write_text(json.dumps(conf, indent=2))
         tmp.replace(d / "config.json")
         yield {"_time": time.time(), "baseline": self.baseline, "outlier_threshold": conf["config"]["outlier_threshold"],
-               "cluster_threshold": conf["config"]["cluster_threshold"]}
+               "cluster_threshold": conf["config"]["cluster_threshold"], "cisa": conf["config"].get("cisa", True)}
 
 
 def main(command: str) -> None:  # pragma: no cover - run by Splunk

@@ -1,0 +1,7 @@
+ip,description,threat_key,weight,disabled,time
+198.51.100.120,entraprint stub: listed residential proxy exit,stub_feed,2,0,1765000000
+192.0.2.128/28,entraprint stub: listed scanner range,stub_feed,1,0,1765000000
+203.0.113.0/24,entraprint stub: listed hosting range,stub_feed,1,0,1765000000
+192.0.2.250,entraprint stub: disabled entry,stub_feed,3,1,1765000000
+10.0.0.0/8,entraprint stub: private range (never fed),stub_feed,1,0,1765000000
+8.0.0.0/8,entraprint stub: wider than /16 (never fed),stub_feed,1,0,1765000000

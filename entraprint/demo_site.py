@@ -16,11 +16,18 @@ from pathlib import Path
 from .enrich import Context, finish
 from .config import Config
 from .engine import Records, State, build_baseline, detect, tune
+from .ipscan import scan as ip_scan
+from .target import Target
 from .parser import iter_records
 from .synth import generate
 from .uidata import state_info, state_sessions, state_tune, ui_rows
 
+DEMO_THREAT_SCANS = 6  # IP scans also precomputed for the demo: the riskiest Threat IPs rows
 UI_DIST = Path(__file__).resolve().parents[1] / "splunk" / "ui" / "dist"
+
+# The IP scans the demo answers (the page's IP scan tab; "Scan this IP" on the Search tab):
+# (query, compare). Several targets, one range, and one address without a baseline.
+DEMO_SCANS = (("192.0.2.140, 192.0.2.160/30", True), ("192.0.2.140", True), ("192.0.2.160/30", False))
 
 INDEX = """<!DOCTYPE html>
 <html lang="en">
@@ -60,6 +67,13 @@ def demo_data(seed: int = 7) -> dict:
         aggs = live.aggs(state.cfg)
         report = finish(detect(aggs, state, detail=True), Context(state.cfg, state, aggs, live.signins, live.audits))
         rows = [json.loads(r["json"]) for r in ui_rows(report, live, 0, "default")]
+        scans = [demo_scan(live, aggs, q, state if compare else None, state.cfg) for q, compare in DEMO_SCANS]
+        # and the riskiest Threat IPs rows, so "Scan this IP" works in the demo (without the run rows:
+        # "Open in Overview & Anomalies" is for the scans above, which keeps data.json small)
+        have = {(Target.parse(q).cidrs, c) for q, c in DEMO_SCANS}
+        for r in report["blocks"]["ips"]["rows"][:DEMO_THREAT_SCANS]:
+            if (Target.parse(r["ip"]).cidrs, True) not in have:
+                scans.append(demo_scan(live, aggs, r["ip"], state, state.cfg, rows=False))
         info = state_info("default", d, state)
         sessions = list(state_sessions(state, text=True))
         tuned = state_tune(state)
@@ -67,13 +81,32 @@ def demo_data(seed: int = 7) -> dict:
     # fixed times, so the same seed gives the same file
     end = max(a.end for a in aggs)
     rows[0]["at"] = end
+    for sc in scans:
+        sc["scan"]["at"] = end
+        if sc["rows"]:
+            sc["rows"][0]["at"] = end
     info.update({"path": "$SPLUNK_HOME/var/lib/entraprint/default", "built": info["to"]})
     tuned["at"] = end
     return {
         "about": {"seed": seed, "tenant": "synthetic (entraprint synth)", "records": {"baseline": base.records, "live": live.records}},
-        "run": rows, "info": info, "sessions": sessions, "tune": tuned,
+        "run": rows, "info": info, "sessions": sessions, "tune": tuned, "ipscans": scans,
         "list": [{"baseline": "default", "sessions": info["sessions"], "identities": info["identities"], "_time": info["built"]}],
     }
+
+
+def demo_scan(live: Records, aggs: list, query: str, state: State | None, cfg: Config, rows: bool = True) -> dict:
+    """What entraprintipscan returns for one target, as the page reads it: the head row's JSON and,
+    with the baseline, the run rows (Open in Overview & Anomalies)."""
+    target = Target.parse(query)
+    out = ip_scan(aggs, live.signins, target, state, cfg, audits=live.audits)
+    head = {**out["scan"], "baseline": "default" if state is not None else None, "records": live.records, "skipped": 0,
+            "source": {"kind": "demo"}, "timing": None}
+    want, rows = rows, []
+    if out["report"] is not None and want:
+        report = finish(out["report"], Context(state.cfg, state, out["aggs"], live.signins, live.audits, mode="ipscan",
+                                               target={"ip": target.label, "cidrs": list(target.cidrs)}))
+        rows = [json.loads(r["json"]) for r in ui_rows(report, live, 0, "default", {"source": {"kind": "demo"}, "ip": target.label})]
+    return {"query": query, "compare": state is not None, "scan": head, "rows": rows}
 
 
 def write_demo_site(out_dir, seed: int = 7) -> Path:

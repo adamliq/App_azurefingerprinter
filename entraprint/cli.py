@@ -5,6 +5,7 @@
   entraprint baseline  LOG... --state DIR              learn normal behaviour
   entraprint tune      --state DIR [--apply]           suggest thresholds from the baseline
   entraprint detect    LOG... --state DIR              hunt outliers + clusters, triage them
+                       [--ui-report FILE]              ...and write the run as the page's Report JSON
   entraprint show      LOG... --state DIR [--entity X] print fingerprints (debugging)
   entraprint graph     LOG... --out FILE.cypher        export sessions as Neo4j Cypher
   entraprint export    LOG... --out FILE.json          export session aggregates
@@ -22,6 +23,7 @@ from pathlib import Path
 
 from .aggregate import SessionAgg
 from .enrich import Context, finish
+from .ipstats import summary_lines
 from .config import Config
 from .engine import State, build_baseline, detect, to_aggs, tune
 from .fingerprint import fingerprint_agg
@@ -47,6 +49,8 @@ def _watch_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--privileged", action="append", metavar="UPN|sp:ID",
                    help="privileged identity: its signals weigh more (repeatable)")
     g.add_argument("--threat-ips", metavar="FILE", help="file of threat-intelligence IPs or CIDRs, one per line")
+    p.add_argument("--no-cisa", action="store_true",
+                   help="do not match CISA rule 261455 (ARTEX) indicators (Config.cisa; on by default)")
 
 
 def _apply_watch(cfg: Config, a: argparse.Namespace) -> Config:
@@ -57,6 +61,8 @@ def _apply_watch(cfg: Config, a: argparse.Namespace) -> Config:
     if getattr(a, "threat_ips", None):
         lines = Path(a.threat_ips).read_text(encoding="utf-8").splitlines()
         cfg.threat_ips = sorted({x.split("#", 1)[0].strip() for x in lines} - {""})
+    if getattr(a, "no_cisa", False):
+        cfg.cisa = False
     return cfg
 
 
@@ -91,7 +97,10 @@ def _is_aggregate_file(p: str) -> bool:
     return '"sessions"' in head and '"records"' not in head
 
 
-def _load_aggs(paths: list[str], cfg: Config) -> list[SessionAgg]:
+def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None) -> list[SessionAgg]:
+    """SessionAggs of raw logs and aggregate files. With ``records`` (a dict), the parsed sign-ins and
+    audit events of the raw logs are kept in records["signins"] / records["audits"] (for enrich.Context:
+    audit events that join no session still tell the steps that AuditLogs were in the run)."""
     aggs: list[SessionAgg] = []
     raw = []
     for p in _expand(paths):
@@ -102,7 +111,13 @@ def _load_aggs(paths: list[str], cfg: Config) -> list[SessionAgg]:
             raw.append(p)
     if raw:
         # AuditLogs streamed to the same Event Hub join the sessions of the identities that made them.
-        aggs.extend(to_aggs(sessionize(read_signins(raw), cfg), cfg, read_audits(raw)))
+        audits = read_audits(raw, cfg.cisa)
+        signins = read_signins(raw, cfg.cisa)
+        if records is not None:
+            signins = list(signins)
+            records.setdefault("signins", []).extend(signins)
+            records.setdefault("audits", []).extend(audits)
+        aggs.extend(to_aggs(sessionize(signins, cfg), cfg, audits))
     aggs.sort(key=lambda s: (s.start, s.entity))
     return aggs
 
@@ -133,8 +148,35 @@ def cmd_consume(a):  # pragma: no cover - needs Azure
     print("done:", dict(stats))
 
 
+def _pattern_file(cfg: Config, a: argparse.Namespace) -> Config:
+    """--patterns FILE: validated now, so a typo fails before any work is done."""
+    if getattr(a, "patterns", None):
+        from .patterns import load_library
+        cfg.pattern_file = str(Path(a.patterns).resolve())
+        load_library(cfg)
+    return cfg
+
+
+def cmd_patterns(a):
+    from .patterns import LIBRARY_VERSION, library_version, load_library
+    cfg = _pattern_file(Config(), a)
+    defs = load_library(cfg)
+    ver = library_version(defs)
+    if a.json:
+        print(json.dumps({"version": ver, "builtin_version": LIBRARY_VERSION, "source": cfg.pattern_file or None,
+                          "patterns": [d.to_dict() for d in defs]}, indent=1, ensure_ascii=False))
+        return 0
+    for d in defs:
+        mitre = ", ".join(m.split(" ", 1)[0] for m in d.mitre) or "-"
+        print(f"{d.id:<26} {d.family:<7} {','.join(d.kinds):<16} {d.name}")
+        print(f"{'':<26} ATT&CK {mitre}; catalogue {', '.join(d.catalogue) or '-'}")
+    print(f"\n{len(defs)} patterns, library version {ver}"
+          + (f" (built-in {LIBRARY_VERSION}, with {cfg.pattern_file})" if cfg.pattern_file else ""))
+    return 0
+
+
 def cmd_baseline(a):
-    cfg = _apply_cfg(Config(), a)
+    cfg = _pattern_file(_apply_cfg(Config(), a), a)
     aggs = _load_aggs(a.logs, cfg)
     print(f"Sessionized baseline: {len(aggs)} sessions from {len({s.entity for s in aggs})} identities")
     state = build_baseline(aggs, cfg, a.embedder)
@@ -193,11 +235,16 @@ def cmd_ipscan(a):
     from .engine import Records
     from .ipscan import scan
     from .parser import iter_records
+    from .target import Target, TargetError
+    try:
+        target = Target.parse(a.ip)
+    except TargetError as e:
+        sys.exit(f"entraprint ipscan: --ip: {e}")
     state = State.load(Path(a.state)) if a.state else None
     cfg = state.cfg if state is not None else Config()
-    recs = Records()
+    recs = Records(cfg.cisa)
     recs.add(iter_records(_expand(a.logs)))
-    out = scan(recs.aggs(cfg), recs.signins, a.ip, state, cfg)["scan"]
+    out = scan(recs.aggs(cfg), recs.signins, target, state, cfg, audits=recs.audits)["scan"]
     p = out["profile"]
     mode = f"against the baseline in {a.state}" if state is not None else "without a baseline"
     print(f"--- IP {out['ip']} ({mode}) ---")
@@ -207,7 +254,18 @@ def cmd_ipscan(a):
           + (f", {_ts(p['first'])}Z -> {_ts(p['last'])}Z" if p["first"] else ""))
     for f in out["findings"]:
         print(f"  * {f['text']}")
-    print(f"{len(out['sessions'])} sessions with a sign-in from it"
+    for t in out.get("by_target", []):
+        print(f"  {t['cidr']}: {t['addresses']} addresses seen, {t['sign_ins']} sign-ins, {t['identities']} identities, "
+              f"{t['sessions']} sessions, {t['verdict'].upper()} risk={t['risk_score']}/10")
+    if out.get("addresses"):
+        print(f"{out['addresses_seen']} addresses seen" + (f" ({out['addresses_omitted']} not listed)" if out["addresses_omitted"] else "") + ":")
+        for r in out["addresses"]:
+            print(f"  {r['ip']}: {r['sign_ins']} sign-ins ({r['failures']} failed), {r['identities']} identities, "
+                  f"{r['sessions']} sessions, {r['verdict'].upper()} risk={r['risk_score']}/10")
+    if out["target"]["partial"]:
+        print(f"(a scan never learns; partial, from the scanned records only: {', '.join(out['target']['partial'])}"
+              + (f"; without a baseline, not evaluated: {', '.join(out['target']['without_baseline'])}" if state is None else "") + ")")
+    print(f"{len(out['sessions'])} sessions with a sign-in from {'it' if target.single else 'them'}"
           + (f", {out['anomalies']} anomalous" if state is not None else "") + ":")
     for x in out["sessions"]:
         an = x["analysis"]
@@ -217,6 +275,9 @@ def cmd_ipscan(a):
               f"{nn}  risk={an['risk_score']}/10 {an['verdict'].upper()}")
         for sg in x["signals"][:3]:
             print(f"    - {sg['text']}")
+        if an.get("pattern"):
+            pt = an["pattern"]
+            print(f"    pattern: {pt['name']} ({pt['score']:.2f}, {pt['confidence']})")
     if a.report:
         Path(a.report).write_text(json.dumps(out, indent=1, default=str))
         print(f"report written to {a.report}")
@@ -230,16 +291,35 @@ def cmd_detect(a):
     if a.cluster_threshold is not None:
         cfg.cluster_threshold = a.cluster_threshold
     _apply_watch(cfg, a)
-    aggs = _load_aggs(a.logs, cfg)
+    saved_patterns = cfg.pattern_file
+    _pattern_file(cfg, a)   # this run only: not saved with the baseline by --learn
+    recs: dict = {}
+    parsed = None
+    if a.ui_report and not any(_is_aggregate_file(p) for p in _expand(a.logs)):
+        # the page's path (entraprintcollect, then action=detect): parsed records, so the run's
+        # record count and the enrich steps' sign-ins and audit events are the same as in Splunk
+        from .engine import Records
+        from .parser import iter_records
+        parsed = Records(cfg.cisa)
+        parsed.add(iter_records(_expand(a.logs)))
+        aggs = parsed.aggs(cfg)
+        recs = {"signins": parsed.signins, "audits": parsed.audits}
+    else:
+        aggs = _load_aggs(a.logs, cfg, recs)
     print("--- Running Anomaly Detection and Classification ---")
     print(f"Searching for nearest neighbours for {len(aggs)} new sessions "
           f"against {len(state.store)} baseline sessions...")
-    report = detect(aggs, state, learn=a.learn)
-    report = finish(report, Context(cfg, state, aggs, learn=bool(a.learn)), a.analyst, a.model)
+    report = detect(aggs, state, learn=a.learn, detail=bool(a.ui_report))
+    report = finish(report, Context(cfg, state, aggs, signins=recs.get("signins", []), audits=recs.get("audits", []),
+                                    learn=bool(a.learn)), a.analyst, a.model)
     outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
     clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
     print(f"Found {len(outl)} potential Outlier anomalies (score < {cfg.outlier_threshold}).")
-    print(f"Found {len(clus)} potential Cluster anomalies (cross-identity score > {cfg.cluster_threshold}).\n")
+    print(f"Found {len(clus)} potential Cluster anomalies (cross-identity score > {cfg.cluster_threshold}).")
+    cisa_n = sum(1 for x in report["anomalies"] if "CISA" in x["types"])
+    if cfg.cisa:
+        print(f"Found {cisa_n} CISA indicator anomalies (strong or medium ARTEX hits).")
+    print()
     for x in report["anomalies"]:
         an = x["analysis"]
         tag = "+".join(x["types"])
@@ -249,13 +329,32 @@ def cmd_detect(a):
               f"risk={an['risk_score']}/10 {an['verdict'].upper()}")
         for s in x["signals"][:5]:
             print(f"    - [{s['pillar']}] {s['text']}")
+        if an.get("pattern"):
+            pt = an["pattern"]
+            print(f"    pattern: {pt['name']} ({pt['score']:.2f}, {pt['confidence']})")
         print(f"    > {an['summary'][:300]}")
         if an.get("catalogue"):
             print(f"    catalogue: {', '.join(an['catalogue'])}")
+    ips = summary_lines(report.get("blocks", {}).get("ips"))
+    if ips:
+        print("\n--- Top threat IPs ---")
+        print("\n".join(ips))
     if a.report:
-        Path(a.report).write_text(json.dumps(report, indent=2, default=str))
+        Path(a.report).write_text(json.dumps({k: v for k, v in report.items() if k != "results"}, indent=2, default=str))
         print(f"\nFull report: {a.report}")
+    if a.ui_report:
+        # the page's Report JSON (transfer.py): Data > Import opens it read-only
+        from .transfer import report_from_rows
+        from .uidata import ui_rows
+        n = parsed.records if parsed else 0
+        rows = ui_rows(report, type("R", (), {"records": n})(), 0, Path(a.state).name,
+                       {"source": {"files": [Path(p).name for p in _expand(a.logs)][:50], "cli": True},
+                        "learned": report.get("learned", 0)})
+        doc = report_from_rows(rows, label=Path(a.ui_report).stem)
+        Path(a.ui_report).write_text(json.dumps(doc, separators=(",", ":"), default=str))
+        print(f"Report for the page: {a.ui_report} (Data > Import in the entraprint app)")
     if a.learn:
+        cfg.pattern_file = saved_patterns
         state.save(Path(a.state))
         print("Non-anomalous sessions added to the baseline.")
     return 0 if not report["anomalies"] else 2
@@ -305,6 +404,11 @@ def cmd_demo_site(args) -> int:
     return 0
 
 
+def cmd_cisa(a):
+    from .cisa_compile import main as cisa_main
+    return cisa_main(a.args or ["--help"])
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="entraprint", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -333,6 +437,8 @@ def main(argv=None) -> int:
     s.add_argument("logs", nargs="+")
     s.add_argument("--state", required=True)
     s.add_argument("--embedder", default="hashing", choices=["hashing", "sentence-transformers", "openai"])
+    s.add_argument("--patterns", help="JSON pattern file that overrides/extends the known-pattern library "
+                                      "(saved with the baseline: Config.pattern_file)")
     _cfg_args(s)
     s.set_defaults(func=cmd_baseline)
 
@@ -375,15 +481,28 @@ def main(argv=None) -> int:
     s.add_argument("--analyst", default="heuristic", choices=["heuristic", "claude"])
     s.add_argument("--model", help="Claude model for --analyst claude (default claude-opus-5-5)")
     s.add_argument("--report", help="write full JSON report here")
+    s.add_argument("--ui-report", metavar="FILE",
+                   help="also write the run as the page's Report JSON (entraprint-run v1), to open on the Data tab")
     s.add_argument("--learn", action="store_true", help="add non-anomalous sessions to the baseline")
     s.add_argument("--outlier-threshold", type=float)
     s.add_argument("--cluster-threshold", type=float)
+    s.add_argument("--patterns", help="JSON pattern file that overrides/extends the known-pattern library (this run)")
     _watch_args(s)
     s.set_defaults(func=cmd_detect)
 
-    s = sub.add_parser("ipscan", help="every session with a sign-in from one IP, with or without a baseline")
+    s = sub.add_parser("patterns", help="the known-pattern library")
+    ps = s.add_subparsers(dest="action", required=True)
+    s = ps.add_parser("list", help="list the patterns (with --patterns FILE: the merged library)")
+    s.add_argument("--json", action="store_true", help="the definitions as JSON (the --patterns file format)")
+    s.add_argument("--patterns", help="JSON pattern file to merge and validate")
+    s.set_defaults(func=cmd_patterns)
+
+    s = sub.add_parser("ipscan", help="every session with a sign-in from one IP (or up to 16 addresses and ranges), "
+                                      "with or without a baseline")
     s.add_argument("logs", nargs="+")
-    s.add_argument("--ip", required=True)
+    s.add_argument("--ip", required=True, action="append",
+                   help="an address or CIDR range (IPv4 /16 or narrower, IPv6 /48 or narrower); repeatable, "
+                        "commas allowed; up to 16 in all")
     s.add_argument("--state", help="baseline state directory: score the sessions against it (default: no baseline)")
     s.add_argument("--report", help="write the JSON report here")
     s.set_defaults(func=cmd_ipscan)
@@ -408,6 +527,11 @@ def main(argv=None) -> int:
     s.add_argument("--entity")
     _cfg_args(s)
     s.set_defaults(func=cmd_graph)
+
+    s = sub.add_parser("cisa", help="CISA rule indicator tables: compile|check|list|show|test (DESIGN.md)",
+                       add_help=False)
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(func=cmd_cisa)
 
     a = p.parse_args(argv)
     return a.func(a) or 0

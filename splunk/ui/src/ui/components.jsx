@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect } from "preact/hooks";
 import { fmtNum, fmtScore, fmtTime, fmtDur, copyText } from "./format.js";
 import { sigLabel, SIGNAL_HELP } from "./signals.js";
+import { CisaSection } from "./cisa.jsx";
 
 export const Card = ({ title, sub, actions, children, style }) => (
   <section class="fp-card" style={style}>
@@ -38,11 +39,18 @@ export function Risk({ score }) {
   return <span class="fp-risk"><b style={{ minWidth: "18px", textAlign: "right" }}>{score ?? "–"}</b><span class="bar"><i style={{ width: `${(score || 0) * 10}%`, background: c }} /></span></span>;
 }
 
-/** Sortable table. columns: [{key, label, num, render(row), sort(row)}] */
-export function DataTable({ columns, rows, onRowClick, selectedKey, rowKey = (r) => r.session_id, maxHeight = 520, initialSort }) {
-  const [sort, setSort] = useState(initialSort || null);
+/**
+ * Sortable table. columns: [{key, label, num, render(row), sort(row)}]. sort + onSort: the caller sorts the rows
+ * itself (e.g. all of them before it caps them) and DataTable only shows the header state. isClickable(row):
+ * which rows onRowClick applies to (the others get no focus stop and no pointer).
+ */
+export function DataTable({ columns, rows, onRowClick, selectedKey, rowKey = (r) => r.session_id, maxHeight = 520, initialSort, sort: sortIn, onSort, isClickable }) {
+  const [sortOwn, setSortOwn] = useState(initialSort || null);
+  const controlled = !!onSort;
+  const sort = controlled ? sortIn || null : sortOwn;
+  const setSort = (fn) => (controlled ? onSort(fn(sort)) : setSortOwn(fn));
   const sorted = useMemo(() => {
-    if (!sort) return rows;
+    if (!sort || controlled) return rows;
     const col = columns.find((c) => c.key === sort.key);
     const val = col?.sort || ((r) => r[sort.key]);
     return [...rows].sort((a, b) => {
@@ -50,7 +58,7 @@ export function DataTable({ columns, rows, onRowClick, selectedKey, rowKey = (r)
       const r = x === y ? 0 : x === null || x === undefined ? 1 : y === null || y === undefined ? -1 : x < y ? -1 : 1;
       return sort.dir === "asc" ? r : -r;
     });
-  }, [rows, sort, columns]);
+  }, [rows, sort, columns, controlled]);
   return (
     <div class="fp-table-wrap" style={{ maxHeight: `${maxHeight}px` }}>
       <table class="fp-table">
@@ -60,13 +68,16 @@ export function DataTable({ columns, rows, onRowClick, selectedKey, rowKey = (r)
             {c.label}{sort?.key === c.key ? (sort.dir === "asc" ? " ▲" : " ▼") : ""}
           </th>))}</tr></thead>
         <tbody>
-          {sorted.map((r) => (
-            <tr key={rowKey(r)} class={onRowClick ? "clickable" : ""} aria-selected={selectedKey && rowKey(r) === selectedKey ? "true" : "false"}
-                onClick={onRowClick ? () => onRowClick(r) : undefined} tabIndex={onRowClick ? 0 : undefined}
-                onKeyDown={onRowClick ? (e) => { if (e.key === "Enter") onRowClick(r); } : undefined}>
+          {sorted.map((r) => {
+            const click = onRowClick && (!isClickable || isClickable(r));
+            return (
+            <tr key={rowKey(r)} class={click ? "clickable" : ""} aria-selected={selectedKey && rowKey(r) === selectedKey ? "true" : "false"}
+                onClick={click ? () => onRowClick(r) : undefined} tabIndex={click ? 0 : undefined}
+                onKeyDown={click ? (e) => { if (e.key === "Enter") onRowClick(r); } : undefined}>
               {columns.map((c) => <td key={c.key} class={c.num ? "num" : ""}>{c.render ? c.render(r) : r[c.key]}</td>)}
             </tr>
-          ))}
+            );
+          })}
           {!sorted.length && <tr><td colSpan={columns.length} class="fp-muted" style={{ textAlign: "center", padding: "16px" }}>No rows</td></tr>}
         </tbody>
       </table>
@@ -89,8 +100,8 @@ export function Timing({ timing }) {
 
 export const Empty = ({ title, children }) => <div class="fp-empty"><h2>{title}</h2><div>{children}</div></div>;
 
-export function Seg({ value, options, onChange }) {
-  return <span class="fp-seg" role="group">{options.map(([v, label]) => (
+export function Seg({ value, options, onChange, label }) {
+  return <span class="fp-seg" role="group" aria-label={label}>{options.map(([v, label]) => (
     <button type="button" key={v} aria-pressed={value === v ? "true" : "false"} onClick={() => onChange(v)}>{label}</button>))}</span>;
 }
 
@@ -121,7 +132,7 @@ function Neighbours({ title, hits, onOpen }) {
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "unknown account (probe)", source: "source network" };
 
 /** Everything about one session: verdict, signals, fingerprint, vector-store neighbours, sign-in edges. */
-export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph }) {
+export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, onPattern, cisaTable, children }) {
   if (!detail) return <Empty title="Select a session">Pick a row to see its fingerprint, key signals and nearest baseline sessions.</Empty>;
   const { doc, anomaly, neighbours, spl, collection } = detail;
   const a = anomaly?.analysis || doc?.analysis;
@@ -157,6 +168,12 @@ export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph }
           {a.recommended_actions?.length > 0 && <details class="fp-details"><summary>Recommended actions</summary><ul style={{ margin: "0 0 0 18px", padding: 0 }}>{a.recommended_actions.map((x, i) => <li key={i}>{x}</li>)}</ul></details>}
         </>
       )}
+      {doc.patterns !== undefined && <>
+        <h3>Known patterns</h3>
+        <PatternMatches matches={doc.patterns} onPattern={onPattern} />
+      </>}
+      {doc.cisa && <CisaSection cisa={doc.cisa} table={cisaTable} />}
+      {children}
       <h3>Key signals</h3>
       {signals.length ? signals.map((s, i) => (
         <div class="fp-sig" key={i} title={SIGNAL_HELP[s.kind] || ""}>
@@ -201,4 +218,61 @@ export function useAsync(fn, deps) {
     return () => { alive = false; };
   }, deps);
   return state;
+}
+
+// ---- known-pattern library (entraprint/patternrun.py)
+const FAMILY = {
+  attack: { label: "attack", color: "var(--critical)", icon: "M8 2l6 11H2z" },
+  abuse: { label: "abuse", color: "var(--serious)", icon: "M3 3h10v10H3z" },
+  benign: { label: "benign", color: "var(--good)", icon: "M8 2a6 6 0 100 12A6 6 0 008 2z" },
+};
+/** A pattern family: shape + label, never colour alone. */
+export function FamilyTag({ family }) {
+  const f = FAMILY[family] || { label: family || "–", color: "var(--text-secondary)", icon: "" };
+  return (
+    <span class={`fp-badge fp-family fam-${family}`}>
+      <svg width="10" height="10" viewBox="0 0 16 16" aria-hidden="true"><path d={f.icon} fill={f.color} /></svg>{f.label}
+    </span>
+  );
+}
+
+/** Just the family's shape (for compact cells), with the family as its title. */
+export function FamilyIcon({ family }) {
+  const f = FAMILY[family] || { color: "var(--text-secondary)", icon: "" };
+  return (
+    <svg class="fp-family-icon" width="9" height="9" viewBox="0 0 16 16" role="img" aria-label={family}>
+      <title>{family}</title><path d={f.icon} fill={f.color} />
+    </svg>
+  );
+}
+
+/** A session's pattern matches (best first): score, confidence and the evidence lines. */
+export function PatternMatches({ matches, onPattern }) {
+  if (!matches?.length) return <div class="fp-muted fp-small">No pattern of the library matched this session.</div>;
+  return (
+    <div class="fp-patterns" data-testid="session-patterns">
+      {matches.map((m) => (
+        <div class="fp-pattern" key={m.id} data-pattern={m.id}>
+          <div class="fp-row" style={{ gap: "8px" }}>
+            <FamilyTag family={m.family} />
+            {onPattern ? <button class="fp-link" type="button" onClick={() => onPattern(m.id)}><b>{m.name}</b></button> : <b>{m.name}</b>}
+            <span class="fp-scorebar" style={{ width: `${Math.max(2, m.score * 60)}px` }} />
+            <span class="fp-small"><b>{Number(m.score).toFixed(2)}</b> · {m.confidence} confidence</span>
+          </div>
+          <ul class="fp-evidence">
+            {(m.because || []).map((b, i) => <li key={`b${i}`} class="for">{b}</li>)}
+            {(m.against || []).map((b, i) => <li key={`a${i}`} class="against">{b}</li>)}
+            {(m.missing || []).map((b, i) => <li key={`m${i}`} class="missing">{b}</li>)}
+          </ul>
+          {(m.mitre?.length > 0 || m.catalogue?.length > 0) && (
+            <div class="fp-small fp-muted">
+              {m.mitre?.length > 0 && <span title={m.mitre.join("\n")}>ATT&CK {m.mitre.map((x) => x.split(" ")[0]).join(", ")}</span>}
+              {m.mitre?.length > 0 && m.catalogue?.length > 0 && " · "}
+              {m.catalogue?.length > 0 && <span>catalogue {m.catalogue.join(", ")}</span>}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
 }

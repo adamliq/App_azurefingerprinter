@@ -412,7 +412,7 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 71
+    assert len(report["anomalies"]) == 73  # 71, plus the CISA ARTEX scenario's two sessions
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too
@@ -1099,8 +1099,9 @@ def test_demo_site_in_the_repo_is_current(tmp_path):
         assert (tmp_path / rel).read_bytes() == (repo / rel).read_bytes(), f"docs/{rel} is stale: run entraprint demo-site"
     data = json.loads((tmp_path / "demo" / "data.json").read_text())
     run = data["run"][0]
-    assert "session_id" not in run and run["sessions"] == len(data["run"]) - 1 == 127
-    assert run["anomalies"] == sum(1 for r in data["run"][1:] if r["types"]) == 70
+    sess = [r for r in data["run"][1:] if not r["session_id"].startswith("_x:")]  # "_x:" rows: report blocks
+    assert "session_id" not in run and run["sessions"] == len(sess) == 129
+    assert run["anomalies"] == sum(1 for r in sess if r["types"]) == 72
     assert data["info"]["sessions"] == len(data["sessions"]) == 710 and all(s["text"] for s in data["sessions"])
     assert data["tune"]["suggested_outlier_threshold"] == run["thresholds"]["outlier"]
 
@@ -1265,6 +1266,9 @@ def test_splunk_commands_match_cli(tmp_path):
     assert sorted(key(r["session_id"], r["types"].split("\n"), r["nn_score"], r["risk_score"], r["verdict"])
                   for r in rows) == sorted(key(a["session_id"], a["types"], a["nn_score"],
                                                a["analysis"]["risk_score"], a["analysis"]["verdict"]) for a in cli)
+    # the known-pattern library gives the alert rows the same top pattern as the CLI's report
+    top = {a["session_id"]: (a.get("patterns") or [{}])[0].get("id") or "" for a in cli}
+    assert all(r.get("top_pattern", "") == top[r["session_id"]] for r in rows) and any(top.values())
     assert len(rows) > 20 and out[0]["outlier_threshold"] == str(
         json.loads((tmp_path / "cli" / "config.json").read_text())["config"]["outlier_threshold"])
 
@@ -1277,12 +1281,34 @@ def test_splunk_commands_match_cli(tmp_path):
 
     # output=ui: one _run row, then every session; anomalies carry analysis, prompt and neighbours
     ui = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ui"], lraw, env)
+    blocks = [r for r in ui if r["session_id"].startswith("_x:")]  # report blocks (enrich steps)
+    ui = [r for r in ui if not r["session_id"].startswith("_x:")]
+    bd: dict = {}   # each block, joined from its parts when it is long (uidata.block_rows)
+    for r in blocks:
+        j = json.loads(r["json"])
+        bd.setdefault(r["session_id"][3:], []).append(j)
+    bd = {k: v[0]["block"] if "block" in v[0] else json.loads("".join(p["text"] for p in v)) for k, v in bd.items()}
+    assert bd["patterns"]["scope"] == "sessions" and bd["patterns"]["scored"] == len(ui) - 1
     run = json.loads(ui[0]["json"])
+    ui = [r for r in ui if not r["session_id"].startswith("_x:")]  # report blocks of the enrich steps
     assert ui[0]["session_id"] == "_run" and run["anomalies"] == len(cli) and run["sessions"] == len(ui) - 1
+    assert bd["cisa"] is not None
     sess = [json.loads(r["json"]) for r in ui[1:]]
     anom = [x for x in sess if x.get("analysis")]
     assert sorted(x["session_id"] for x in anom) == sorted(a["session_id"] for a in cli)
     assert all(x["prompt"] and x["neighbours"]["any"] and x["vector"] for x in anom)
+    # a long block (Threat IPs) arrives in parts of at most BLOCK_PART characters, joined in order
+    parts = [json.loads(r["json"]) for r in blocks if r["session_id"] == "_x:ips"]
+    assert len(parts) > 1 and [p["part"] for p in parts] == list(range(parts[0]["parts"]))
+    ips = json.loads("".join(p["text"] for p in parts))
+    assert ips["rows"][0]["ip"] == "192.0.2.140" and ips["totals"]["ips"] == ips["rows_total"]
+
+    # output=ips: one row per Threat IPs row, the same rows as the block; min_risk filters them
+    ipr = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ips"], lraw, env)
+    assert [r["ip"] for r in ipr] == [r["ip"] for r in ips["rows"]]
+    hot = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ips", "min_risk=7"], lraw, env)
+    assert {r["ip"] for r in hot} == {r["ip"] for r in ips["rows"] if r["threat_risk"] >= 7}
+    assert all(r["threat_verdict"] == "likely_malicious" and json.loads(r["json"])["timeline"] for r in hot)
 
     # entraprintstate: list, info, tune, sessions, query (by session and by vector); set needs admin
     st = lambda *a: _chunked(bin_ / "entraprintstate.py", ["baseline=t1", *a], [], env)  # noqa: E731
@@ -1393,6 +1419,17 @@ def recs_signins(path):
     return r.signins
 
 
+def _scan_head(rows):
+    """entraprintipscan's scan: the "_ipscan" row's JSON, joined from its parts when it is long."""
+    heads = [r for r in rows if r["session_id"] == "_ipscan"]
+    first = json.loads(heads[0]["json"])
+    if "parts" not in first:
+        return first
+    parts = [json.loads(r["json"]) for r in heads]
+    assert [p["part"] for p in parts] == list(range(first["parts"]))
+    return json.loads("".join(p["text"] for p in parts))
+
+
 def test_ipscan_with_and_without_baseline(tmp_path):
     """entraprintipscan: the sessions with a sign-in from one IP, scored against the baseline
     (compare=t, with the page's run rows) or on their own (compare=f, no baseline needed); a
@@ -1416,8 +1453,8 @@ def test_ipscan_with_and_without_baseline(tmp_path):
     with pytest.raises(AssertionError, match="no entraprint baseline"):
         ipscan("192.0.2.140")
     rows = ipscan("192.0.2.140", "compare=f")
-    head = json.loads(rows[0]["json"])
-    assert rows[0]["session_id"] == "_ipscan" and len(rows) == 1 and not head["compare"]
+    head = _scan_head(rows)
+    assert {r["session_id"] for r in rows} == {"_ipscan"} and not head["compare"]
     p = head["profile"]
     assert head["verdict"] == "likely_malicious" and p["account_names_tried"] >= 3
     # each attempt once: the identities' failures and the made-up names are all the IP's sign-ins
@@ -1432,20 +1469,22 @@ def test_ipscan_with_and_without_baseline(tmp_path):
     # with a baseline: scored like detect, plus the run rows for the page
     _chunked(bin_ / "entraprintbaseline.py", [], braw, env, chunk=4000)
     rows = ipscan("192.0.2.140")
-    head = json.loads(rows[0]["json"])
+    head = _scan_head(rows)
     assert head["compare"] and head["baseline"] == "default" and head["anomalies"] >= 1
-    run = json.loads(rows[1]["json"])
-    assert rows[1]["session_id"] == "_run" and run["ip"] == "192.0.2.140"
-    assert {r["session_id"] for r in rows[2:]} == {s["session_id"] for s in head["sessions"]}
+    rows = [r for r in rows if r["session_id"] != "_ipscan"]
+    run = json.loads(rows[0]["json"])
+    assert rows[0]["session_id"] == "_run" and run["ip"] == "192.0.2.140"
+    assert {r["session_id"] for r in rows[1:] if not r["session_id"].startswith("_x:")} == \
+        {s["session_id"] for s in head["sessions"]}
     assert all(isinstance(s["nn_score"], float) for s in head["sessions"])
     assert "select" in {p["step"] for p in _progress(log[-1])}
 
     # an office address many users share is context, not a threat
-    office = json.loads(ipscan("203.0.113.45", "compare=f")[0]["json"])
+    office = _scan_head(ipscan("203.0.113.45", "compare=f"))
     assert office["verdict"] == "benign" and office["profile"]["identities_succeeded"] >= 5
 
     # not an IP
-    with pytest.raises(AssertionError, match="not an IPv4 or IPv6 address"):
+    with pytest.raises(AssertionError, match="(?i)not an IPv4 or IPv6 address"):
         ipscan("example.com", "compare=f")
 
 
@@ -1495,4 +1534,975 @@ def test_enrich_steps_blocks_and_state_ext(tmp_path):
     assert len(blk) == 1 and _json.loads(blk[0]["json"])["block"] == {"n": len(aggs)}
     state.ext["demo"] = {"a": [1, 2]}
     state.save(tmp_path / "st")
-    assert State.load(tmp_path / "st").ext == {"demo": {"a": [1, 2]}}
+    ext = State.load(tmp_path / "st").ext
+    assert ext["demo"] == {"a": [1, 2]} and set(ext) == {"demo", "ipseen"}
+
+
+# ---------------------------------------------------------------- known-pattern library (patterns.py)
+
+from entraprint import patterns as pt  # noqa: E402
+from entraprint.enrich import Context, finish  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def pattern_report(demo_data):
+    state, live_aggs, _, _ = demo_data
+    report = finish(detect(live_aggs, state, detail=True), Context(state.cfg, state, live_aggs))
+    return report, {r["session_id"]: r for r in report["results"]}
+
+
+def test_pattern_library_is_valid_data_and_round_trips():
+    from entraprint.catalogue import COVERAGE
+    lib = pt.LIBRARY
+    assert 18 <= len(lib) <= 28 and len({d.id for d in lib}) == len(lib)
+    assert {d.family for d in lib} == {"attack", "abuse", "benign"}
+    for d in lib:
+        assert pt.PatternDef.from_dict(json.loads(json.dumps(d.to_dict()))) == d
+        assert all(re.match(r"^T\d{4}(\.\d{3})? \S", m) for m in d.mitre), d.id
+        assert set(d.catalogue) <= set(COVERAGE), (d.id, set(d.catalogue) - set(COVERAGE))
+        assert d.family == "benign" or d.mitre, d.id
+    assert pt.library_version(lib) == pt.LIBRARY_VERSION and re.fullmatch(r"[0-9a-f]{12}", pt.LIBRARY_VERSION)
+    # every signal kind the fingerprint can emit is known to the library's validator
+    src = (Path(pt.__file__).parent / "fingerprint.py").read_text()
+    assert set(re.findall(r'Signal\("\w+", "(\w+)"', src)) == set(pt.SIGNAL_KINDS)
+    good = lib[0].to_dict()
+    for bad, msg in (({**good, "colour": "red"}, "unknown keys"), ({**good, "family": "evil"}, "family"),
+                     ({**good, "id": "Bad Id"}, "lower-case"), ({**good, "kinds": ["host"]}, "kinds"),
+                     ({**good, "require": [{"what": "f", "arg": "nope"}]}, "unknown pattern feature"),
+                     ({**good, "any_of": [{"what": "sig", "arg": "nope"}]}, "unknown signal kind"),
+                     ({**good, "support": [{"what": "f", "arg": "failures", "op": "~"}]}, "op"),
+                     ({**good, "require": [], "any_of": []}, "at least one")):
+        with pytest.raises(ValueError, match=msg):
+            pt.PatternDef.from_dict(bad)
+
+
+def test_pattern_file_overrides_and_extends(tmp_path, capsys):
+    own = {"id": "night_owl", "name": "Night owl", "family": "abuse", "kinds": ["user"],
+           "require": [{"what": "sig", "arg": "unusual_hour", "weight": 2}], "mitre": ["T1078.004 Valid Accounts"]}
+    spray = {**pt.LIBRARY[0].to_dict(), "note": "our own wording"}
+    f = tmp_path / "p.json"
+    f.write_text(json.dumps({"patterns": [spray, own]}))
+    defs = pt.load_library(Config(pattern_file=str(f)))
+    assert [d.id for d in defs][:1] == ["password_spray"] and defs[0].note == "our own wording"
+    assert defs[-1].id == "night_owl" and len(defs) == len(pt.LIBRARY) + 1
+    assert pt.library_version(defs) != pt.LIBRARY_VERSION
+    # the CLI lists the merged library; --json is the file format
+    assert main(["patterns", "list", "--json", "--patterns", str(f)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["version"] == pt.library_version(defs) and out["patterns"][-1]["id"] == "night_owl"
+    (tmp_path / "rt.json").write_text(json.dumps(out))
+    assert pt.read_pattern_file(tmp_path / "rt.json") == list(defs)
+    f.write_text(json.dumps([{**own, "family": "nope"}]))
+    with pytest.raises(ValueError, match="family"):
+        pt.load_library(Config(pattern_file=str(f)))
+
+
+def _agg(kind="user", **kw):
+    a = SessionAgg(session_id="x@1", entity="x", display="x", kind=kind, start=0.0, end=600.0, events=kw.pop("events", 10),
+                   truncated=0)
+    for k, v in kw.items():
+        setattr(a, k, v)
+    return a
+
+
+def test_patterns_match_hand_built_sessions():
+    cfg = Config()
+    m = pt.Matcher(pt.LIBRARY)
+
+    def top(agg, sigs, **extra):
+        v = pt.build_view(agg, cfg, None, [{"kind": k, "severity": s} for k, s in sigs.items()], extra=extra)
+        return [x.id for x in m.match(v)]
+    # MFA fatigue: push after push, then an approval from a new network
+    assert top(_agg(mfa_failures=7, edges=[]), {"mfa_fatigue": 3, "novel_network": 2})[0] == "mfa_fatigue"
+    # a privileged role assigned in an unusual session
+    roles = [{"activity": "Add member to role", "targets": ["Global Administrator"]}]
+    assert top(_agg(audits=roles), {"risky_change": 3, "novel_network": 2, "hosting_network": 2})[0] == "privileged_role_change"
+    # ... but not a harmless role, nor a PIM setting change (a configuration change, not an assignment)
+    for acts in ([{"activity": "Add member to role", "targets": ["Message Center Reader"]}],
+                 [{"activity": "Update role setting in PIM", "targets": ["Global Administrator"]}]):
+        assert "privileged_role_change" not in top(_agg(audits=acts), {"risky_change": 3, "novel_network": 2})
+        assert pt.build_view(_agg(audits=acts), cfg).feats["privileged_role_changes"] == 0
+    # assigning a user to an enterprise app is not a consent; an app permission grant to an SP is
+    f = pt.build_view(_agg(audits=[{"activity": "Add app role assignment grant to user", "targets": ["Payroll"]}]), cfg).feats
+    assert f["consents"] == 0
+    f = pt.build_view(_agg(audits=[{"activity": "Add app role assignment to service principal", "targets": ["x"]}]), cfg).feats
+    assert f["consents"] == 1
+    # brute force on one account, not a spray
+    assert top(_agg(events=40), {"failure_burst": 3, "machine_tempo": 2})[0] == "brute_force"
+    # a workload doing what it always does is benign, and a new credential takes it out of that pattern
+    assert "scheduled_workload" not in top(_agg("sp"), {})  # no history: no claim
+    v = pt.build_view(_agg("sp"), cfg, type("P", (), {"sessions": 20, "devices": set()})(), [])
+    assert [x.id for x in m.match(v)] == ["scheduled_workload"]
+    v = pt.build_view(_agg("sp"), cfg, type("P", (), {"sessions": 20, "devices": set()})(),
+                      [{"kind": "novel_credential", "severity": 3}])
+    assert "scheduled_workload" not in [x.id for x in m.match(v)]
+    # explanations fill in observed values; a match is bounded
+    pv = pt.build_view(_agg("probe", outcomes={f"u{i}": "wrong" for i in range(12)} | {"u0": "correct"}), cfg, None,
+                       [{"kind": "credential_validation", "severity": 3}])
+    x = m.match(pv)[0]
+    assert x.id == "password_spray" and "12 accounts tested" in x.because and "the password was right for 1 account(s)" in x.because
+    assert len(x.because) <= pt.MAX_BECAUSE and len(m.match(pv, keep_all=True)) >= len(m.match(pv)) >= 1
+    # what was missing reads as the threshold against the observed value, not as a contradiction
+    pv = pt.build_view(_agg("probe", outcomes={f"u{i}": "wrong" for i in range(8)}), cfg, None,
+                       [{"kind": "credential_validation", "severity": 3}])
+    sp = next(x for x in m.match(pv, keep_all=True) if x.id == "password_spray")
+    assert not any(t.startswith("not: ") for t in sp.missing)
+    assert all(re.search(r"needed|^no \w+ signal|present|not a ", t) for t in sp.missing), sp.missing
+
+
+def test_patterns_name_the_planted_scenarios(pattern_report):
+    report, res = pattern_report
+    by_entity: dict[str, list] = {}
+    for r in report["results"]:
+        by_entity.setdefault(r["entity"], []).append([p["id"] for p in r["patterns"]])
+
+    def has(entity, pid, first=False):
+        return any((ids[:1] if first else ids) == [pid] or (not first and pid in ids) for ids in by_entity[entity])
+    assert has(RUBY, "device_code_phishing", first=True)
+    assert has("mia.martin@contoso.com.au", "consent_phishing", first=True) and has(NOTETAKER, "consent_phishing")
+    assert has(GUEST, "guest_compromise", first=True)
+    assert has("probe:AS24940", "account_enumeration", first=True)
+    assert has("james.king@contoso.com.au", "ca_policy_gap", first=True)
+    assert has("sophie.davis@contoso.com.au", "ca_policy_gap", first=True)
+    assert has("isla.johnson@contoso.com.au", "adaptive_agent", first=True)
+    assert has("jane.citizen@contoso.com.au", "aitm_token_replay") and has(GRACE, "mass_destruction", first=True)
+    assert has(EMILY, "changed_then_used", first=True) and has(PAYROLL, "sp_credential_abuse", first=True)
+    assert all(has(u, "password_spray") for u in CLIENT_ID_SPRAYED)
+    assert sum(1 for r in report["results"] if r["patterns"] and r["patterns"][0]["id"] == "distributed_spray") == 12
+    # benign look-alikes and ordinary sessions: a benign pattern says why, no confident attack match
+    for u in ("sienna.baker@contoso.com.au", "max.murphy@contoso.com.au"):
+        assert has(u, "new_device_or_tool", first=True)
+    assert has("ben.nguyen@contoso.com.au", "traveller", first=True)
+    flagged = {a["session_id"] for a in report["anomalies"]}
+    quiet = [r for r in report["results"] if r["session_id"] not in flagged]
+    assert quiet and all(not any(p["family"] != "benign" and p["confidence"] == "high" for p in r["patterns"]) for r in quiet)
+    assert sum(1 for r in quiet if r["patterns"] and r["patterns"][0]["family"] == "benign") >= 0.8 * len(quiet)
+
+
+def test_pattern_block_and_page_rows(pattern_report, demo_data):
+    from entraprint import patternrun, uidata
+    report, res = pattern_report
+    b = report["blocks"]["patterns"]
+    assert b["version"] == pt.LIBRARY_VERSION and b["scope"] == "sessions" and b["scored"] == len(report["results"])
+    assert [p["id"] for p in b["patterns"]] == [d.id for d in pt.LIBRARY]
+    spray = next(p for p in b["patterns"] if p["id"] == "password_spray")
+    assert spray["sessions"] == len(spray["matches"]) + spray["matches_more"] >= spray["identities"] >= 14
+    assert all(len(r["patterns"]) <= 3 for r in report["results"])
+    # anomalies carry the same matches, and the page rows get them (ANOMALY_UI_KEYS) and the block
+    assert all(a["patterns"] == res[a["session_id"]]["patterns"] for a in report["anomalies"])
+    assert "patterns" in uidata.ANOMALY_UI_KEYS
+    json.dumps(b)  # JSON-ready
+    # bounded: a cap of 2 sessions per pattern is counted, never silent
+    state, live_aggs, _, _ = demo_data
+    old = patternrun.MAX_MATCHES
+    patternrun.MAX_MATCHES = 2
+    try:
+        b2 = patternrun.score_report({"anomalies": [], "results": [dict(r) for r in report["results"]]},
+                                     Context(state.cfg, state, live_aggs))
+    finally:
+        patternrun.MAX_MATCHES = old
+    s2 = next(p for p in b2["patterns"] if p["id"] == "password_spray")
+    assert len(s2["matches"]) == 2 and s2["matches_more"] == s2["sessions"] - 2
+    # an anomalies-only report (CLI detect without detail) scores the anomalies
+    lite = finish(detect(live_aggs, state), Context(state.cfg, state, live_aggs))
+    assert lite["blocks"]["patterns"]["scope"] == "anomalies" and all("patterns" in a for a in lite["anomalies"])
+    # a broken pattern file is reported in the block and the built-in library is used
+    cfg = replace(state.cfg, pattern_file="/nonexistent/patterns.json")
+    b3 = patternrun.score_report({"anomalies": [], "results": [dict(r) for r in report["results"][:5]]},
+                                 Context(cfg, state, live_aggs))
+    assert "not used" in b3["error"] and b3["version"] == pt.LIBRARY_VERSION
+
+
+def test_analyst_names_the_pattern_without_changing_verdicts(pattern_report):
+    from entraprint.analyst import heuristic_analysis
+    report, _ = pattern_report
+    named = 0
+    for a in report["anomalies"]:
+        atype = "CLUSTER" if "CLUSTER" in a["types"] else "OUTLIER"
+        plain = heuristic_analysis({**a, "patterns": []}, atype)
+        withp = a["analysis"]
+        assert (withp["risk_score"], withp["verdict"]) == (plain["risk_score"], plain["verdict"])
+        assert withp["risk_score"] == max(0, min(10, sum(f["score_modifier"] for f in withp["risk_factors"])))
+        if withp.get("pattern") and withp["pattern"]["family"] == "attack":
+            named += 1
+            top = next(p for p in a["patterns"] if p["family"] in ("attack", "abuse"))
+            assert top["id"] == withp["pattern"]["id"]
+            assert any(f["explanation"].startswith("Known pattern: ") for f in withp["risk_factors"])
+            assert {m.split(" ")[0] for m in top["mitre"]} <= {t.split(" ")[0] for t in withp["attack_techniques"]}
+    assert named >= 30
+
+
+def test_cli_detect_with_a_pattern_file(demo_data, tmp_path, capsys):
+    state, _, _, d = demo_data
+    state.save(tmp_path / "st")
+    own = {"id": "night_owl", "name": "Night owl", "family": "abuse", "kinds": ["user", "sp"],
+           "require": [{"what": "sig", "arg": "unusual_hour", "weight": 4}], "mitre": ["T1078.004 Valid Accounts"]}
+    f = tmp_path / "p.json"
+    f.write_text(json.dumps([own]))
+    assert main(["detect", str(d / "live.jsonl"), "--state", str(tmp_path / "st"), "--report", str(tmp_path / "r.json"),
+                 "--patterns", str(f)]) in (0, 2)
+    rep = json.loads((tmp_path / "r.json").read_text())
+    b = rep["blocks"]["patterns"]
+    assert b["custom"] == 1 and b["source"] == str(f.resolve()) and b["version"] != pt.LIBRARY_VERSION
+    assert any(p["id"] == "night_owl" for a in rep["anomalies"] for p in a["patterns"])
+    assert "pattern: " in capsys.readouterr().out
+    f.write_text("[{\"id\": 1}]")
+    with pytest.raises(ValueError):
+        main(["detect", str(d / "live.jsonl"), "--state", str(tmp_path / "st"), "--patterns", str(f)])
+
+
+def test_state_patterns_action_survives_a_missing_pattern_file(demo_data, tmp_path):
+    """entraprintstate action=patterns (the packaged command): a baseline whose pattern_file is gone
+    lists the built-in library with the error on every row, as the report step does."""
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    state, _, _, _ = demo_data
+    replace(state, cfg=replace(state.cfg, pattern_file="/nonexistent/p.json")).save(tmp_path / "state" / "b")
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state")}
+    rows = _chunked(root / "bin" / "entraprintstate.py", ["baseline=b", "action=patterns"], [], env)
+    assert len(rows) == len(pt.LIBRARY) and rows[0]["version"] == pt.LIBRARY_VERSION
+    assert all("/nonexistent/p.json" in r["error"] and not r.get("source") for r in rows)
+    assert pt.PatternDef.from_dict(json.loads(rows[0]["json"])) == pt.LIBRARY[0]
+
+
+def test_ipscan_sessions_are_pattern_scored(demo_data):
+    """The IP scan's own session list is scored before its analyst runs, with and without a baseline."""
+    from entraprint.engine import Records
+    from entraprint.ipscan import scan
+    from entraprint.parser import iter_records
+    state, _, _, d = demo_data
+    recs = Records()
+    recs.add(iter_records([d / "live.jsonl"]))
+    aggs = recs.aggs(state.cfg)
+    ip = next(e.ip for a in aggs if a.entity == RUBY for e in a.edges if e.successes)
+    for st in (state, None):
+        out = scan(aggs, recs.signins, ip, st, state.cfg)["scan"]
+        assert out["sessions"] and all("patterns" in s for s in out["sessions"])
+    out = scan(aggs, recs.signins, ip, state, state.cfg)["scan"]
+    ruby = [s for s in out["sessions"] if s["entity"] == RUBY]
+    assert any(s["patterns"] and s["analysis"].get("pattern") for s in ruby)
+
+
+def test_cli_detect_knows_auditlogs_were_in_the_run(tmp_path, demo_data):
+    """Audit events that join no session still mark the run as having AuditLogs (block.audit)."""
+    from entraprint.parser import iter_records
+    state, _, _, d = demo_data
+    state.save(tmp_path / "st")
+    recs = list(iter_records([d / "live.jsonl"]))
+    audit = next(r for r in recs if r.get("category") == "AuditLogs")
+    orphan = json.loads(json.dumps(audit))
+    orphan["properties"]["id"] = "orphan-1"
+    orphan["properties"]["initiatedBy"] = {"user": {"userPrincipalName": "nobody@elsewhere.example", "id": "0"}}
+    p = tmp_path / "logs.jsonl"
+    p.write_text("\n".join(json.dumps({"records": [r]}) for r in recs if r.get("category") != "AuditLogs")
+                 + "\n" + json.dumps({"records": [orphan]}) + "\n")
+    assert main(["detect", str(p), "--state", str(tmp_path / "st"), "--report", str(tmp_path / "r.json")]) in (0, 2)
+    b = json.loads((tmp_path / "r.json").read_text())["blocks"]["patterns"]
+    assert b["audit"] is True
+    # without the orphan, no AuditLogs at all
+    p.write_text("\n".join(json.dumps({"records": [r]}) for r in recs if r.get("category") != "AuditLogs") + "\n")
+    assert main(["detect", str(p), "--state", str(tmp_path / "st"), "--report", str(tmp_path / "r.json")]) in (0, 2)
+    assert json.loads((tmp_path / "r.json").read_text())["blocks"]["patterns"]["audit"] is False
+
+
+
+
+def _ips_run(tmp_path, seed=7, learn=False):
+    from entraprint import enrich
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    bfile, lfile = generate(tmp_path / "s", seed=seed)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config()
+    cfg.outlier_threshold = 0.82
+    state = build_baseline(base.aggs(cfg), cfg)
+    aggs = live.aggs(cfg)
+    report = enrich.finish(detect(aggs, state, detail=True, learn=learn),
+                           enrich.Context(cfg, state, aggs, live.signins, live.audits, learn=learn))
+    return report["blocks"]["ips"], state, live, aggs, base
+
+
+def test_threat_ips_block(tmp_path):
+    """Threat IPs (ipstats.py): one row per client IP from the raw sign-ins and the sessions; the
+    IP's own verdict is the IP scan's; anomalous sessions add the threat, ATT&CK, time to detect;
+    blocks (lockout, Conditional Access) give time to block and successes after it."""
+    from entraprint.ipscan import scan
+    from entraprint.ipstats import BLOCK_CODES, TL_COLS
+    blk, state, live, aggs, base = _ips_run(tmp_path)
+    assert blk["available"] and blk["version"] == 1 and blk["baseline_source"] == "ext"
+    rows = {r["ip"]: r for r in blk["rows"]}
+    t = blk["totals"]
+    assert t["ips"] == blk["rows_total"] == len({s.ip for s in live.signins}) == blk["rows_kept"] + blk["other"]["ips"]
+    assert t["sign_ins"] == len(live.signins) and t["blocked"] == sum(1 for s in live.signins if s.error_code in BLOCK_CODES)
+    # the 40-name enumeration agent: a spray, new to the baseline, likely malicious on its own and by its sessions
+    agent = rows["192.0.2.140"]
+    assert blk["rows"][0]["ip"] == "192.0.2.140"
+    assert (agent["aggressiveness"], agent["baseline"], agent["verdict"], agent["threat_verdict"]) == \
+        ("spray", "new", "likely_malicious", "likely_malicious")
+    assert agent["account_names_tried"] >= 30 and agent["implicated_sessions"] >= 1
+    assert any(tq.startswith("T1110") for tq, _ in agent["attack_types"]) and agent["time_to_detect"] == 0
+    # the office address many users share: anomalous sessions pass through it, but it did not bring them
+    office = rows["203.0.113.45"]
+    assert (office["aggressiveness"], office["baseline"], office["threat_verdict"]) == ("shared", "returning", "benign")
+    assert office["anomalous_sessions"] >= 1 and office["implicated_sessions"] == 0 and not office["attack_types"]
+    # the IP's own verdict, profile and findings are the IP scan's
+    for ip in ("192.0.2.140", "203.0.113.45", "192.0.2.150"):
+        sc = scan(aggs, live.signins, ip, state)["scan"]
+        r = rows[ip]
+        assert (r["verdict"], r["risk_score"], r["findings"]) == (sc["verdict"], sc["risk_score"], sc["findings"])
+        assert {k: r[k] for k in sc["profile"]} == sc["profile"]
+        # the scan carries the same time lapse of the IP's sign-ins
+        cols = slice(1, TL_COLS.index("sessions_started"))
+        assert [x[cols] for x in sc["timeline"]["rows"] if x[1]] == [x[cols] for x in r["timeline"]["rows"] if x[1]]
+    # blocks: first block, time to block, successes after it
+    blocked = [r for r in blk["rows"] if r["blocked"]]
+    assert blocked and all(r["time_to_block"] >= 0 and r["block_code"] in BLOCK_CODES for r in blocked)
+    assert all(r["success_after_block"] <= r["ip_success_after_block"] for r in blk["rows"])
+    assert all(r["identities_after_block"] <= len({s.entity for s in live.signins if s.ip == r["ip"]
+                                                   and s.error_code in BLOCK_CODES}) for r in blocked)
+    assert t["detected_ips"] >= 1 and sum(t["detected_by"].values()) == t["detected_ips"]
+    # time lapse: the columns add up to the row's counts; every bucket inside the row's span
+    for r in blk["rows"]:
+        tl = r["timeline"]
+        col = lambda k: sum(x[TL_COLS.index(k)] for x in tl["rows"])  # noqa: E731
+        assert (col("sign_ins"), col("succeeded"), col("failed"), col("interrupted"), col("blocked")) == \
+            (r["sign_ins"], r["successes"], r["failures"], r["interrupts"], r["blocked"])
+        assert col("failed") == sum(col(f"err_{c}") for c in blk["timeline"]["error_classes"])
+        assert col("sessions_started") == r["sessions"] and col("anomalous_started") == r["anomalous_sessions"]
+        assert all(0 <= x[0] < tl["nb"] <= 400 for x in tl["rows"]) and tl["t0"] % tl["step"] == 0
+    # series and compare
+    assert blk["unit"] == "hour" and len(blk["series"]["sign_ins"]) == blk["buckets"]
+    assert sum(blk["series"]["sign_ins"]) == t["sign_ins"] and blk["compare"]["mode"] == "halves"
+    assert sum(blk["compare"]["metrics"]["sign_ins"]) == t["sign_ins"]
+    assert {a["technique"] for a in blk["attack_types"]} >= {"T1110.003 Brute Force: Password Spraying"}
+    json.dumps(blk)  # JSON-ready
+
+
+def test_threat_ips_caps_and_counters(tmp_path, monkeypatch):
+    """Every cap has a counter: rows beyond ips_top go to "other", time lapses beyond the points cap
+    are dropped with timeline_omitted, and the row order decides which."""
+    from entraprint import ipstats
+    monkeypatch.setattr(ipstats, "IPS_ANOMALOUS_MAX", 5)
+    monkeypatch.setattr(ipstats, "TL_POINTS_MAX", 60)
+    from entraprint import enrich
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config(ips_top=3)
+    state = build_baseline(base.aggs(cfg), cfg)
+    aggs = live.aggs(cfg)
+    blk = enrich.finish(detect(aggs, state), enrich.Context(cfg, state, aggs, live.signins))["blocks"]["ips"]
+    assert blk["rows_kept"] == 5 + 3 == len(blk["rows"]) and blk["caps"]["top"] == 3
+    assert blk["other"]["ips"] == blk["rows_total"] - 8 and blk["other"]["anomalous_ips"] == blk["rows_anomalous"] - 5
+    assert blk["other"]["sign_ins"] + sum(r["sign_ins"] for r in blk["rows"]) == blk["totals"]["sign_ins"]
+    tl = blk["timeline"]
+    assert tl["omitted_rows"] >= 1 and tl["points"] <= 60 and tl["rows_with"] + tl["omitted_rows"] == len(blk["rows"])
+    assert sum(1 for r in blk["rows"] if r["timeline_omitted"]) == tl["omitted_rows"]
+    assert all((r["timeline"] is None) == r["timeline_omitted"] for r in blk["rows"])
+
+
+def test_threat_ips_baseline_ip_history(tmp_path):
+    """The baseline remembers its IPs and networks (state.ext["ipseen"], bounded); a learning run
+    never makes its own IPs (or networks) known, so learning, not learning and re-scoring give the
+    same classes; an older baseline falls back to the identities' IPs; an IP scan run has a block for
+    the scanned IP only."""
+    from entraprint import enrich, ipstats
+    from entraprint.engine import State, detect
+    from entraprint.ipscan import scan
+    plain = _ips_run(tmp_path / "plain")[0]
+    blk, state, live, aggs, base = _ips_run(tmp_path, learn=True)
+    classes = {r["ip"]: (r["baseline"], r["seen_ok"]) for r in plain["rows"]}
+    assert {r["ip"]: (r["baseline"], r["seen_ok"]) for r in blk["rows"]} == classes
+    assert {"returning", "new", "new_in_known_net"} <= {c for c, _ in classes.values()}
+    seen = state.ext["ipseen"]
+    assert set(seen["ips"]) >= {ipstats.norm(s.ip) for s in base.signins}
+    assert "203.0.113.0/24" in seen["nets"] and seen["evicted"] == {"ips": 0, "nets": 0}
+    state.save(tmp_path / "st")
+    again = State.load(tmp_path / "st")
+    assert again.ext["ipseen"]["ips"] == json.loads(json.dumps(seen["ips"]))
+    rep = enrich.finish(detect(aggs, again, detail=True), enrich.Context(again.cfg, again, aggs, live.signins))
+    assert {r["ip"]: r["baseline"] for r in rep["blocks"]["ips"]["rows"]} == {r["ip"]: r["baseline"] for r in blk["rows"]}
+    assert {r["ip"]: r["baseline"] for r in blk["rows"]}["192.0.2.140"] == "new"
+    # bounded: the oldest last sign-in goes first, and is counted
+    st = State(again.cfg, again.embedder_name, again.profiles, again.store)
+    with_cap = ipstats.IPSEEN_MAX
+    try:
+        ipstats.IPSEEN_MAX = 10
+        st.ext = {}
+        ipstats.remember(st, aggs)
+    finally:
+        ipstats.IPSEEN_MAX = with_cap
+    assert len(st.ext["ipseen"]["ips"]) == 10 and st.ext["ipseen"]["evicted"]["ips"] > 0
+    # an older baseline (no ipseen): the identities' successful IPs and their networks
+    again.ext.pop("ipseen")
+    old = enrich.finish(detect(aggs, again), enrich.Context(again.cfg, again, aggs, live.signins))["blocks"]["ips"]
+    assert old["baseline_source"] == "profiles" and {r["baseline"] for r in old["rows"]} <= {"returning", "new_in_known_net", "new"}
+    # an IP scan with the baseline: the block covers the scanned IP
+    out = scan(aggs, live.signins, "192.0.2.150", again)
+    rep = enrich.finish(out["report"], enrich.Context(again.cfg, again, out["aggs"], live.signins, mode="ipscan",
+                                                      target={"ip": "192.0.2.150"}))
+    b = rep["blocks"]["ips"]
+    assert b["target"] == "192.0.2.150" and [r["ip"] for r in b["rows"]] == ["192.0.2.150"]
+    assert b["rows"][0]["verdict"] == out["scan"]["verdict"]
+
+
+def test_threat_ips_timeline_step():
+    from entraprint.ipstats import TL_BUCKETS_MAX, timeline_step
+    assert [timeline_step(0, s) for s in (0, 7200, 7201, 28800, 172800, 14 * 86400, 30 * 86400)] == \
+        [60, 60, 300, 300, 900, 3600, 86400]
+    g = timeline_step(0, 2000 * 86400)
+    assert g % 86400 == 0 and 2000 * 86400 // g + 1 <= TL_BUCKETS_MAX
+    # every step divides the larger ones (the page re-bins exactly)
+    steps = [60, 300, 900, 3600, 86400]
+    assert all(b % a == 0 for i, a in enumerate(steps) for b in steps[i:])
+
+
+def test_threat_ips_old_baseline_seeded_on_learn(tmp_path):
+    """A baseline that predates its IP history (no ext["ipseen"]): its first learning run seeds the
+    history from the identities' IPs before folding the window in, so no class gets worse, and the
+    source says the history is partial."""
+    from entraprint import enrich
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config()
+    aggs = live.aggs(cfg)
+
+    def run(learn):
+        st = build_baseline(base.aggs(cfg), cfg)
+        st.ext.pop("ipseen")
+        rep = enrich.finish(detect(aggs, st, detail=True, learn=learn),
+                            enrich.Context(cfg, st, aggs, live.signins, learn=learn))
+        return rep["blocks"]["ips"], st
+    old, _ = run(False)
+    learned, st = run(True)
+    assert old["baseline_source"] == "profiles" and learned["baseline_source"] == "profiles+ext"
+    assert st.ext["ipseen"]["seeded"]["ips"] >= 1
+    assert {r["ip"]: r["baseline"] for r in learned["rows"]} == {r["ip"]: r["baseline"] for r in old["rows"]}
+    # and the next run (learning again, from the saved state) keeps them
+    again = enrich.finish(detect(aggs, st), enrich.Context(cfg, st, aggs, live.signins))["blocks"]["ips"]
+    assert {r["ip"]: r["baseline"] for r in again["rows"]} == {r["ip"]: r["baseline"] for r in old["rows"]}
+
+
+def _si(ts, entity, ip, code=0, **kw):
+    from entraprint.parser import SignIn
+    return SignIn(ts=ts, id=f"{entity}-{ts}", category="SignInLogs", kind="user", entity=entity, display=entity,
+                  app_id="a", app="Office", resource_id="r", resource="Graph", ip=ip, asn=64500, country="AU",
+                  client="Browser", interactive=True, error_code=code, **kw)
+
+
+def _ips_block(signins, state=None):
+    from types import SimpleNamespace
+    from entraprint import ipstats
+    ctx = SimpleNamespace(cfg=Config(), mode="full", target=None, signins=signins, state=state, aggs=[], prog=None)
+    return ipstats.build({"anomalies": []}, ctx)
+
+
+def test_threat_ips_success_after_block_is_per_identity():
+    """A block refuses one identity's sign-in, not the IP: on a shared IP, user A's Conditional
+    Access block does not make user B's later success a success after a block; A's own does."""
+    t = 1_800_000_000.0
+    xs = [_si(t, "a@x", "198.51.100.9", 53003), _si(t + 60, "b@x", "198.51.100.9"),
+          _si(t + 120, "b@x", "198.51.100.9"), _si(t + 600, "a@x", "198.51.100.9")]
+    blk = _ips_block(xs)
+    r = blk["rows"][0]
+    assert (r["blocked"], r["block_code"], r["success_after_block"], r["identities_after_block"]) == (1, 53003, 1, 1)
+    assert r["ip_success_after_block"] == 3
+    assert blk["totals"]["success_after_block"] == 1 and blk["totals"]["ip_success_after_block"] == 3
+    assert sum(blk["compare"]["metrics"]["success_after_block"]) == 1
+
+
+def test_threat_ips_days_mode_and_networks():
+    """A window over 2 days is per day; the tiles compare the last 24 h with the 24 h before (not a
+    partial calendar day). IPv6 groups by /48, IPv4-mapped IPv6 as its IPv4 /24; 700016 is app
+    probing, not an unknown account."""
+    from entraprint import ipstats
+    hi = 1_800_000_000.0 - 1_800_000_000.0 % 86400 + 300   # 00:05 UTC
+    xs = [_si(hi - 3 * 86400, "a@x", "2001:db8:1:2::5"), _si(hi - 30 * 3600, "a@x", "2001:db8:1:ff::9"),
+          _si(hi - 3600, "a@x", "::ffff:192.0.2.7", 700016), _si(hi, "b@x", "192.0.2.8", 50034)]
+    blk = _ips_block(xs)
+    assert blk["unit"] == "day" and len(blk["series"]["sign_ins"]) == blk["buckets"] == 4
+    cmp = blk["compare"]
+    assert cmp["mode"] == "days" and cmp["ranges"] == [[hi - 2 * 86400, hi - 86400], [hi - 86400, hi]]
+    assert cmp["metrics"]["sign_ins"] == [1, 2] and cmp["labels"] == ["previous 24 h", "last 24 h"]
+    assert ipstats.net_of("2001:db8:1:2::5") == ipstats.net_of("2001:db8:1:ff::9") == "2001:db8:1::/48"
+    assert ipstats.norm("::ffff:192.0.2.7") == "192.0.2.7" and ipstats.net_of("::ffff:192.0.2.7") == "192.0.2.0/24"
+    assert ipstats.net_of("::") == ipstats.net_of("::1") == ipstats.net_of("127.0.0.1") == ""
+    rows = {r["ip"]: r for r in blk["rows"]}
+    assert set(rows) == {"2001:db8:1:2::5", "2001:db8:1:ff::9", "192.0.2.7", "192.0.2.8"}
+    assert ipstats.error_class(700016) == "unknown_app" and ipstats.error_class(50034) == "unknown_account"
+    c = ipstats.TL_COLS
+    assert sum(x[c.index("err_unknown_app")] for x in rows["192.0.2.7"]["timeline"]["rows"]) == 1
+    assert sum(x[c.index("err_unknown_account")] for x in rows["192.0.2.8"]["timeline"]["rows"]) == 1
+
+
+# ---- search box and IP scan over ranges (target.py, ipscan.py, lookup.py)
+
+TARGET_CASES = ["192.0.2.140", "192.0.2.160/30", "192.0.2.161/30", "10.0.0.0/8", "10.1.0.0/16", "2001:DB8:0:0:1::1",
+                "2001:db8::/48", "2001:db8::/32", "::ffff:1.2.3.4", "::ffff:102:304", "1.2.3.4:80", "example.com", "01.2.3.4",
+                "1.2.3.4/33", "1.2.3.4/0x", "2001:db8:0:0:0:0:2:1/64", "1:0:0:2:0:0:3:4", "fe80::1%eth0", " 192.0.2.7 ", ""]
+
+
+def test_target_grammar_and_page_parity():
+    """target.parse_targets: normalised, sorted, de-duplicated ranges; strict errors; at most 16.
+    The page's port (splunk/ui/src/app/target.js) gives the same answer on every case."""
+    import shutil
+    import subprocess
+    from entraprint.target import MAX_TARGETS, SEARCH_MIN_PREFIX, Target, TargetError, parse_targets, split_items
+    cidrs, query, errors = parse_targets(split_items("192.0.2.160/30, 192.0.2.140 2001:DB8::1:0:0:1/64,192.0.2.140/32"))
+    assert cidrs == ["192.0.2.140/32", "192.0.2.160/30", "2001:db8::/64"] and len(query) == 4 and errors == []
+    code = lambda x, m=None: [e["code"] for e in (parse_targets([x], m) if m else parse_targets([x]))[2]]  # noqa: E731
+    assert code("10.0.0.0/8") == ["too_broad"] and code("10.0.0.0/8", SEARCH_MIN_PREFIX) == []
+    assert code("::ffff:1.2.3.4") == code("::ffff:102:304") == ["mapped"]
+    assert code("1.2.3.4:80") == code("01.2.3.4") == ["address"] and code("example.com") == ["chars"]
+    many = parse_targets([f"198.51.100.{i}" for i in range(18)])
+    assert len(many[0]) == MAX_TARGETS and many[2] == [{"item": "198.51.100.16", "code": "too_many"}]
+    assert parse_targets(["", " "])[2] == [{"item": "", "code": "empty"}]
+    t = Target.parse(["192.0.2.140", "192.0.2.160/30, 2001:db8::/48"])
+    assert t.single is None and t.label == "192.0.2.140, 192.0.2.160/30, 2001:db8::/48"
+    assert t.contains("192.0.2.163") and not t.contains("192.0.2.164") and t.contains("2001:db8:0:ffff::9")
+    assert Target.parse("192.0.2.140/32").single == "192.0.2.140"
+    with pytest.raises(TargetError, match="too broad"):
+        Target.parse("10.0.0.0/8")
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    ui = Path(__file__).resolve().parents[1] / "splunk" / "ui"
+    js = ("import('./src/app/target.js').then((t) => { const cases = JSON.parse(process.argv[1]);"
+          " console.log(JSON.stringify(cases.map((c) => { const r = t.parseTargets([c]); return [r.cidrs, r.errors]; })),"
+          " JSON.stringify(cases.map((c) => t.normIp(c)))); })")
+    out = subprocess.run([node, "-e", js, json.dumps(TARGET_CASES)], cwd=ui, capture_output=True, text=True, check=True).stdout.split()
+    py = [[c, e] for c, _, e in (parse_targets([x]) for x in TARGET_CASES)]
+    assert json.loads(out[0]) == py
+
+    import ipaddress
+    expect = []
+    for x in TARGET_CASES:
+        try:
+            expect.append(str(ipaddress.ip_address(x.strip().split("%", 1)[0])))
+        except ValueError:
+            expect.append(None)
+    assert json.loads(out[1]) == expect
+
+
+def test_ipscan_several_targets(tmp_path):
+    """Several addresses and ranges: the sessions with any sign-in from the set, a combined
+    verdict, and a row per range and per address seen; one address keeps the single-IP shape."""
+    from entraprint.engine import Records, State
+    from entraprint.ipscan import scan
+    from entraprint.parser import iter_records
+    from entraprint.target import TargetError
+    base, live = generate(tmp_path, seed=7)
+    recs = Records()
+    recs.add(iter_records([live]))
+    aggs = recs.aggs(Config())
+    one = scan(aggs, recs.signins, "192.0.2.140")["scan"]
+    assert set(one) >= {"ip", "compare", "profile", "sessions", "findings", "verdict", "risk_score", "worst_session"}
+    assert "by_target" not in one and "ips" not in one["sessions"][0] and one["target"]["single"] == "192.0.2.140"
+    rng = scan(aggs, recs.signins, "192.0.2.160/30")["scan"]
+    both = scan(aggs, recs.signins, "192.0.2.160/30, 192.0.2.140")["scan"]
+    assert both["ip"] == "192.0.2.140, 192.0.2.160/30" and both["target"]["cidrs"] == ["192.0.2.140/32", "192.0.2.160/30"]
+    assert {s["session_id"] for s in both["sessions"]} == {s["session_id"] for s in one["sessions"]} | {s["session_id"] for s in rng["sessions"]}
+    assert [t["cidr"] for t in both["by_target"]] == ["192.0.2.140/32", "192.0.2.160/30"]
+    assert both["by_target"][1]["addresses"] == 4 and both["addresses_seen"] == 5 and both["addresses_omitted"] == 0
+    by_ip = {r["ip"]: r for r in both["addresses"]}
+    assert by_ip["192.0.2.140"]["verdict"] == one["verdict"] == "likely_malicious"
+    assert by_ip["192.0.2.140"]["sign_ins"] == one["profile"]["sign_ins"]
+    assert both["verdict"] == "likely_malicious" and both["risk_score"] >= max(r["risk_score"] for r in both["addresses"])
+    assert both["profile"]["sign_ins"] == sum(r["sign_ins"] for r in both["addresses"])
+    assert all(s["ips"] and s["from_ip"]["sign_ins"] > 0 for s in both["sessions"])
+    # the range on its own: a spray spread over four addresses, each with a few failures
+    assert rng["verdict"] in ("suspicious", "likely_malicious") and rng["profile"]["identities_failed_only"] >= 10
+    assert any("never succeeded from these addresses" in f["text"] for f in rng["findings"])
+    # nothing from the range: an empty result, not an error
+    none = scan(aggs, recs.signins, "240.10.0.0/16")["scan"]
+    assert none["sessions"] == [] and none["verdict"] == "benign" and none["addresses_seen"] == 0
+    for bad, what in (("10.0.0.0/8", "too broad"), (",".join(f"198.51.100.{i}" for i in range(17)), "more than 16"),
+                      ("192.0.2.1/33", "prefix"), ("", "no address")):
+        with pytest.raises(TargetError, match=what):
+            scan(aggs, recs.signins, bad)
+    # with the baseline: detect's report on the selected sessions, with the lookup block
+    st = build_baseline(Records.aggs(_recs(base), Config()), Config())
+    st.save(tmp_path / "st")
+    st = State.load(tmp_path / "st")
+    out = scan(aggs, recs.signins, "192.0.2.160/30, 192.0.2.140", st)
+    assert out["scan"]["compare"] and out["report"]["sessions"] == len(out["scan"]["sessions"]) and out["scan"]["target"]["without_baseline"] == []
+    from entraprint.enrich import Context, finish
+    rep = finish(out["report"], Context(st.cfg, st, out["aggs"], recs.signins, recs.audits, mode="ipscan",
+                                        target={"ip": out["scan"]["ip"], "cidrs": out["scan"]["target"]["cidrs"]}))
+    lk = rep["blocks"]["lookup"]
+    assert lk["sessions"] == len(rep["results"]) == len(out["scan"]["sessions"]) and lk["capped_sessions"] == 0
+    assert all(r["lookup"]["ips"] and r["lookup"]["ips_more"] == 0 for r in rep["results"])
+    assert all(any(ip == "192.0.2.140" or ip.startswith("192.0.2.16") for ip in r["lookup"]["ips"]) for r in rep["results"])
+    # overlapping targets: each target's row counts every address it holds (a /32 inside a /24
+    # equals the address scanned alone, not 0 because the /24 came first)
+    ov = scan(aggs, recs.signins, "192.0.2.0/24, 192.0.2.140")["scan"]
+    row = {t["cidr"]: t for t in ov["by_target"]}
+    assert row["192.0.2.140/32"]["sign_ins"] == one["profile"]["sign_ins"] > 0
+    assert row["192.0.2.140/32"]["verdict"] == one["verdict"] and row["192.0.2.140/32"]["addresses"] == 1
+    assert row["192.0.2.140/32"]["sessions"] == len(one["sessions"])
+    assert row["192.0.2.0/24"]["addresses"] == ov["addresses_seen"] and row["192.0.2.0/24"]["riskiest"]
+    assert {r["ip"]: r for r in ov["addresses"]}["192.0.2.140"]["cidrs"] == ["192.0.2.0/24", "192.0.2.140/32"]
+
+
+def _recs(path):
+    from entraprint.engine import Records
+    from entraprint.parser import iter_records
+    r = Records()
+    r.add(iter_records([path]))
+    return r
+
+
+def test_ipscan_command_and_cli_several_targets(tmp_path):
+    """entraprintipscan ip="a,b/30" and entraprint ipscan --ip a --ip b/30: the breakdown; bad
+    targets give a clear message."""
+    import subprocess
+    import sys
+    from entraprint.parser import iter_records
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    base, live = generate(tmp_path, seed=7)
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state")}
+    lraw = [json.dumps(r) for r in iter_records([live])]
+    rows = _chunked(root / "bin" / "entraprintipscan.py", ["ip=192.0.2.140,192.0.2.160/30", "compare=f"], lraw, env, chunk=4000)
+    head = _scan_head(rows)
+    assert rows[0]["ip"] == "192.0.2.140, 192.0.2.160/30" and len(head["by_target"]) == 2 and head["addresses_seen"] == 5
+    with pytest.raises(AssertionError, match="(?i)too broad"):
+        _chunked(root / "bin" / "entraprintipscan.py", ["ip=10.0.0.0/8", "compare=f"], lraw, env, chunk=4000)
+    run = lambda *a: subprocess.run([sys.executable, "-m", "entraprint", *a], capture_output=True, text=True)  # noqa: E731
+    out = run("ipscan", str(live), "--ip", "192.0.2.140", "--ip", "192.0.2.160/30", "--report", str(tmp_path / "r.json"))
+    assert out.returncode == 0, out.stderr
+    assert "192.0.2.160/30: 4 addresses seen" in out.stdout and "5 addresses seen" in out.stdout
+    assert json.loads((tmp_path / "r.json").read_text())["target"]["cidrs"] == ["192.0.2.140/32", "192.0.2.160/30"]
+    bad = run("ipscan", str(live), "--ip", "192.0.2.140,2001:db8::/32")
+    assert bad.returncode != 0 and "too broad" in bad.stderr
+
+
+def test_lookup_step_indexes_each_session(tmp_path):
+    """The lookup POST step: every IP, app and app id of each session (capped and counted), a
+    user's object id, and the report block the page reads as run.x.lookup."""
+    from entraprint.enrich import Context, finish
+    from entraprint.lookup import CAPS
+    from entraprint.uidata import ui_rows
+    base, live = generate(tmp_path, seed=7)
+    st = build_baseline(_recs(base).aggs(Config()), Config())
+    recs = _recs(live)
+    aggs = recs.aggs(st.cfg)
+    report = finish(detect(aggs, st, detail=True), Context(st.cfg, st, aggs, recs.signins, recs.audits))
+    blk = report["blocks"]["lookup"]
+    assert blk["sessions"] == len(report["results"]) == len(aggs) and blk["caps"] == CAPS and blk["ips"] > 50
+    by = {a.session_id: a for a in aggs}
+    for r in report["results"]:
+        lk = r["lookup"]
+        assert len(lk["ips"]) + lk["ips_more"] == len({e.ip for e in by[r["session_id"]].edges if e.ip})
+    jane = next(r for r in report["results"] if r["entity"] == "jane.citizen@contoso.com.au")
+    assert jane["lookup"]["object_ids"] and "192.0.2.77" in jane["lookup"]["ips"]
+    sp = next(r for r in report["results"] if r["kind"] == "sp")
+    assert sp["lookup"]["app_ids"] and not sp["lookup"]["object_ids"]
+    rows = list(ui_rows(report, recs, 0, "default"))
+    assert any(r["session_id"] == "_x:lookup" for r in rows)
+    assert all("lookup" in json.loads(r["json"]) for r in rows if not r["session_id"].startswith("_"))
+
+
+# ---- Splunk ES context (escontext.py): the lookup scope and the run-scoped ip_intel feed
+
+def test_escontext_feed_validation():
+    """threat_ips= entries are canonical, global, IPv4 at least /16, IPv6 at least /32, and at
+    most FEED_MAX: anything else is refused with its reason, never cut or fixed silently."""
+    from entraprint import escontext as E
+    assert E.parse_feed(" 198.51.100.7, 203.0.113.0/24;2001:DB8::1 198.51.100.7 ") == [
+        "198.51.100.7", "203.0.113.0/24", "2001:db8::1"]
+    assert E.parse_feed("192.0.2.9/32") == ["192.0.2.9"] and E.parse_feed(None) == [] and E.parse_feed("") == []
+    for bad, why in [("10.1.2.3", "not a global"), ("192.168.0.0/16", "not a global"), ("8.0.0.0/8", "wider than /16"),
+                     ("2001::/16", "wider than /32"), ("198.51.100.1/24", "not an IP"), ("1.2.3", "not an IP"),
+                     ('1.2.3.4" OR index=*', "not an IP"), ("fe80::1", "not a global"), ("100.64.0.0/16", "not a global")]:
+        with pytest.raises(ValueError, match=why):
+            E.parse_feed(bad)
+    with pytest.raises(ValueError, match="at most 1000"):
+        E.parse_feed(",".join(f"198.51.{i // 250}.{i % 250 + 1}" for i in range(1001)))
+    assert E.run_threat_ips(["203.0.113.0/24"], ["198.51.100.7", "203.0.113.0/24"]) == ["203.0.113.0/24", "198.51.100.7"]
+
+
+def test_escontext_scope_is_ordered_and_bounded():
+    from entraprint import escontext as E
+    rows = [{"session_id": "a", "entity": "a@x.com", "kind": "user", "types": [], "risk": 0},
+            {"session_id": "b", "entity": "b@x.com", "kind": "user", "types": ["OUTLIER"], "risk": 7},
+            {"session_id": "c", "entity": "probe:AS1", "kind": "probe", "types": ["OUTLIER"], "risk": 9},
+            {"session_id": "d", "entity": "sp:1", "kind": "sp", "types": [], "risk": 0}]
+    ips = {"a": ["198.51.100.1", "10.0.0.1"], "b": ["198.51.100.2", "198.51.100.1"], "c": ["203.0.113.5"],
+           "d": ["2001:db8::1"]}
+    s = E.scope(rows, ips, max_ips=3, max_users=1)
+    assert s["ips"] == ["203.0.113.5", "198.51.100.1", "198.51.100.2"]  # anomalous, then risk, sessions, value
+    assert (s["ips_total"], s["ips_cut"], s["anomalous_ips"]) == (4, 1, 3)  # 10.0.0.1 is never looked up
+    assert s["users"] == ["b@x.com"] and (s["users_total"], s["users_cut"]) == (2, 1)  # probes and apps are not users
+
+
+def test_escontext_block_and_run_scoped_feed(tmp_path):
+    """The POST step puts the scope in report.blocks.escontext; a feed entry gives the sessions
+    that used it the threat_intel_ip signal and es_ti, and is recorded with its sha256."""
+    from entraprint import enrich
+    from entraprint import escontext as E
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config()
+    state = build_baseline(base.aggs(cfg), cfg)
+    aggs = live.aggs(cfg)
+    r = enrich.finish(detect(aggs, state, detail=True), enrich.Context(cfg, state, aggs, live.signins))
+    blk = r["blocks"]["escontext"]
+    assert blk["version"] == 1 and blk["feed"] == {"entries": 0, "sha256": None, "static_entries": 0,
+                                                   "hit_ips": [], "hit_ips_cut": 0, "hit_sessions": 0}
+    sc = blk["scope"]
+    assert sc["ips"] and sc["users"] and sc["ips_cut"] == 0 and sc["anomalous_ips"] <= len(sc["ips"])
+    assert all(E.is_global(__import__("ipaddress").ip_address(x)) for x in sc["ips"])
+    anomalous = {a["entity"] for a in r["anomalies"]}
+    assert set(sc["users"][:sc["anomalous_users"]]) <= anomalous
+    json.dumps(blk)  # JSON-ready
+
+    clean = next(x for x in r["results"] if not x["types"] and x["kind"] == "user")
+    ip = sorted({e["ip"] for e in clean["edges"]})[0]
+    cfg2 = Config()
+    feed = E.parse_feed(ip)
+    cfg2.threat_ips = E.run_threat_ips([], feed)
+    state.cfg = cfg2
+    aggs = live.aggs(cfg2)
+    r2 = enrich.finish(detect(aggs, state, detail=True),
+                       enrich.Context(cfg2, state, aggs, live.signins, data={"ti_feed": feed, "ti_static": 0}))
+    f = r2["blocks"]["escontext"]["feed"]
+    assert f["entries"] == 1 and f["sha256"] == E.feed_sha256(feed) and f["hit_ips"] == [ip] and f["hit_sessions"] >= 1
+    x = next(y for y in r2["results"] if y["session_id"] == clean["session_id"])
+    assert x["es_ti"] == [ip] and "threat_intel_ip" in [s["kind"] for s in x["signals"]]
+    assert sum(1 for y in r2["results"] if y.get("es_ti")) == f["hit_sessions"]
+
+
+def test_escontext_commands_threat_ips_and_ips(tmp_path):
+    """entraprintstate action=ips lists the collected IPs; action=detect threat_ips= feeds one run
+    only (the baseline's config is unchanged); learn=t with a feed and a bad entry are refused;
+    entraprintdetect threat_ips= gives the same anomalies as action=detect."""
+    from entraprint.parser import iter_records
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    base, live = generate(tmp_path, seed=7)
+    nonp = tmp_path / "nonp"
+    nonp.mkdir()
+    (nonp / "numpy.py").write_text("raise ImportError('no numpy, as in Splunk')\n")
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state"), "PYTHONPATH": str(nonp)}
+    bin_ = root / "bin"
+    braw = [json.dumps(r) for r in iter_records([base])][::-1]
+    lraw = [json.dumps(r) for r in iter_records([live])][::-1]
+    st = lambda *a: _chunked(bin_ / "entraprintstate.py", ["baseline=es", *a], [], env)  # noqa: E731
+    _chunked(bin_ / "entraprintcollect.py", ["purpose=baseline", "baseline=es"], braw, env, chunk=4000)
+    st("action=build")
+    _chunked(bin_ / "entraprintcollect.py", ["purpose=live", "baseline=es"], lraw, env, chunk=4000)
+    ips = json.loads(st("action=ips")[0]["json"])
+    assert ips["total"] == len(ips["ips"]) and ips["cut"] == 0 and ips["ips"][0][1] >= ips["ips"][-1][1]
+    plain = st("action=detect")
+    blk = lambda rows: json.loads(next(r for r in rows if r["session_id"] == "_x:escontext")["json"])["block"]  # noqa: E731
+    sess = lambda rows: {j["session_id"]: j for j in (json.loads(r["json"]) for r in rows[1:]  # noqa: E731
+                                                       if not r["session_id"].startswith("_x:"))}
+    clean = next(j for j in sess(plain).values() if not j["types"] and j["kind"] == "user")
+    ip = sorted({e["ip"] for e in clean["edges"]})[0]
+    fed = st("action=detect", f"threat_ips={ip},203.0.113.0/24")
+    f = blk(fed)["feed"]
+    assert f["entries"] == 2 and ip in f["hit_ips"] and ip in sess(fed)[clean["session_id"]]["es_ti"]
+    assert "threat_intel_ip" in [s["kind"] for s in sess(fed)[clean["session_id"]]["signals"]]
+    assert json.loads(st("action=info")[0]["json"])["cfg"]["threat_ips"] == []  # never saved
+    assert "es_ti" not in sess(st("action=detect"))[clean["session_id"]]       # the next run has no feed
+    with pytest.raises(AssertionError, match="cannot be combined with learn"):
+        st("action=detect", "learn=t", f"threat_ips={ip}")
+    with pytest.raises(AssertionError, match="not a global address"):
+        st("action=detect", "threat_ips=10.0.0.1")
+    one = _chunked(bin_ / "entraprintdetect.py", ["baseline=es", "output=ui", f"threat_ips={ip},203.0.113.0/24"], lraw, env)
+    key = lambda rows: sorted((k, j["types"] and j["analysis"]["risk_score"]) for k, j in sess(rows).items())  # noqa: E731
+    assert key(one) == key(fed) and blk(one)["feed"] == f
+
+
+def test_ui_rows_carry_what_the_graph_presets_and_table_need(tmp_path):
+    """The identity graph's Dim mode, presets and Table view run on the page from the
+    entraprintdetect output=ui session rows: they need the verdict and risk (anomalies), identity
+    kind, start, types and edges (with failed counts). On the synthetic tenant every preset matches something."""
+    import json as _json
+    from entraprint import enrich
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    from entraprint.uidata import ui_rows
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config()
+    state = build_baseline(base.aggs(cfg), cfg)
+    aggs = live.aggs(cfg)
+    report = enrich.finish(detect(aggs, state, detail=True), enrich.Context(cfg, state, aggs, live.signins))
+    rows = [_json.loads(r["json"]) for r in ui_rows(report, live, 0, "default")
+            if r["session_id"] != "_run" and not r["session_id"].startswith("_x:")]
+    assert rows
+    for r in rows:
+        assert {"session_id", "entity", "kind", "start", "types", "edges"} <= set(r)
+        # anomalies carry the triage; a normal session has none and the page reads it as benign, risk 0
+        assert ("analysis" in r) == bool(r["types"])
+        if r["types"]:
+            assert r["analysis"]["verdict"] in ("benign", "suspicious", "likely_malicious")
+            assert 0 <= r["analysis"]["risk_score"] <= 10
+    verdicts = {r["analysis"]["verdict"] for r in rows if r["types"]}
+    assert {"suspicious", "likely_malicious"} <= verdicts                       # Likely malicious, Suspicious or worse
+    assert any("CLUSTER" in r["types"] for r in rows)                           # CLUSTER members
+    assert any(r["types"] for r in rows)                                        # Anomalous
+    assert any(e.get("failed", 0) > 0 for r in rows for e in r["edges"])        # Failed sign-ins
+    assert {"sp", "mi"} & {r["kind"] for r in rows}                             # Workload identities
+
+
+# ---------------------------------------------------------------- export and import (transfer.py)
+
+def test_cli_ui_report_is_the_pages_report_json(demo_data, tmp_path):
+    """detect --ui-report writes the page's Report JSON: the rows Splunk returns, versioned, valid."""
+    import shutil
+    import subprocess
+    from entraprint import __version__
+    from entraprint.transfer import ReportError, load_report, validate_report
+    _, _, _, d = demo_data
+    st = tmp_path / "state"
+    assert main(["baseline", str(d / "baseline.jsonl"), "--state", str(st)]) == 0
+    ui, rep = tmp_path / "run.json", tmp_path / "r.json"
+    assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep), "--ui-report", str(ui)]) == 2
+    doc = load_report(ui)
+    assert (doc["format"], doc["version"], doc["engine"], doc["exported_by"]) == ("entraprint-run", 1, __version__, "cli")
+    meta, results = doc["run"]["meta"], doc["run"]["results"]
+    assert meta["baseline"] == "state" and meta["sessions"] == len(results) == 129 and meta["engine"] == __version__
+    assert meta["records"] > 1000 and meta["source"]["files"] == ["live.jsonl"]
+    flagged = [r for r in results if r["types"]]
+    assert len(flagged) == meta["anomalies"] == len(json.loads(rep.read_text())["anomalies"])
+    assert all(r["analysis"]["risk_score"] >= 0 and r["prompt"] for r in flagged)
+    assert all(r["vector"] and "edges" in r for r in results)
+    assert "results" not in json.loads(rep.read_text())  # --report keeps its shape
+    for mut, msg in [(lambda x: x.update(format="webprint-run"), "not an entraprint report"),
+                     (lambda x: x.update(version=2), "newer entraprint"),
+                     (lambda x: x["run"]["results"][0].pop("start"), "session 1 has no start"),
+                     (lambda x: x.update(format="entraprint-config"), "a config JSON")]:
+        bad = json.loads(ui.read_text())
+        mut(bad)
+        with pytest.raises(ReportError, match=msg):
+            validate_report(bad, "f.json")
+    # the page's own validator (splunk/ui/src/app/transfer.js) accepts what the CLI wrote
+    node = shutil.which("node")
+    js = Path(__file__).resolve().parents[1] / "splunk" / "ui" / "src" / "app" / "transfer.js"
+    if node:
+        code = (f"import {{ parseReport, rowsFromReport }} from {json.dumps(js.as_uri())};"
+                f"import {{ readFileSync }} from 'node:fs';"
+                f"const d = parseReport(readFileSync({json.dumps(str(ui))}, 'utf8'), 'run.json');"
+                f"console.log(rowsFromReport(d).length);")
+        out = subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, text=True, check=True)
+        assert int(out.stdout.strip()) == 1 + len(doc["run"]["blocks"]) + 129
+    # every block arrives whole, also those uidata.block_rows cut into parts (Threat IPs, patterns)
+    assert all(isinstance(v, dict) for v in doc["run"]["blocks"].values()) and {"ips", "patterns", "cisa"} <= set(doc["run"]["blocks"])
+
+
+def test_report_from_rows_keeps_blocks_and_config_doc():
+    from entraprint.transfer import config_doc, report_from_rows, validate_report
+    rows = [{"session_id": "_run", "json": json.dumps({"baseline": "b", "at": 1.0})},
+            {"session_id": "_x:k", "json": json.dumps({"session_id": "_x:k", "block": {"n": [1]}})},
+            {"session_id": "s1", "json": json.dumps({"session_id": "s1", "entity": "e", "start": 1, "types": [],
+                                                      "signals": [], "nn_score": 0.99})}]
+    doc = validate_report(report_from_rows(rows, label="x"))
+    assert doc["run"]["blocks"] == {"k": {"n": [1]}} and doc["label"] == "x" and len(doc["run"]["results"]) == 1
+    with pytest.raises(ValueError, match="no _run row"):
+        report_from_rows(rows[1:])
+    c = config_doc(Config().to_dict(), "default")
+    assert c["format"] == "entraprint-config" and c["cfg"]["outlier_threshold"] == 0.9 and c["page"] == {}
+
+
+_BAD_REPORTS = [  # (mutation, message): each refused by transfer.py validate_report and transfer.js parseReport alike
+    (lambda x: x.update(format="webprint-run"), "not an entraprint report"),
+    (lambda x: x.update(version=2), "newer entraprint"),
+    (lambda x: x.update(format="entraprint-config"), "a config JSON"),
+    (lambda x: x["run"].pop("meta"), "the run has no meta"),
+    (lambda x: x["run"]["meta"].update(at=True), "no analysis time"),
+    (lambda x: x["run"].update(blocks=[]), "blocks is not an object"),
+    (lambda x: x["run"]["results"][0].pop("start"), "session 1 has no start"),
+    (lambda x: x["run"]["results"][0].update(start=True), "session 1 has no start"),
+    (lambda x: x["run"]["results"][0].update(nn_score=False), "session 1 has no nn_score"),
+    (lambda x: x["run"]["results"][0]["signals"].append(None), "session 1: signal 2 is not an object with a kind"),
+    (lambda x: x["run"]["results"][0]["signals"].append({"text": "no kind"}), "signal 2 is not an object with a kind"),
+    (lambda x: x["run"]["results"][0]["types"].append(3), "session 1: a type is not a string"),
+    (lambda x: x["run"]["results"][0].update(edges={"ip": "1.2.3.4"}), "session 1: edges is not a list"),
+    (lambda x: x["run"]["results"][0].update(edges=[None]), "session 1: an edge is not an object"),
+    (lambda x: x["run"]["results"][0].update(cluster="c1"), "session 1: cluster is not an object"),
+    (lambda x: x["run"]["results"][0].pop("analysis"), "session 1 is an anomaly without its analysis"),
+]
+
+
+def _small_report():
+    from entraprint.transfer import report_from_rows
+    s = {"session_id": "s1", "entity": "e", "start": 1, "types": ["OUTLIER"], "nn_score": 0.5,
+         "signals": [{"kind": "new_country", "text": "new country"}], "edges": [{"ip": "1.2.3.4"}],
+         "cluster": None, "analysis": {"risk_score": 6, "verdict": "suspicious"}}
+    rows = [{"session_id": "_run", "json": json.dumps({"baseline": "b", "at": 1.0, "engine": "x", "extra_key": [1]})},
+            {"session_id": "s1", "json": json.dumps(s)}]
+    return report_from_rows(rows)
+
+
+def test_report_validator_refusals_python():
+    import copy
+    from entraprint.transfer import ReportError, validate_report
+    good = _small_report()
+    validate_report(copy.deepcopy(good))
+    for mut, msg in _BAD_REPORTS:
+        bad = copy.deepcopy(good)
+        mut(bad)
+        with pytest.raises(ReportError, match=msg):
+            validate_report(bad, "f.json")
+    bad = copy.deepcopy(good)
+    bad["run"]["results"][0]["nn_score"] = float("nan")  # json.loads accepts NaN; JSON.parse does not
+    with pytest.raises(ReportError, match="no nn_score"):
+        validate_report(bad, "f.json")
+
+
+def test_report_validator_refusals_match_the_page(tmp_path):
+    """The same bad files are refused by the page's validator (transfer.js) with the same reasons."""
+    import copy
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed: the page's validator cannot be run")
+    good = _small_report()
+    docs = [good]
+    for mut, _ in _BAD_REPORTS:
+        bad = copy.deepcopy(good)
+        mut(bad)
+        docs.append(bad)
+    f = tmp_path / "docs.json"
+    f.write_text(json.dumps(docs))
+    js = Path(__file__).resolve().parents[1] / "splunk" / "ui" / "src" / "app" / "transfer.js"
+    code = (f"import {{ parseReport }} from {json.dumps(js.as_uri())};"
+            f"import {{ readFileSync }} from 'node:fs';"
+            f"const out = JSON.parse(readFileSync({json.dumps(str(f))}, 'utf8')).map((d) => {{"
+            f"  try {{ parseReport(JSON.stringify(d), 'f.json'); return 'ok'; }} catch (e) {{ return e.message; }} }});"
+            f"console.log(JSON.stringify(out));")
+    out = json.loads(subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, text=True, check=True).stdout)
+    assert out[0] == "ok"
+    for (_, msg), got in zip(_BAD_REPORTS, out[1:]):
+        assert msg in got, (msg, got)
+
+
+def test_threat_ips_rows_carry_cisa_and_known_patterns(tmp_path):
+    """Integration (wave 1): a Threat IPs row carries the IP's CISA ARTEX entry (ipscan.profile_of)
+    and the known patterns the analyst named in the anomalous sessions it brought."""
+    blk, state, live, aggs, base = _ips_run(tmp_path)
+    for r in blk["rows"]:
+        assert "cisa" in r and isinstance(r["patterns"], list) and r["patterns_more"] >= 0
+        named = __import__("collections").Counter(s["pattern"] for s in r["flagged"] if s["implicated"] and s["pattern"])
+        assert sum(n for _, n in r["patterns"]) <= sum(1 for s in r["flagged"] if s["pattern"]) + r["flagged_more"]
+        assert all(k in named or r["flagged_more"] for k, _ in r["patterns"])
+    assert any(r["patterns"] for r in blk["rows"])

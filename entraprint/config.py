@@ -227,6 +227,7 @@ class Config:
     audit_after: float = 7200.0    # AuditLogs changes up to this long after a session belong to it
     warmup_days: float = 3.0       # identities/apps first seen this early in the baseline already existed
     hosting_asns: list[int] = field(default_factory=list)  # extra hosting/VPS ASNs for your region
+    cisa: bool = True              # match CISA rule 261455 (ARTEX) indicators (cisa.py); False turns it off
 
     # --- detection ------------------------------------------------------------
     # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1-5, 7) every planted
@@ -238,6 +239,13 @@ class Config:
     cluster_min_identities: int = 3   # distinct identities needed to call a cluster
     cluster_require_signals: bool = True  # identical *benign* sessions are not interesting
     cluster_max_nn: float = 0.98      # a member's best baseline match must be below this
+
+    # --- known-pattern library (patterns.py, patternrun.py) ---------------------
+    pattern_file: str = ""            # JSON patterns that override / extend the built-in library
+    pattern_min_score: float = 0.5    # a session's match is kept from this score
+    pattern_top_k: int = 3            # matches kept per session
+    # --- Threat IPs (ipstats.py) ----------------------------------------------
+    ips_top: int = 200                # non-anomalous IPs listed by sign-ins (every anomalous IP is listed)
 
     def to_dict(self) -> dict:
         return asdict(self)

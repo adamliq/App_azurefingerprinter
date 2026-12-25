@@ -1,0 +1,147 @@
+import { useContext, useEffect, useMemo, useState } from "preact/hooks";
+import { Ctx } from "../app.jsx";
+import { Card, DataTable, Empty, Risk, SessionPanel, Tile, TypeBadges, Verdict } from "../components.jsx";
+import { fmtNum, fmtTime } from "../format.js";
+import { lookup, rawSearch, scannable } from "../../app/lookup.js";
+import { CisaBadge } from "../cisa.jsx";
+import { ContextPanel, sessionValues } from "../escontext.jsx";
+
+const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe", source: "source network" };
+const KIND_LABEL = { ip: "IP address", cidr: "CIDR range", text: "text" };
+
+/** the graph's text filter for a query: an address itself; a range, its octet-aligned prefix */
+function graphText(found) {
+  const c = found.check;
+  if (c.kind !== "cidr") return { text: c.query, exact: true };
+  if (c.net.version === 4) {
+    const keep = c.net.prefix >= 24 ? 3 : c.net.prefix >= 16 ? 2 : 1;
+    return { text: `${c.net.text.split("/")[0].split(".").slice(0, keep).join(".")}.`, exact: c.net.prefix % 8 === 0 };
+  }
+  const groups = Math.floor(c.net.prefix / 16);
+  const full = c.net.text.split("/")[0];
+  return { text: full.includes("::") && full.split("::")[0].split(":").length >= groups ? `${full.split("::")[0].split(":").slice(0, groups).join(":")}:` : full.replace(/::$/, ":"), exact: false };
+}
+
+/**
+ * The header search box's results: the open run's sessions that match an address, a range or a
+ * text (identity, display name, object or app id, session id, application), most risky first;
+ * for an address, the other sessions of its /24 (/64). Nothing is computed: it reads the run.
+ */
+export function SearchView() {
+  const { engine, env, run, status, toast, setFocus, setTab, searchQuery, search, openPattern } = useContext(Ctx);
+  const found = useMemo(() => (searchQuery ? lookup(run, searchQuery) : null), [run, searchQuery]);
+  const [sel, setSel] = useState(null);
+  const [detail, setDetail] = useState(null);
+  useEffect(() => { setSel(found?.rows?.[0]?.r.session_id || null); }, [found]);
+  useEffect(() => {
+    if (!sel) { setDetail(null); return; }
+    let alive = true;
+    engine.call("sessionDetail", { sessionId: sel }).then((d) => alive && setDetail(d), (e) => toast(e.message, "error"));
+    return () => { alive = false; };
+  }, [sel]);
+
+  if (!run) return <Empty title="No run open">The search box looks through the run that is open: analyse a range on the Data tab first (or open an IP scan's sessions as the run).</Empty>;
+  if (!found) {
+    return (
+      <Empty title="Search the open run">
+        Type into the search box in the header (press <kbd class="key">/</kbd>) and press Enter: an IPv4 or IPv6 address, a CIDR range
+        (<span class="fp-mono">192.0.2.0/24</span>, <span class="fp-mono">2001:db8::/48</span>), a UPN or display name, a user's object id, a service
+        principal or app id, a session id, or an application name. The search reads the {fmtNum(run.results.length)} sessions of the open run; it computes nothing new.
+      </Empty>
+    );
+  }
+  if (found.error) return <Empty title="Not a search">{found.error}</Empty>;
+
+  const raw = env.inSplunk ? rawSearch(found, status.settings.baseSearch) : null;
+  const showGraph = () => {
+    const g = graphText(found);
+    setFocus((f) => ({ ...f, graphFilter: { text: g.text }, graphScope: "all" }));
+    setTab("graph");
+    if (!g.exact) toast(`The graph's text filter matches by prefix: "${g.text}" may also show addresses outside ${found.query}`, "warn");
+  };
+  const scan = () => { setFocus((f) => ({ ...f, ipscan: found.query })); setTab("ipscan"); };
+  const v = found.verdicts;
+  const columns = [
+    { key: "display", label: "Identity", sort: (x) => x.r.display || x.r.entity,
+      render: (x) => <span title={x.r.entity}>{x.r.display || x.r.entity}<span class="fp-muted"> · {KIND[x.r.kind] || x.r.kind}</span></span> },
+    { key: "start", label: "Session start", sort: (x) => x.r.start, render: (x) => fmtTime(x.r.start) },
+    { key: "why", label: "Matched", sort: (x) => x.why.join(","), render: (x) => <span class="fp-small">{x.why.join(", ")}</span> },
+    ...(found.kind !== "text" ? [{ key: "ips", label: "Addresses", sort: (x) => x.ips[0], render: (x) => <span class="fp-mono fp-small">{x.ips.slice(0, 3).join(", ")}{x.ips.length > 3 ? ` +${x.ips.length - 3}` : ""}</span> },
+      { key: "signIns", label: "Sign-ins from them", num: true, sort: (x) => x.signIns, render: (x) => (x.signIns ? `${fmtNum(x.signIns)}${x.failed ? ` (${fmtNum(x.failed)} failed)` : ""}` : "–") }] : []),
+    { key: "types", label: "Type", sort: (x) => x.r.types.length, render: (x) => <TypeBadges types={x.r.types} /> },
+    { key: "risk", label: "Risk", sort: (x) => x.r.analysis?.risk_score ?? -1, render: (x) => (x.r.analysis ? <Risk score={x.r.analysis.risk_score} /> : <span class="fp-muted">not triaged</span>) },
+    { key: "verdict", label: "Verdict", sort: (x) => x.r.analysis?.risk_score ?? -1, render: (x) => (x.r.analysis ? <Verdict verdict={x.r.analysis.verdict} /> : <span class="fp-muted">normal</span>) },
+  ];
+  const rowKey = (x) => x.r.session_id;
+  return (
+    <div class="fp-steps" data-testid="search-view">
+      <Card title={<>Search: <span class="fp-mono">{found.query}</span></>}
+        sub={`${KIND_LABEL[found.kind]} · in the open run (${fmtNum(run.results.length)} sessions${run.summary?.ip ? `, the IP scan of ${run.summary.ip}` : ""}). Nothing is computed: these are the run's own results.`}
+        actions={<>
+          {found.total > 0 && <button class="fp-btn sm" type="button" onClick={showGraph}>Show in graph</button>}
+          {raw && <a class="fp-btn sm" href={env.searchUrl(raw.spl, raw.earliest, raw.latest)} target="_blank" rel="noopener">Raw events in Search</a>}
+          {scannable(found.check) && <button class="fp-btn sm primary" type="button" onClick={scan}>{found.kind === "ip" ? "Scan this IP" : "Scan this range"}</button>}
+        </>}>
+        <div class="fp-tiles" data-search-total={found.total}>
+          <Tile label="Matching sessions" value={fmtNum(found.total)} note={found.total > found.rows.length ? `the ${fmtNum(found.rows.length)} riskiest listed` : `${fmtNum(found.anomalies)} anomalous`} />
+          <Tile label="Identities" value={fmtNum(found.identities)} />
+          <Tile label="Likely malicious" value={fmtNum(v.likely_malicious || 0)} note={`${fmtNum(v.suspicious || 0)} suspicious · ${fmtNum(v.benign || 0)} benign${v.unscored ? ` · ${fmtNum(v.unscored)} normal (not triaged)` : ""}`} />
+          {found.kind !== "text" && <Tile label="Addresses seen" value={fmtNum(found.addresses.length)} note={found.neighbours ? `${fmtNum(found.neighbours.total)} more sessions in ${found.neighbours.cidr}` : ""} />}
+        </div>
+        {found.incomplete > 0 && (
+          <p class="fp-small fp-muted" data-testid="search-incomplete">
+            {fmtNum(found.incomplete)} other session{found.incomplete === 1 ? " has" : "s have"} more {found.kind === "text" ? "applications" : "addresses"} than
+            the run's index holds: the result can be incomplete (open those sessions, or run an IP scan, to be sure).
+          </p>
+        )}
+        {found.kind !== "text" && found.addresses.length > 1 && (
+          <details class="fp-details" open={found.addresses.length <= 8}>
+            <summary>Addresses of the range in the run ({fmtNum(found.addresses.length)})</summary>
+            <DataTable rows={found.addresses} rowKey={(a) => a.ip} maxHeight={240} onRowClick={(a) => search(a.ip)} columns={[
+              { key: "ip", label: "Address", render: (a) => <span class="fp-mono">{a.ip}</span> },
+              { key: "sessions", label: "Sessions", num: true },
+              { key: "identities", label: "Identities", num: true },
+              { key: "signIns", label: "Sign-ins (top edges)", num: true, render: (a) => `${fmtNum(a.signIns)}${a.failed ? ` (${fmtNum(a.failed)} failed)` : ""}` },
+              { key: "risk", label: "Highest risk", render: (a) => <Risk score={a.risk} /> },
+            ]} />
+          </details>
+        )}
+      </Card>
+      {found.threatIps?.rows.length > 0 && (
+        <Card title="Threat IPs" sub={found.kind === "text" ? "The run's client IPs these identities signed in from, riskiest first." : "The run's client IPs in the query, riskiest first: open one in the Threat IPs tab."}>
+          <div data-testid="search-threat-ips"><DataTable rows={found.threatIps.rows} rowKey={(r) => r.ip} maxHeight={240}
+            onRowClick={(r) => { setFocus((f) => ({ ...f, ipsOpen: r.ip })); setTab("ips"); }} columns={[
+              { key: "ip", label: "IP", render: (r) => <span class="fp-mono">{r.ip}</span> },
+              { key: "threat_risk", label: "Risk", num: true, render: (r) => <Risk score={r.threat_risk} /> },
+              { key: "threat_verdict", label: "Verdict", render: (r) => <Verdict verdict={r.threat_verdict} /> },
+              { key: "sign_ins", label: "Sign-ins", num: true, render: (r) => `${fmtNum(r.sign_ins)}${r.failures ? ` (${fmtNum(r.failures)} failed)` : ""}` },
+              { key: "anomalous_sessions", label: "Anomalous", num: true },
+              { key: "cisa", label: "CISA", sort: (r) => r.cisa?.strength || "", render: (r) => (r.cisa ? <CisaBadge cisa={r.cisa} /> : <span class="fp-muted">–</span>) },
+              { key: "patterns", label: "Known patterns", sort: (r) => r.patterns?.[0]?.[0] || "", render: (r) => <span class="fp-small">{(r.patterns || []).map((p) => p[0]).join(", ") || "–"}</span> },
+            ]} /></div>
+          {found.threatIps.more > 0 && <p class="fp-small fp-muted">{fmtNum(found.threatIps.more)} more not listed.</p>}
+        </Card>
+      )}
+      <div class="fp-grid cols-2" style={{ gridTemplateColumns: "minmax(0, 3fr) minmax(0, 2fr)" }}>
+        <div class="fp-steps">
+          <Card title="Matching sessions" sub="Most risky first. Click a session to open it.">
+            <DataTable rows={found.rows} columns={columns} rowKey={rowKey} selectedKey={sel} maxHeight={480} onRowClick={(x) => setSel(x.r.session_id)} />
+          </Card>
+          {found.neighbours && (
+            <Card title={<>Same {found.neighbours.cidr.includes(":") ? "/64" : "/24"}: <span class="fp-mono">{found.neighbours.cidr}</span></>}
+              sub={`Sessions from other addresses of the same ${found.neighbours.cidr.includes(":") ? "/64" : "/24"}: an attacker's neighbours often belong to it.`}>
+              <DataTable rows={found.neighbours.rows} columns={columns} rowKey={rowKey} selectedKey={sel} maxHeight={320} onRowClick={(x) => setSel(x.r.session_id)} />
+              {found.neighbours.total > found.neighbours.rows.length && <p class="fp-small fp-muted">{fmtNum(found.neighbours.total - found.neighbours.rows.length)} more not listed.</p>}
+            </Card>
+          )}
+        </div>
+        <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
+          <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onOpen={setSel} onPattern={openPattern} cisaTable={run.x?.cisa?.table}
+            onShowGraph={(entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }}>
+            {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}
+          </SessionPanel>
+        </Card>
+      </div>
+    </div>
+  );
+}

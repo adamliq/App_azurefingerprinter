@@ -2,6 +2,7 @@ import { useContext, useState, useEffect } from "preact/hooks";
 import { Ctx } from "../app.jsx";
 import { Card, CopyButton, Timing } from "../components.jsx";
 import { fmtNum, fmtTime, fmtWhen } from "../format.js";
+import { ExportImportCard } from "./transfer.jsx";
 
 const PRESETS = {
   baseline: [["-30d@d|@d", "Previous 30 days"], ["-14d@d|@d", "Previous 14 days"], ["-7d@d|@d", "Previous 7 days"], ["-60d@d|@d", "Previous 60 days"]],
@@ -116,6 +117,9 @@ export function DataView() {
   const b = status.baseline;
   const cfg = status.cfg;
   const dsB = status.datasets?.baseline, dsL = status.datasets?.live;
+  // an imported report is open: what needs live Splunk data is off (engine.js LIVE_CALLS)
+  const ro = !!status.imported;
+  const roTitle = ro ? "An imported report is open (read-only): leave it first" : undefined;
 
   const loadSplunk = async (purpose) => {
     const [earliest, latest] = purpose === "baseline" ? [range.be, range.bl] : [range.de, range.dl];
@@ -164,7 +168,7 @@ export function DataView() {
             <h3>From Splunk</h3>
             {env.inSplunk ? <>
               <TimeRange purpose="baseline" earliest={range.be} latest={range.bl} onChange={({ earliest: a, latest: z }) => setRange((r) => ({ ...r, ...(a !== undefined && { be: a }), ...(z !== undefined && { bl: z }) }))} />
-              <div class="fp-row"><button class="fp-btn" type="button" onClick={() => loadSplunk("baseline")}>Search Splunk</button></div>
+              <div class="fp-row"><button class="fp-btn" type="button" disabled={ro} title={roTitle} onClick={() => loadSplunk("baseline")}>Search Splunk</button></div>
             </> : splunkOnly}
           </div>
           <div>
@@ -174,8 +178,8 @@ export function DataView() {
         </div>
         <DatasetSummary ds={dsB} />
         {env.inSplunk && <div class="fp-row" style={{ marginTop: "8px" }}>
-          <button class="fp-btn primary" type="button" disabled={!dsB?.sessions} onClick={() => build("replace")}>Build baseline</button>
-          <button class="fp-btn" type="button" disabled={!dsB?.sessions || !b.sessions} onClick={() => build("append")}>Append to baseline</button>
+          <button class="fp-btn primary" type="button" disabled={!dsB?.sessions || ro} title={roTitle} onClick={() => build("replace")}>Build baseline</button>
+          <button class="fp-btn" type="button" disabled={!dsB?.sessions || !b.sessions || ro} title={roTitle} onClick={() => build("append")}>Append to baseline</button>
           {built && <span class="fp-small fp-muted">{built.mode === "append" ? `${fmtNum(Number(built.added))} sessions added (${fmtNum(Number(built.before))} → ${fmtNum(Number(built.sessions))})` : `${fmtNum(Number(built.sessions))} sessions, ${fmtNum(Number(built.identities))} identities · outlier threshold ${built.outlier_threshold}`} <Timing timing={built.timing} /></span>}
         </div>}
       </Card>
@@ -183,10 +187,10 @@ export function DataView() {
       <Card title="Thresholds" sub="OUTLIER = nearest baseline session less similar than the outlier threshold. CLUSTER = sessions from 3+ different identities more similar to each other than the cluster threshold (and with key signals, and no near-exact baseline match). Building a baseline tunes the outlier threshold from the baseline itself; appending keeps it. They are saved in the baseline; changing them there needs admin_all_objects. For one run, override them under Detect.">
         <div class="fp-row">
           <span>Outlier <b>{cfg?.outlier_threshold ?? "–"}</b> · Cluster <b>{cfg?.cluster_threshold ?? "–"}</b></span>
-          <button class="fp-btn" type="button" disabled={b.sessions < 10} onClick={async () => { const t = await runOp("tune", {}).catch(() => null); if (t) setTuned(t); }}>Auto-tune from baseline</button>
+          <button class="fp-btn" type="button" disabled={b.sessions < 10 || ro} title={roTitle} onClick={async () => { const t = await runOp("tune", {}).catch(() => null); if (t) setTuned(t); }}>Auto-tune from baseline</button>
           {tuned && <>
             <span class="fp-muted">suggested outlier <b>{tuned.suggested_outlier_threshold}</b> <Timing timing={tuned.timing} /></span>
-            <button class="fp-btn sm" type="button" title="Needs admin_all_objects" onClick={() => runOp("setConfig", { cfg: { outlier_threshold: tuned.suggested_outlier_threshold } }).then(() => toast("Saved to the baseline")).catch(() => {})}>Apply to the baseline</button>
+            <button class="fp-btn sm" type="button" disabled={ro} title={roTitle || "Needs admin_all_objects"} onClick={() => runOp("setConfig", { cfg: { outlier_threshold: tuned.suggested_outlier_threshold } }).then(() => toast("Saved to the baseline")).catch(() => {})}>Apply to the baseline</button>
             <button class="fp-btn sm" type="button" onClick={() => { setOver((o) => ({ ...o, outlier: String(tuned.suggested_outlier_threshold) })); toast("Set as this page's override for the next run"); }}>Use for the next run</button>
           </>}
           <button class="fp-link" type="button" onClick={() => setTab("vdb")}>distribution charts →</button>
@@ -199,7 +203,7 @@ export function DataView() {
             <h3>From Splunk</h3>
             {env.inSplunk ? <>
               <TimeRange purpose="live" earliest={range.de} latest={range.dl} onChange={({ earliest: a, latest: z }) => setRange((r) => ({ ...r, ...(a !== undefined && { de: a }), ...(z !== undefined && { dl: z }) }))} />
-              <div class="fp-row"><button class="fp-btn" type="button" onClick={() => loadSplunk("live")}>Search Splunk</button></div>
+              <div class="fp-row"><button class="fp-btn" type="button" disabled={ro} title={roTitle} onClick={() => loadSplunk("live")}>Search Splunk</button></div>
             </> : splunkOnly}
           </div>
           <div>
@@ -214,14 +218,16 @@ export function DataView() {
             <label class="fp-field">Cluster override<input type="number" step="0.001" min="-1" max="1" placeholder={String(cfg?.cluster_threshold ?? "")} value={over.cluster} onInput={(e) => setOver((o) => ({ ...o, cluster: e.target.value }))} style={{ width: "110px" }} /></label>
           </div>
           <div class="fp-row" style={{ marginTop: "8px" }}>
-            <button class="fp-btn primary" type="button" disabled={!dsL?.sessions || !b.sessions} onClick={() => detect(false)}>Analyse</button>
+            <button class="fp-btn primary" type="button" disabled={!dsL?.sessions || !b.sessions || ro} title={roTitle} onClick={() => detect(false)}>Analyse</button>
             <label class="fp-check"><input type="checkbox" checked={learn} onChange={(e) => setLearn(e.target.checked)} /> fold clean sessions into the baseline afterwards</label>
             {!b.sessions && <span class="fp-muted fp-small">Build a baseline first.</span>}
-            {run && dsL?.sessions > 0 && <button class="fp-btn sm" type="button" onClick={() => detect(true)}>Re-score last run</button>}
+            {run && dsL?.sessions > 0 && <button class="fp-btn sm" type="button" disabled={ro} title={roTitle} onClick={() => detect(true)}>Re-score last run</button>}
           </div>
           {run && <p class="fp-small fp-muted" style={{ margin: "6px 0 0" }}>last run: {fmtNum(run.summary.sessions)} sessions, {fmtNum(run.summary.anomalies)} anomalies{run.summary.learned ? `, ${fmtNum(run.summary.learned)} learned` : ""}{run.summary.source?.range ? ` · ${whenText(run.summary.source.range[0], "all time")} → ${whenText(run.summary.source.range[1], "now")}` : ""}{run.summary.source?.rescored ? " · re-scored" : ""}{run.summary.ip ? ` · sessions from IP ${run.summary.ip}` : ""} <Timing timing={run.summary.timing} /></p>}
         </>}
       </Card>
+
+      <ExportImportCard />
 
       <Card title="The SPL behind it" sub="The page runs these as your Splunk user. Search Splunk keeps the parsed records on the search head for your user (entraprintcollect); Build baseline and Analyse then work on them (entraprintstate), so re-scoring or appending does not search again. The scheduled searches 'entraprint engine - Baseline' and 'entraprint engine - Anomaly detection' do both steps in one search. Edit the base search in Settings or the entraprint_base macro.">
         {spl ? <>

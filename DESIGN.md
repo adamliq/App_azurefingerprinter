@@ -767,3 +767,721 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
 * **Not ported.** fortiprint's in-browser engine and IndexedDB vector database. The entraprint
   page uses fortiprint's UI, but the engine runs as search commands on the search head (section 10).
   The aggregate format (`entraprint export`) is the intended interface for a Sentinel/KQL front end.
+
+## Known-pattern library
+
+PLoB says a session is *different*. The known-pattern library says *what it is*: a password
+spray, MFA fatigue, a replayed session, device-code or consent phishing, a leaked workload
+secret, or (just as useful at triage) a scheduled workload or a person at their usual desk. It is
+ported from webprint's library (its DESIGN.md, 13.1, 13.4 and 13.12) and adapted to sign-in and
+audit evidence. Code: `patterns.py` (definitions, view, matcher), `patternrun.py` (the report
+step), `src/app/patterns.js` and `views/patterns.jsx` (the page).
+
+**Patterns are data.** A `PatternDef` has an id, a name, a family (`attack`, `abuse`, `benign`), the
+identity kinds it can describe (`user`, `sp`, `mi`, `probe`), and four lists of predicates:
+`require` (all must hold), `any_of` (one must hold), `support` and `against`. A predicate (`Pred`)
+tests a signal's highest severity (`sig`; absent is 0, so `<= 0` means "no such signal"), a session
+feature (`f`) or the identity kind (`kind`), with a weight and an explanation (`{v}` is the
+observed value). Each pattern also lists ATT&CK techniques, detection-catalogue ids, a
+`max_confidence` and a one-line note. `to_dict` / `from_dict` round-trip through JSON;
+`from_dict` rejects unknown keys, features, signal kinds, families and kinds. The library version
+is the sha1 of the canonical JSON (12 hex digits), recorded in every report. `entraprint patterns
+list --json` writes the library in the format `--patterns FILE` reads (an id in the file
+replaces the built-in pattern, a new id is appended); `Config.pattern_file` carries it, so
+`baseline --patterns` saves it with the baseline for the Splunk commands, while `detect --patterns`
+applies to that run only. A file that does not load is reported in the block (`error`) and the
+built-in library is used, so a typo never loses a run; the CLI checks the file before it starts.
+
+**Evidence: only what entraprint computes.** The view of a session is its signals (kind → highest
+severity, from the report) and `PATTERN_FEATURES`, computed from the `SessionAgg`: sign-in,
+success, failure and interactive counts and ratios; networks, countries, apps, sensitive
+resources; the share of sign-ins from hosting networks, from scripted clients and from browsers;
+ROPC, device-code and legacy-protocol sign-ins; MFA, MFA failures, Conditional Access refusals and
+evasions, trusted-location IPs; the probe features (account names tried, unknown, tested,
+passwords confirmed, app secrets tried, spoofed client ids, tempo); devices, known devices, guest
+and external owner; AuditLogs counts by kind of change (roles, consents, app credentials, MFA
+methods, Conditional Access, accounts created, deletions, devices); role changes whose target is a
+privileged role (`catalogue.role_ids`, AUD-051..055: a Message Center Reader assignment is a role
+change, not a privileged one, and "Update role setting in PIM" is a PIM configuration change, not
+an assignment); consents count consent and permission grants ("Add app role assignment to service
+principal"), not "Add app role assignment grant to user", which assigns a user to an enterprise
+app, routine admin work; the identity's baseline
+sessions; and one feature from the report, `cluster_identities` (the identities of the session's
+CLUSTER), so the sprayed accounts' own sessions match the spray. No new parsing and no new
+signal: a pattern only combines what the fingerprint already says.
+
+**Scoring.** For a pattern whose kind, `require` and `any_of` hold:
+
+```
+S     = 1 + Σ weight(require) + weight(strongest any_of that holds) + Σ weight(support that holds)
+T     = 1 + Σ weight(require) + max weight(any_of)                 + Σ weight(all support)
+score = max(0, S - Σ weight(against that holds)) / T
+```
+
+Matches at `pattern_min_score` (0.5) or more are kept, the best `pattern_top_k` (3) per session by
+(score, family attack < abuse < benign, id). Confidence is `high` at score ≥ 0.75 with a margin
+of 0.1 over the best match of another family and coverage ≥ 0.8, `medium` at ≥ 0.6 with coverage
+≥ 0.5, else `low`,
+never above the pattern's `max_confidence` (`medium` for AiTM replay, impossible travel,
+hosting-network sign-ins and the traveller: sign-in logs cannot prove them). Coverage is the share
+of the pattern's predicate weight whose inputs the run could observe: AuditLogs features and
+signals count as unobservable in a run with no AuditLogs. Each match carries `because` (the
+predicates that held, strongest first, at most 6), `against` (at most 4) and `missing` (the
+heaviest supporting predicates that did not hold, at most 3). A `missing` line states the
+threshold against the value seen ("accounts tested: at least 10 needed, observed 8", "no
+`legacy_auth` signal"), not the predicate's positive text, which would read as a contradiction.
+
+**Where it runs.** `patternrun` is a PRE step of `enrich.finish`, so every path that makes a
+report (CLI detect, `entraprintdetect`, `entraprintstate action=detect`, the IP scan with a
+baseline, the demo) scores its sessions before the analyst runs. The IP scan triages its own
+session list itself (`ipscan.scan` calls the heuristic analyst on every session from the IP, with
+or without a baseline, before any report step), so it scores those sessions with the same
+`Matcher` first (`ipscan._pattern_matches`; no baseline: no profile, signals that need no history
+only); the CLI `ipscan` prints the named pattern too. CLI `detect` passes the parsed sign-ins and
+audit events to the steps' `Context`, so `audit` is true when the input had AuditLogs even if none
+joined a session (coverage is then not lowered). A report with `results` (detail) has every session
+scored; one without (CLI `detect`, the hourly alert) has its anomalies scored, and the block says
+which (`scope`). Per session the matches go on `results[i].patterns` and `anomalies[i].patterns`
+(`uidata.ANOMALY_UI_KEYS`); the report block `blocks.patterns` (shape in `patternrun.py`'s
+docstring) lists every pattern in library order with its sessions, identities, anomalies, how
+often it was the best match, and at most 100 matched sessions (`matches_more` counts the rest).
+`entraprintdetect` rows add `top_pattern` and `patterns`; `| entraprintstate action=patterns`
+lists the library a baseline uses, reading only the baseline's `config.json`; when its
+`pattern_file` cannot be read (a baseline built on another machine, a file moved or broken) it
+lists the built-in library with `error` on every row, as the report step does, and the page shows
+the error. Matching is pure Python, about 30 patterns times a few dozen
+predicate tests per session; nothing is kept between runs (no `state.ext`).
+
+**The analyst.** The heuristic analyst reads `patterns`: the top attack or abuse match at medium or
+high confidence adds a reason ("Known pattern: … (score, confidence): evidence") with a score
+modifier of 0, its ATT&CK techniques (those whose id the signals have not already given), and
+`analysis.pattern`. A benign top match at medium or high confidence is noted the same way. The
+risk score and the verdict still come from the signals alone, so the library cannot turn a
+session malicious or clear it; it explains. The Claude analyst's prompt (`build_prompt`) gets the
+matches as `known_patterns` (name, family, score, confidence, evidence lines), as a hint to weigh
+with the rest of the evidence.
+
+**The page.** A Patterns tab after Anomalies, built from sections (`SECTIONS` in
+`views/patterns.jsx`); the library is the first, and archetypes (emerging, vanished, drift) are
+meant to be the next. The library table shows each pattern's family (shape and label), counts,
+ATT&CK ids and catalogue ids, with family, matched-only and text filters. Selecting a pattern
+shows its definition and its sessions by score; opening a session shows the session panel, whose
+"Known patterns" list (also on the Anomalies tab) has each match's score, confidence and evidence
+(+ for, − against, · missing), and links back to the pattern. The Anomalies table shows the best
+match as a muted second line under the top signal (family shape and name, the full list in its
+tooltip) rather than a column of its own, which did not fit next to the session panel. The static demo shows the same, from `data.json`.
+
+**What differs from webprint, and why.**
+
+* **No prototypes.** webprint mixes a prototype similarity into the score (0.75 rule + 0.25
+  cosine to a declared or learned prototype vector). Entraprint's sessions are a few dozen
+  sign-ins with ~50 tokens, and its signals already carry the meaning a prototype adds; the
+  score is the rule alone, so it needs no vectors, no baseline learning and no state, and works on
+  an anomalies-only report.
+* **No motifs, timing shapes or stages.** Those are request-sequence features of web logs. The
+  Entra equivalents are already signals (`auth_cycling`, `machine_tempo`, `client_switch`,
+  `ca_evasion`) or features (tempo, ROPC, device code), so predicates are `sig`, `f` and `kind`
+  only, and no gate compilation is needed at this size.
+* **Weights on `require` and `any_of`.** In webprint they count 1 each, so a pattern with many
+  supporting predicates scores low on its core evidence alone. Here the core predicate's weight
+  sets how much the defining evidence counts (a replayed session is an AiTM match before any
+  supporting detail), which keeps a quiet replay (Cooper) above the threshold.
+* **Signal predicates by severity, including absence.** Signals carry no tags in the report, so a
+  predicate tests a kind and its severity; "no `novel_network`" is how the benign patterns say
+  "from a network this identity uses".
+* **Report-level evidence.** `cluster_identities` comes from detection (the CLUSTER), not from the
+  aggregate, so a sprayed account's session names the spray rather than just "scripted sign-in".
+* **Benign patterns are first-class.** Web logs have crawlers and health probes; Entra has
+  scheduled workloads, people at their desk, office egress, travellers and new laptops. They are
+  there so the analyst sees *why* a session is normal (54 of the demo's 57 unflagged sessions
+  match one), and they are written with strong `against` predicates (a hosting network, a
+  replayed session, a high-severity change) so they do not describe an attack.
+* **No PATTERN anomaly type.** webprint adds a PATTERN type for library matches the vector store
+  misses. Entraprint keeps OUTLIER and CLUSTER as the only detection types: a pattern names a
+  session, it does not flag one. A later campaign / kill-chain layer can read `patterns` and the
+  block (both documented above) as its input.
+
+## 14. CISA ARTEX indicators
+
+CISA's Sigma rule 261455 r1v1, *Detects ARTEX Framework IOCs and TTPs* (TLP:CLEAR, level high),
+lists the ARTEX framework's infrastructure (addresses, domains), its user agents, probe account
+names, tool names, hashes and runtime strings. Entraprint matches it as webprint does (webprint
+DESIGN.md, section 26), restricted to what Entra logs carry.
+
+**Vendoring.** `rules/sigma/cisa/261455/` holds the rule byte for byte (`.gitattributes`:
+`rules/sigma/** -text`), `provenance.json` (source and raw URLs, retrieval date, sha256, TLP,
+licence note) and `overrides.yaml` (the reviewed per-indicator overrides), all copied from
+webprint. `NOTICE` carries the attribution; the Splunk app's `THIRD-PARTY-NOTICES.txt` gets
+the same text (`splunk_app.CISA_NOTICE`, appended to the page bundle's notices), because the
+app ships the compiled table in `bin/lib/entraprint/`.
+
+**Compiler.** `entraprint/cisa_compile.py` is webprint's `rules/compile.py`, ported, with
+`entraprint/cisa_sigma.py` (its Sigma reader). It needs PyYAML, so it is a development tool and
+not shipped in the app (`ENGINE_MODULES` has `cisa`, `cisa_c261455`, `cisa_report`). Differences:
+
+* `FIELDS` has only `aad_signin` (UPN, display name, user agent, app, service principal,
+  resource, device details and the record's identity as text; `ipAddress` as the sign-in
+  address `@a`, the envelope's `callerIpAddress` as `@c`) and `aad_audit` (initiator, targets,
+  additional details as text; the initiator's user or app `ipAddress` as `@a`). No headers,
+  opaque fields, host sources, browser table or SPL macros.
+* `COVERAGE` and `NOT_OBSERVABLE` describe Entra fields. The indicator list, the IP set, the
+  clause lists and the shared-egress addresses are webprint's, so the ids are the same (`c261455:N`)
+  and a record gets the same ids from either matcher (`tests/test_cisa.py` keeps two vectors).
+* The table digest therefore differs from webprint's (`c261455@923f45cee025` here): the
+  digest covers the field map. `entraprint cisa check` checks the rule's sha256, the overrides
+  and that a recompile writes `entraprint/cisa_c261455.py` byte for byte; the test suite runs it.
+
+**Matching.** `cisa.Matcher` is webprint's matcher: ASCII folding plus Kelvin sign and long s,
+first-character trie gates, `token` / `substring` / `ipv4` / `ipv6` / `hash` / `domain` boundaries
+(ports and IPv4-mapped IPv6 stripped from address fields), the k1+k2 and k3..k7 clauses, a cap
+of 64 ids per record by priority. `parser.record_to_signin` and `record_to_audit` run it on the
+**raw** record before any field is dropped and keep only `SignIn.cisa` / `AuditEvent.cisa`, a
+`;`-joined id list (`c261455:280@a;c261455:320`); the matched text is never kept. Matching is on
+by default (`Config.cisa`); `--no-cisa`, `Records(cisa=False)` or `entraprintstate action=set
+cisa=f` turns it off. A collected Splunk dataset is parsed with matching on; a baseline whose
+`cisa` is off ignores the ids downstream. The datasets format is unchanged: old pickles have no
+`cisa` field and read as no hits.
+
+**Session summary.** `SessionAgg.cisa` (`cisa.add`): `{"ids": {id[@role]: records}, "cats":
+{category: records}, "signins", "audits", "ips": {ip: records} (<= 16, then "ips_more")}`.
+`attach_audits` merges an audit event's ids into the session it joins. `cisa.view` turns it
+into the per-session block: `{"table", "ids" (<= 32 by priority, "ids_more"), "categories",
+"confidence", "strength", "ip": "attributed|shared|claimed|", "clause", "signins", "audits",
+"ips"}`. Strength as webprint: **strong** with a high-confidence indicator, a strong clause or
+medium hits in two categories; **medium** with a medium indicator or clause; **weak** otherwise.
+
+**Engine effects.**
+
+* Signal `cisa_ioc`, pillar structure, severity 3 / 2 / 1 by strength; the text names the
+  categories and the address's role, never an indicator value; details are the ids.
+* A weak `cisa_ioc` enters neither the fingerprint text (which the sentence-transformers and
+  OpenAI embedders embed) nor its token bag (the hashing embedder): `fingerprint._weak_cisa`
+  skips it in both, so a listed address alone cannot move a session's embedding: **a weak hit never makes an anomaly on its own**
+  (`test_weak_hit_never_makes_an_anomaly_alone`). A strong or medium hit adds the **CISA**
+  anomaly type in `engine.detect`, after the OUTLIER hunt (before the CLUSTER hunt, so types read
+  e.g. `OUTLIER+CISA+CLUSTER`); the session is then an
+  anomaly whatever its nearest-neighbour score. `analyst.atype_of(types)` picks the type the
+  analyst reads it as (CLUSTER, else OUTLIER, else CISA, else IP); `analyse_all`, the page's
+  copied LLM prompt (`uidata.ui_rows`) and the IP scan's triage all use it, so a CISA-only
+  anomaly gets the CISA context, not the OUTLIER one. `entraprint detect` prints a third count,
+  "Found N CISA indicator anomalies".
+* Analyst (`cisa.factors`): strong +4; medium +2 when corroborated (another signal of severity
+  2 or more, or two categories), +1 when not; weak with an attributed, non-shared address +2;
+  other weak 0. Uncorroborated weak or medium caps the score at 6. ATT&CK: T1078.004 plus the
+  categories' techniques. Actions: rule out an authorized ARTEX test (CISA's false-positive
+  note), revoke, block the address with a named location, hunt the same ids; "do not block on
+  this match alone" for weak and medium; a warning for shared egress. The LLM prompt gets
+  `evidence.cisa` (ids, category, confidence; never values) and a fixed context paragraph.
+* Report (enrich PRE step `cisa`, `entraprint/cisa_report.py`): `r["cisa"]` on every result and
+  anomaly with hits, and `report["blocks"]["cisa"]`: `enabled`, `table` (tag, digest, rule,
+  provenance, source URL, counts by category and match mode, shared egress, coverage, what Entra
+  cannot show), `hits` (records, sign-ins, audits, sessions, anomalies, by strength, by category,
+  IPs, listed IPs, identities), and capped lists of indicators (<= 200), sessions, IPs and
+  identities (<= 50 each, with `*_more` counts). Records are counted from the parsed records when
+  the command has them (every Splunk command, the demo); the CLI's `detect` counts from the
+  sessions, where a sign-in in both a probe source session and its account's session counts twice.
+  In an IP scan (`Context.mode == "ipscan"`) the context holds every record of the search window,
+  so only the records from the scanned address count (`test_ip_scan_block_counts_only_the_scanned_ip`).
+* IP scan: `profile.cisa` (the address's own sign-ins and audit events: ids, categories,
+  strength, listed, identities), a `cisa_ioc` finding (display severity 3, high, for strong,
+  weighing 4 in the IP's risk score through the finding's `weight`; 2 for medium or an attributed
+  weak address), and `cisa` on each session.
+* `entraprintdetect` alert rows gain `cisa_strength` and `cisa_ids`; `entraprintstate action=info`
+  gains `cisa` (the table and whether matching is on), which the page's Settings card shows.
+
+**Not ported from webprint**, on purpose: the browser table and its r18 encoding (the page
+never matches; the engine does), the SPL macros (the alerts stay the catalogue's; the brief:
+no extra SPL), `cisa_authorized` and `cisa_suppress`, the `cisa_artex_ioc` pattern and the
+CISA-001..013 catalogue entries (the known-pattern library has no CISA pattern: the `cisa_ioc`
+signal and the CISA type carry it; the 120-id catalogue is unchanged), campaign and episode unions, redaction keys and IR slots (entraprint has neither).
+Strong and medium sessions are flagged, so `learn` never adds them; weak ones are learned.
+
+**Synthetic tenant.** `synth.artex_indicators` plants one scenario in the live day, written with
+its own random stream after every other scenario so their records do not change: an agent on a
+listed address (45.87.53.3, `c261455:280`) with ARTEX's user agent tries the rule's three probe
+account names and then xavier.mitchell's password by ROPC. Two sessions (the probe source and
+his account) are flagged OUTLIER+CISA, strong. The baseline has no hits.
+
+**Cost.** Matching every raw record makes parsing about 4x slower (9,185 synthetic baseline
+records: 0.77 s on, 0.19 s off); memory stays bounded (ids only). `entraprintdetect` and
+`entraprintipscan` read the baseline's `cisa` setting before they parse (`match_cisa`), so
+`entraprintstate action=set cisa=f` also removes the cost there; `entraprintcollect` and
+`entraprintbaseline` always match, so a collected dataset carries the ids. The Settings card shows
+the switch read-only.
+
+**AppInspect.** The compiled table holds addresses, so `check_hostnames_and_ips` warns about
+`bin/lib/entraprint/cisa_c261455.py`. They are detection data and never contacted.
+
+## Threat IPs
+
+Ported from webprint's Threat IPs tab (its DESIGN.md section 25 and splunk/DESIGN.md section 23)
+and moved from WAF requests to Entra sign-ins. `entraprint/ipstats.py` is a POST enrich step
+(`@step("post", "ips")`) that writes the report block `ips`; the page reads it as `run.x.ips`.
+
+**Where the numbers come from.**
+
+* IP counts come from the raw sign-ins (`Context.signins`), not from sessions: probe sessions
+  (`probe:AS<n>`) duplicate validation failures, and a session can span several IPs. Sessions
+  only give the session counts and the time lapse's sessions active (first to last sign-in from
+  the IP).
+* The per-IP verdict is the IP scan's: `ipscan.profile_of` and `findings`, then `verdict_of`. The
+  same IP gets the same verdict in both tabs. The row's threat verdict and risk are the worse of
+  that and the anomalous sessions it implicates. `profile_of` includes the IP's CISA entry
+  (`cisa.ip_profile`, from its own sign-ins), so a listed address's `cisa_ioc` finding counts in
+  both, by its `weight`.
+* A long IP scan (many sessions, each with its patterns, CISA block and triage) leaves
+  `entraprintipscan` as several `_ipscan` rows of `{part, parts, text}`, cut at
+  `uidata.BLOCK_PART` as a long report block is; the page joins them (`engine.js` `scanHead`).
+* An anomalous session implicates an IP unless the identity's baseline profile already has
+  that IP as a successful one: a user's anomalous session from home does not make the home
+  router a threat IP. Probe sessions always implicate theirs.
+* *Blocked* is Entra's own refusal: 50053 (lockout), 50057 (disabled), and the Conditional
+  Access block codes (`CA_BLOCK_CODES`). webprint used the WAF action; Entra has no WAF, and a
+  failed password (50126) is a failure, not a block. Time to block runs from the IP's first
+  sign-in to its first block.
+* *Successes after block* is per identity, unlike webprint's. A WAF block stops the IP; an Entra
+  block refuses one sign-in of one identity (a lockout locks an account, a Conditional Access
+  policy judges a user's device or app), and the colleagues behind the same office or VPN IP
+  sign in normally afterwards. So a success counts only when the same identity was blocked from
+  the IP earlier; the IP-wide count is kept as `ip_success_after_block`.
+* Time to detect is the IP's first sign-in to the earliest of: in an anomalous session the IP
+  implicates, the first sign-in from it that carries a signal on its own (a failure or block,
+  Identity Protection risk, a legacy client, a failed Conditional Access policy), or the
+  session's first sign-in from it when the session was flagged as a whole (a new network,
+  travel); Identity Protection's risk on one of its sign-ins; or a threat-list hit. A spray's
+  first sign-in already fails, so most attacking IPs are detected on their first sign-in
+  (0 s): the tile gives the count, and is hidden when nothing was detected. It measures the
+  evidence, not when a scheduled run noticed it.
+* 700016 (application not found) is its own error class, `unknown_app`: Entra checks it after
+  the password, so it is app probing with a right password, not account enumeration (50034).
+* The tiles compare the window's halves, or, for a window over a day and a half, the last 24
+  hours with the 24 hours before them (not calendar days: the last UTC day is usually partial).
+* IPv4-mapped IPv6 addresses count as their IPv4 address (and its /24); the unspecified and
+  loopback addresses have no network.
+
+**Baseline comparison.** `ProfileStore` keeps only each identity's successful IPs, with no times
+and no global set, so it cannot say whether an IP was ever seen, even failing. `ipstats.remember`
+keeps `state.ext["ipseen"]` (persisted as `ext/ipseen.json`, version 2): per IP and per /24 or
+/48, the first and last sign-in and the first sign-in of a session from it that succeeded there
+(null if none did), as exact epoch seconds; capped at 50,000 IPs and 20,000 networks, dropping
+the oldest last sign-in first and counting what was dropped. It is filled by `build_baseline`
+and `extend_baseline`. Learning runs inside `detect()` before the enrich steps, so the history
+already holds the window's clean sessions when the step reads it. Exact times keep them out: an
+IP is *returning* only when the history saw it before its first sign-in in the window (and
+*seen_ok* only when a success came before it), and a network is *known* only when the history
+saw it before the window started, so the window's IPs cannot make each other known. A learning
+run, a run without learning and a re-score of the same window give the same classes (tested).
+Without the history (a baseline from before this version), the identities' successful IPs and
+their networks stand in, and the block says `baseline_source: "profiles"`. The first Append or
+learning run on such a baseline seeds the history from them (`ipstats.seed`, at time 0, before
+the new sessions reach the profiles) and then adds the new sessions, so its long-standing IPs
+stay known; the block then says `"profiles+ext"` and the page notes the history is partial.
+
+**Bounds.** Splunk runs the step in Python 3.13 without NumPy, on the search head, so everything is
+pure Python and capped: rows are every anomalous IP (up to 2,000) plus `Config.ips_top` (200)
+busiest others, with the rest summed as *other*. Each row lists at most 8 items per list, 20
+flagged sessions and 400 time-lapse buckets (1 minute to 1 day, doubled until it fits). The
+time lapse stores only buckets with activity, as rows of `timeline.cols`, and stops at 40,000
+points over the block, in row order (`timeline_omitted` on the rest). The demo's block is about
+200 KB.
+
+**Splunk transport.** A block's JSON can be longer than Splunk's 131,072-character CSV field
+limit for chunked commands, so `uidata.block_rows` sends a block over 60,000 characters as
+several `_x:<name>` rows (`part`, `parts`, `text`) and `engine.js` joins them in order. Every
+block benefits, not only `ips`.
+
+**What differs from webprint.**
+
+* No JavaScript engine: webprint computes the tab in the browser as well. Here the page only
+  reads the block (as with every other engine output), so the demo's precomputed IP scans for
+  the riskiest IPs stand in for live scans.
+* Blocks are Entra error codes rather than WAF actions, and spraying counts identities and
+  unknown account names, not URLs.
+* The IP history is in the baseline (`ext`), since sign-in logs carry no per-IP reputation.
+* *Shared* (5 or more identities succeed from the IP) replaces webprint's crawler and bot
+  classes: in a tenant that is an office, VPN or proxy.
+
+## Search box and IP scan over ranges
+
+Ported from webprint's search box and targeted runs (its DESIGN.md section 24, `target.py`;
+`SearchBox.jsx`, `investigate.jsx`, `TargetBanner.jsx`), adapted to sign-in data.
+
+### The target (`target.py`, `splunk/ui/src/app/target.js`)
+
+* One grammar, webprint's: strict IPv4 dotted quads (no leading zeros) or IPv6 without an
+  embedded dotted quad or zone; an optional `/prefix` with the host bits cleared; at least /16
+  (IPv4) or /48 (IPv6) for a scan, /8 or /32 for the search box; at most 16 distinct ranges.
+  Error codes `empty`, `too_long`, `chars`, `address`, `prefix`, `too_broad`, `too_many`,
+  `mapped`. Items split on commas and ASCII whitespace only, so Python and JS split alike.
+  `tests/test_entraprint.py` runs the JS port in node on the same cases and compares.
+* `cidrs` are `str(ip_network)` texts sorted by (version, network, prefix); only they ever
+  reach SPL. A target that is exactly one address (`Target.single`) keeps the single-IP scan.
+* An IPv4-mapped IPv6 address is refused (`mapped`): Entra writes an IPv4 client as IPv4.
+
+### The scan (`ipscan.scan`)
+
+* `scan(aggs, signins, ip, ...)` takes a string (commas), a list or a `Target`. Sessions are
+  kept when any edge's IP is inside the target (`Target.contains`, memoised per address), and
+  kept whole, as for one IP.
+* One address: the output is unchanged, plus `target`. Several targets add `by_target` (per
+  range), `addresses` (per address seen, the riskiest `MAX_ADDRESSES` = 256 first, with
+  `addresses_seen` and `addresses_omitted`), and `ips` / `ips_more` on each session row.
+* **Combined verdict.** Each address is judged on its own sign-ins with the single-IP findings.
+  The set is also judged as a whole: a spray spread over a /30 shows as "failed sign-ins for 14
+  identities that never succeeded from these addresses", which no single address reaches. The
+  combined risk is the higher of the two; the riskiest addresses are named in a context finding
+  (severity 0, so they are not counted twice).
+* **Overlapping targets** (a range and an address or narrower range inside it) are kept as
+  typed, not merged: each `by_target` row counts every address it holds (`Target.all_which`), so
+  `192.0.2.0/24, 192.0.2.140` gives the /32 the same row as scanning 192.0.2.140 alone, and an
+  address row lists all its ranges in `cidrs` (`cidr` is the first, for display). The rows of
+  `by_target` can therefore add up to more than the totals.
+* `target` in the output (and `report["target"]`'s place in the page's run summary): `cidrs`,
+  `query`, `single`, `label`, `not_evaluated` (`learn`), `partial` (`cluster`,
+  `distributed_spray`, `related`) and `without_baseline` (`outlier`, `nearest_baseline`,
+  `novelty` when there is no baseline). The page's banner reads these.
+
+**What differs from webprint, and why.** webprint filters on correlated views (client address
+after X-Forwarded-For trust rules) and runs patterns, campaigns and archetypes read-only. A
+sign-in has one IP and no forwarding chain, so there is nothing to trust or spoof: an edge's IP
+is the address. entraprint has no campaign or archetype state yet, so only what depends on the
+whole population is listed as partial: CLUSTER (among the scanned sessions only), the spray
+across many networks (`distributed_spray` sees only the networks in the scanned records) and
+related-session linking. webprint's targeted run is a mode of `detect`; here the scan was
+already its own command (`entraprintipscan`) with a no-baseline mode, so the target extends
+that command rather than `detect`.
+
+### The SPL (`engine.js ipScanSpl` / `ipScanTargetsSpl`)
+
+One address keeps today's search byte for byte. For several targets or a range:
+
+```
+search `base` [search `base` (<raw-term prefilter>)
+  | spath output=ip path=properties.ipAddress | spath output=cip path=callerIpAddress | eval ip=coalesce(ip, cip)
+  | where cidrmatch("<cidr>", ip) OR ...                          exact: the prefilter is a superset
+  | <the identities (userId, servicePrincipalId) of those sign-ins> | stats values(t) as t values(ip) as ip
+  | eval search = (<prefilter>) OR "<id>" OR ... ]                the target's own records + its identities'
+| fields _raw | entraprintipscan ip="<cidrs>" compare=t|f
+```
+
+* **Raw-term prefilter** (`prefilterTerms`): IPv4 /32 and IPv6 /128, the quoted address (as the
+  single-IP scan always searched); IPv4 /24-/31 `TERM(a.b.c.*)`, /16-/23 `TERM(a.b.*)`, and
+  /8-/15 `TERM(a.*)` for the search box's raw-events link. In the JSON, `"` is a major breaker
+  around the address, so the address is an indexed term and the prefix term is cheap. An address
+  inside a prefiltered range gets no term of its own.
+* **Exact filter**: `cidrmatch` after `spath` of the sign-in's IP field. The engine then keeps
+  exactly the sessions in the target, so a looser prefilter costs only reading time.
+* **IPv6 ranges** have no raw term (an address has many spellings, and `:` is a minor
+  breaker): the subsearch then reads the time range whole and returns the exact addresses it
+  saw (up to 1,000, address characters only) in place of the prefilter. Webprint made the same
+  choice. A base search starting with `|` filters in the pipeline instead.
+* The page's **Copy SPL** and the scan normalise the target the same way (`engine.js
+  targetText`: one address in short form, else the normalised ranges), so the copied search is
+  the one that runs (a `/32` is the single-IP search; `2001:0DB8:0::1` becomes `2001:db8::1`).
+* Defence in depth: the builder throws unless every CIDR matches
+  `^(?:[0-9.]+/\d{1,2}|[0-9a-f:]+/\d{1,3})$`.
+* To verify in Splunk (`splunk/docker/page.cjs` checks it): `TERM(x*)` in the subsearch, and
+  `cidrmatch` on IPv4 and IPv6 addresses.
+
+### The search box (`lookup.py`, `splunk/ui/src/app/lookup.js`, `views/search.jsx`)
+
+* Page-side, over the open run only (as webprint's T8): it works on Splunk runs, opened scans
+  and the static demo alike, and never searches Splunk. Results live in their own **Search**
+  tab (the page routes by hash: `#search?q=<query>` keeps the last query), with the session
+  panel beside them, as on the Anomalies tab.
+* A query that looks like an address (three dots, or two colons) is parsed with the strict
+  grammar and the search minimum prefix; anything else is text, matched case-insensitively on
+  the UPN or service principal id, display name, session id, object id, app id, application,
+  resource and IP text. Each row says what it matched on.
+* For an address, the sessions of its /24 (IPv4) or /64 (IPv6) from other addresses are listed
+  apart: an attacker's neighbours often belong to it.
+* A session row carries only its top 25 edges, so the `lookup` POST step (`lookup.py`) adds
+  every distinct IP (normalised), application name and app id of the session, and a user's
+  object id (the parser now keeps `userId` as `SignIn.user_id`), capped at 1,024 / 32 / 32 / 4
+  with a count of the rest (the IP cap is high because a spray session is exactly what an analyst
+  searches for). `report["blocks"]["lookup"]` records the caps and how many sessions hit one.
+  The page matches on the index and the top edges together, and when sessions that did not
+  match have a capped index (`*_more` > 0) the Search tab says the result can be incomplete.
+  Runs made before the step still search their edges.
+* Links: the session panel; **Show in graph** sets the graph's text filter (an address itself;
+  a range, its octet-aligned prefix, with a warning when that is wider than the range);
+  **Raw events in Search** (in Splunk) uses the quoted address, the range's prefix term then
+  `cidrmatch`, or the matched identities (up to 20); **Scan this IP** / **Scan this range**
+  (only when the IP scan would take it) opens the IP scan tab filled in.
+* **Differs from webprint**: no `ip:`/`key:` entity syntax (entraprint's entities are UPNs and
+  `sp:<id>`, found by text), no campaigns or kill chains yet, and no "Analyse this IP over a
+  longer window" button: the IP scan tab is that.
+
+### The demo
+
+`entraprint demo-site` stores three scans (`DEMO_SCANS`): several targets and one address with
+the baseline, a range without; and the scans of the riskiest Threat IPs rows (`DEMO_THREAT_SCANS`,
+with the baseline, without run rows), so "Scan this IP" on Threat IPs works in the demo. The demo engine answers those and says which it holds for any
+other target; the Search tab works on any query.
+
+## Splunk ES context
+
+Inside Splunk Web the page can look up, for the IPs and user identities of a run, what
+Enterprise Security already knows: notables that mention them, the risk index, ES threat matches
+(`threat_activity`) and the `ip_intel` threat-intelligence lookup. It is adapted from webprint's
+design section 28 (`webprint/context.py`, `context_spl.py`, `ingest/context.js`), cut down to what
+an identity product needs. Code: `entraprint/escontext.py` (the engine's half),
+`splunk/ui/src/app/escontext.js` (probes, SPL, fetcher, guard), `splunk/ui/src/ui/escontext.jsx`
+(ContextPanel, the ES context cell, the Settings card).
+
+### Decisions
+
+| # | Decision | Why |
+|---|---|---|
+| E1 | **Only `ip_intel` can change a verdict**, and only through `cfg.threat_ips` of one detect run (the `threat_intel_ip` signal, SIN-010). Notables, risk and `threat_activity` are display only | they depend on wall-clock time and on ES workflow state; a verdict must not change because an analyst closed a notable |
+| E2 | The feed is a **pre-pass before detection**: the page lists the collected window's IPs (`entraprintstate action=ips`), looks them up, guards them and passes `threat_ips="a,b,c/24"` to `action=detect` | the signal is computed in the fingerprint, before the embedding: a feed after the fact would disagree with the verdicts |
+| E3 | The feed is **run-scoped**: `_run_feed` adds the entries to the loaded `cfg.threat_ips` (static list first, duplicates skipped) and the command never saves it; `learn=t` with `threat_ips=` is refused, and the page sends no feed to a learning run | a feed must never reach the baseline's config or, through learned sessions, its vectors |
+| E4 | **The engine re-validates the feed** (`escontext.parse_feed`): canonical address or strict CIDR, global (a fixed `NON_GLOBAL` table in both engines), IPv4 at least /16, IPv6 at least /32, at most 1000 entries; anything else is refused with its reason, never cut or fixed | the option is a search argument any user can type |
+| E5 | **The page does the guard** (`guardFeed`): exact rows must equal a window address (never trust what the lookup returned), disabled and low-weight rows are dropped, a range may cover at most max(16, 5 %) of the window's addresses, the ranges together at most max(64, 10 %), and a range pull cut at 5000 rows feeds no range | webprint's blast-radius guard, with limits for identity windows (tens to thousands of addresses, not millions) |
+| E6 | **Splunk does the exact lookup, the page matches ranges**: `inputlookup ip_intel where (ip="a" OR …)` per chunk, and one `where ip="*/*"` pull of the range rows | with `match_type = CIDR(ip)` the `lookup` command stops matching bare rows (webprint prototype P1); `inputlookup` reads rows as stored |
+| E7 | The **scope** is engine-side and deterministic: the POST step `escontext` writes `report.blocks.escontext.scope` (global IPs and user UPNs of the run, ordered by anomalous first, highest risk, most sessions, value; at most 500 IPs and 250 users, with `ips_cut` / `users_cut`) | the Anomalies column looks up one bounded list, the anomalous values first; a later Threat IPs tab reads the same block |
+| E8 | **The `notable` macro is used only when it resolves to `index=notable`** (followed up to 3 zero-argument macros; definitions are matched, never kept). Plans `prefix_pipe` (`search index=notable (values) \| search \`notable\``) and `prefix_search`; otherwise `raw` (`index=notable` alone) | the macro adds the review status and owner, but must not be trusted blindly; the values go into the first segment so the macro's lookups run on few events |
+| E9 | **Open** = the last `status_end` is false; without the macro the status is **unknown**, never guessed | webprint P10 |
+| E10 | **No owner name leaves Splunk**: the search itself maps the last owner to `unassigned`, `you` (the Splunk user, validated) or `assigned`, and returns only that class | privacy; webprint did it in the fetcher, here it is one step earlier |
+| E11 | **Capability probes decide**, cached 10 minutes, **Check now** re-runs them: the ES app (`apps/local/SplunkEnterpriseSecuritySuite`), the macro chain, `eventcount` of the three indexes (an unreadable index is absent), the `ip_intel` definition and `inputlookup ip_intel max=1`. A source the probes rule out is not searched | no ES dependency, no failing searches |
+| E12 | **Missing access is not zero**: each source has a status (`ok`, `partial` when rows were cut or Splunk warned, `not_available` with a reason, `error` with a reason, `off`); `summarize` gives `null` for an unusable source and the page shows "–" or "not available: <reason>" | |
+| E13 | **SPL safety**: only canonical addresses (`checkIp`), user principal names (`checkUser`: one `@`, no quotes, spaces, backslashes, pipes or backticks; `#` is allowed for B2B guest UPNs such as `jane_fabrikam.com#EXT#@contoso.onmicrosoft.com`) and integers from code are interpolated, and quoted again; a search over 64 KB throws. Rule names, statuses and descriptions come back as data, are stripped of control and bidi characters and capped, and are rendered as text | injection surface |
+| E14 | **No free link templates**: the Incident Review link is built in code (same origin, `SplunkEnterpriseSecuritySuite/incident_review?earliest=…&latest=…&search=event_id=<id>`) from an event id that matches `^[A-Za-z0-9._:@-]{1,200}$`, and only when the probe found ES | link injection |
+| E15 | **Off by default**; settings per browser (`localStorage` `entraprint:escontext`), never in `Config` or the baseline; TI mode `feed` once turned on | the searches cost time and run as the user (they show in `_audit`) |
+| E16 | Every search caps its rows (`head 2001`: the 2001st row marks a cut, counted in `cut` and shown as "incomplete") | no silent truncation |
+
+### Shapes
+
+`report.blocks.escontext` (also in `entraprintdetect output=ui` and `entraprintstate action=detect`
+as the row `_x:escontext`, the page's `run.x.escontext`):
+
+```json
+{"version": 1,
+ "scope": {"ips": ["203.0.113.45", "..."], "users": ["amelia.wilson@contoso.com.au", "..."],
+           "ips_total": 65, "users_total": 45, "ips_cut": 0, "users_cut": 0,
+           "anomalous_ips": 42, "anomalous_users": 43, "max_ips": 500, "max_users": 250},
+ "feed": {"entries": 2, "sha256": "…", "static_entries": 0, "hit_ips": ["198.51.100.120"],
+          "hit_ips_cut": 0, "hit_sessions": 3}}
+```
+
+Each session a feed entry hit carries `es_ti` (its IPs on the feed, at most 20; `es_ti_more`
+counts the rest) on `report.results[i]` and `report.anomalies[i]`.
+
+The page's engine calls (`src/app/engine.js`): `context({ips, users})` → `{enabled, sources:
+{notables|risk|threat_activity|ip_intel: {status, reason?, cut?}}, ips: {ip: {nb, risk, ta, ti}},
+users: {upn: {nb, risk}}, cut, scored, at, plan, es}`; `runContext()` (the block's scope);
+`contextSettings`, `setContextSettings({settings})`, `contextProbe({force})`. `nb` is `{n, open,
+closed, unknown, last, urgency, items: [{time, rule, urgency, open, status, owner, event_id}],
+keys: [[id, open]]}` (at most 25 items; `keys` holds each notable's identity, the event id or else
+time and rule, at most 500). `cut` is `{ips, users}` over the limits plus `skipped_ips` (not a
+global address) and `invalid_users` (not a UPN the page can search for), shown in the panels.
+
+* `summarize` counts a notable **once** across the values of a session (a notable with
+  `src` = the session's IP and `user` = its UPN is one notable, not two), by `keys`; notables past
+  a value's 500 kept identities are added without de-duplication.
+* Results are keyed by the **canonical** address; `sessionValues`, `summarize` and `ContextPanel`
+  canonicalise before indexing, so an IPv6 address Entra writes in upper case or uncompressed
+  still finds its result.
+* Looked-up values are kept in page memory until the settings change or **Check now**; a value
+  that a source failed for (an expired session, a cancelled or failed search) is answered but not
+  kept, so the next call searches it again.
+* `ContextPanel` marks an ip_intel entry "scored" only when the scoring shown used it: its
+  `scored` / `esTi` props (a session's `es_ti`), plus the last run's feed hits with `runScoped`
+  (the session panel of a run session). The IP scan has no feed (`entraprintipscan` takes no
+  `threat_ips=`), so its entries read "context only".
+* Cancel during the ip_intel pre-pass aborts its searches (the run's abort signal) and the detect
+  run does not start.
+* `feed.hit_ips_cut` is always present (0 without a feed).
+`ContextPanel`, `EsCell`, `summarize` and `sessionValues` are exported for other views (the
+Threat IPs tab can add the same column from `runContext`).
+
+### What differs from webprint, and why
+
+* **Identities as well as IPs.** Entra sessions belong to users, so notables are matched on the
+  user fields (`user`, `src_user`, `orig_user`, `risk_object`) as well as the address fields, and
+  the risk index is read by `risk_object` = UPN. Service principals and probe sessions are not
+  looked up as users (ES rarely names them the same way).
+* **No `ctx_input` file, no byte parity with a Python engine.** In webprint both engines build
+  the context; here the engine runs in Splunk and only the feed reaches it, as a validated search
+  argument. The CLI takes threat IPs from `--threat-ips FILE` as before.
+* **No XFF, AFD backend, APIM or trusted-proxy handling.** Sign-in logs carry the client address
+  Entra saw; there is no proxy chain to attribute.
+* **No TERM canary, no variant A2 / C, no `/16` buckets or per-priority pre-pass caps.** The
+  window's IPs come from the collected records (`action=ips`, at most 5000), not from a search
+  over the web data, and the values are few enough to search as quoted terms in chunks of 100.
+* **No dash ranges.** `ip_intel` rows of the form `a-b` are not read (`where ip="*/*"` only).
+* **Smaller blast-radius limits.** An identity window has tens to thousands of addresses, so
+  max(16, 5 %) per range and max(64, 10 %) in all, against webprint's max(256, 1 %) and 500.
+* **Owner classes in SPL**, not in the fetcher (E10), and no OPFS: settings live in
+  `localStorage` and the context in page memory only.
+
+### Tests
+
+`tests/test_entraprint.py` (`test_escontext_*`): feed validation, the scope's order and caps, the
+block and `es_ti` on the synthetic tenant, and the packaged commands (`action=ips`,
+`action=detect threat_ips=` for one run only, the baseline's config unchanged, `learn=t` with a
+feed refused, `entraprintdetect threat_ips=` equal to `action=detect`).
+`splunk/ui/test/escontext.test.mjs`: address canonicalisation against Python's `ipaddress`, the
+SPL builders refusing unvalidated values, macro plans, the guard, and the fetcher against mocked
+Splunk REST (an ES site and a role with no ES access), and the engine's feed and cache.
+`splunk/ui/test/demo_site.cjs` checks the static demo's "not available in the demo" state.
+`splunk/docker/page.cjs` checks probes, the feed, the column and the panels in real Splunk, with
+`splunk/docker/entraprint_es_stub` (`ES_STUB=1 test_app.sh`: indexes `notable`, `risk`,
+`threat_activity` with sample events, a CSV `ip_intel` with `CIDR(ip)`, an ES-shaped
+`notable` → `get_notable_index` chain) or without it (every source not available). The live ES
+checks (a real `notable` macro, the real `ip_intel` KV collection, ES 7 and 8) are **not done**,
+and the docker run with the stub has not been run yet.
+
+## Identity graph: Dim mode, presets, filters panel and Table view
+
+Ported from webprint's graph filter bar and Table view (its `graphfilter.js` and
+`views/graph.jsx`), adapted to entraprint's identity → session → IP / app graph. Everything is
+on the page (`splunk/ui/src/app/graph.js`, unit-tested in `test/app.test.mjs`); no engine module,
+command or search changes, because each session row of `entraprintdetect output=ui` already
+carries the verdict, risk, start, identity kind, types and edges the filter needs.
+
+* **Two modes.** *Hide* is the 0.5.0 behaviour: `buildGraph` draws only the matching sessions and
+  lays them out again. *Dim* calls `buildGraph` with `structFilter(filter)`, the filter without its
+  session part (only *show IPs*, *show apps* and *shared by ≥ N*, which change what nodes exist),
+  so the layout is that of the whole scope. `graphMatch(data, results, filter)` then runs the same
+  `filterSessions` over the drawn sessions; a matching session lights up its identity (via `owns`)
+  and its IPs and apps (via `flow`), and a link is lit when both of its ends are. A change of the
+  session filter in Dim mode only re-greys the drawn graph; nothing is laid out again.
+* **Dimming is a graphology attribute** (`dimmed`, plus a lower `z`), not a sigma node state, so
+  the high-definition export (which renders the same graph again) carries it without copying
+  states. When something is greyed (`dimsSomething`), the export's caption says "dimmed outside"
+  before the session part of the filter only (the structural part removes nodes in both modes and
+  is listed after it), adds the status line, and the legend a "Filtered out (dimmed)" swatch.
+* **Status line.** Dim: "Highlighting N of M nodes and K of L links · X of Y sessions match".
+  Hide: "Showing N nodes and K links · X of Y sessions match". In both modes X and Y count the
+  whole scope (`graphMatch(data, results, filter, scopeSessions(...))`), so switching modes never
+  changes them. What the *max sessions* cap left out follows: Hide "· N matching sessions not
+  drawn", Dim "· N sessions in scope not drawn, M of them matching". When the cap cuts the scope in
+  Dim mode, `buildGraph(..., {prefer: filter})` draws the matching sessions first (then the usual
+  anomalous-first order), so the highlighted part is not what the cap drops; in that case a change
+  of the session filter does redraw.
+* **One default for unanalysed sessions.** Normal sessions carry no analysis; `verdictOf` /
+  `riskOf` make them benign with risk 0 in the filter, the panel counts and the table alike, so
+  filtering on *benign* never lists rows with a blank Verdict.
+* **Presets** are filter patches (`PRESETS`): `verdicts` (a new filter key: the heuristic verdict),
+  `type`, `failedOnly` and `kinds: [sp, mi]`. Pressing one sets its keys and leaves the rest of the
+  filter; pressing it again resets only those keys. Arrays compare as sets, so a filter built with
+  the Verdict or Identity checkboxes in another order still shows its preset as pressed. webprint's presets (CISA, confirmed outcome,
+  campaign, resource) have no counterpart in sign-in data; workload identities and failed
+  sign-ins are the Entra cuts analysts reach for first.
+* **Filters panel.** Collapsed by default behind "Filters (n active)" (a start/end window counts
+  once). `filterCounts` gives the number of sessions in scope, before filtering, per session type,
+  identity kind, verdict and signal, and with failed sign-ins.
+* **Table view.** `nodeRows` / `linkRows` list the shown nodes or links (Dim: the highlighted
+  ones; *list dimmed nodes too* adds the rest with Shown = Dimmed). The page renders at most 2,000
+  rows and says so. Sorting is done in `GraphTable` over every row (`sortRows`, blanks last), then
+  the cap applies, so sorting by risk always shows the riskiest sessions; only session rows are
+  clickable and focusable. The CSV (`toCsv`, RFC 4180) has every row in the table's order; any text
+  cell starting with `= + - @`, tab or CR gets a leading `'` (labels come from tenant data, such as
+  app display names), only real numbers are left as they are. The
+  table is always offered and is the first view when WebGL2 is missing or `forced-colors: active`
+  (the canvas cannot follow the user's system colours). Unlike webprint it uses the existing
+  `DataTable` (sortable) rather than a virtual table, which is why the page cap exists.
+* The WebGL2 probe runs once per page and releases its context (`WEBGL_lose_context`), since
+  browsers cap live WebGL contexts.
+* **Not ported:** webprint's neighbour-depth and hide-isolated view options and its URL hash state.
+* **Fix:** failed-sign-in links are now red as the legend says (the colour read a field the graph
+  edges never had).
+* **Seams.** `graphMatch`, `filterCounts`, `PRESETS` and `nodeRows` take plain data, so a later
+  campaign or classification filter adds a filter key to `NO_FILTER` / `filterSessions` and, if
+  wanted, a preset entry.
+
+## Export and import
+
+Ported from webprint's Data tab (Source card, Runs list, Baseline card; webprint README "How to use",
+step 9), adapted to a page whose engine runs on the Splunk search head.
+
+* **One file format, two writers.** A Report JSON is the parsed output of `entraprintdetect
+  output=ui` (`uidata.ui_rows`) in a versioned envelope: `{format: "entraprint-run", version: 1,
+  engine, exported_at, exported_by, label?, run: {meta, blocks, results}}`. `meta` is the `_run`
+  row (`buildRun` keeps it as `run.meta` for every run, live, demo or imported, so `engine`,
+  `score_distribution` and any key a later feature adds pass through; the page adds only the
+  `source` and an IP scan's `ip` when the row has none), `blocks` the `_x:<name>` rows (`report["blocks"]`, the page's `run.x`), `results` the session
+  rows. The page writes it from the run it holds (`src/app/transfer.js` `reportFromRun`); the CLI
+  writes it with `detect --ui-report FILE` (`entraprint/transfer.py` `report_from_rows`), on the
+  same path as Splunk (parsed records, `detect(detail=True)`, `enrich.finish`). Opening a file goes
+  back through `rowsFromReport` and the same `EngineClient.buildRun` as a live run, so a feature
+  that adds a block or a per-session key (`uidata.ANOMALY_UI_KEYS`) is exported and imported with
+  no change here. `risk` and `signal_kinds`, which `buildRun` derives, are not written.
+* **Validation, the same in both languages.** `validateReport` (JS) and `validate_report` (Python)
+  check the format name, the version (newer than 1 is refused and says so), the size (64 MB, on
+  the `File` before it is read), `meta.baseline` and `meta.at`, and per session the fields the page
+  reads (`session_id`, `entity`, `start`, `types`, `signals`, `nn_score`; an anomaly needs its
+  `analysis.risk_score`), and the shapes `buildRun` and the views rely on: every type is a string,
+  every signal an object with a string `kind`, `edges` (if present) a list of objects, `cluster`
+  null or an object. Numbers must be finite and not booleans in both. Errors name the file and the
+  session, so a hand-edited file fails with the reason, not a TypeError. Both validators are
+  checked against the same cases: pytest feeds each refused document to `validate_report` and, when
+  Node is installed, to `parseReport` (the test is skipped, and says so, without Node), and
+  expects the same reason.
+* **Read-only, by the engine, not only the buttons.** While a report is open `EngineClient.call`
+  refuses the calls that would mix it with live Splunk data (`LIVE_CALLS`: `loadSplunk`,
+  `buildBaseline`, `detect`, `tune`, `ipScan`, `openIpScanRun`; `setConfig` with thresholds), and
+  the page disables those buttons with the reason. Reading stays on: session detail, query by
+  example, the graph, the embedding map. The run that was open comes back on *Leave*. Nothing of
+  the import is stored: a reload starts from the baseline again.
+* **Config import applies only what is safe.** `configDiff` lists every key of the file against
+  the baseline's `cfg` and the page preferences. Applied: `outlier_threshold` and
+  `cluster_threshold` (numbers in [-1, 1], through `entraprintstate action=set`, which checks
+  `admin_all_objects` on the search head) and the page's time ranges (Splunk time syntax only).
+  Not applied, with the reason: session and signal settings (a baseline is built with them, so
+  changing them means rebuilding), watch lists (CLI options at build time), the baseline name (chosen
+  in Settings) and the base search (SPL from a file is never saved, it would run as the user).
+* **Config apply is all or nothing.** The thresholds are saved first (`action=set`); the page
+  preferences are written only once that succeeds, so a non-admin user, a network error or a
+  report opened after the preview leaves nothing changed, and the page says which key failed and
+  why. The demo and read-only checks are made again at apply time.
+* **CSV.** One row per session, key columns first (start, end, identity, display, kind, types,
+  verdict, risk, nn_score, own_history_score, cluster, the triage summary, signals, catalogue, ATT&CK
+  techniques, IPs, session_id). Data > Export writes every session; the Anomalies tab's *Export
+  CSV* writes the rows its table shows, with its scope, type, search and risk filters; cells that start with `= + - @` are prefixed
+  with `'` (CSV injection), numbers are left as they are. IPs come from the session's top 25 edges.
+
+What differs from webprint, and why:
+
+* webprint runs its engine in the browser and keeps many runs (in memory and in IndexedDB), so it
+  has a Runs list with an Export button per run and exports baselines as state archives that it
+  can import again. entraprint's page holds one run (the last, or the IP scan's) and the baseline
+  lives on the search head, so there is no Runs list; the baseline export is its statistics and
+  session list as JSON, for reading, and a baseline moves as its state directory (`--state DIR`,
+  copied to `$SPLUNK_HOME/var/lib/entraprint/<baseline>/`).
+* webprint reopens a report and can analyse IR files on it; here an imported report is a view,
+  never an input to detection. webprint's gzip and context-input handling are not ported: Report
+  JSON is plain JSON (1.2 MB for the demo's 127 sessions).
+* webprint's config import covers its web-only settings (Front Door backends, APIM VIPs, trusted
+  proxies, scanners, sensitive routes). entraprint's configuration is built into the baseline, so
+  only the two thresholds can change on a built baseline.
+
+
+## Where the wave-1 features meet
+
+The known-pattern library, CISA ARTEX indicators, Threat IPs, the search box, Splunk ES context,
+the graph filters and export were built on separate branches; where they touch:
+
+- **Threat IPs rows** carry the IP's CISA ARTEX entry (`cisa`, from `ipscan.profile_of`) and the
+  known patterns the analyst named in the anomalous sessions the IP brought (`patterns`:
+  `[[name, sessions], ...]`, top 3, `patterns_more`); each flagged session lists its `pattern`.
+  The table shows a CISA badge under the address; the drawer shows both, then the IP's ES context
+  (`ContextPanel`), then the time lapse. The tab's filter finds rows by pattern name and by
+  "cisa strong"; its CSV has `cisa` and `patterns` columns; `entraprintdetect output=ips` has
+  `cisa_strength` and `patterns` fields.
+- **The session panel** reads, after triage: known patterns, CISA ARTEX indicators, ES context, in
+  the Anomalies tab and in the Search tab.
+- **The search box** also lists the run's Threat IPs rows the query finds (`lookup().threatIps`:
+  the rows inside an address or range; for text, those whose identities match), with their CISA
+  strength and named patterns; a row opens in the Threat IPs drawer.
+- **Export**: the Report JSON keeps every `run.x` block (patterns, cisa, ips, lookup,
+  escontext); `transfer.report_from_rows` joins the blocks `uidata.block_rows` cuts into parts, so
+  `detect --ui-report` writes them whole. The results CSV adds `top_pattern` and `cisa`.
+- **The IP scan's `_ipscan` row** is cut into parts like a long block (patterns, CISA and triage on
+  every session made it longer than Splunk's field limit); `engine.js scanHead` joins them.
+- **Graph**: a filter sent from another tab (Search, Threat IPs) opens the filters panel, so what
+  narrows the graph is in view. The anomalies table shows the CISA strength in the Type cell
+  rather than a column of its own, which pushed "Top signal · pattern" out of the card.
+- Not done: a graph preset for "a known pattern matched" (it needs a new filter key across the
+  panel, counts and presets).
