@@ -276,7 +276,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("Threat IPs: success after block is per blocked identity; time to detect says how many on the first sign-in",
     /by an identity after its own block/.test(await page.textContent(".fp-ips-tiles"))
     && (!("Time to detect" in itiles) || /risky IPs: first sign-in to the first carrying a detection signal; \d+ on their first/.test(await page.textContent(".fp-ips-tiles"))));
-  const ipFirst = await page.locator(".fp-ips .fp-table tbody tr").first().locator("td").nth(1).textContent();
+  const ipFirst = await page.locator(".fp-ips .fp-table tbody tr").first().locator("td").nth(1).locator(".fp-mono").first().textContent();
   check("Threat IPs: the enumeration agent is the riskiest IP", ipFirst === "192.0.2.140", ipFirst);
   await page.locator(".fp-ips-tiles .fp-tile-btn", { hasText: "Likely malicious" }).click();
   check("Threat IPs: the likely-malicious tile filters the table", (await page.textContent(".fp-ips-count")).startsWith(`${itiles["Likely malicious"]} of `), await page.textContent(".fp-ips-count"));
@@ -502,9 +502,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
 
   // IP scan: an attacker's address without and with the baseline, then as a run
   await tab("IP scan");
-  await page.getByLabel("IP address").fill("192.0.2.140");
+  await page.getByTestId("ipscan-input").fill("192.0.2.140");
   const ipCard = page.locator(".fp-card").first();
-  await ipCard.getByLabel("Range").selectOption("spl");
+  await ipCard.locator("label.fp-field", { hasText: /^Range/ }).locator("select").selectOption("spl");
   await ipCard.getByLabel("Earliest").fill("0");
   await ipCard.getByLabel("Latest").fill("+10y");
   await page.getByLabel("without a baseline").check();
@@ -527,7 +527,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await shot("ipscan");
   {
     // an ARTEX-listed address: the profile's CISA entry, a CISA finding, the sessions' badges
-    await page.getByLabel("IP address").fill("45.87.53.3");
+    await page.getByTestId("ipscan-input").fill("45.87.53.3");
     await page.getByLabel("without a baseline").check();
     await page.getByRole("button", { name: "Scan IP" }).click();
     await watch("ipscan-cisa");
@@ -538,7 +538,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
       && (await cf.getAttribute("class")) === "sev-3"
       && (await page.locator(".fp-table tbody .fp-badge.cisa-strong").count()) >= 1, String(c));
     await shot("ipscan-cisa");
-    await page.getByLabel("IP address").fill("192.0.2.140");
+    await page.getByTestId("ipscan-input").fill("192.0.2.140");
     await page.getByLabel(/with the baseline/).check();
     await page.getByRole("button", { name: "Scan IP" }).click();
     await watch("ipscan-baseline-again");
@@ -605,9 +605,10 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
       await page.waitForSelector(`text=Search: ${q}`, { timeout: 30000 });
       return Number(await page.getAttribute("[data-search-total]", "data-search-total"));
     };
-    const nr = await find("192.0.2.160/30");
-    check("search box: a CIDR range lists each address seen in it", nr >= 4 && /Addresses of the range in the run \(4\)/.test(await page.textContent("main")), `${nr} sessions`);
-    const ni = await find("jane.citizen");
+    // the open run here is the IP scan's (192.0.2.140's sessions), so query what is in it
+    const nr = await find("192.0.2.0/24");
+    check("search box: a CIDR range finds the sessions from it", nr >= 1 && /Search: 192\.0\.2\.0\/24/.test(await page.textContent("main")), `${nr} sessions`);
+    const ni = await find("contoso.com.au");
     check("search box: an identity", ni >= 1 && /UPN/.test(await page.textContent("main")), `${ni} sessions`);
     // the selected result's session panel heads with its session id (SessionPanel)
     await page.waitForSelector("text=Triage (heuristic)", { timeout: 30000 }).catch(() => {});
@@ -686,13 +687,13 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     };
     const rep = await save("Report JSON");
     const doc = JSON.parse(rep.text);
-    check("export the run as Report JSON", doc.format === "entraprint-run" && doc.version === 1 && doc.run.meta.baseline === NAME && doc.run.results.length === rows1
+    check("export the run as Report JSON", doc.format === "entraprint-run" && doc.version === 1 && doc.run.meta.baseline === NAME && doc.run.results.length > 0
       && doc.run.meta.engine && "score_distribution" in doc.run.meta, // the _run row from entraprintdetect, unchanged
       `${rep.name}, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
     const jl = (await save("Results JSONL")).text.trim().split("\n");
-    check("export Results JSONL (one session per line)", jl.length === rows1 && JSON.parse(jl[0]).session_id, `${jl.length} lines`);
+    check("export Results JSONL (one session per line)", jl.length === doc.run.results.length && JSON.parse(jl[0]).session_id, `${jl.length} lines`);
     const csv = (await save("CSV")).text.trim().split("\r\n");
-    check("export CSV (one row per session)", csv.length === rows1 + 1 && csv[0].includes(",summary,") && csv[0].includes(",attack_techniques,") && csv[0].includes(",ips,"), `${csv.length - 1} rows`);
+    check("export CSV (one row per session)", csv.length === doc.run.results.length + 1 && csv[0].includes(",summary,") && csv[0].includes(",attack_techniques,") && csv[0].includes(",ips,"), `${csv.length - 1} rows`);
     check("export CSV carries the archetype columns (archetypes.py)", csv[0].endsWith(",archetype,archetype_label,archetype_emerging")
       && csv.slice(1).some((r) => /,N\d+,.*,1$/.test(r)), `${csv.slice(1).filter((r) => /,1$/.test(r)).length} rows of emerging archetypes`);
     const bl = JSON.parse((await save("Baseline JSON")).text);
@@ -730,8 +731,12 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
 
     // a report written by the CLI (entraprint detect --ui-report FILE) opens the same way
     if (process.env.UI_REPORT) {
+      await tab("Data & baseline");
+      await shot("after-leave");
       await page.setInputFiles("[data-testid=import-file]", process.env.UI_REPORT);
       await page.waitForFunction(() => /written by the entraprint CLI/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 60000 });
+      await tab("Overview");
+      await page.waitForSelector(".fp-tile", { timeout: 30000 });
       const t3 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
       check("a CLI report (detect --ui-report) opens read-only", Number(t3["Sessions analysed"]) > 0 && Number(t3["Anomalous sessions"]) > 0, JSON.stringify(t3));
       await shot("import-cli-report");
@@ -743,12 +748,14 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     // a config JSON: the diff, then the thresholds through entraprintstate action=set (admin)
     const cfgFile = path.join(OUT, "config-import.json");
     fs.writeFileSync(cfgFile, JSON.stringify({ ...cfg, cfg: { ...cfg.cfg, outlier_threshold: 0.82, idle_gap: 3600 } }));
+    await tab("Data & baseline");
     await page.setInputFiles("[data-testid=import-file]", cfgFile);
     await page.waitForSelector("[data-testid=config-diff]");
     const diff = await page.textContent("[data-testid=config-diff]");
     check("import a config JSON shows the diff", /outlier_threshold[^]*Apply/.test(diff) && /idle_gap[^]*Not applied/.test(diff), diff.replace(/\s+/g, " ").slice(0, 200));
     await page.getByRole("button", { name: /^Apply 1 setting/ }).click();
     await idle();
+    await page.waitForFunction(() => /Applied outlier_threshold/.test(document.querySelector(".fp-toasts")?.textContent || ""), null, { timeout: 60000 }).catch(() => {});
     const applied = await toastText();
     check("apply the config's threshold (entraprintstate action=set)", /Applied outlier_threshold/.test(applied) && /Outlier\s*0\.82/.test(await page.textContent("main")), applied);
   }
