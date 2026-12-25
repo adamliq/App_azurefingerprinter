@@ -542,6 +542,9 @@ Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: 
 with a sign-in from one IP, with or without the baseline. The graph has filters (session type,
 identity kind, risk, signal, IP / app / identity text, time) and exports a high-definition PNG or
 JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have a date and time picker.
+The Threat IPs tab ranks every client IP of the last run: sign-ins, failures, Entra blocks,
+new or returning against the baseline, anomalous sessions, ATT&CK, time to detect and to block,
+and a time lapse per IP. The same rows come from `entraprintdetect output=ips [min_risk=N]`.
 A fourth command reads a saved baseline and runs those steps:
     | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
@@ -552,7 +555,7 @@ By hand:
     `entraprint_base` earliest=-24h | fields _raw | entraprintdetect
 
 entraprintdetect options: baseline=<name>, recent=<seconds>, min_risk=<0-10>,
-outlier_threshold=<n>, cluster_threshold=<n>. The commands keep every session of the search
+outlier_threshold=<n>, cluster_threshold=<n>, output=alert|ui|ips. The commands keep every session of the search
 in memory on the search head: about 9 KB per record in testing (130 MB at the peak for 9,185
 records), so a month of a million sign-ins needs about 9 GB. Shorten the baseline window if
 that is too much. The baseline directory has the same files as the CLI's

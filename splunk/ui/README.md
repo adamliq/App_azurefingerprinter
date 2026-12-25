@@ -21,6 +21,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `sessionDetail` | the last run, or `\| entraprintstate action=session` for a baseline session |
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
 | `ipScan`, `openIpScanRun` | `` search `entraprint_base` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
+| Threat IPs (`run.x.ips`) | no call: the `ips` block of the last run (`_x:ips` rows, joined from parts by `buildRun`); the table's filters, re-binning and CSV are `src/app/ips.js`, the charts `src/ui/ipcharts.js`, the metrics and time lapse `src/ui/iptl.jsx` (also in the IP scan result) |
 | `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions`; the graph's filters are `filterSessions` and `buildGraph`'s `filter` (`src/app/graph.js`); its image export is `src/ui/graphExport.js` (`@sigma/export-image`, drawn with `devicePixelRatio` raised to the chosen scale) |
 
 | Path | What |

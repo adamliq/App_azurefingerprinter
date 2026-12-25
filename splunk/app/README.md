@@ -62,6 +62,14 @@ without a baseline, `entraprintdetect` stops with an error that says so. By hand
 `entity`, `display`, `kind`, `types`, `nn_score`, `own_history_score`, `cluster`,
 `cluster_identities`, `risk_score`, `verdict`, `summary`, `signals`, `catalogue`,
 `attack_techniques`, `recommended_actions`, `privileged`, `start` and `end`. Lists are multivalue fields.
+`output=ips` returns one row per client IP instead (Threat IPs), those with `threat_risk` at or
+above `min_risk`: `ip`, `threat_verdict`, `threat_risk`, `sign_ins`, `failures`, `blocked`,
+`identities`, `baseline`, `anomalous_sessions`, `attack_techniques`, `aggressiveness`,
+`time_to_detect`, `time_to_block`, `success_after_block` and more, with the whole row in `json`:
+
+```
+`entraprint_base` earliest=-24h | fields _raw | entraprintdetect output=ips min_risk=7
+```
 
 Notes:
 * **NumPy.** Splunk's Python 3.13 has none. The engine then runs its pure-Python vector code
@@ -93,6 +101,7 @@ runs it through Splunk searches as the logged-in user:
 | Anomalies | every anomaly (or every session) by risk, with filters and CSV/JSON export; for one session: the triage, ATT&CK and catalogue ids, recommended actions, key signals, the fingerprint, the nearest baseline sessions (any identity, own history, other identities), the sign-ins, the LLM prompt and a link to the raw events | `entraprintstate action=session` for a baseline neighbour |
 | Identity graph | identity → session → IP address and application, with failed sign-ins in red and CLUSTER members linked (sigma.js, ForceAtlas2 or columns). Filters: session type (anomalous, OUTLIER, CLUSTER, normal), identity kind, minimum risk, a signal, text in an IP, app, identity, location or network (an IP prefix such as `192.0.2.` works), failed sign-ins only, a session start window; hide the IP or app nodes, or keep only those shared by at least N identities. **Export image**: a high-definition PNG or JPEG of the graph, 1× to 8× the pixels on screen (as far as the GPU allows), of the current view or the whole graph, with the labels as on screen or every label, on the page colour or a transparent background, with a caption (scope, filters, counts, baseline, run) and the legend below | (the last run) |
 | IP scan | one IP address over a range: every session with a sign-in from it, kept whole, and what the IP itself did (sign-ins, identities, unknown account names tried, outcomes, error codes, apps, clients, networks, locations), with findings and a verdict for the IP. **With the baseline** the sessions are scored as Analyse scores them (OUTLIER, CLUSTER, nearest baseline) and open as a run in Overview and Anomalies; **without** it only the signals that need no history count, so it works before any baseline exists | `entraprintipscan ip= compare=t\|f` |
+| Threat IPs | every client IP of the run: tiles (client IPs, likely malicious, new vs the baseline, failures, blocks, malicious IPs blocked, median time to detect and to block, successes after a block) with the change between the window's halves, per-hour series, attack types, and a sortable, filterable table (verdict, sign-ins, failures, blocks, identities, baseline class, anomalous sessions, ATT&CK, pattern, time to detect and block). A row opens the IP's metrics and its time lapse: sign-ins by outcome per bucket with sessions active, Play / Step / scrubber, a table view and CSV; **Scan this IP** and **Show in graph** | (the last run: its `ips` block) |
 | Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
 | Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
 | Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |

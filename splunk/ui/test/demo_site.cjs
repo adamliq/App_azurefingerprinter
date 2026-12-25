@@ -189,6 +189,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("IP scan: the time lapse of the scanned IP", (await page.locator(".fp-ipscan-tl canvas").count()) === 1
       && new RegExp(`of ${tlRow.timeline.nb} buckets of 15 min have activity`).test(await page.textContent(".fp-ipscan-tl")));
     await shot("ipscan-timelapse");
+    await tab("Identity graph");
+    await idle();
+    check("the graph's text filter from Threat IPs is dropped once the graph is left", (await page.inputValue(".fp-graph-filters input[type=search]")) === "");
   }
 
   await tab("Data & baseline");

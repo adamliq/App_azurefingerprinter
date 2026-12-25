@@ -145,6 +145,51 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("baseline neighbour opens (entraprintstate action=session)", (await page.textContent(".fp-grid.split > .fp-card:nth-child(2)")).includes(nbId), nbId);
   await page.locator(".fp-table tbody tr.clickable").first().click();
 
+  // Threat IPs: the "ips" block of entraprintstate action=detect (rows _x:ips, in parts), the
+  // drawer with the metrics and time lapse, Scan this IP and Show in graph
+  await tab("Threat IPs");
+  await page.waitForSelector(".fp-ips-tiles", { timeout: 30000 });
+  await page.waitForTimeout(800);
+  const itiles = await page.$$eval(".fp-ips-tiles .fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+  check("Threat IPs: tiles (client IPs, likely malicious, new vs the page's baseline)", Number(itiles["Client IPs"]) > 20 && Number(itiles["Likely malicious"]) > 0
+    && Number(itiles["New vs baseline"]) > 0 && !/predates its IP history/.test(await page.textContent(".fp-ips")), JSON.stringify(itiles));
+  check("Threat IPs: series and attack-type charts", (await page.$$(".fp-ips canvas")).length >= 4);
+  const ipFirst = await page.locator(".fp-ips .fp-table tbody tr").first().locator("td").nth(1).textContent();
+  check("Threat IPs: the enumeration agent is the riskiest IP", ipFirst === "192.0.2.140", ipFirst);
+  await page.locator(".fp-ips-tiles .fp-tile-btn", { hasText: "Likely malicious" }).click();
+  check("Threat IPs: the likely-malicious tile filters the table", (await page.textContent(".fp-ips-count")).startsWith(`${itiles["Likely malicious"]} of `), await page.textContent(".fp-ips-count"));
+  await page.locator(".fp-ips-tiles .fp-tile-btn", { hasText: "Likely malicious" }).click();
+  await shot("threat-ips");
+  await page.fill(".fp-ips input[type=search]", "192.0.2.150");
+  await page.locator(".fp-ips .fp-table tbody tr").first().click();
+  const ipDlg = page.getByRole("dialog", { name: "Threat IP 192.0.2.150" });
+  await ipDlg.waitFor({ timeout: 30000 });
+  await page.waitForTimeout(800);
+  check("Threat IPs drawer: metrics and the time lapse", /Threat:/.test(await ipDlg.textContent()) && (await ipDlg.locator("canvas").count()) >= 1
+    && /buckets of .* have activity/.test(await ipDlg.textContent()));
+  await ipDlg.getByRole("button", { name: "Step forward" }).click();
+  check("time lapse: Step moves the cursor", (await ipDlg.locator(".fp-tl-readout").getAttribute("data-cursor")) === "1");
+  await shot("threat-ips-drawer");
+  await ipDlg.getByRole("button", { name: "Table" }).click();
+  const [tlDl] = await Promise.all([page.waitForEvent("download"), ipDlg.getByRole("button", { name: "Download CSV" }).click()]);
+  const tlFile = path.join(OUT, "timelapse.csv");
+  await tlDl.saveAs(tlFile);
+  const tlCsv = fs.readFileSync(tlFile, "utf8").split("\n");
+  check("time lapse: Table view and CSV download", tlCsv[0].startsWith("bucket_start_utc,") && tlCsv.length - 1 === await ipDlg.locator(".fp-timelapse tbody tr").count(), `${tlDl.suggestedFilename()} ${tlCsv.length - 1} buckets`);
+  await page.keyboard.press("Escape");
+  check("Threat IPs drawer: Esc closes it", (await page.getByRole("dialog").count()) === 0);
+  await page.locator(".fp-ips .fp-table tbody tr").first().click();
+  await page.getByRole("dialog").getByRole("button", { name: "Scan this IP" }).click();
+  await page.waitForSelector("text=Scan one IP address");
+  check("Scan this IP: pre-fills the IP scan tab", (await page.getByLabel("IP address").inputValue()) === "192.0.2.150");
+  await tab("Threat IPs");
+  await page.fill(".fp-ips input[type=search]", "192.0.2.150");
+  await page.locator(".fp-ips .fp-table tbody tr").first().click();
+  await page.getByRole("dialog").getByRole("button", { name: "Show in graph" }).click();
+  await idle();
+  check("Show in graph: sets the graph's text filter", (await page.inputValue(".fp-graph-filters input[type=search]")) === "192.0.2.150");
+  await tab("Overview"); // leaving the graph drops that filter: the graph checks below start unfiltered
+
   // graph
   await tab("Identity graph");
   await idle();
@@ -263,6 +308,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("IP scan with the baseline (OUTLIER / CLUSTER, nearest baseline)", v1 === "likely_malicious" && Number(ipTiles["Anomalous sessions"]) > 0 && /NN sim/.test(await page.textContent("main")), `${v1}, ${rows1} sessions, ${JSON.stringify(ipTiles)}`);
   await page.locator(".fp-table tbody tr.clickable").first().click();
   check("IP scan session detail", /Sign-ins from this IP/.test(await page.textContent(".fp-ipsession")));
+  check("IP scan: the time lapse of the scanned IP", (await page.locator(".fp-ipscan-tl canvas").count()) === 1 && /buckets of .* have activity/.test(await page.textContent(".fp-ipscan-tl")));
   await shot("ipscan");
   await page.getByRole("button", { name: "Open in Overview & Anomalies" }).click();
   await idle();

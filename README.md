@@ -247,7 +247,8 @@ None of them is flagged.
     then Analyse (or Re-score, or fold the clean sessions into the baseline). An IP scan tab
     looks at one IP address, with or without the baseline (`entraprintipscan`; on files,
     `entraprint ipscan LOG... --ip X [--state DIR]`), and the identity graph has filters and
-    exports as a high-definition PNG or JPEG. While each runs,
+    exports as a high-definition PNG or JPEG. A Threat IPs tab ranks every client IP of the
+    run, with its metrics and a time lapse (see [Threat IPs](#threat-ips) below). While each runs,
     the page shows the engine's step, count, rate and time left, and how long each step took.
     Its source is [`splunk/ui/`](splunk/ui/README.md);
   * an `entraprint_base` macro for your index and sourcetype;
@@ -272,6 +273,43 @@ None of them is flagged.
   Identity → Session → Resource, and Session → IP.
 * `entraprint export LOGS --out aggs.json` writes the session aggregates. `detect` and
   `baseline` accept that file in place of raw logs.
+
+### Threat IPs
+
+Every detection run (CLI `detect`, `entraprintdetect`, the page's Analyse) also writes a report
+block `ips`: one row per client IP of the window, from the raw sign-ins.
+
+* **Per IP:** sign-ins, successes, failures, interrupts; the identities and their kinds, and the
+  unknown account names tried; first and last seen, active days and hours; the networks,
+  locations, error codes, apps, resources and clients (legacy ones counted); the threat-list hit.
+* **Against the baseline:** *new*, *new in a known network* (its /24 or /48 was seen) or
+  *returning*. The baseline keeps a bounded IP history for this (`ext/ipseen.json`, 50,000 IPs
+  and 20,000 networks, oldest dropped first); a baseline built before it falls back to the
+  identities' successful IPs.
+* **Threat:** the IP's own verdict and score, computed exactly as the IP scan computes them,
+  and the worst verdict and highest risk of the anomalous sessions it brought (a session counts
+  unless the identity's history already has that IP). Its ATT&CK techniques and catalogue ids,
+  and whether it sprays (failures for 5 or more identities or names), is shared (5 or more
+  identities succeed: an office, VPN or proxy) or is focused.
+* **Response:** when entraprint, Identity Protection or the threat list first flagged it (time to
+  detect), when Entra first blocked it (50053 lockout, 50057 disabled, 53003 and the other
+  Conditional Access blocks; time to block), and the successful sign-ins and identities after
+  that first block.
+* **Time lapse:** each listed IP's sign-ins by outcome and error class, per bucket of 1 minute
+  to 1 day (at most 400 buckets), with the sessions active and the anomalous ones starting.
+
+The window has totals, per-hour or per-day series, and the change between its halves (or the
+previous day and the last). The rows are every anomalous IP plus the `Config.ips_top` (200)
+busiest others; the rest are summed as *other*.
+
+* CLI: `entraprint detect` prints the top threat IPs; the block is in the JSON report.
+* Splunk: `entraprintdetect output=ips [min_risk=N]` returns one row per IP (flat fields plus
+  the whole row in `json`).
+* Page: the **Threat IPs** tab, after Anomalies. Tiles, series charts and a sortable,
+  filterable table of the IPs; a row opens a drawer with the IP's metrics and its time lapse
+  (chart with a cursor, Play, Step, a scrubber, bucket size, a table view and a CSV download),
+  and buttons **Scan this IP** (the IP scan tab, pre-filled) and **Show in graph** (the graph's
+  text filter). The IP scan result shows the same time lapse.
 
 ## Tests
 
