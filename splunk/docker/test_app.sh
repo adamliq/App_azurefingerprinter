@@ -35,6 +35,19 @@ rest "$API/services/data/indexes" -d name=azure -o /dev/null
 docker cp "$PKG" "$NAME:/tmp/entraprint.spl"
 docker exec -u root "$NAME" chmod 644 /tmp/entraprint.spl
 rest "$API/services/apps/local" -d name=/tmp/entraprint.spl -d filename=true -d update=true -o /dev/null -w "app install: HTTP %{http_code}\n"
+# ES_STUB=1: also install the Enterprise Security stand-in (indexes notable, risk, threat_activity with
+# sample events, an ip_intel lookup, the notable macro chain) for page.cjs's ES context checks, then
+# restart so its indexes exist. Without it page.cjs checks the "not available" path.
+if [ -n "${ES_STUB:-}" ]; then
+  tar -C splunk/docker -czf "$WORK/entraprint_es_stub.tgz" entraprint_es_stub
+  docker cp "$WORK/entraprint_es_stub.tgz" "$NAME:/tmp/entraprint_es_stub.tgz"
+  docker exec -u root "$NAME" chmod 644 /tmp/entraprint_es_stub.tgz
+  rest "$API/services/apps/local" -d name=/tmp/entraprint_es_stub.tgz -d filename=true -d update=true -o /dev/null -w "ES stub install: HTTP %{http_code}\n"
+  rest -X POST "$API/services/server/control/restart" -o /dev/null || true
+  sleep 30
+  for _ in $(seq 1 60); do rest "$API/services/server/info" -o /dev/null -w "%{http_code}" | grep -q 200 && break; sleep 5; done
+  export ES_STUB
+fi
 
 python3 -m entraprint.cli synth --out "$WORK/demo"
 python3 splunk/docker/load.py "$WORK/demo/baseline.jsonl" "$WORK/demo/live.jsonl"

@@ -1,0 +1,2 @@
+{"risk_object": "192.0.2.140", "risk_object_type": "system", "risk_score": 80}
+{"risk_object": "jane.citizen@contoso.com.au", "risk_object_type": "user", "risk_score": 40}

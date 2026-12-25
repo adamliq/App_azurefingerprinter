@@ -3,6 +3,7 @@ import { Ctx } from "../app.jsx";
 import { Card, Empty, DataTable, Seg, TypeBadges, Verdict, Risk, SessionPanel } from "../components.jsx";
 import { fmtScore, fmtTime, fmtNum, download } from "../format.js";
 import { sigLabel } from "../signals.js";
+import { ContextPanel, EsCell, FeedLine, esSortKey, sessionValues } from "../escontext.jsx";
 
 export function AnomaliesView() {
   const { engine, env, run, status, focus, setFocus, toast, showGraph, setTab } = useContext(Ctx);
@@ -13,6 +14,14 @@ export function AnomaliesView() {
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
   const selected = focus.session;
+  // Splunk ES context of the run's scope (off by default): the "ES context" column
+  const [esCtx, setEsCtx] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    setEsCtx(null);
+    if (run) engine.call("runContext").then((c) => alive && setEsCtx(c), (e) => { if (alive) { setEsCtx(null); toast(`ES context: ${e.message}`, "warn"); } });
+    return () => { alive = false; };
+  }, [run?.at]);
 
   useEffect(() => {
     if (!selected) { setDetail(null); return; }
@@ -54,6 +63,7 @@ export function AnomaliesView() {
         .sort((a, b) => (b.severity || 0) - (a.severity || 0));
       return sg.length ? <span title={sg.map((x) => x.text || sigLabel(x.kind)).join("\n")}>{sigLabel(sg[0].kind)}{sg.length > 1 ? <span class="fp-muted"> +{sg.length - 1}</span> : ""}</span> : <span class="fp-muted">–</span>;
     } },
+    ...(esCtx?.enabled ? [{ key: "es", label: "ES context", sort: (r) => esSortKey(esCtx, r), render: (r) => <EsCell ctx={esCtx} row={r} /> }] : []),
   ];
 
   return (
@@ -75,12 +85,15 @@ export function AnomaliesView() {
         <p class="fp-small fp-muted" style={{ marginTop: "8px" }}>
           Thresholds for this run: OUTLIER &lt; {run.thresholds.outlier}, CLUSTER ≥ {run.thresholds.cluster}
           {status.cfg && (run.thresholds.outlier !== status.cfg.outlier_threshold || run.thresholds.cluster !== status.cfg.cluster_threshold) && ` - the baseline's thresholds are ${status.cfg.outlier_threshold} / ${status.cfg.cluster_threshold}; run detection again on Data & baseline to use them.`}
+          <FeedLine feed={run.esFeed} block={run.x?.escontext} />
         </p>
       </Card>
       <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
         {loading && !detail ? <div class="fp-muted">Loading…</div> : (
           <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
-                        onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))} />
+                        onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))}>
+            {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} />}
+          </SessionPanel>
         )}
       </Card>
     </div>

@@ -121,7 +121,7 @@ function Neighbours({ title, hits, onOpen }) {
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "unknown account (probe)", source: "source network" };
 
 /** Everything about one session: verdict, signals, fingerprint, vector-store neighbours, sign-in edges. */
-export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph }) {
+export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, children }) {
   if (!detail) return <Empty title="Select a session">Pick a row to see its fingerprint, key signals and nearest baseline sessions.</Empty>;
   const { doc, anomaly, neighbours, spl, collection } = detail;
   const a = anomaly?.analysis || doc?.analysis;
@@ -157,6 +157,7 @@ export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph }
           {a.recommended_actions?.length > 0 && <details class="fp-details"><summary>Recommended actions</summary><ul style={{ margin: "0 0 0 18px", padding: 0 }}>{a.recommended_actions.map((x, i) => <li key={i}>{x}</li>)}</ul></details>}
         </>
       )}
+      {children}
       <h3>Key signals</h3>
       {signals.length ? signals.map((s, i) => (
         <div class="fp-sig" key={i} title={SIGNAL_HELP[s.kind] || ""}>

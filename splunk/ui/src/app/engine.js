@@ -14,12 +14,16 @@
 //   sessionDetail       the last run (in memory), or | entraprintstate action=session
 //   query / tune        | entraprintstate action=query / action=tune
 //   setConfig (cfg)     | entraprintstate action=set (admin_all_objects)
+//   context, runContext Splunk ES context (escontext.js): notables, risk, threat_activity, ip_intel
+//                       of IPs and users, as the user; detect's ip_intel pre-pass reads
+//                       | entraprintstate action=ips and passes threat_ips="..." to action=detect
 //
 // The last run is kept in page memory only. Page preferences (base search,
 // baseline name, time ranges, theme) are kept in localStorage.
 import { SplunkClient, csrfFromCookie } from "../splunk/rest.js";
 import { buildGraph, columnsLayout, forceLayout } from "./graph.js";
 import { pca2, umapLayout, sparseStats } from "./project.js";
+import * as ES from "./escontext.js";
 
 const PREFS_KEY = "entraprint:prefs";
 const PROGRESS_TAG = "ENTRAPRINT_PROGRESS ";
@@ -95,6 +99,7 @@ export class EngineClient {
     this.vectors = null; // baseline vectors for the map: {key, rows}
     this.abort = null;
     this.sid = null;
+    this.es = { settings: ES.loadSettings(), gen: 0, store: null, fetcher: null };
   }
 
   async start() { return this; }
@@ -295,8 +300,11 @@ export class EngineClient {
     if (learn && !rescore) args += " learn=t";
     if (outlier !== undefined && outlier !== "" && outlier !== null) args += ` outlier_threshold=${Number(outlier)}`;
     if (cluster !== undefined && cluster !== "" && cluster !== null) args += ` cluster_threshold=${Number(cluster)}`;
+    const feed = await this.esFeed({ learn: learn && !rescore });
+    if (feed?.entries?.length) args += ` threat_ips=${q(feed.entries.join(","))}`;
     const rows = await this.state(args, { op: "detect", follow: true, phase: rescore ? "Re-scoring on the search head" : "Detecting on the search head" });
     const run = this.buildRun(rows);
+    run.esFeed = feed;
     if (rescore) run.summary.source = { ...run.summary.source, rescored: true };
     if (run.summary.learned) { this.vectors = null; this.log("info", `${run.summary.learned} clean sessions added to the baseline`); }
     return run;
@@ -335,6 +343,94 @@ export class EngineClient {
       },
     };
     return this.run;
+  }
+
+  // ---- Splunk ES context (escontext.js; DESIGN.md "Splunk ES context")
+  esFetcher() {
+    if (!this.env.inSplunk) throw new Error("Splunk ES context needs Splunk Web");
+    const f = this.es.fetcher || (this.es.fetcher = new ES.EsContextFetcher({ client: this.client, user: this.env.user, app: this.env.app }));
+    f.client = this.client; // a fresh CSRF token
+    return f;
+  }
+
+  m_contextSettings() {
+    return { settings: this.es.settings, probe: this.es.fetcher?.probed || null, inSplunk: !!this.env.inSplunk, demo: !!this.demo };
+  }
+
+  m_setContextSettings({ settings }) {
+    this.es.settings = ES.saveSettings({ ...this.es.settings, ...settings });
+    this.es.gen++;
+    this.es.store = null;
+    return this.m_contextSettings();
+  }
+
+  /** What the role can read (ES app, notable macro plan, indexes, ip_intel), cached 10 minutes */
+  async m_contextProbe({ force = false } = {}) {
+    return this.esFetcher().probe({ force });
+  }
+
+  /**
+   * The ES context of IPs and users (the session panel, the IP scan, the Anomalies column).
+   * Values are validated and capped (settings max_ips / max_users, with counters); looked-up
+   * values are kept for the page session until the settings change.
+   * -> {enabled, sources, ips: {ip: {nb, risk, ta, ti}}, users: {u: {nb, risk}}, cut, scored, es}
+   */
+  async m_context({ ips = [], users = [] } = {}) {
+    const s = this.es.settings;
+    if (!s.enabled) return { enabled: false };
+    const want = (arr, ok, max) => {
+      const v = [...new Set(arr.filter(ok))];
+      return [v.slice(0, max), Math.max(0, v.length - max)];
+    };
+    const [ip, ipCut] = want(ips.map(ES.canonIp), (x) => x && ES.isGlobal(x), s.max_ips);
+    const [us, usCut] = want(users, (u) => { try { ES.checkUser(u); return true; } catch { return false; } }, s.max_users);
+    const gen = this.es.gen;
+    const st = this.es.store && this.es.store.gen === gen ? this.es.store : (this.es.store = { gen, ips: new Map(), users: new Map(), sources: {}, plan: null, es: null });
+    const missIp = ip.filter((x) => !st.ips.has(x)), missUs = us.filter((x) => !st.users.has(x));
+    if (missIp.length || missUs.length) {
+      const r = await this.esFetcher().lookup({ ips: missIp, users: missUs, settings: s });
+      if (this.es.gen !== gen) return this.m_context({ ips, users });
+      for (const [k, v] of Object.entries(r.ips)) st.ips.set(k, { ...v, sources: r.sources });
+      for (const [k, v] of Object.entries(r.users)) st.users.set(k, { ...v, sources: r.sources });
+      st.sources = r.sources; st.plan = r.plan; st.es = r.es; st.at = r.at;
+    }
+    const rank = { error: 4, not_available: 3, partial: 2, ok: 1, off: 0 };
+    const sources = {};
+    for (const e of [...ip.map((x) => st.ips.get(x)), ...us.map((x) => st.users.get(x))]) {
+      for (const [n, v] of Object.entries(e?.sources || {})) if (!sources[n] || rank[v.status] > rank[sources[n].status]) sources[n] = v;
+    }
+    const pick = (m, keys) => Object.fromEntries(keys.map((k) => { const { sources: _s, ...rest } = m.get(k) || {}; return [k, rest]; }));
+    const feed = this.run?.x?.escontext?.feed;
+    return { enabled: true, gen, at: st.at, plan: st.plan, es: st.es, lookback_days: s.lookback_days, ti_mode: s.ti_mode,
+             sources: Object.keys(sources).length ? sources : st.sources, ips: pick(st.ips, ip), users: pick(st.users, us),
+             cut: { ips: ipCut, users: usCut }, scored: feed?.hit_ips || [], fed: this.run?.esFeed || null };
+  }
+
+  /** The run's scope (report block escontext: the anomalous IPs and users first) looked up at once */
+  async m_runContext() {
+    const sc = this.run?.x?.escontext?.scope;
+    if (!this.es.settings.enabled) return { enabled: false };
+    if (!sc) return { enabled: true, scope: null, sources: {}, ips: {}, users: {} };
+    const r = await this.m_context({ ips: sc.ips, users: sc.users });
+    return { ...r, scope: sc };
+  }
+
+  /** The ip_intel pre-pass of a detect run: the guarded entries for threat_ips=, or null */
+  async esFeed({ learn = false } = {}) {
+    const s = this.es.settings;
+    if (!s.enabled || s.ti_mode !== "feed" || !this.env.inSplunk) return null;
+    if (learn) { this.log("info", "Threat intel from ES is not fed to a learning run: a feed never reaches the baseline"); return { status: "off", reason: "learn", entries: [] }; }
+    try {
+      const rows = await this.state("action=ips", { phase: "Listing the window's IPs for ES threat intel" });
+      const w = JSON.parse(rows[0].json);
+      this._progress("detect", 0, 0, "Looking the window's IPs up in ES threat intel (ip_intel)");
+      const f = await this.esFetcher().feed({ window: w.ips, settings: s });
+      return { ...f, window_cut: w.cut };
+    } catch (e) {
+      if (e?.name === "AbortError") throw e;
+      this.log("warn", `ES threat intel not fed: ${ES.REASONS[ES.classify(e)] || e.message}`);
+      return { status: "error", reason: ES.classify(e), entries: [] };
+    }
   }
 
   m_clear({ what }) { if (what === "run" || what === "all") this.run = null; return {}; }

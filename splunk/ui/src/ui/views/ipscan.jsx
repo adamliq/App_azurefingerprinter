@@ -4,6 +4,7 @@ import { Card, CopyButton, DataTable, Risk, Tile, Timing, TypeBadges, Verdict } 
 import { fmtNum, fmtScore, fmtTime } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { TimeRange, whenText } from "./data.jsx";
+import { ContextPanel } from "../escontext.jsx";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe" };
 const kindsText = (k) => Object.entries(k || {}).map(([x, n]) => `${fmtNum(n)} ${KIND[x] || x}`).join(", ") || "–";
@@ -114,6 +115,7 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
           <dt>Error codes</dt><dd>{Object.entries(p.error_codes).map(([c, n]) => `${c} (${fmtNum(n)})`).join(", ") || "none"}</dd>
           <dt>Signals</dt><dd>{Object.entries(scan.signal_sessions || {}).slice(0, 12).map(([k, n]) => `${sigLabel(k)} (${fmtNum(n)})`).join(", ") || "none"}</dd>
         </dl>
+        <ContextPanel ips={[scan.ip]} title={`Splunk ES context of ${scan.ip}`} />
       </Card>
       <div class="fp-grid cols-2" style={{ gridTemplateColumns: "minmax(0, 3fr) minmax(0, 2fr)" }}>
         <Card title="Sessions with a sign-in from this IP" sub="Sorted by risk. The whole session is scored: its other IPs are the context of what came from this one.">

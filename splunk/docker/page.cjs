@@ -270,6 +270,58 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   const runTiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
   check("the IP's sessions open as the current run", Number(runTiles["Sessions analysed"]) === rows1, JSON.stringify(runTiles));
 
+  // Splunk ES context (DESIGN.md "Splunk ES context"): probes, then on; Analyse feeds ip_intel to
+  // the run (threat_ips=); the ES context column, the session panel and the IP scan show it. With
+  // ES_STUB=1 test_app.sh installs the stand-in app splunk/docker/entraprint_es_stub; without it
+  // every source must read "not available" with its reason, never 0.
+  {
+    const STUB = !!process.env.ES_STUB;
+    await tab("Settings");
+    const esCard = page.locator("[data-testid=es-settings]");
+    await esCard.getByRole("button", { name: "Check now" }).click();
+    await page.waitForSelector("[data-testid=es-probe-notables]", { timeout: 120000 });
+    const probe = await page.$$eval("[data-testid^=es-probe-]", (ds) => Object.fromEntries(ds.map((d) => [d.dataset.testid.slice(9), d.dataset.ok ?? d.textContent])));
+    const cardText = await esCard.textContent();
+    check(STUB ? "ES probes: the stub's notable and risk indexes, notable macro and ip_intel are readable" : "ES probes without ES: every source not available, with its reason",
+      STUB ? probe.notables === "1" && probe.risk === "1" && probe.intel === "1" && /resolves to index=notable/.test(probe.macro)
+        : probe.notables === "0" && probe.risk === "0" && probe.intel === "0" && /not available: your role cannot read the index/.test(cardText), JSON.stringify(probe));
+    await page.check("[data-testid=es-enabled]");
+    await esCard.locator("label", { hasText: "threat_activity" }).locator("input").check();
+    await page.click("[data-testid=es-save]");
+    await esCard.scrollIntoViewIfNeeded();
+    await shot("es-settings");
+
+    await tab("Data & baseline");
+    await page.getByLabel("fold clean sessions into the baseline afterwards").uncheck();
+    await page.getByRole("button", { name: "Analyse" }).click();
+    await idle(600000);
+    await tab("Anomalies");
+    await page.waitForSelector(".fp-table th:has-text('ES context')", { timeout: 120000 });
+    await page.waitForTimeout(1000);
+    const feed = (await page.textContent("[data-testid=es-feed]").catch(() => "")) || "";
+    check(STUB ? "Analyse feeds the stub's ip_intel entries to this run only (threat_ips=)" : "Analyse without ip_intel: nothing fed, and it says why",
+      STUB ? /fed to this run: [1-9]/.test(feed) && /\b[1-9]\d* sessions hit/.test(feed) : /not fed: the ip_intel lookup|not fed: your role/.test(feed), feed.trim());
+    const cells = await page.$$eval(".fp-es-cell", (cs) => cs.map((c) => c.dataset.es));
+    check("the ES context column", cells.length > 0 && (STUB ? cells.some((c) => /\d notables?/.test(c)) && cells.some((c) => /TI/.test(c))
+      : cells.every((c) => c === "–" || c === "not looked up")), [...new Set(cells)].slice(0, 6).join(" | "));
+    await page.locator(".fp-table tbody tr.clickable").first().click();
+    await page.waitForSelector("[data-testid=es-ctx]", { timeout: 120000 });
+    const st = await page.$$eval("[data-testid=es-ctx] [data-es-source]", (ls) => ls.map((l) => `${l.dataset.esSource}:${l.dataset.status}`));
+    check("ES context in the session panel", st.length === 4 && (STUB ? st.includes("notables:ok") && st.includes("ip_intel:ok") : st.every((x) => /not_available/.test(x))), st.join(", "));
+    await shot("es-anomalies");
+
+    await tab("IP scan");
+    await page.waitForSelector("[data-testid=es-ctx]", { timeout: 120000 });
+    const ipPanel = await page.textContent("[data-testid=es-ctx]");
+    check("ES context of the scanned IP", STUB ? /Access - Brute Force/.test(ipPanel) && /open/.test(ipPanel) && /ES risk 80/.test(ipPanel) && !/someone_else/.test(ipPanel)
+      : /not available/.test(ipPanel) && !/\b0 notables\b/.test(ipPanel), ipPanel.replace(/\s+/g, " ").slice(0, 160));
+    await shot("es-ipscan");
+
+    await tab("Settings");
+    await page.uncheck("[data-testid=es-enabled]");
+    await page.click("[data-testid=es-save]");
+  }
+
   // dark mode
   await page.click("button[title='Toggle light/dark']");
   await tab("Overview");
