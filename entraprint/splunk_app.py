@@ -539,6 +539,9 @@ Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: 
 with a sign-in from one IP, with or without the baseline. The graph has filters (session type,
 identity kind, risk, signal, IP / app / identity text, time) and exports a high-definition PNG or
 JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have a date and time picker.
+The graph's filters hide or dim (Dim keeps the layout and greys what does not match), with
+presets (Likely malicious, Suspicious or worse, Anomalous, CLUSTER members, Failed sign-ins,
+Workload identities), per-option counts, and a Table view of the shown nodes or links with CSV.
 A fourth command reads a saved baseline and runs those steps:
     | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)

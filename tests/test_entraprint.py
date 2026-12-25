@@ -1496,3 +1496,38 @@ def test_enrich_steps_blocks_and_state_ext(tmp_path):
     state.ext["demo"] = {"a": [1, 2]}
     state.save(tmp_path / "st")
     assert State.load(tmp_path / "st").ext == {"demo": {"a": [1, 2]}}
+
+
+def test_ui_rows_carry_what_the_graph_presets_and_table_need(tmp_path):
+    """The identity graph's Dim mode, presets and Table view run on the page from the
+    entraprintdetect output=ui session rows: they need the verdict and risk (anomalies), identity
+    kind, start, types and edges (with failed counts). On the synthetic tenant every preset matches something."""
+    import json as _json
+    from entraprint import enrich
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    from entraprint.uidata import ui_rows
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config()
+    state = build_baseline(base.aggs(cfg), cfg)
+    aggs = live.aggs(cfg)
+    report = enrich.finish(detect(aggs, state, detail=True), enrich.Context(cfg, state, aggs, live.signins))
+    rows = [_json.loads(r["json"]) for r in ui_rows(report, live, 0, "default")
+            if r["session_id"] != "_run" and not r["session_id"].startswith("_x:")]
+    assert rows
+    for r in rows:
+        assert {"session_id", "entity", "kind", "start", "types", "edges"} <= set(r)
+        # anomalies carry the triage; a normal session has none and the page reads it as benign, risk 0
+        assert ("analysis" in r) == bool(r["types"])
+        if r["types"]:
+            assert r["analysis"]["verdict"] in ("benign", "suspicious", "likely_malicious")
+            assert 0 <= r["analysis"]["risk_score"] <= 10
+    verdicts = {r["analysis"]["verdict"] for r in rows if r["types"]}
+    assert {"suspicious", "likely_malicious"} <= verdicts                       # Likely malicious, Suspicious or worse
+    assert any("CLUSTER" in r["types"] for r in rows)                           # CLUSTER members
+    assert any(r["types"] for r in rows)                                        # Anomalous
+    assert any(e.get("failed", 0) > 0 for r in rows for e in r["edges"])        # Failed sign-ins
+    assert {"sp", "mi"} & {r["kind"] for r in rows}                             # Workload identities

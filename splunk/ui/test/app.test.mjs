@@ -1,7 +1,8 @@
 // node --test test/  (npm test): the page's own computations, outside a browser.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildGraph, columnsLayout, forceLayout, sessionLabel } from "../src/app/graph.js";
+import { buildGraph, columnsLayout, forceLayout, sessionLabel, NO_FILTER, structFilter, activeCount, PRESETS, presetActive, applyPreset, filterCounts,
+  graphMatch, hideCounts, statusText, nodeRows, linkRows, NODE_COLS, LINK_COLS, toCsv, scopeSessions } from "../src/app/graph.js";
 import { exactKnn, pca2, sparseStats } from "../src/app/project.js";
 
 const edge = (ip, app, failed = 0) => ({ ip, asn: 13335, location: "Sydney, AU", app, resource: "Microsoft Graph", client: "Browser", sign_ins: 1 + failed, succeeded: 1, failed, interactive: 1, errors: {}, offset_s: 0 });
@@ -37,6 +38,75 @@ test("graph layouts place every node", () => {
     assert.equal(Object.keys(pos).length, g.nodes.length);
     for (const [x, y] of Object.values(pos)) assert.ok(Number.isFinite(x) && Number.isFinite(y));
   }
+});
+
+// verdicts and identity kinds for the dim / preset / table tests
+const run2 = { results: run.results.map((r, i) => ({ ...r, start: 1797242400 + i * 60, analysis: { verdict: ["likely_malicious", "benign", "suspicious", "suspicious", "benign"][i], risk_score: [8, 0, 4, 3, 0][i] },
+  risk: [8, 0, 4, 3, 0][i], kind: i === 3 ? "sp" : "user" })) };
+
+test("graph presets toggle their keys; Clear resets; active filters are counted", () => {
+  let f = applyPreset(NO_FILTER, "malicious");
+  assert.deepEqual(f.verdicts, ["likely_malicious"]);
+  assert.ok(presetActive(f, "malicious") && !presetActive(f, "suspicious") && !presetActive(f, "clear"));
+  f = applyPreset(f, "workload");
+  assert.deepEqual(f.kinds, ["sp", "mi"]);
+  assert.equal(activeCount(f), 2);
+  f = applyPreset(f, "malicious"); // pressed again: off, the other preset stays
+  assert.deepEqual(f.verdicts, []);
+  assert.ok(presetActive(f, "workload"));
+  assert.equal(activeCount({ ...f, from: 1, to: 2 }), 2); // a time window counts once
+  assert.ok(presetActive(applyPreset(f, "clear"), "clear"));
+  assert.deepEqual(PRESETS.map((p) => p[1]), ["Likely malicious", "Suspicious or worse", "Anomalous", "CLUSTER members", "Failed sign-ins", "Workload identities", "Clear"]);
+  assert.deepEqual(structFilter({ ...f, showApps: false }), { ...NO_FILTER, showApps: false });
+});
+
+test("graph filter counts per option over the scope", () => {
+  const c = filterCounts(scopeSessions(run2, "all"));
+  assert.deepEqual(c.type, { any: 5, anomalous: 3, OUTLIER: 3, CLUSTER: 2, normal: 2 });
+  assert.deepEqual(c.kinds, { user: 4, sp: 1 });
+  assert.deepEqual(c.verdicts, { likely_malicious: 1, benign: 2, suspicious: 2 });
+  assert.deepEqual(c.signals, [["novel_ip", 1]]);
+  assert.equal(c.failed, 1);
+});
+
+test("graph dim mode keeps every node and highlights the matching part", () => {
+  const all = buildGraph(run2, { scope: "all" });
+  const m = graphMatch(all, run2.results, { ...NO_FILTER, verdicts: ["likely_malicious"] });
+  // the one likely malicious session, its identity, its IP and its two apps
+  assert.deepEqual([...m.nodes].sort(), ["a:Outlook", "a:Teams", "i:a@contoso.com", "n:192.0.2.1", "s:a@contoso.com@20261214T100000Z"]);
+  assert.equal(m.counts.edges, 4); // owns + flow to the IP + two flows to apps
+  assert.equal(m.counts.nodesTotal, all.nodes.length);
+  assert.equal(m.counts.matched, 1);
+  assert.equal(m.counts.sessions, 5);
+  assert.equal(statusText(m.counts, { mode: "dim" }), `Highlighting 5 of ${all.nodes.length} nodes and 4 of ${all.edges.length} links · 1 of 5 sessions match`);
+  // hide: the same filter draws a smaller graph
+  const hid = buildGraph(run2, { scope: "all", filter: { verdicts: ["likely_malicious"] } });
+  assert.equal(hid.nodes.length, 5);
+  assert.equal(statusText(hideCounts(hid), { dropped: 2 }), "Showing 5 nodes and 4 links · 1 of 5 sessions match · 2 sessions in scope not drawn (max sessions)");
+  // workload identities
+  assert.equal(graphMatch(all, run2.results, applyPreset(NO_FILTER, "workload")).counts.matched, 1);
+});
+
+test("graph table rows and CSV", () => {
+  const all = buildGraph(run2, { scope: "all" });
+  const m = graphMatch(all, run2.results, { ...NO_FILTER, verdicts: ["likely_malicious"] });
+  const rows = nodeRows(all, m);
+  assert.equal(rows.length, 5);
+  const s = rows.find((r) => r.kind === "session");
+  assert.deepEqual([s.label, s.type, s.verdict, s.risk, s.start, s.links], ["a@contoso.com@20261214T100000Z", "OUTLIER", "Likely malicious", 8, "2026-12-14 10:00:00", 4]);
+  const every = nodeRows(all, m, { all: true });
+  assert.equal(every.length, all.nodes.length);
+  assert.equal(every.filter((r) => r.shown === "Dimmed").length, all.nodes.length - 5);
+  assert.equal(nodeRows(all).length, all.nodes.length);
+  const links = linkRows(all, m);
+  assert.equal(links.length, 4);
+  assert.ok(links.some((l) => l.kind === "signed in" && l.b === "192.0.2.1" && l.signIns === 4 && l.failed === 2));
+  assert.equal(linkRows(all).length, all.edges.length);
+  const csv = toCsv(NODE_COLS, rows).split("\r\n");
+  assert.equal(csv[0], "Kind,Label,Identity kind,Session type,Verdict,Risk,Start (UTC),Links,Shown");
+  assert.equal(csv.length, rows.length + 2);
+  assert.equal(toCsv([["a", "A"]], [{ a: "=cmd()" }, { a: 'x,"y"' }, { a: -3 }]), "A\r\n'=cmd()\r\n\"x,\"\"y\"\"\"\r\n-3\r\n");
+  assert.ok(toCsv(LINK_COLS, links).startsWith("From,From kind,Link,To,To kind,Sign-ins,Failed,Shown"));
 });
 
 // random sparse unit vectors

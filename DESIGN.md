@@ -767,3 +767,45 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
 * **Not ported.** fortiprint's in-browser engine and IndexedDB vector database. The entraprint
   page uses fortiprint's UI, but the engine runs as search commands on the search head (section 10).
   The aggregate format (`entraprint export`) is the intended interface for a Sentinel/KQL front end.
+
+## Identity graph: Dim mode, presets, filters panel and Table view
+
+Ported from webprint's graph filter bar and Table view (its `graphfilter.js` and
+`views/graph.jsx`), adapted to entraprint's identity → session → IP / app graph. Everything is
+on the page (`splunk/ui/src/app/graph.js`, unit-tested in `test/app.test.mjs`); no engine module,
+command or search changes, because each session row of `entraprintdetect output=ui` already
+carries the verdict, risk, start, identity kind, types and edges the filter needs.
+
+* **Two modes.** *Hide* is the 0.5.0 behaviour: `buildGraph` draws only the matching sessions and
+  lays them out again. *Dim* calls `buildGraph` with `structFilter(filter)`, the filter without its
+  session part (only *show IPs*, *show apps* and *shared by ≥ N*, which change what nodes exist),
+  so the layout is that of the whole scope. `graphMatch(data, results, filter)` then runs the same
+  `filterSessions` over the drawn sessions; a matching session lights up its identity (via `owns`)
+  and its IPs and apps (via `flow`), and a link is lit when both of its ends are. A change of the
+  session filter in Dim mode only re-greys the drawn graph; nothing is laid out again.
+* **Dimming is a graphology attribute** (`dimmed`, plus a lower `z`), not a sigma node state, so
+  the high-definition export (which renders the same graph again) carries it without copying
+  states. The export's caption adds the status line and the legend a "Filtered out (dimmed)" swatch.
+* **Status line.** Dim: "Highlighting N of M nodes and K of L links · X of Y sessions match"
+  (Y = the sessions drawn). Hide: "Showing N nodes and K links · X of Y sessions match" (Y = the
+  sessions in scope). Sessions the *max sessions* cap left out are counted after it.
+* **Presets** are filter patches (`PRESETS`): `verdicts` (a new filter key: the heuristic verdict),
+  `type`, `failedOnly` and `kinds: [sp, mi]`. Pressing one sets its keys and leaves the rest of the
+  filter; pressing it again resets only those keys. webprint's presets (CISA, confirmed outcome,
+  campaign, resource) have no counterpart in sign-in data; workload identities and failed
+  sign-ins are the Entra cuts analysts reach for first.
+* **Filters panel.** Collapsed by default behind "Filters (n active)" (a start/end window counts
+  once). `filterCounts` gives the number of sessions in scope, before filtering, per session type,
+  identity kind, verdict and signal, and with failed sign-ins.
+* **Table view.** `nodeRows` / `linkRows` list the shown nodes or links (Dim: the highlighted
+  ones; *list dimmed nodes too* adds the rest with Shown = Dimmed). The page renders at most 2,000
+  rows and says so; the CSV (`toCsv`, RFC 4180, formula-leading cells quoted) has every row. The
+  table is always offered and is the first view when WebGL2 is missing or `forced-colors: active`
+  (the canvas cannot follow the user's system colours). Unlike webprint it uses the existing
+  `DataTable` (sortable) rather than a virtual table, which is why the page cap exists.
+* **Not ported:** webprint's neighbour-depth and hide-isolated view options and its URL hash state.
+* **Fix:** failed-sign-in links are now red as the legend says (the colour read a field the graph
+  edges never had).
+* **Seams.** `graphMatch`, `filterCounts`, `PRESETS` and `nodeRows` take plain data, so a later
+  campaign or classification filter adds a filter key to `NO_FILTER` / `filterSessions` and, if
+  wanted, a preset entry.

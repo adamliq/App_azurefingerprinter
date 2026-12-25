@@ -22,6 +22,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
 | `ipScan`, `openIpScanRun` | `` search `entraprint_base` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
 | `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions`; the graph's filters are `filterSessions` and `buildGraph`'s `filter` (`src/app/graph.js`); its image export is `src/ui/graphExport.js` (`@sigma/export-image`, drawn with `devicePixelRatio` raised to the chosen scale) |
+| `graph` in Dim mode, presets, Table view | `graph` with `structFilter(filter)` (only the IP / app / shared-by options), then on the page `graphMatch` (which nodes and links to highlight), `statusText`, `PRESETS` / `applyPreset` / `presetActive`, `filterCounts` (the panel's counts), `nodeRows` / `linkRows` / `toCsv` (the Table view), all in `src/app/graph.js`; no new search |
 
 | Path | What |
 |---|---|
