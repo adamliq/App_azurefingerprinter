@@ -469,7 +469,7 @@ test("transfer: JSONL is one session per line; CSV has the key columns and defus
   assert.equal(lines.length, 2);
   assert.equal(JSON.parse(lines[0]).session_id, "a@contoso.com@20261214T100000Z");
   const csv = resultsCsv(openRun.results).trim().split("\r\n");
-  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id");
+  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa");
   assert.equal(csv.length, 3);
   assert.match(csv[1], /^2026-12-14T10:00:00Z,2026-12-14T11:00:00Z,a@contoso\.com,X,user,OUTLIER,likely_malicious,9,0\.5,0\.4,,OUTLIER session,'=new IP,SIN-001,T1078 Valid Accounts,192\.0\.2\.1; 198\.51\.100\.7,/);
   assert.match(csv[2], /,,normal,0,/);
@@ -547,4 +547,30 @@ test("transfer: config apply saves the thresholds first and nothing else when th
   const ok = await e.m_applyConfig({ rows });
   assert.deepEqual(ok.applied, ["detectEarliest", "outlier_threshold"]);
   assert.equal(e.settings.detectEarliest, "-7d@d");
+});
+
+import { threatIpRows } from "../src/app/lookup.js";
+import { filterIpRows, ipRowsCsv } from "../src/app/ips.js";
+
+test("integration: the search finds Threat IPs rows; their CISA and known patterns filter and export", () => {
+  const row = (ip, risk, extra = {}) => ({ ip, threat_risk: risk, threat_verdict: risk >= 7 ? "likely_malicious" : "benign", sign_ins: 3, failures: 1,
+    identity_list: [["Ann", "ann@contoso.com", "user", 3]], attack_types: [], asns: [64500], hosting: [], first: 0, last: 60, cisa: null, patterns: [], ...extra });
+  const run = { results: [], x: { ips: { rows: [row("192.0.2.140", 9, { cisa: { strength: "strong" }, patterns: [["Password spray", 2]] }), row("192.0.2.7", 2), row("198.51.100.1", 5)] } } };
+  assert.deepEqual(threatIpRows(run, checkSearch("192.0.2.0/24")).rows.map((r) => r.ip), ["192.0.2.140", "192.0.2.7"]);
+  assert.deepEqual(threatIpRows(run, checkSearch("198.51.100.1")).rows.map((r) => r.ip), ["198.51.100.1"]);
+  assert.equal(threatIpRows(run, checkSearch("ann@contoso")).rows.length, 3);
+  assert.deepEqual(threatIpRows({ results: [] }, checkSearch("192.0.2.1")), { rows: [], more: 0 });
+  assert.equal(lookup(run, "192.0.2.140").threatIps.rows[0].cisa.strength, "strong");
+  // the Threat IPs tab's own filter finds them by pattern name and by CISA strength
+  assert.deepEqual(filterIpRows(run.x.ips.rows, { q: "password spray" }).map((r) => r.ip), ["192.0.2.140"]);
+  assert.deepEqual(filterIpRows(run.x.ips.rows, { q: "cisa strong" }).map((r) => r.ip), ["192.0.2.140"]);
+  const csv = ipRowsCsv(run.x.ips.rows).split("\n");
+  assert.ok(csv[0].endsWith(",cisa,patterns") && csv[1].endsWith(",strong,Password spray"));
+});
+
+test("integration: the results CSV carries the top known pattern and the CISA strength", () => {
+  const r = { session_id: "s1", entity: "a@b", kind: "user", types: ["OUTLIER"], start: 0, end: 60, edges: [], signals: [],
+    analysis: { verdict: "suspicious", risk_score: 5 }, patterns: [{ name: "Password spray", score: 0.812, confidence: "high" }], cisa: { strength: "weak" } };
+  const lines = resultsCsv([r]).trim().split("\r\n");
+  assert.ok(lines[1].endsWith(",s1,\"Password spray (0.81, high)\",weak"));
 });

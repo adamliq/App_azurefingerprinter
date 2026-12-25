@@ -58,8 +58,9 @@ export function AnomaliesView() {
   const columns = [
     { key: "risk", label: "Risk", num: true, sort: (r) => r.analysis?.risk_score ?? r.risk ?? 0, render: (r) => <Risk score={r.analysis?.risk_score ?? r.risk ?? 0} /> },
     { key: "verdict", label: "Verdict", sort: (r) => r.analysis?.risk_score ?? -1, render: (r) => (r.analysis ? <Verdict verdict={r.analysis.verdict} /> : <span class="fp-muted">–</span>) },
-    { key: "types", label: "Type", sort: (r) => r.types.join(","), render: (r) => <TypeBadges types={r.types} /> },
-    { key: "cisa", label: "CISA", sort: (r) => ({ strong: 3, medium: 2, weak: 1 })[r.cisa?.strength] || 0, render: (r) => (r.cisa ? <CisaBadge cisa={r.cisa} /> : <span class="fp-muted">–</span>) },
+    // the CISA strength sits in the Type cell (its own column pushed "Top signal · pattern" out of the card)
+    { key: "types", label: "Type", sort: (r) => r.types.join(",") + (({ strong: 3, medium: 2, weak: 1 })[r.cisa?.strength] || 0),
+      render: (r) => <><TypeBadges types={r.types} />{r.cisa?.strength && <div><CisaBadge cisa={r.cisa} /></div>}</> },
     { key: "entity", label: "Identity", sort: (r) => r.display || r.entity, render: (r) => <span title={r.entity}>{r.display || r.entity}</span> },
     { key: "start", label: "Start (UTC)", render: (r) => fmtTime(r.start) },
     { key: "nn_score", label: "NN sim.", num: true, render: (r) => fmtScore(r.nn_score) },

@@ -5,6 +5,7 @@
 //   lookup(run, text)          the sessions that match, why, and (for an address) its neighbourhood;
 //                              `incomplete`: sessions whose capped index may hide a match
 //   rawSearch(found, base)     {spl, earliest, latest} for Splunk Search, or null
+//   threatIpRows(run, check)   the Threat IPs rows (run.x.ips) the query finds (lookup's threatIps)
 //
 // What a session offers to the search: its identity (UPN or sp:<id>), display name, session id,
 // and its `lookup` entry (entraprint/lookup.py: every IP, application name and app id, and a
@@ -123,7 +124,25 @@ export function lookup(run, text) {
     query: c.query, kind: c.kind, check: c, total: rows.length, rows: rows.slice(0, MAX_ROWS),
     identities: new Set(rows.map((x) => x.r.entity)).size, verdicts: verdicts(rows),
     anomalies: rows.filter((x) => x.r.types.length).length, addresses, neighbours, incomplete,
+    threatIps: threatIpRows(run, c),
   };
+}
+
+/**
+ * The run's Threat IPs rows (run.x.ips, entraprint/ipstats.py) a query finds: an address or range,
+ * the rows inside it; text, the rows whose identities match it (an identity's IPs). Riskiest first,
+ * at most MAX_THREAT_IPS; `more` counts the rest.
+ */
+export const MAX_THREAT_IPS = 20;
+export function threatIpRows(run, c) {
+  const all = run?.x?.ips?.rows || [];
+  if (!all.length || !c?.ok) return { rows: [], more: 0 };
+  const needle = c.kind === "text" ? c.query.toLowerCase() : "";
+  const hit = all.filter((r) => (c.kind === "text"
+    ? (r.identity_list || []).some((i) => String(i[0] || "").toLowerCase().includes(needle) || String(i[1] || "").toLowerCase().includes(needle))
+    : inCidr(c.net, r.ip)));
+  hit.sort((a, b) => b.threat_risk - a.threat_risk || b.sign_ins - a.sign_ins || (a.ip < b.ip ? -1 : 1));
+  return { rows: hit.slice(0, MAX_THREAT_IPS), more: Math.max(0, hit.length - MAX_THREAT_IPS) };
 }
 
 const q = (v) => `"${String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;

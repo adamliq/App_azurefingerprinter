@@ -331,7 +331,8 @@ export function GraphView() {
   // the Table view is always there; it opens first when the canvas cannot be drawn or cannot follow forced colours
   const [view, setView] = useState(() => (forced || !hasWebGL2() ? "table" : "graph"));
   const [mode, setMode] = useState("hide");
-  const [panel, setPanel] = useState(false);
+  // a filter from another tab (Search, Threat IPs: focus.graphFilter) opens the panel, so it shows what narrows the graph
+  const [panel, setPanel] = useState(() => !!focus.graphFilter);
   const [exporting, setExporting] = useState(false);
   const [filter, setFilter] = useState(() => ({ ...NO_FILTER, ...(focus.graphFilter || {}) }));
   const setF = (patch) => setFilter((f) => ({ ...f, ...patch }));

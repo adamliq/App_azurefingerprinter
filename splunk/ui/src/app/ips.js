@@ -24,7 +24,8 @@ export function filterIpRows(rows, { filter = "all", verdict = "any", q = "" } =
     if (verdict !== "any" && r.threat_verdict !== verdict) return false;
     if (!needle) return true;
     const hay = [r.ip, r.net, ...(r.asns || []).map((a) => `AS${a}`), ...(r.hosting || []), ...(r.locations || []).map((l) => l[0]),
-      ...(r.identity_list || []).flatMap((i) => [i[0], i[1]]), ...(r.attack_types || []).map((a) => a[0]), r.aggressiveness, r.baseline];
+      ...(r.identity_list || []).flatMap((i) => [i[0], i[1]]), ...(r.attack_types || []).map((a) => a[0]), r.aggressiveness, r.baseline,
+      ...(r.patterns || []).map((p) => p[0]), r.cisa?.strength ? `cisa ${r.cisa.strength}` : ""];
     return hay.some((x) => x && String(x).toLowerCase().includes(needle));
   });
 }
@@ -127,8 +128,9 @@ export function timelineCsv(binned) {
 export function ipRowsCsv(rows) {
   const cols = ["ip", "threat_verdict", "threat_risk", "verdict", "risk_score", "sign_ins", "successes", "failures", "interrupts", "blocked",
     "identities", "account_names_tried", "baseline", "aggressiveness", "sessions", "anomalous_sessions", "attack_types", "asns", "hosting",
-    "first", "last", "active_days", "time_to_detect", "time_to_block", "success_after_block", "ip_success_after_block"];
+    "first", "last", "active_days", "time_to_detect", "time_to_block", "success_after_block", "ip_success_after_block", "cisa", "patterns"];
   const v = (r, c) => (c === "attack_types" ? r.attack_types.map((a) => a[0]).join("; ") : c === "asns" ? r.asns.map((a) => `AS${a}`).join("; ")
+    : c === "cisa" ? r.cisa?.strength || "" : c === "patterns" ? (r.patterns || []).map((p) => p[0]).join("; ")
     : c === "hosting" ? r.hosting.join("; ") : c === "first" || c === "last" ? new Date(r[c] * 1000).toISOString() : r[c]);
   return [cols.join(","), ...rows.map((r) => cols.map((c) => csvCell(v(r, c))).join(","))].join("\n");
 }

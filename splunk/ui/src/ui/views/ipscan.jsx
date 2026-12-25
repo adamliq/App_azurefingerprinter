@@ -43,7 +43,7 @@ export function IpScanView() {
   const go = async () => {
     if (ipError) { toast(ipError, "error"); return; }
     await engine.call("setConfig", { settings: { ipScanIp: ip.trim(), ipScanEarliest: range.e, ipScanLatest: range.l, ipScanCompare: compare } });
-    const r = await runOp("ipScan", { ip, earliest: range.e, latest: range.l, compare: engine.demo ? true : compare }, { refreshAfter: false }).catch(() => null);
+    const r = await runOp("ipScan", { ip, earliest: range.e, latest: range.l, compare }, { refreshAfter: false }).catch(() => null);
     if (!r) return;
     setScan(r); setSel(r.sessions[0]?.session_id || null);
     toast(r.sessions.length ? `${fmtNum(r.sessions.length)} sessions with a sign-in from ${r.ip}` : `No sign-in from ${r.ip} in this time range`, r.sessions.length ? "info" : "warn");

@@ -2494,3 +2494,15 @@ def test_report_validator_refusals_match_the_page(tmp_path):
     assert out[0] == "ok"
     for (_, msg), got in zip(_BAD_REPORTS, out[1:]):
         assert msg in got, (msg, got)
+
+
+def test_threat_ips_rows_carry_cisa_and_known_patterns(tmp_path):
+    """Integration (wave 1): a Threat IPs row carries the IP's CISA ARTEX entry (ipscan.profile_of)
+    and the known patterns the analyst named in the anomalous sessions it brought."""
+    blk, state, live, aggs, base = _ips_run(tmp_path)
+    for r in blk["rows"]:
+        assert "cisa" in r and isinstance(r["patterns"], list) and r["patterns_more"] >= 0
+        named = __import__("collections").Counter(s["pattern"] for s in r["flagged"] if s["implicated"] and s["pattern"])
+        assert sum(n for _, n in r["patterns"]) <= sum(1 for s in r["flagged"] if s["pattern"]) + r["flagged_more"]
+        assert all(k in named or r["flagged_more"] for k, _ in r["patterns"])
+    assert any(r["patterns"] for r in blk["rows"])

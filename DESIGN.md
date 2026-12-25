@@ -1457,3 +1457,31 @@ What differs from webprint, and why:
   proxies, scanners, sensitive routes). entraprint's configuration is built into the baseline, so
   only the two thresholds can change on a built baseline.
 
+
+## Where the wave-1 features meet
+
+The known-pattern library, CISA ARTEX indicators, Threat IPs, the search box, Splunk ES context,
+the graph filters and export were built on separate branches; where they touch:
+
+- **Threat IPs rows** carry the IP's CISA ARTEX entry (`cisa`, from `ipscan.profile_of`) and the
+  known patterns the analyst named in the anomalous sessions the IP brought (`patterns`:
+  `[[name, sessions], ...]`, top 3, `patterns_more`); each flagged session lists its `pattern`.
+  The table shows a CISA badge under the address; the drawer shows both, then the IP's ES context
+  (`ContextPanel`), then the time lapse. The tab's filter finds rows by pattern name and by
+  "cisa strong"; its CSV has `cisa` and `patterns` columns; `entraprintdetect output=ips` has
+  `cisa_strength` and `patterns` fields.
+- **The session panel** reads, after triage: known patterns, CISA ARTEX indicators, ES context, in
+  the Anomalies tab and in the Search tab.
+- **The search box** also lists the run's Threat IPs rows the query finds (`lookup().threatIps`:
+  the rows inside an address or range; for text, those whose identities match), with their CISA
+  strength and named patterns; a row opens in the Threat IPs drawer.
+- **Export**: the Report JSON keeps every `run.x` block (patterns, cisa, ips, lookup,
+  escontext); `transfer.report_from_rows` joins the blocks `uidata.block_rows` cuts into parts, so
+  `detect --ui-report` writes them whole. The results CSV adds `top_pattern` and `cisa`.
+- **The IP scan's `_ipscan` row** is cut into parts like a long block (patterns, CISA and triage on
+  every session made it longer than Splunk's field limit); `engine.js scanHead` joins them.
+- **Graph**: a filter sent from another tab (Search, Threat IPs) opens the filters panel, so what
+  narrows the graph is in view. The anomalies table shows the CISA strength in the Type cell
+  rather than a column of its own, which pushed "Top signal · pattern" out of the card.
+- Not done: a graph preset for "a known pattern matched" (it needs a new filter key across the
+  panel, counts and presets).

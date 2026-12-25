@@ -64,7 +64,7 @@ export function runFileName(run, ext) {
 export const resultsJsonl = (run) => run.results.map((r) => JSON.stringify(plain(r))).join("\n") + (run.results.length ? "\n" : "");
 
 export const CSV_COLUMNS = ["start", "end", "identity", "display", "kind", "types", "verdict", "risk", "nn_score", "own_history_score",
-  "cluster", "summary", "signals", "catalogue", "attack_techniques", "ips", "session_id"];
+  "cluster", "summary", "signals", "catalogue", "attack_techniques", "ips", "session_id", "top_pattern", "cisa"];
 const iso = (t) => (isNum(t) ? new Date(t * 1000).toISOString().replace(/\.\d+Z$/, "Z") : "");
 /** a CSV cell; text that a spreadsheet would run as a formula (= + - @) is prefixed with ' */
 export function csvCell(v) {
@@ -84,6 +84,9 @@ export function resultsCsv(rows) {
       verdict: an.verdict || (r.types?.length ? "" : "normal"), risk: an.risk_score ?? 0, nn_score: r.nn_score, own_history_score: r.own_history_score,
       cluster: typeof r.cluster === "object" && r.cluster ? r.cluster.id : r.cluster, summary: an.summary, signals: (r.signals || []).map((s) => s.text),
       attack_techniques: an.attack_techniques, catalogue: an.catalogue || [...new Set((r.signals || []).flatMap((s) => s.catalogue || []))], ips, session_id: r.session_id,
+      // the best known-pattern match (patternrun.py) and the CISA ARTEX strength (cisa_report.py)
+      top_pattern: r.patterns?.[0] ? `${r.patterns[0].name} (${Number(r.patterns[0].score).toFixed(2)}, ${r.patterns[0].confidence})` : "",
+      cisa: r.cisa?.strength || "",
     };
     lines.push(CSV_COLUMNS.map((c) => csvCell(v[c])).join(","));
   }

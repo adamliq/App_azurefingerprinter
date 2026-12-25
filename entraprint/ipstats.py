@@ -523,7 +523,7 @@ def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen,
 
     # sessions with a sign-in from the IP; the anomalous ones and those the IP brought
     worst, threat = ("benign", 0), (verdict, risk)
-    techniques, catalogue = Counter(), Counter()
+    techniques, catalogue, named = Counter(), Counter(), Counter()
     flagged, implicated_n, detected = [], 0, []
     spans = []
     for a, f, l in sorted(sess, key=lambda s: (s[1], s[0].session_id)):
@@ -546,8 +546,11 @@ def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen,
                 techniques[t] += 1
             for c in res.get("catalogue", []):
                 catalogue[c] += 1
+            if res.get("pattern"):   # the known pattern the analyst named (patternrun, a PRE step)
+                named[res["pattern"]["name"]] += 1
         flagged.append({"session_id": a.session_id, "entity": a.entity, "display": a.display, "kind": a.kind,
-                        "start": f, "verdict": v[0], "risk": v[1], "types": an.get("types", []), "implicated": imp})
+                        "start": f, "verdict": v[0], "risk": v[1], "types": an.get("types", []), "implicated": imp,
+                        "pattern": (res.get("pattern") or {}).get("name")})
     flagged.sort(key=lambda s: (-VERDICT_RANK.get(s["verdict"], 0), -s["risk"], s["start"]))
 
     # time to detect: the IP's first sign-in to the earliest of: the first sign-in carrying a signal
@@ -596,6 +599,8 @@ def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen,
         "anomalous": bool(flagged) or verdict != "benign",
         "flagged": flagged[:SESSIONS_CAP], "flagged_more": max(0, len(flagged) - SESSIONS_CAP),
         "attack_types": att, "attack_types_more": att_more, "catalogue": cat, "catalogue_more": cat_more,
+        # the known patterns the analyst named in the anomalous sessions this IP brought, most first
+        "patterns": [[k, n] for k, n in named.most_common(3)], "patterns_more": max(0, len(named) - 3),
         "aggressiveness": aggr,
         "detected_at": det[0] if det else None, "detected_by": det[1] if det else None,
         "time_to_detect": round(det[0] - first, 1) if det else None,

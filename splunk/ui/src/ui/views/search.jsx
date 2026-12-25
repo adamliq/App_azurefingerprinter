@@ -3,6 +3,8 @@ import { Ctx } from "../app.jsx";
 import { Card, DataTable, Empty, Risk, SessionPanel, Tile, TypeBadges, Verdict } from "../components.jsx";
 import { fmtNum, fmtTime } from "../format.js";
 import { lookup, rawSearch, scannable } from "../../app/lookup.js";
+import { CisaBadge } from "../cisa.jsx";
+import { ContextPanel, sessionValues } from "../escontext.jsx";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe", source: "source network" };
 const KIND_LABEL = { ip: "IP address", cidr: "CIDR range", text: "text" };
@@ -26,7 +28,7 @@ function graphText(found) {
  * for an address, the other sessions of its /24 (/64). Nothing is computed: it reads the run.
  */
 export function SearchView() {
-  const { engine, env, run, status, toast, setFocus, setTab, searchQuery, search } = useContext(Ctx);
+  const { engine, env, run, status, toast, setFocus, setTab, searchQuery, search, openPattern } = useContext(Ctx);
   const found = useMemo(() => (searchQuery ? lookup(run, searchQuery) : null), [run, searchQuery]);
   const [sel, setSel] = useState(null);
   const [detail, setDetail] = useState(null);
@@ -105,6 +107,21 @@ export function SearchView() {
           </details>
         )}
       </Card>
+      {found.threatIps?.rows.length > 0 && (
+        <Card title="Threat IPs" sub={found.kind === "text" ? "The run's client IPs these identities signed in from, riskiest first." : "The run's client IPs in the query, riskiest first: open one in the Threat IPs tab."}>
+          <div data-testid="search-threat-ips"><DataTable rows={found.threatIps.rows} rowKey={(r) => r.ip} maxHeight={240}
+            onRowClick={(r) => { setFocus((f) => ({ ...f, ipsOpen: r.ip })); setTab("ips"); }} columns={[
+              { key: "ip", label: "IP", render: (r) => <span class="fp-mono">{r.ip}</span> },
+              { key: "threat_risk", label: "Risk", num: true, render: (r) => <Risk score={r.threat_risk} /> },
+              { key: "threat_verdict", label: "Verdict", render: (r) => <Verdict verdict={r.threat_verdict} /> },
+              { key: "sign_ins", label: "Sign-ins", num: true, render: (r) => `${fmtNum(r.sign_ins)}${r.failures ? ` (${fmtNum(r.failures)} failed)` : ""}` },
+              { key: "anomalous_sessions", label: "Anomalous", num: true },
+              { key: "cisa", label: "CISA", sort: (r) => r.cisa?.strength || "", render: (r) => (r.cisa ? <CisaBadge cisa={r.cisa} /> : <span class="fp-muted">–</span>) },
+              { key: "patterns", label: "Known patterns", sort: (r) => r.patterns?.[0]?.[0] || "", render: (r) => <span class="fp-small">{(r.patterns || []).map((p) => p[0]).join(", ") || "–"}</span> },
+            ]} /></div>
+          {found.threatIps.more > 0 && <p class="fp-small fp-muted">{fmtNum(found.threatIps.more)} more not listed.</p>}
+        </Card>
+      )}
       <div class="fp-grid cols-2" style={{ gridTemplateColumns: "minmax(0, 3fr) minmax(0, 2fr)" }}>
         <div class="fp-steps">
           <Card title="Matching sessions" sub="Most risky first. Click a session to open it.">
@@ -119,8 +136,10 @@ export function SearchView() {
           )}
         </div>
         <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
-          <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onOpen={setSel}
-            onShowGraph={(entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }} />
+          <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onOpen={setSel} onPattern={openPattern} cisaTable={run.x?.cisa?.table}
+            onShowGraph={(entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }}>
+            {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}
+          </SessionPanel>
         </Card>
       </div>
     </div>

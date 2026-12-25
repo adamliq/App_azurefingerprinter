@@ -6,6 +6,8 @@ import { Chart, rankedBarsOption, themeVars } from "../charts.jsx";
 import { download, fmtNum, fmtTime } from "../format.js";
 import { ipSeriesOption } from "../ipcharts.js";
 import { IpMetrics, IpTimelapse } from "../iptl.jsx";
+import { CisaBadge, CisaIp } from "../cisa.jsx";
+import { ContextPanel } from "../escontext.jsx";
 import { AGGR_LABEL, BASELINE_LABEL, delta, filterIpRows, fmtSpan, ipRowsCsv, ipsBlock } from "../../app/ips.js";
 
 /** "▲ +12 (+40%) vs first half": the arrow and the sign carry the direction, not colour alone. */
@@ -66,7 +68,8 @@ export function ThreatIpsView() {
   const th = themeVars();
   const columns = [
     { key: "threat_risk", label: "Risk", num: true, render: (r) => <Risk score={r.threat_risk} /> },
-    { key: "ip", label: "IP", sort: (r) => r.ip, render: (r) => <span class="fp-mono" title={`${r.asns.map((a) => `AS${a}`).join(", ")}${r.hosting.length ? ` · ${r.hosting.join(", ")}` : ""}`}>{r.ip}</span> },
+    { key: "ip", label: "IP", sort: (r) => r.ip, render: (r) => <><span class="fp-mono" title={`${r.asns.map((a) => `AS${a}`).join(", ")}${r.hosting.length ? ` · ${r.hosting.join(", ")}` : ""}`}>{r.ip}</span>
+      {r.cisa?.strength && <div><CisaBadge cisa={r.cisa} /></div>}</> },
     { key: "threat_verdict", label: "Verdict", sort: (r) => r.threat_risk + 100 * ({ likely_malicious: 2, suspicious: 1 }[r.threat_verdict] || 0), render: (r) => <Verdict verdict={r.threat_verdict} /> },
     { key: "sign_ins", label: "Sign-ins", num: true, render: (r) => fmtNum(r.sign_ins) },
     { key: "failures", label: "Failed", num: true, render: (r) => fmtNum(r.failures) },
@@ -191,16 +194,22 @@ function IpDrawer({ row, block, onClose }) {
           </div>
         </div>
         <IpMetrics row={row} block={block} />
+        {(row.cisa || row.patterns?.length > 0) && <dl class="fp-kv" data-testid="ip-drawer-context">
+          <CisaIp cisa={row.cisa} />
+          {row.patterns?.length > 0 && <><dt>Known patterns</dt><dd>{row.patterns.map(([n, k]) => `${n} (${fmtNum(k)})`).join(", ")}{row.patterns_more ? ` +${fmtNum(row.patterns_more)} more` : ""}
+            <span class="fp-muted fp-small"> · named by the analyst in the anomalous sessions this IP brought</span></dd></>}
+        </dl>}
+        <ContextPanel ips={[row.ip]} runScoped title={`Splunk ES context of ${row.ip}`} />
         <h3>Time lapse</h3>
         <IpTimelapse timeline={row.timeline} cols={block.timeline.cols} ip={row.ip} fileName={name} omitted={row.timeline_omitted} />
         {row.flagged.length > 0 && <>
           <h3>Anomalous sessions with a sign-in from it</h3>
           <table class="fp-table fp-small">
-            <thead><tr><th>Identity</th><th>First sign-in from it</th><th>Verdict</th><th class="num">Risk</th><th>Brought by this IP</th></tr></thead>
+            <thead><tr><th>Identity</th><th>First sign-in from it</th><th>Verdict</th><th class="num">Risk</th><th>Known pattern</th><th>Brought by this IP</th></tr></thead>
             <tbody>{row.flagged.map((s) => (
               <tr key={s.session_id} class="clickable" tabIndex={0} onClick={() => openSession(s.session_id)} onKeyDown={(e) => { if (e.key === "Enter") openSession(s.session_id); }}
                   title="Open in Anomalies">
-                <td>{s.display || s.entity}</td><td>{fmtTime(s.start)}</td><td><Verdict verdict={s.verdict} /></td><td class="num">{s.risk}</td><td>{s.implicated ? "yes" : <span class="fp-muted">no: the identity's own IP</span>}</td>
+                <td>{s.display || s.entity}</td><td>{fmtTime(s.start)}</td><td><Verdict verdict={s.verdict} /></td><td class="num">{s.risk}</td><td>{s.pattern || <span class="fp-muted">–</span>}</td><td>{s.implicated ? "yes" : <span class="fp-muted">no: the identity's own IP</span>}</td>
               </tr>))}
             </tbody>
           </table>

@@ -245,7 +245,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.getByRole("button", { name: "Show in graph" }).click();
     await idle();
     await page.waitForSelector(".fp-graph canvas");
-    const gtext = await page.inputValue("input[placeholder='e.g. 192.0.2. or Graph']").catch(() => "");
+    const gtext = await page.inputValue(".fp-graph-filters input[type=search]").catch(() => "");
     check("search: show in graph (text filter)", gtext === "192.0.2.140", gtext);
     // scan this IP: the IP scan tab, filled in; the demo answers the scans it holds
     await page.fill("[data-testid=search-box]", "192.0.2.140");
@@ -425,7 +425,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await shot("ipscan-timelapse");
     await tab("Identity graph");
     await idle();
-    check("the graph's text filter from Threat IPs is dropped once the graph is left", (await page.inputValue(".fp-graph-filters input[type=search]")) === "");
+    check("the graph's text filter from Threat IPs is dropped once the graph is left", /Filters \(0 active\)/.test(await page.locator(".fp-gf-bar").getByRole("button", { name: /Filters \(\d+ active\)$/ }).textContent()));
   }
 
   await tab("Data & baseline");
@@ -447,15 +447,15 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const rep = await save("Report JSON");
     const doc = JSON.parse(rep.text);
     check("export the run as Report JSON (versioned, with run.x blocks)", doc.format === "entraprint-run" && doc.version === 1 && /^\d+\.\d+\.\d+/.test(doc.engine)
-      && doc.exported_at && doc.run.results.length === 127 && doc.run.meta.baseline === "default" && typeof doc.run.blocks === "object" && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
+      && doc.exported_at && doc.run.results.length === 129 && doc.run.meta.baseline === "default" && ["patterns", "cisa", "ips", "lookup", "escontext"].every((k) => doc.run.blocks[k]) && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
       && doc.run.meta.engine && doc.run.meta.score_distribution, // the _run row as the engine sent it, not rebuilt
       `${rep.name} ${(rep.text.length / 1048576).toFixed(1)} MB, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
     const jl = await save("Results JSONL");
     const lines = jl.text.trim().split("\n");
-    check("export Results JSONL (one session per line)", lines.length === 127 && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
+    check("export Results JSONL (one session per line)", lines.length === 129 && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
     const csv = await save("CSV");
     const rows = csv.text.trim().split("\r\n");
-    check("export CSV (one row per session, key columns)", rows.length === 128 && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
+    check("export CSV (one row per session, key columns)", rows.length === 130 && rows[0].endsWith(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
     const bl = JSON.parse((await save("Baseline JSON")).text);
     check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === 710 && bl.sessions.length === 710, `${bl.sessions.length} sessions`);
     const cf = await save("Config JSON");
@@ -475,7 +475,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.waitForSelector(".fp-tiles");
     const t2 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
     const banner = await page.textContent("[data-testid=import-banner]");
-    check("import a Report JSON: it opens read-only with a banner", t2["Anomalous sessions"] === "70" && t2["Sessions analysed"] === "127"
+    check("import a Report JSON: it opens read-only with a banner", t2["Anomalous sessions"] === "72" && t2["Sessions analysed"] === "129"
       && banner.includes(`Imported report (read-only): ${rep.name}, analysed`) && /baseline\s*default/.test(banner), banner.replace(/\s+/g, " ").slice(0, 140));
     await shot("import-banner");
     await tab("Anomalies");
@@ -510,7 +510,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await page.setInputFiles("[data-testid=import-file]", process.env.UI_REPORT);
       await page.waitForFunction(() => /written by the entraprint CLI/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
       const t3 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
-      check("a CLI report (detect --ui-report) opens read-only", t3["Sessions analysed"] === "127", JSON.stringify(t3));
+      check("a CLI report (detect --ui-report) opens read-only", t3["Sessions analysed"] === "129", JSON.stringify(t3));
       await tab("Data & baseline");
     }
 
@@ -570,6 +570,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForTimeout(1000);
   await shot("overview-dark");
   await tab("Patterns");
+  // the IP scan checks reload the page (page.goto), which drops the pattern picked earlier: pick it again
+  if (!(await page.$("[data-testid=pattern-definition]"))) await page.locator("[data-testid=pattern-library] tbody tr", { hasText: "Device-code phishing" }).click();
   await page.waitForSelector("[data-testid=pattern-sessions] tbody tr");
   await shot("patterns-dark");
   await tab("Threat IPs");

@@ -118,7 +118,10 @@ def ip_row(r: dict) -> dict:
         "hosting": r["hosting"], "locations": [x for x, _ in r["locations"]], "first_seen": _iso(r["first"]),
         "last_seen": _iso(r["last"]), "active_days": r["active_days"], "time_to_detect": r["time_to_detect"],
         "time_to_block": r["time_to_block"], "success_after_block": r["success_after_block"],
-        "findings": [f["text"] for f in r["findings"]], "json": json.dumps(r, separators=(",", ":")),
+        "findings": [f["text"] for f in r["findings"]],
+        # the IP's CISA ARTEX hits (its own sign-ins) and the known patterns its sessions were named
+        "cisa_strength": (r.get("cisa") or {}).get("strength") or None, "patterns": [k for k, _ in r.get("patterns") or ()],
+        "json": json.dumps(r, separators=(",", ":")),
     }
 
 
