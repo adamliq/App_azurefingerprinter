@@ -31,7 +31,7 @@ function ConfigDiff({ preview, onApply, onClose }) {
   const n = preview.rows.filter((r) => r.action === "apply").length;
   return (
     <div class="fp-config-diff" data-testid="config-diff">
-      <h3>Config file <span class="fp-mono">{preview.file}</span>{preview.baseline ? <> (exported from baseline <b>{preview.baseline}</b>{preview.engine ? `, entraprint ${preview.engine}` : ""})</> : null}</h3>
+      <h3>Config file <span class="fp-mono fp-asis">{preview.file}</span>{preview.baseline ? <> (exported from baseline <b class="fp-asis">{preview.baseline}</b>{preview.engine ? `, entraprint ${preview.engine}` : ""})</> : null}</h3>
       <p class="fp-small fp-muted" style={{ margin: "0 0 6px" }}>
         {fmtNum(changed.length)} keys differ from what is in use, {fmtNum(preview.rows.length - changed.length)} are the same. Only the two thresholds (saved in the baseline, admin_all_objects) and the page's time ranges are applied; everything else is listed with the reason.
       </p>
@@ -81,7 +81,9 @@ export function ExportImportCard() {
   };
   const apply = async () => {
     const r = await runOp("applyConfig", { rows: preview.rows }).catch(() => null);
-    if (r) { toast(`Applied ${r.applied.join(", ")}`); setPreview(null); }
+    if (!r) return;
+    if (r.failed?.length) toast(`Nothing applied. ${r.failed.map((f) => `${f.key}: ${f.reason}`).join("; ")}`, "error");
+    else { toast(`Applied ${r.applied.join(", ")}`); setPreview(null); }
   };
 
   return (

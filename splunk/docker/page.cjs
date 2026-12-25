@@ -283,10 +283,11 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     };
     const rep = await save("Report JSON");
     const doc = JSON.parse(rep.text);
-    check("export the run as Report JSON", doc.format === "entraprint-run" && doc.version === 1 && doc.run.meta.baseline === NAME && doc.run.results.length === rows1,
+    check("export the run as Report JSON", doc.format === "entraprint-run" && doc.version === 1 && doc.run.meta.baseline === NAME && doc.run.results.length === rows1
+      && doc.run.meta.engine && "score_distribution" in doc.run.meta, // the _run row from entraprintdetect, unchanged
       `${rep.name}, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
     const csv = (await save("CSV")).text.trim().split("\r\n");
-    check("export CSV (one row per session)", csv.length === rows1 + 1 && csv[0].includes(",ips,"), `${csv.length - 1} rows`);
+    check("export CSV (one row per session)", csv.length === rows1 + 1 && csv[0].includes(",summary,") && csv[0].includes(",attack_techniques,") && csv[0].includes(",ips,"), `${csv.length - 1} rows`);
     const bl = JSON.parse((await save("Baseline JSON")).text);
     check("export the baseline (entraprintstate action=info, action=sessions)", bl.format === "entraprint-baseline" && bl.info.baseline === NAME && bl.sessions.length === bl.info.sessions && bl.sessions.length > 710, `${bl.sessions.length} sessions`);
     const cfg = JSON.parse((await save("Config JSON")).text);

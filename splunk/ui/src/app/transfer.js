@@ -25,10 +25,20 @@ export function envelope(format, version, body, now = Date.now()) {
 const DERIVED = new Set(["risk", "signal_kinds"]);
 const plain = (r) => { const o = {}; for (const k of Object.keys(r)) if (!DERIVED.has(k)) o[k] = r[k]; return o; };
 
-/** the "_run" row of a run the page holds (the imported one's own, else rebuilt from its summary) */
+/**
+ * the "_run" row of a run the page holds: the one buildRun parsed (run.meta, kept for every run, so
+ * engine, score_distribution and any key a later feature adds pass through unchanged), plus what the
+ * page added after it (the source and range, an IP scan's IP). Rebuilt from the summary only for a
+ * run object that has no meta.
+ */
 export function runMeta(run) {
-  if (run.meta) return run.meta;
   const s = run.summary || {};
+  if (run.meta) {
+    const m = { ...run.meta };
+    if (m.source == null && s.source) m.source = s.source;
+    if (m.ip == null && s.ip) m.ip = s.ip;
+    return m;
+  }
   const m = { baseline: run.baseline, records: s.records, skipped: s.skipped, sessions: s.sessions, anomalies: s.anomalies,
     thresholds: run.thresholds, at: run.at / 1000, learned: s.learned || 0, timing: s.timing || null, source: s.source || null };
   if (s.ip) m.ip = s.ip;
@@ -54,7 +64,7 @@ export function runFileName(run, ext) {
 export const resultsJsonl = (run) => run.results.map((r) => JSON.stringify(plain(r))).join("\n") + (run.results.length ? "\n" : "");
 
 export const CSV_COLUMNS = ["start", "end", "identity", "display", "kind", "types", "verdict", "risk", "nn_score", "own_history_score",
-  "cluster", "signals", "catalogue", "ips", "session_id"];
+  "cluster", "summary", "signals", "catalogue", "attack_techniques", "ips", "session_id"];
 const iso = (t) => (isNum(t) ? new Date(t * 1000).toISOString().replace(/\.\d+Z$/, "Z") : "");
 /** a CSV cell; text that a spreadsheet would run as a formula (= + - @) is prefixed with ' */
 export function csvCell(v) {
@@ -63,7 +73,7 @@ export function csvCell(v) {
   if (typeof v !== "number" && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
-/** one row per session (all sessions, or the anomalies only): the key columns */
+/** one row per session given (all sessions, the anomalies, or the rows a table shows): the key columns */
 export function resultsCsv(rows) {
   const lines = [CSV_COLUMNS.join(",")];
   for (const r of rows) {
@@ -72,8 +82,8 @@ export function resultsCsv(rows) {
     const v = {
       start: iso(r.start), end: iso(r.end), identity: r.entity, display: r.display, kind: r.kind, types: (r.types || []).join("+"),
       verdict: an.verdict || (r.types?.length ? "" : "normal"), risk: an.risk_score ?? 0, nn_score: r.nn_score, own_history_score: r.own_history_score,
-      cluster: typeof r.cluster === "object" && r.cluster ? r.cluster.id : r.cluster, signals: (r.signals || []).map((s) => s.text),
-      catalogue: an.catalogue || [...new Set((r.signals || []).flatMap((s) => s.catalogue || []))], ips, session_id: r.session_id,
+      cluster: typeof r.cluster === "object" && r.cluster ? r.cluster.id : r.cluster, summary: an.summary, signals: (r.signals || []).map((s) => s.text),
+      attack_techniques: an.attack_techniques, catalogue: an.catalogue || [...new Set((r.signals || []).flatMap((s) => s.catalogue || []))], ips, session_id: r.session_id,
     };
     lines.push(CSV_COLUMNS.map((c) => csvCell(v[c])).join(","));
   }
@@ -115,7 +125,12 @@ export function validateReport(doc, name = "the file") {
     need(typeof r.session_id === "string" && typeof r.entity === "string", `${where} has no session_id or entity`);
     need(isNum(r.start), `${where} has no start time`);
     need(Array.isArray(r.types) && Array.isArray(r.signals), `${where} has no types or signals`);
+    need(r.types.every((t) => typeof t === "string"), `${where}: a type is not a string`);
+    r.signals.forEach((sg, j) => need(isObj(sg) && typeof sg.kind === "string", `${where}: signal ${j + 1} is not an object with a kind`));
     need(isNum(r.nn_score), `${where} has no nn_score`);
+    need(r.edges == null || Array.isArray(r.edges), `${where}: edges is not a list`);
+    need(r.edges == null || r.edges.every(isObj), `${where}: an edge is not an object`);
+    need(r.cluster == null || isObj(r.cluster), `${where}: cluster is not an object`);
     if (r.types.length) need(isObj(r.analysis) && isNum(r.analysis.risk_score), `${where} is an anomaly without its analysis`);
   });
   return doc;
@@ -133,7 +148,7 @@ export function rowsFromReport(doc) {
   const rows = [{ session_id: "_run", json: JSON.stringify(meta) }];
   for (const [k, b] of Object.entries(blocks)) rows.push({ session_id: `_x:${k}`, json: JSON.stringify({ session_id: `_x:${k}`, block: b }) });
   for (const r of results) {
-    const s = { edges: [], vector: [], neighbours: null, end: r.start, ...r };
+    const s = { ...r, edges: r.edges ?? [], vector: r.vector ?? [], neighbours: r.neighbours ?? null, end: r.end ?? r.start };
     rows.push({ session_id: r.session_id, json: JSON.stringify(s) });
   }
   return rows;

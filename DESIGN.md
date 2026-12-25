@@ -776,7 +776,9 @@ step 9), adapted to a page whose engine runs on the Splunk search head.
 * **One file format, two writers.** A Report JSON is the parsed output of `entraprintdetect
   output=ui` (`uidata.ui_rows`) in a versioned envelope: `{format: "entraprint-run", version: 1,
   engine, exported_at, exported_by, label?, run: {meta, blocks, results}}`. `meta` is the `_run`
-  row, `blocks` the `_x:<name>` rows (`report["blocks"]`, the page's `run.x`), `results` the session
+  row (`buildRun` keeps it as `run.meta` for every run, live, demo or imported, so `engine`,
+  `score_distribution` and any key a later feature adds pass through; the page adds only the
+  `source` and an IP scan's `ip` when the row has none), `blocks` the `_x:<name>` rows (`report["blocks"]`, the page's `run.x`), `results` the session
   rows. The page writes it from the run it holds (`src/app/transfer.js` `reportFromRun`); the CLI
   writes it with `detect --ui-report FILE` (`entraprint/transfer.py` `report_from_rows`), on the
   same path as Splunk (parsed records, `detect(detail=True)`, `enrich.finish`). Opening a file goes
@@ -787,8 +789,13 @@ step 9), adapted to a page whose engine runs on the Splunk search head.
   check the format name, the version (newer than 1 is refused and says so), the size (64 MB, on
   the `File` before it is read), `meta.baseline` and `meta.at`, and per session the fields the page
   reads (`session_id`, `entity`, `start`, `types`, `signals`, `nn_score`; an anomaly needs its
-  `analysis.risk_score`). Errors name the file and the session. A pytest runs the page's validator
-  in Node on a report the CLI wrote, so the two cannot drift.
+  `analysis.risk_score`), and the shapes `buildRun` and the views rely on: every type is a string,
+  every signal an object with a string `kind`, `edges` (if present) a list of objects, `cluster`
+  null or an object. Numbers must be finite and not booleans in both. Errors name the file and the
+  session, so a hand-edited file fails with the reason, not a TypeError. Both validators are
+  checked against the same cases: pytest feeds each refused document to `validate_report` and, when
+  Node is installed, to `parseReport` (the test is skipped, and says so, without Node), and
+  expects the same reason.
 * **Read-only, by the engine, not only the buttons.** While a report is open `EngineClient.call`
   refuses the calls that would mix it with live Splunk data (`LIVE_CALLS`: `loadSplunk`,
   `buildBaseline`, `detect`, `tune`, `ipScan`, `openIpScanRun`; `setConfig` with thresholds), and
@@ -802,7 +809,14 @@ step 9), adapted to a page whose engine runs on the Splunk search head.
   Not applied, with the reason: session and signal settings (a baseline is built with them, so
   changing them means rebuilding), watch lists (CLI options at build time), the baseline name (chosen
   in Settings) and the base search (SPL from a file is never saved, it would run as the user).
-* **CSV.** One row per session, key columns first; cells that start with `= + - @` are prefixed
+* **Config apply is all or nothing.** The thresholds are saved first (`action=set`); the page
+  preferences are written only once that succeeds, so a non-admin user, a network error or a
+  report opened after the preview leaves nothing changed, and the page says which key failed and
+  why. The demo and read-only checks are made again at apply time.
+* **CSV.** One row per session, key columns first (start, end, identity, display, kind, types,
+  verdict, risk, nn_score, own_history_score, cluster, the triage summary, signals, catalogue, ATT&CK
+  techniques, IPs, session_id). Data > Export writes every session; the Anomalies tab's *Export
+  CSV* writes the rows its table shows, with its scope, type, search and risk filters; cells that start with `= + - @` are prefixed
   with `'` (CSV injection), numbers are left as they are. IPs come from the session's top 25 edges.
 
 What differs from webprint, and why:

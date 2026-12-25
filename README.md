@@ -287,8 +287,9 @@ The **Export and import** card on the Data tab (also in the static demo) saves:
   enrich steps), in a versioned envelope `{format: "entraprint-run", version: 1, engine,
   exported_at, run: {meta, blocks, results}}`; as **Results JSONL** (one session per line); or as
   **CSV** (one row per session: start, end, identity, kind, types, verdict, risk, NN score,
-  signals, catalogue ids, IPs). Text a spreadsheet would run as a formula is prefixed with `'`.
-  The Anomalies tab's *Export CSV* / *Export JSON* write the same files;
+  triage summary, signals, catalogue ids, ATT&CK techniques, IPs). Text a spreadsheet would run as
+  a formula is prefixed with `'`. The Anomalies tab's *Export JSON* writes the same Report JSON;
+  its *Export CSV* writes the rows its table shows, with its filters;
 * the baseline: `entraprintstate action=info` and the session list of `action=sessions`, as one
   JSON file (for reading and audit; a baseline is moved as its state directory);
 * the configuration: the baseline's effective settings and thresholds, and the page's

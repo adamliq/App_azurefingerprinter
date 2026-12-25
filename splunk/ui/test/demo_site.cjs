@@ -100,14 +100,15 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const rep = await save("Report JSON");
     const doc = JSON.parse(rep.text);
     check("export the run as Report JSON (versioned, with run.x blocks)", doc.format === "entraprint-run" && doc.version === 1 && /^\d+\.\d+\.\d+/.test(doc.engine)
-      && doc.exported_at && doc.run.results.length === 127 && doc.run.meta.baseline === "default" && typeof doc.run.blocks === "object" && /^entraprint-run-default-\d{12}\.json$/.test(rep.name),
+      && doc.exported_at && doc.run.results.length === 127 && doc.run.meta.baseline === "default" && typeof doc.run.blocks === "object" && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
+      && doc.run.meta.engine && doc.run.meta.score_distribution, // the _run row as the engine sent it, not rebuilt
       `${rep.name} ${(rep.text.length / 1048576).toFixed(1)} MB, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
     const jl = await save("Results JSONL");
     const lines = jl.text.trim().split("\n");
     check("export Results JSONL (one session per line)", lines.length === 127 && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
     const csv = await save("CSV");
     const rows = csv.text.trim().split("\r\n");
-    check("export CSV (one row per session, key columns)", rows.length === 128 && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",ips,"), rows[0]);
+    check("export CSV (one row per session, key columns)", rows.length === 128 && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
     const bl = JSON.parse((await save("Baseline JSON")).text);
     check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === 710 && bl.sessions.length === 710, `${bl.sessions.length} sessions`);
     const cf = await save("Config JSON");
@@ -149,6 +150,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const applyBtn = page.getByRole("button", { name: /^Apply \d+ setting/ });
     check("import a config JSON shows the diff, with what is not applied and why", /outlier_threshold/.test(diff) && /static demo cannot save thresholds/.test(diff)
       && /idle_gap[^]*fixed when the baseline is built/.test(diff) && /SPL from a file is never saved/.test(diff) && (await applyBtn.textContent()).includes("Apply 1 setting"), diff.replace(/\s+/g, " ").slice(0, 200));
+    const asis = await page.$$eval("[data-testid=config-diff] h3 .fp-asis", (els) => els.map((e) => [e.textContent, getComputedStyle(e).textTransform]));
+    check("the config diff shows the file and baseline names as they are", asis.length === 2 && asis.every(([, t]) => t === "none") && asis[0][0] === "config-import.json", JSON.stringify(asis));
     await page.locator("[data-testid=config-diff]").scrollIntoViewIfNeeded();
     await shot("config-diff");
     await applyBtn.click();
@@ -168,6 +171,18 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.getByRole("button", { name: "Leave imported report" }).click();
     await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
     check("leave the imported report", !(await page.getByRole("button", { name: "Auto-tune from baseline" }).isDisabled()));
+
+    // the Anomalies tab's CSV holds the rows its table shows, filters applied
+    await tab("Anomalies");
+    await page.locator(".fp-seg button", { hasText: "CLUSTER" }).first().click();
+    const shown = await page.$$eval(".fp-table tbody tr.clickable", (trs) => trs.length);
+    const [adl] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), page.getByRole("button", { name: "Export CSV" }).click()]);
+    const afile = path.join(OUT, adl.suggestedFilename());
+    await adl.saveAs(afile);
+    const arows = fs.readFileSync(afile, "utf8").trim().split("\r\n").slice(1);
+    check("Anomalies > Export CSV holds the filtered table's rows", arows.length === shown && shown > 0 && arows.every((r) => r.includes("CLUSTER")) && /filtered\.csv$/.test(afile), `${arows.length} rows, ${shown} shown`);
+    await page.locator(".fp-seg button", { hasText: "Any type" }).first().click();
+    await tab("Data & baseline");
   }
   await tab("Settings");
   await shot("settings");

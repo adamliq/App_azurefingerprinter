@@ -26,6 +26,7 @@ Pure Python; it imports only the package version. The validator is the Python tw
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 
@@ -76,6 +77,11 @@ class ReportError(ValueError):
     pass
 
 
+def _num(v) -> bool:
+    """a finite number, not a bool: the page's isNum"""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def _need(cond: bool, msg: str) -> None:
     if not cond:
         raise ReportError(msg)
@@ -96,8 +102,7 @@ def validate_report(doc, name: str = "the file") -> dict:
     meta = run.get("meta")
     _need(isinstance(meta, dict), f"{name}: the run has no meta")
     _need(isinstance(meta.get("baseline"), str), f"{name}: the run names no baseline")
-    _need(isinstance(meta.get("at"), (int, float)) and not isinstance(meta.get("at"), bool),
-          f"{name}: the run has no analysis time")
+    _need(_num(meta.get("at")), f"{name}: the run has no analysis time")
     blocks = run.get("blocks", {})
     _need(isinstance(blocks, dict), f"{name}: blocks is not an object")
     res = run.get("results")
@@ -106,12 +111,19 @@ def validate_report(doc, name: str = "the file") -> dict:
         where = f"{name}: session {i + 1}"
         _need(isinstance(r, dict), f"{where} is not an object")
         _need(isinstance(r.get("session_id"), str) and isinstance(r.get("entity"), str), f"{where} has no session_id or entity")
-        _need(isinstance(r.get("start"), (int, float)), f"{where} has no start time")
+        _need(_num(r.get("start")), f"{where} has no start time")
         _need(isinstance(r.get("types"), list) and isinstance(r.get("signals"), list), f"{where} has no types or signals")
-        _need(isinstance(r.get("nn_score"), (int, float)), f"{where} has no nn_score")
+        _need(all(isinstance(t, str) for t in r["types"]), f"{where}: a type is not a string")
+        for j, sg in enumerate(r["signals"]):
+            _need(isinstance(sg, dict) and isinstance(sg.get("kind"), str), f"{where}: signal {j + 1} is not an object with a kind")
+        _need(_num(r.get("nn_score")), f"{where} has no nn_score")
+        edges = r.get("edges")
+        _need(edges is None or isinstance(edges, list), f"{where}: edges is not a list")
+        _need(edges is None or all(isinstance(e, dict) for e in edges), f"{where}: an edge is not an object")
+        _need(r.get("cluster") is None or isinstance(r.get("cluster"), dict), f"{where}: cluster is not an object")
         if r["types"]:
             an = r.get("analysis")
-            _need(isinstance(an, dict) and isinstance(an.get("risk_score"), (int, float)),
+            _need(isinstance(an, dict) and _num(an.get("risk_score")),
                   f"{where} is an anomaly without its analysis")
     return doc
 

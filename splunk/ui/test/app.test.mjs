@@ -118,7 +118,7 @@ import { reportFromRun, parseReport, rowsFromReport, resultsJsonl, resultsCsv, c
 const sess = (id, types, extra = {}) => ({ session_id: id, entity: id.split("@20")[0], display: "X", kind: "user", start: Date.UTC(2026, 11, 14, 10) / 1000, end: Date.UTC(2026, 11, 14, 11) / 1000, types,
   nn_score: 0.5, own_history_score: 0.4, cluster: null, signals: [{ pillar: "novelty", kind: "novel_ip", severity: 2, text: "=new IP", catalogue: ["SIN-001"] }],
   edges: [edge("192.0.2.1", "Teams"), edge("192.0.2.1", "Outlook"), edge("198.51.100.7", "Teams")], vector: [[1, 0.5]], risk: 9, signal_kinds: ["novel_ip"],
-  ...(types.length ? { analysis: { risk_score: 9, verdict: "likely_malicious", catalogue: ["SIN-001"] } } : {}), ...extra });
+  ...(types.length ? { analysis: { risk_score: 9, verdict: "likely_malicious", catalogue: ["SIN-001"], summary: "OUTLIER session", attack_techniques: ["T1078 Valid Accounts"] } } : {}), ...extra });
 const openRun = { at: Date.UTC(2026, 11, 14, 12, 6), baseline: "default", thresholds: { outlier: 0.9, cluster: 0.97 }, x: { patterns: { n: 1 } },
   results: [sess("a@contoso.com@20261214T100000Z", ["OUTLIER"]), sess("b@contoso.com@20261214T100000Z", [])],
   summary: { records: 10, skipped: 0, sessions: 2, anomalies: 1, learned: 0, timing: null, source: { sid: "1" } } };
@@ -152,6 +152,15 @@ test("transfer: a Report JSON is refused with the reason", () => {
   assert.throws(bad((d) => { delete d.run.meta.baseline; }), /names no baseline/);
   assert.throws(bad((d) => { d.run.results[1].start = "x"; }), /session 2 has no start time/);
   assert.throws(bad((d) => { delete d.run.results[0].analysis; }), /session 1 is an anomaly without its analysis/);
+  assert.throws(bad((d) => { d.run.results[0].signals.push(null); }), /session 1: signal 2 is not an object with a kind/);
+  assert.throws(bad((d) => { d.run.results[0].types.push(3); }), /session 1: a type is not a string/);
+  assert.throws(bad((d) => { d.run.results[0].edges = null; d.run.results[1].edges = {}; }), /session 2: edges is not a list/);
+  assert.throws(bad((d) => { d.run.results[0].edges.push(null); }), /session 1: an edge is not an object/);
+  assert.throws(bad((d) => { d.run.results[0].cluster = "c1"; }), /session 1: cluster is not an object/);
+  assert.throws(bad((d) => { d.run.results[0].nn_score = true; }), /session 1 has no nn_score/);
+  // edges: null is allowed and defaults to [] (it must not override the default)
+  const nul = JSON.parse(JSON.stringify(good)); nul.run.results[0].edges = null;
+  assert.deepEqual(JSON.parse(rowsFromReport(parseReport(JSON.stringify(nul))).find((r) => r.session_id === nul.run.results[0].session_id).json).edges, []);
   assert.throws(() => parseReport("{}", "big.json", MAX_BYTES + 1), /the limit is/);
   assert.equal(kindOf(good), "run");
 });
@@ -161,9 +170,9 @@ test("transfer: JSONL is one session per line; CSV has the key columns and defus
   assert.equal(lines.length, 2);
   assert.equal(JSON.parse(lines[0]).session_id, "a@contoso.com@20261214T100000Z");
   const csv = resultsCsv(openRun.results).trim().split("\r\n");
-  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,signals,catalogue,ips,session_id");
+  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id");
   assert.equal(csv.length, 3);
-  assert.match(csv[1], /^2026-12-14T10:00:00Z,2026-12-14T11:00:00Z,a@contoso\.com,X,user,OUTLIER,likely_malicious,9,0\.5,0\.4,,'=new IP,SIN-001,192\.0\.2\.1; 198\.51\.100\.7,/);
+  assert.match(csv[1], /^2026-12-14T10:00:00Z,2026-12-14T11:00:00Z,a@contoso\.com,X,user,OUTLIER,likely_malicious,9,0\.5,0\.4,,OUTLIER session,'=new IP,SIN-001,T1078 Valid Accounts,192\.0\.2\.1; 198\.51\.100\.7,/);
   assert.match(csv[2], /,,normal,0,/);
   assert.equal(csvCell(-0.5), "-0.5");
   assert.equal(csvCell("-cmd"), "'-cmd");
@@ -193,4 +202,50 @@ test("transfer: a config JSON is compared and only safe keys are applied", () =>
   assert.throws(() => parseConfig(JSON.stringify(reportFromRun(openRun, {})), "r.json"), /a report, not a config/);
   const wild = configDiff({ cfg, settings }, { cfg: { outlier_threshold: 7 }, page: { detectLatest: "now | delete" } });
   assert.deepEqual(wild.map((r) => r.action), ["skip", "skip"]);
+});
+
+import { EngineClient } from "../src/app/engine.js";
+const rowsOf = (meta, results, blocks = {}) => [{ session_id: "_run", json: JSON.stringify(meta) },
+  ...Object.entries(blocks).map(([k, b]) => ({ session_id: `_x:${k}`, json: JSON.stringify({ block: b }) })),
+  ...results.map((r) => ({ session_id: r.session_id, json: JSON.stringify(r) }))];
+
+test("transfer: a live run's Report JSON keeps the _run row as the engine sent it", () => {
+  const e = new EngineClient({});
+  const meta = { baseline: "default", at: 1765713960, records: 10, skipped: 0, sessions: 2, anomalies: 1, thresholds: { outlier: 0.9, cluster: 0.97 },
+    engine: "9.9.9", score_distribution: { p50: 0.95 }, future_key: { a: [1] } };
+  const { risk, signal_kinds, ...plainSess } = sess("a@contoso.com@20261214T100000Z", ["OUTLIER"]);
+  const run = e.buildRun(rowsOf(meta, [plainSess], { patterns: { n: 1 } }), { sid: "1", range: ["-24h@h", "now"] });
+  const doc = reportFromRun(run, { version: "0.5.1" });
+  assert.equal(doc.run.meta.engine, "9.9.9");
+  assert.deepEqual(doc.run.meta.score_distribution, { p50: 0.95 });
+  assert.deepEqual(doc.run.meta.future_key, { a: [1] });
+  assert.deepEqual(doc.run.meta.source, { sid: "1", range: ["-24h@h", "now"] }); // the page's source, as the row had none
+  e.m_importReport({ text: JSON.stringify(doc), name: "r.json" });
+  assert.equal(e.imported.engine, "0.5.1");
+  assert.deepEqual(reportFromRun(e.run, {}).run.meta.future_key, { a: [1] });
+  // a malformed file is refused with the reason, not a TypeError from buildRun
+  const bad = JSON.parse(JSON.stringify(doc)); bad.run.results[0].signals.push(null);
+  assert.throws(() => e.m_importReport({ text: JSON.stringify(bad), name: "b.json" }), /b\.json: session 1: signal 2/);
+});
+
+test("transfer: config apply saves the thresholds first and nothing else when they fail", async () => {
+  const e = new EngineClient({});
+  const before = e.settings.detectEarliest;
+  const rows = [{ scope: "page", key: "detectEarliest", imported: "-7d@d", action: "apply" },
+                { scope: "cfg", key: "outlier_threshold", imported: 0.85, action: "apply" }];
+  e.state = async () => { throw new Error("admin_all_objects required"); };
+  const r = await e.m_applyConfig({ rows });
+  assert.deepEqual(r.applied, []);
+  assert.deepEqual(r.failed.map((f) => f.key), ["outlier_threshold", "detectEarliest"]);
+  assert.match(r.failed[0].reason, /admin_all_objects/);
+  assert.equal(e.settings.detectEarliest, before);
+  e.demo = true; // checked again here, whatever the preview said
+  await assert.rejects(e.m_applyConfig({ rows }), /static demo/);
+  assert.equal(e.settings.detectEarliest, before);
+  e.demo = false;
+  e.state = async () => [{ ok: "1" }];
+  e.refreshInfo = async () => {};
+  const ok = await e.m_applyConfig({ rows });
+  assert.deepEqual(ok.applied, ["detectEarliest", "outlier_threshold"]);
+  assert.equal(e.settings.detectEarliest, "-7d@d");
 });

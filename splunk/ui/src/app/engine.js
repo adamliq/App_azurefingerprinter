@@ -337,6 +337,7 @@ export class EngineClient {
     const at = meta.at * 1000;
     source = source || { ...(meta.source || {}), range: this.datasets.live?.source?.range };
     this.run = {
+      meta, // the "_run" row as the engine sent it: a Report JSON exports it unchanged (transfer.js runMeta)
       at, baseline: meta.baseline, results, anomalies, thresholds: meta.thresholds, score_hist: hist, x,
       summary: {
         at, baseline: meta.baseline, records: meta.records, skipped: meta.skipped, sessions: results.length, anomalies: anomalies.length,
@@ -455,16 +456,27 @@ export class EngineClient {
   }
 
   // ---- export and import (transfer.js; DESIGN.md "Export and import")
-  /** the open run as a file: format json (Report JSON), jsonl (one session per line) or csv; scope all|anomalies */
-  m_exportRun({ format = "json", scope = "all" } = {}) {
+  /**
+   * the open run as a file: format json (Report JSON, always the whole run), jsonl (one session per
+   * line) or csv; scope all|anomalies; ids (optional): only these sessions, in this order (what a
+   * filtered table shows; the Anomalies tab passes them)
+   */
+  m_exportRun({ format = "json", scope = "all", ids = null } = {}) {
     const run = this.run;
     if (!run) throw new Error("No run to export: analyse a window or open a report first");
     if (format === "json") {
       const doc = reportFromRun(run, { version: PAGE_VERSION, label: this.imported?.file });
       return { name: runFileName(run, "json"), text: JSON.stringify(doc), mime: "application/json" };
     }
-    if (format === "jsonl") return { name: runFileName(run, "jsonl"), text: resultsJsonl(run), mime: "application/x-ndjson" };
-    if (format === "csv") return { name: runFileName(run, scope === "anomalies" ? "anomalies.csv" : "csv"), text: resultsCsv(scope === "anomalies" ? run.anomalies : run.results), mime: "text/csv" };
+    let rows = scope === "anomalies" ? run.anomalies : run.results;
+    let suffix = scope === "anomalies" ? "anomalies." : "";
+    if (Array.isArray(ids)) {
+      const byId = new Map(run.results.map((r) => [r.session_id, r]));
+      rows = ids.map((id) => byId.get(id)).filter(Boolean);
+      suffix += "filtered.";
+    }
+    if (format === "jsonl") return { name: runFileName(run, `${suffix}jsonl`), text: resultsJsonl({ results: rows }), mime: "application/x-ndjson" };
+    if (format === "csv") return { name: runFileName(run, `${suffix}csv`), text: resultsCsv(rows), mime: "text/csv" };
     throw new Error(`unknown export format ${format}`);
   }
 
@@ -474,7 +486,6 @@ export class EngineClient {
     const meta = doc.run.meta;
     const keep = this.imported ? this.beforeImport : this.run;
     this.buildRun(rowsFromReport(doc), meta.source || { imported: true });
-    this.run.meta = meta;
     if (meta.ip) this.run.summary.ip = meta.ip;
     this.beforeImport = keep;
     this.imported = { file: name, at: meta.at * 1000, baseline: meta.baseline, engine: doc.engine || "", exported_at: doc.exported_at || null,
@@ -511,11 +522,27 @@ export class EngineClient {
     return { file: name, baseline: doc.baseline || null, engine: doc.engine || "", rows };
   }
 
-  /** apply the rows previewConfig marked "apply": thresholds via action=set, page preferences here */
+  /**
+   * apply the rows previewConfig marked "apply". The thresholds go first (action=set): only when
+   * they are saved, or there are none, are the page preferences written, so a failure leaves
+   * nothing half-applied. The demo and read-only checks are made again here, not trusted from a
+   * preview that may be stale. -> {applied: [key], failed: [{key, reason}]}
+   */
   async m_applyConfig({ rows }) {
-    const { cfg, settings } = configPatch(rows || []);
+    const todo = (rows || []).filter((r) => r.action === "apply");
+    const { cfg, settings } = configPatch(todo);
+    const keys = (scope) => todo.filter((r) => r.scope === scope).map((r) => r.key);
+    const failed = [];
+    if (cfg) {
+      const why = this.demo ? "the static demo cannot save thresholds" : this.imported ? "an imported report is open (read-only)" : "";
+      if (why) throw new Error(`Nothing applied: ${why}. Compare the file again.`);
+      try { await this.m_setConfig({ cfg }); } catch (e) {
+        for (const key of keys("cfg")) failed.push({ key, reason: e.message });
+        for (const key of keys("page")) failed.push({ key, reason: "not applied either, as the thresholds failed: apply the file again once they can be saved" });
+        return { applied: [], failed };
+      }
+    }
     if (settings) this.m_setConfig({ settings });
-    if (cfg) await this.m_setConfig({ cfg });
-    return { applied: (rows || []).filter((r) => r.action === "apply").map((r) => r.key) };
+    return { applied: todo.map((r) => r.key), failed };
   }
 }

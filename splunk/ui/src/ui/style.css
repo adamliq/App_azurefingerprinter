@@ -181,4 +181,5 @@
 .fp-export-row > .fp-row { flex-wrap: nowrap; }
 .fp-export-row .fp-btn { white-space: nowrap; }
 .fp-config-diff { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); }
+.fp-card h3 .fp-asis { text-transform: none; letter-spacing: 0; } /* file and baseline names are case-sensitive */
 .fp-root .fp-good { color: var(--good-text); }

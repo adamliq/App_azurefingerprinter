@@ -37,9 +37,10 @@ export function AnomaliesView() {
 
   if (!run) return <Empty title="No detection run yet">Analyse recent sign-ins on <button class="fp-link" type="button" onClick={() => setTab("data")}>Data &amp; baseline</button>.</Empty>;
 
-  // the same files as Data > Export (transfer.js): CSV of what the table shows (anomalies or all sessions), Report JSON
+  // the same files as Data > Export (transfer.js): the CSV holds the rows the table shows (scope, type,
+  // search and risk filters applied); the Report JSON is always the whole run
   const exportRun = async (format) => {
-    const r = await engine.call("exportRun", { format, scope });
+    const r = await engine.call("exportRun", format === "csv" ? { format, scope, ids: rows.map((x) => x.session_id) } : { format });
     download(r.name, r.text, r.mime);
   };
 
@@ -62,7 +63,7 @@ export function AnomaliesView() {
       <Card title={scope === "anomalies" ? `Anomalies (${fmtNum(rows.length)})` : `Sessions (${fmtNum(rows.length)})`}
             sub="Sorted by heuristic risk. The verdict is entraprint's heuristic triage of the key signals, computed on the search head; copy the LLM prompt from a session for a second opinion."
             actions={<>
-              <button class="fp-btn sm" type="button" onClick={() => exportRun("csv")}>Export CSV</button>
+              <button class="fp-btn sm" type="button" title="The rows this table shows, with its filters, as CSV" onClick={() => exportRun("csv")}>Export CSV</button>
               <button class="fp-btn sm" type="button" title="The whole run as Report JSON: it opens again, read-only, on the Data tab" onClick={() => exportRun("json")}>Export JSON</button>
             </>}>
         <div class="fp-row" style={{ marginBottom: "10px" }}>

@@ -21,8 +21,8 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `sessionDetail` | the last run, or `\| entraprintstate action=session` for a baseline session |
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
 | `ipScan`, `openIpScanRun` | `` search `entraprint_base` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
-| `exportRun`, `importReport`, `leaveImport` | on the page (`src/app/transfer.js`): the run as Report JSON (`entraprint-run` v1), JSONL or CSV; a Report JSON reopened read-only (`LIVE_CALLS` refused until `leaveImport`) |
-| `exportBaseline`, `exportConfig`, `previewConfig`, `applyConfig` | `\| entraprintstate action=info` and `action=sessions` as one JSON; the baseline's `cfg` and the page preferences as JSON; a config JSON compared (`configDiff`) and its safe keys applied (`action=set` for the thresholds) |
+| `exportRun`, `importReport`, `leaveImport` | on the page (`src/app/transfer.js`): the run as Report JSON (`entraprint-run` v1), JSONL or CSV (`ids`: only those sessions, as a filtered table shows them); a Report JSON reopened read-only (`LIVE_CALLS` refused until `leaveImport`) |
+| `exportBaseline`, `exportConfig`, `previewConfig`, `applyConfig` | `\| entraprintstate action=info` and `action=sessions` as one JSON; the baseline's `cfg` and the page preferences as JSON; a config JSON compared (`configDiff`) and its safe keys applied, all or nothing (`action=set` for the thresholds first, then the page preferences; returns `{applied, failed: [{key, reason}]}`) |
 | `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions`; the graph's filters are `filterSessions` and `buildGraph`'s `filter` (`src/app/graph.js`); its image export is `src/ui/graphExport.js` (`@sigma/export-image`, drawn with `devicePixelRatio` raised to the chosen scale) |
 
 | Path | What |

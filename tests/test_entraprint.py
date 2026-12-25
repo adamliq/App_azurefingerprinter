@@ -1553,3 +1553,77 @@ def test_report_from_rows_keeps_blocks_and_config_doc():
         report_from_rows(rows[1:])
     c = config_doc(Config().to_dict(), "default")
     assert c["format"] == "entraprint-config" and c["cfg"]["outlier_threshold"] == 0.9 and c["page"] == {}
+
+
+_BAD_REPORTS = [  # (mutation, message): each refused by transfer.py validate_report and transfer.js parseReport alike
+    (lambda x: x.update(format="webprint-run"), "not an entraprint report"),
+    (lambda x: x.update(version=2), "newer entraprint"),
+    (lambda x: x.update(format="entraprint-config"), "a config JSON"),
+    (lambda x: x["run"].pop("meta"), "the run has no meta"),
+    (lambda x: x["run"]["meta"].update(at=True), "no analysis time"),
+    (lambda x: x["run"].update(blocks=[]), "blocks is not an object"),
+    (lambda x: x["run"]["results"][0].pop("start"), "session 1 has no start"),
+    (lambda x: x["run"]["results"][0].update(start=True), "session 1 has no start"),
+    (lambda x: x["run"]["results"][0].update(nn_score=False), "session 1 has no nn_score"),
+    (lambda x: x["run"]["results"][0]["signals"].append(None), "session 1: signal 2 is not an object with a kind"),
+    (lambda x: x["run"]["results"][0]["signals"].append({"text": "no kind"}), "signal 2 is not an object with a kind"),
+    (lambda x: x["run"]["results"][0]["types"].append(3), "session 1: a type is not a string"),
+    (lambda x: x["run"]["results"][0].update(edges={"ip": "1.2.3.4"}), "session 1: edges is not a list"),
+    (lambda x: x["run"]["results"][0].update(edges=[None]), "session 1: an edge is not an object"),
+    (lambda x: x["run"]["results"][0].update(cluster="c1"), "session 1: cluster is not an object"),
+    (lambda x: x["run"]["results"][0].pop("analysis"), "session 1 is an anomaly without its analysis"),
+]
+
+
+def _small_report():
+    from entraprint.transfer import report_from_rows
+    s = {"session_id": "s1", "entity": "e", "start": 1, "types": ["OUTLIER"], "nn_score": 0.5,
+         "signals": [{"kind": "new_country", "text": "new country"}], "edges": [{"ip": "1.2.3.4"}],
+         "cluster": None, "analysis": {"risk_score": 6, "verdict": "suspicious"}}
+    rows = [{"session_id": "_run", "json": json.dumps({"baseline": "b", "at": 1.0, "engine": "x", "extra_key": [1]})},
+            {"session_id": "s1", "json": json.dumps(s)}]
+    return report_from_rows(rows)
+
+
+def test_report_validator_refusals_python():
+    import copy
+    from entraprint.transfer import ReportError, validate_report
+    good = _small_report()
+    validate_report(copy.deepcopy(good))
+    for mut, msg in _BAD_REPORTS:
+        bad = copy.deepcopy(good)
+        mut(bad)
+        with pytest.raises(ReportError, match=msg):
+            validate_report(bad, "f.json")
+    bad = copy.deepcopy(good)
+    bad["run"]["results"][0]["nn_score"] = float("nan")  # json.loads accepts NaN; JSON.parse does not
+    with pytest.raises(ReportError, match="no nn_score"):
+        validate_report(bad, "f.json")
+
+
+def test_report_validator_refusals_match_the_page(tmp_path):
+    """The same bad files are refused by the page's validator (transfer.js) with the same reasons."""
+    import copy
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed: the page's validator cannot be run")
+    good = _small_report()
+    docs = [good]
+    for mut, _ in _BAD_REPORTS:
+        bad = copy.deepcopy(good)
+        mut(bad)
+        docs.append(bad)
+    f = tmp_path / "docs.json"
+    f.write_text(json.dumps(docs))
+    js = Path(__file__).resolve().parents[1] / "splunk" / "ui" / "src" / "app" / "transfer.js"
+    code = (f"import {{ parseReport }} from {json.dumps(js.as_uri())};"
+            f"import {{ readFileSync }} from 'node:fs';"
+            f"const out = JSON.parse(readFileSync({json.dumps(str(f))}, 'utf8')).map((d) => {{"
+            f"  try {{ parseReport(JSON.stringify(d), 'f.json'); return 'ok'; }} catch (e) {{ return e.message; }} }});"
+            f"console.log(JSON.stringify(out));")
+    out = json.loads(subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, text=True, check=True).stdout)
+    assert out[0] == "ok"
+    for (_, msg), got in zip(_BAD_REPORTS, out[1:]):
+        assert msg in got, (msg, got)
