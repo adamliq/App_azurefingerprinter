@@ -170,7 +170,7 @@ def _step(report: dict, ctx: enrich.Context) -> None:
     block = {"version": VERSION, "scope": scope(rows, ips_of),
              "feed": {"entries": len(feed), "sha256": feed_sha256(feed) if feed else None,
                       "static_entries": ctx.data.get("ti_static", len(ctx.cfg.threat_ips)),
-                      "hit_ips": [], "hit_sessions": 0}}
+                      "hit_ips": [], "hit_ips_cut": 0, "hit_sessions": 0}}
     if feed:
         all_ips = sorted({ip for v in ips_of.values() for ip in v})
         hit = set(_hits(all_ips, feed))

@@ -1549,7 +1549,7 @@ def test_escontext_block_and_run_scoped_feed(tmp_path):
     r = enrich.finish(detect(aggs, state, detail=True), enrich.Context(cfg, state, aggs, live.signins))
     blk = r["blocks"]["escontext"]
     assert blk["version"] == 1 and blk["feed"] == {"entries": 0, "sha256": None, "static_entries": 0,
-                                                   "hit_ips": [], "hit_sessions": 0}
+                                                   "hit_ips": [], "hit_ips_cut": 0, "hit_sessions": 0}
     sc = blk["scope"]
     assert sc["ips"] and sc["users"] and sc["ips_cut"] == 0 and sc["anomalous_ips"] <= len(sc["ips"])
     assert all(E.is_global(__import__("ipaddress").ip_address(x)) for x in sc["ips"])

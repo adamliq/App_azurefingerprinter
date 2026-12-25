@@ -48,6 +48,29 @@ test("SPL: only validated values reach a search; notable plans; owners become cl
     "/en-GB/app/SplunkEnterpriseSecuritySuite/incident_review?earliest=913600&latest=1086400&search=event_id%3Dabc%40%40notable%40%401");
   assert.equal(ES.incidentReviewUrl({ eventId: "x\" onclick=1" }), null);
   assert.equal(ES.clean("a\u202eb\u0000c"), "a b c");
+  // Entra B2B guest UPNs carry #EXT#: valid, and quoted in SPL
+  const guest = "jane_fabrikam.com#EXT#@contoso.onmicrosoft.com";
+  assert.equal(ES.checkUser(guest), guest);
+  assert.ok(ES.riskSpl({ users: [guest] }).includes(`risk_object="${guest}"`));
+  assert.throws(() => ES.checkUser('a#"@x.com'), /user principal/);
+});
+
+test("summarize: one notable naming several values counts once; non-canonical IPs; past the kept identities", () => {
+  const src = { notables: { status: "ok" }, risk: { status: "ok" } };
+  const it = (id, open) => ({ n: 1, open: open ? 1 : 0, closed: open ? 0 : 1, unknown: 0, keys: [[id, open ? 1 : 0]] });
+  const ctx = { enabled: true, sources: src, ips: { "198.51.100.7": { nb: it("a", 1) }, "198.51.100.8": { nb: it("a", 1) }, "2001:db8::1": { nb: it("b", 0) } },
+    users: { "a@x.com": { nb: it("a", 1) } } };
+  assert.deepEqual(ES.summarize(ctx, ["198.51.100.7", "198.51.100.8"], ["a@x.com"]).nb, 1);
+  assert.equal(ES.summarize(ctx, ["198.51.100.7", "198.51.100.8"], ["a@x.com"]).open, 1);
+  const sm = ES.summarize(ctx, ["2001:DB8:0:0:0:0:0:1", "198.51.100.7"], []);
+  assert.deepEqual([sm.looked, sm.nb, sm.open], [true, 2, 1]);
+  // a value with more notables than kept identities adds the rest as they are
+  ctx.ips["198.51.100.9"] = { nb: { n: 3, open: 2, closed: 1, unknown: 0, keys: [["a", 1]] } };
+  assert.deepEqual([ES.summarize(ctx, ["198.51.100.7", "198.51.100.9"], []).nb, ES.summarize(ctx, ["198.51.100.7", "198.51.100.9"], []).open], [3, 2]);
+  // notables without an event id: time and rule
+  const by = ES.notablesByValue([{ _time: "5", ep_rule: "r", src: "198.51.100.7", user: "a@x.com" }], ["198.51.100.7", "a@x.com"], "raw");
+  assert.deepEqual(by["198.51.100.7"].keys, [["5|r", -1]]);
+  assert.equal(ES.summarize({ enabled: true, sources: src, ips: { "198.51.100.7": { nb: by["198.51.100.7"] } }, users: { "a@x.com": { nb: by["a@x.com"] } } }, ["198.51.100.7"], ["a@x.com"]).nb, 1);
 });
 
 test("feed guard: exact listings of window IPs, ranges within the blast radius, never a cut range list", () => {
@@ -158,7 +181,8 @@ test("fetcher, ES available: probes, notables with status and owner class, risk,
   assert.ok(spls.every((s) => !s.includes("10.0.0.1") && !s.includes('x"')));
   assert.ok([...m.jobs.values()].filter((j) => j.spl.startsWith("search index=")).every((j) => j.earliest === "-90d@d"));
   const sm = ES.summarize({ enabled: true, ...r }, ["198.51.100.7", "203.0.113.9"], ["jane.citizen@contoso.com.au"]);
-  assert.deepEqual(sm, { looked: true, nb: 3, open: 1, unknown: 0, risk: 80, ta: null, ti: 2, scored: false });
+  // n2 names both 198.51.100.7 and jane: two notables, counted once each
+  assert.deepEqual(sm, { looked: true, nb: 2, open: 1, unknown: 0, risk: 80, ta: null, ti: 2, scored: false });
 
   // the pre-pass: exact listing + the range, guarded
   const feed = await f.feed({ window: [["198.51.100.7", 4], ["203.0.113.9", 1], ["192.0.2.1", 2]] });
@@ -230,9 +254,49 @@ test("engine: off by default; detect feeds ip_intel entries as threat_ips (not w
   assert.ok(m.jobs.size > jobs);
   assert.ok([...m.jobs.values()].slice(jobs).some((j) => j.earliest === "-7d@d"));
 
+  // values are canonicalised; guest UPNs are looked up; values the page cannot search are counted
+  const c2 = await eng.call("context", { ips: ["198.51.100.7", "10.0.0.1"], users: ["jane_fabrikam.com#EXT#@contoso.onmicrosoft.com", "DOMAIN\\jane"] });
+  assert.deepEqual(Object.keys(c2.users), ["jane_fabrikam.com#EXT#@contoso.onmicrosoft.com"]);
+  assert.deepEqual([c2.cut.invalid_users, c2.cut.skipped_ips], [1, 1]);
+  assert.ok([...m.jobs.values()].some((j) => j.spl.includes('"jane_fabrikam.com#EXT#@contoso.onmicrosoft.com"')));
+
   const demo = new DemoEngine({ inSplunk: false }, "data.json");
   const d = await demo.call("context", { ips: ["198.51.100.7"] });
   assert.equal(d.demo, true);
   assert.ok(Object.values(d.sources).every((s) => s.status === "not_available" && s.reason === "demo"));
   assert.match(ES.REASONS.demo, /not available in the demo/);
+});
+
+test("engine: a value whose source failed is searched again; Check now forgets the looked-up values", async () => {
+  let failRisk = true;
+  const m = mockSplunk({ ...ES_SITE, search: (spl) => (spl.startsWith("search index=risk") && failRisk ? { fail: "search was cancelled" } : ES_SITE.search(spl)) });
+  const eng = new EngineClient({ inSplunk: true, user: "alice", app: "entraprint" });
+  Object.defineProperty(eng, "client", { get: () => m.client });
+  eng.m_setContextSettings({ settings: { enabled: true } });
+  const risk = () => [...m.jobs.values()].filter((j) => j.spl.startsWith("search index=risk")).length;
+  const a = await eng.call("context", { ips: ["198.51.100.7"] });
+  assert.equal(a.sources.risk.status, "error");
+  assert.equal(risk(), 1);
+  failRisk = false;
+  const b = await eng.call("context", { ips: ["198.51.100.7"] });
+  assert.equal(risk(), 2, "searched again");
+  assert.equal(b.sources.risk.status, "ok");
+  await eng.call("context", { ips: ["198.51.100.7"] });
+  assert.equal(risk(), 2, "kept once every source answered");
+  await eng.call("contextProbe", { force: true });
+  await eng.call("context", { ips: ["198.51.100.7"] });
+  assert.equal(risk(), 3, "Check now forgets the values");
+});
+
+test("engine: Cancel during the ip_intel pre-pass stops it and the detect run does not start", async () => {
+  let eng;
+  const m = mockSplunk({ ...ES_SITE, search: (spl) => { if (spl.startsWith("| inputlookup ip_intel where (")) eng.cancel(); return ES_SITE.search(spl); } });
+  eng = new EngineClient({ inSplunk: true, user: "alice", app: "entraprint" });
+  Object.defineProperty(eng, "client", { get: () => m.client });
+  eng.m_setContextSettings({ settings: { enabled: true } });
+  const calls = [];
+  eng.state = async (args) => { calls.push(args); return [{ json: JSON.stringify({ ips: [["198.51.100.7", 3]], total: 1, cut: 0 }) }]; };
+  eng.datasets.live = { sessions: 1 };
+  await assert.rejects(eng.call("detect", {}), (e) => e.name === "AbortError");
+  assert.deepEqual(calls, ["action=ips"]);
 });

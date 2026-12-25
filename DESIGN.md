@@ -794,7 +794,7 @@ an identity product needs. Code: `entraprint/escontext.py` (the engine's half),
 | E10 | **No owner name leaves Splunk**: the search itself maps the last owner to `unassigned`, `you` (the Splunk user, validated) or `assigned`, and returns only that class | privacy; webprint did it in the fetcher, here it is one step earlier |
 | E11 | **Capability probes decide**, cached 10 minutes, **Check now** re-runs them: the ES app (`apps/local/SplunkEnterpriseSecuritySuite`), the macro chain, `eventcount` of the three indexes (an unreadable index is absent), the `ip_intel` definition and `inputlookup ip_intel max=1`. A source the probes rule out is not searched | no ES dependency, no failing searches |
 | E12 | **Missing access is not zero**: each source has a status (`ok`, `partial` when rows were cut or Splunk warned, `not_available` with a reason, `error` with a reason, `off`); `summarize` gives `null` for an unusable source and the page shows "–" or "not available: <reason>" | |
-| E13 | **SPL safety**: only canonical addresses (`checkIp`), user principal names (`checkUser`: one `@`, no quotes, spaces, backslashes, pipes or backticks) and integers from code are interpolated, and quoted again; a search over 64 KB throws. Rule names, statuses and descriptions come back as data, are stripped of control and bidi characters and capped, and are rendered as text | injection surface |
+| E13 | **SPL safety**: only canonical addresses (`checkIp`), user principal names (`checkUser`: one `@`, no quotes, spaces, backslashes, pipes or backticks; `#` is allowed for B2B guest UPNs such as `jane_fabrikam.com#EXT#@contoso.onmicrosoft.com`) and integers from code are interpolated, and quoted again; a search over 64 KB throws. Rule names, statuses and descriptions come back as data, are stripped of control and bidi characters and capped, and are rendered as text | injection surface |
 | E14 | **No free link templates**: the Incident Review link is built in code (same origin, `SplunkEnterpriseSecuritySuite/incident_review?earliest=…&latest=…&search=event_id=<id>`) from an event id that matches `^[A-Za-z0-9._:@-]{1,200}$`, and only when the probe found ES | link injection |
 | E15 | **Off by default**; settings per browser (`localStorage` `entraprint:escontext`), never in `Config` or the baseline; TI mode `feed` once turned on | the searches cost time and run as the user (they show in `_audit`) |
 | E16 | Every search caps its rows (`head 2001`: the 2001st row marks a cut, counted in `cut` and shown as "incomplete") | no silent truncation |
@@ -820,8 +820,27 @@ The page's engine calls (`src/app/engine.js`): `context({ips, users})` → `{ena
 {notables|risk|threat_activity|ip_intel: {status, reason?, cut?}}, ips: {ip: {nb, risk, ta, ti}},
 users: {upn: {nb, risk}}, cut, scored, at, plan, es}`; `runContext()` (the block's scope);
 `contextSettings`, `setContextSettings({settings})`, `contextProbe({force})`. `nb` is `{n, open,
-closed, unknown, last, urgency, items: [{time, rule, urgency, open, status, owner, event_id}]}`
-(at most 25 items). Looked-up values are kept in page memory until the settings change.
+closed, unknown, last, urgency, items: [{time, rule, urgency, open, status, owner, event_id}],
+keys: [[id, open]]}` (at most 25 items; `keys` holds each notable's identity, the event id or else
+time and rule, at most 500). `cut` is `{ips, users}` over the limits plus `skipped_ips` (not a
+global address) and `invalid_users` (not a UPN the page can search for), shown in the panels.
+
+* `summarize` counts a notable **once** across the values of a session (a notable with
+  `src` = the session's IP and `user` = its UPN is one notable, not two), by `keys`; notables past
+  a value's 500 kept identities are added without de-duplication.
+* Results are keyed by the **canonical** address; `sessionValues`, `summarize` and `ContextPanel`
+  canonicalise before indexing, so an IPv6 address Entra writes in upper case or uncompressed
+  still finds its result.
+* Looked-up values are kept in page memory until the settings change or **Check now**; a value
+  that a source failed for (an expired session, a cancelled or failed search) is answered but not
+  kept, so the next call searches it again.
+* `ContextPanel` marks an ip_intel entry "scored" only when the scoring shown used it: its
+  `scored` / `esTi` props (a session's `es_ti`), plus the last run's feed hits with `runScoped`
+  (the session panel of a run session). The IP scan has no feed (`entraprintipscan` takes no
+  `threat_ips=`), so its entries read "context only".
+* Cancel during the ip_intel pre-pass aborts its searches (the run's abort signal) and the detect
+  run does not start.
+* `feed.hit_ips_cut` is always present (0 without a feed).
 `ContextPanel`, `EsCell`, `summarize` and `sessionValues` are exported for other views (the
 Threat IPs tab can add the same column from `runContext`).
 

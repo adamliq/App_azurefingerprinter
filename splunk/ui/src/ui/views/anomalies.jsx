@@ -86,13 +86,14 @@ export function AnomaliesView() {
           Thresholds for this run: OUTLIER &lt; {run.thresholds.outlier}, CLUSTER ≥ {run.thresholds.cluster}
           {status.cfg && (run.thresholds.outlier !== status.cfg.outlier_threshold || run.thresholds.cluster !== status.cfg.cluster_threshold) && ` - the baseline's thresholds are ${status.cfg.outlier_threshold} / ${status.cfg.cluster_threshold}; run detection again on Data & baseline to use them.`}
           <FeedLine feed={run.esFeed} block={run.x?.escontext} />
+          {esCtx?.cut?.invalid_users ? <span class="fp-small fp-muted" data-testid="es-invalid-users"> ES context: {esCtx.cut.invalid_users} user{esCtx.cut.invalid_users === 1 ? "" : "s"} not looked up (not a user principal name the page can search for).</span> : null}
         </p>
       </Card>
       <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
         {loading && !detail ? <div class="fp-muted">Loading…</div> : (
           <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
                         onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))}>
-            {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} />}
+            {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}
           </SessionPanel>
         )}
       </Card>

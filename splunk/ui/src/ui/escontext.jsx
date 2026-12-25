@@ -10,7 +10,7 @@ import { useContext, useEffect, useState } from "preact/hooks";
 import { Ctx } from "./app.jsx";
 import { Card, Seg, useAsync } from "./components.jsx";
 import { fmtNum, fmtTime } from "./format.js";
-import { REASONS, LIMITS, incidentReviewUrl, summarize } from "../app/escontext.js";
+import { REASONS, LIMITS, canonIp, incidentReviewUrl, summarize } from "../app/escontext.js";
 
 export { summarize };
 
@@ -25,7 +25,7 @@ const usable = (s) => s && (s.status === "ok" || s.status === "partial");
 /** The words of a summary ("2 notables (1 open) · risk 140 · TI scored"), and why a part is missing */
 export function summaryText(sm, ctx) {
   if (!sm) return { text: "–", title: "Splunk ES context is off" };
-  if (!sm.looked) return { text: "not looked up", title: "Outside the run's lookup scope (Settings: max IPs / users)" };
+  if (!sm.looked) return { text: "not looked up", title: "Outside the run's lookup scope (Settings: max IPs / users), or no global IP and no user principal name" };
   const S = ctx?.sources || {};
   const parts = [], why = [];
   if (sm.nb !== null) parts.push(sm.nb ? `${fmtNum(sm.nb)} notable${sm.nb === 1 ? "" : "s"}${sm.open ? ` · ${fmtNum(sm.open)} open` : sm.unknown ? "" : " · closed"}` : "no notables");
@@ -39,7 +39,8 @@ export function summaryText(sm, ctx) {
 
 /** The IPs and the user of one session (a run row or a session detail doc) */
 export function sessionValues(row) {
-  return { ips: [...new Set((row?.edges || []).map((e) => e.ip))],
+  // canonical, as the engine and the report block key their results
+  return { ips: [...new Set((row?.edges || []).map((e) => canonIp(e.ip) || e.ip))],
            users: row?.kind === "user" && String(row.entity || "").includes("@") ? [row.entity] : [] };
 }
 
@@ -73,8 +74,11 @@ function SourceLine({ name, label, s, short = false }) {
  * The ES context of some IPs and users (reusable: the session panel, the IP scan, and the
  * Threat IPs tab later). Renders nothing while ES context is off (except in the static demo,
  * which says it is not available there).
+ * scored: the IPs whose ip_intel entries the shown scoring used (a session of the last run:
+ * its es_ti; runScoped adds the last run's feed hits). Elsewhere (the IP scan, which has no
+ * feed) every TI entry reads "context only".
  */
-export function ContextPanel({ ips = [], users = [], esTi = [], title = "Splunk ES context" }) {
+export function ContextPanel({ ips = [], users = [], esTi = [], scored = null, runScoped = false, title = "Splunk ES context" }) {
   const { engine, env } = useContext(Ctx);
   const key = `${ips.join(",")}|${users.join(",")}`;
   const res = useAsync(() => engine.call("context", { ips, users }), [key]);
@@ -90,7 +94,8 @@ export function ContextPanel({ ips = [], users = [], esTi = [], title = "Splunk 
       </div>
     );
   }
-  const vals = [...ips.filter((v) => d.ips[v]).map((v) => ["ip", v, d.ips[v]]), ...users.filter((v) => d.users[v]).map((v) => ["user", v, d.users[v]])];
+  const scoredSet = new Set([...(scored || esTi), ...(runScoped ? d.scored || [] : [])].map((v) => canonIp(v) || v));
+  const vals = [...[...new Set(ips.map((v) => canonIp(v) || v))].filter((v) => d.ips[v]).map((v) => ["ip", v, d.ips[v]]), ...users.filter((v) => d.users[v]).map((v) => ["user", v, d.users[v]])];
   const has = (e) => e.nb?.n || e.risk?.n || e.ta?.n || e.ti?.length;
   const quiet = vals.filter(([, , e]) => !has(e)).map(([, v]) => v);
   const irOk = !!(env?.inSplunk && d.es?.present);
@@ -100,6 +105,7 @@ export function ContextPanel({ ips = [], users = [], esTi = [], title = "Splunk 
       <p class="fp-small fp-muted" style={{ margin: "2px 0 6px" }}>
         The last {fmtNum(d.lookback_days)} days, as your Splunk user{d.at ? `, looked up ${fmtTime(d.at)}` : ""}. Notables, risk and threat matches never change a verdict; only ip_intel entries fed to the detect run are scored.
         {d.cut?.ips || d.cut?.users ? ` ${fmtNum(d.cut.ips)} IPs and ${fmtNum(d.cut.users)} users over the limits were not looked up.` : ""}
+        {d.cut?.invalid_users ? ` ${fmtNum(d.cut.invalid_users)} user${d.cut.invalid_users === 1 ? "" : "s"} not looked up: not a user principal name the page can search for.` : ""}
       </p>
       <ul class="fp-es-sources">{SOURCES.map(([n, l]) => <SourceLine key={n} name={n} label={l} s={d.sources?.[n]} />)}</ul>
       {vals.filter(([, , e]) => has(e)).map(([kind, v, e]) => (
@@ -108,7 +114,7 @@ export function ContextPanel({ ips = [], users = [], esTi = [], title = "Splunk 
             <b class="fp-mono">{v}</b><span class="fp-muted fp-small">{kind === "ip" ? "IP" : "user"}</span>
             {e.nb?.n ? <span class="fp-badge">{fmtNum(e.nb.n)} notable{e.nb.n === 1 ? "" : "s"}{e.nb.open ? ` · ${fmtNum(e.nb.open)} open` : ""}</span> : null}
             {e.risk?.n ? <span class="fp-badge">ES risk {fmtNum(e.risk.score, e.risk.score < 10 ? 1 : 0)}</span> : null}
-            {e.ti?.length ? <span class="fp-badge fp-es-ti">TI {(d.scored || []).includes(v) || esTi.includes(v) ? "· scored" : "· context only"}</span> : null}
+            {e.ti?.length ? <span class="fp-badge fp-es-ti">TI {scoredSet.has(v) ? "· scored" : "· context only"}</span> : null}
           </div>
           {e.nb?.items?.length > 0 && (
             <table class="fp-table fp-small fp-es-nb">

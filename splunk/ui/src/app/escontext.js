@@ -130,7 +130,9 @@ export function isGlobal(x) {
 
 // ------------------------------------------------------------------------------ SPL builders
 
-const USER_RE = /^[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){1,8}$/;
+// '#' is in Entra B2B guest UPNs (jane_fabrikam.com#EXT#@contoso.onmicrosoft.com); inside the
+// double-quoted, re-escaped SPL string only " \ ` | and white space would matter
+const USER_RE = /^[A-Za-z0-9._%+'#-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){1,8}$/;
 const SPLUNK_USER_RE = /^[A-Za-z0-9._@-]{1,100}$/;
 export const EVENT_ID_RE = /^[A-Za-z0-9._:@-]{1,200}$/;
 
@@ -142,7 +144,7 @@ export function checkIp(a) {
   return a;
 }
 
-/** A user principal name that may reach SPL (letters, digits and ._%+'- before one @ and a domain) */
+/** A user principal name that may reach SPL (letters, digits and ._%+'#- before one @ and a domain) */
 export function checkUser(u) {
   if (typeof u !== "string" || !USER_RE.test(u)) throw new Error(`not a user principal name: ${repr(u)}`);
   return u;
@@ -321,6 +323,9 @@ export function clean(v, n = 160) {
 const keyOf = (v) => (v.includes("@") ? v.toLowerCase() : canonIp(v) || v);
 const timeOf = (v) => { const n = num(v); if (n !== null) return n; const d = Date.parse(v); return Number.isFinite(d) ? d / 1000 : null; };
 
+/** Notable identities kept per value (beyond it, summarize adds the rest without de-duplicating) */
+export const KEYS_MAX = 500;
+
 /**
  * Notable rows -> {value key: {n, open, closed, unknown, last, urgency, rules: [{...}]}} for the
  * asked values. A row counts for a value when one of its address or user fields equals it
@@ -340,8 +345,10 @@ export function notablesByValue(rows, asked, plan) {
     const item = { time: timeOf(r._time), rule: clean(r.ep_rule) || "(unknown)", urgency: num(r.ep_u) ?? 0, open,
       status: plan === "raw" ? null : clean(r.ep_sl, 40), owner: ["unassigned", "you", "assigned"].includes(r.ep_oc) ? r.ep_oc : null, event_id: eid };
     for (const v of hit) {
-      const o = out[v] || (out[v] = { n: 0, open: 0, closed: 0, unknown: 0, last: null, urgency: 0, items: [] });
+      const o = out[v] || (out[v] = { n: 0, open: 0, closed: 0, unknown: 0, last: null, urgency: 0, items: [], keys: [] });
       o.n++;
+      // the notable's identity, so that a summary over several values counts it once
+      if (o.keys.length < KEYS_MAX) o.keys.push([eid || `${item.time}|${item.rule}`, open === true ? 1 : open === false ? 0 : -1]);
       if (open === true) o.open++; else if (open === false) o.closed++; else o.unknown++;
       o.last = Math.max(o.last ?? 0, item.time ?? 0) || o.last;
       o.urgency = Math.max(o.urgency, item.urgency);
@@ -499,11 +506,30 @@ export function incidentReviewUrl({ eventId, time = null, root = "", locale = "e
 export function summarize(ctx, ips = [], users = [], esTi = []) {
   if (!ctx?.enabled) return null;
   const S = ctx.sources || {};
-  const ent = [...ips.map((v) => ctx.ips?.[v]), ...users.map((v) => ctx.users?.[v])].filter(Boolean);
+  const ent = [...new Set(ips.map((v) => canonIp(v) || v))].map((v) => ctx.ips?.[v])
+    .concat([...new Set(users)].map((v) => ctx.users?.[v])).filter(Boolean);
   const out = { looked: ent.length > 0, nb: null, open: null, unknown: null, risk: null, ta: null, ti: null, scored: esTi.length > 0 };
   if (!ent.length) return out;
   const sum = (f) => ent.reduce((a, e) => a + (f(e) || 0), 0);
-  if (usableSrc(S.notables)) { out.nb = sum((e) => e.nb?.n); out.open = sum((e) => e.nb?.open); out.unknown = sum((e) => e.nb?.unknown); }
+  if (usableSrc(S.notables)) {
+    // one notable naming several of the values (src = the IP, user = the UPN) counts once:
+    // de-duplicated by its identity (event id, else time and rule); the notables past a
+    // value's KEYS_MAX identities are added as they are
+    const seen = new Map();
+    let nb = 0, open = 0, unknown = 0;
+    for (const e of ent) {
+      const keys = Array.isArray(e.nb?.keys) ? e.nb.keys : null;
+      if (!keys) { nb += e.nb?.n || 0; open += e.nb?.open || 0; unknown += e.nb?.unknown || 0; continue; }
+      for (const [k, o] of keys) if (!seen.has(k)) seen.set(k, o);
+      const rest = Math.max(0, (e.nb.n || 0) - keys.length);
+      if (rest) {
+        const kOpen = keys.filter(([, o]) => o === 1).length, kUnk = keys.filter(([, o]) => o === -1).length;
+        nb += rest; open += Math.max(0, (e.nb.open || 0) - kOpen); unknown += Math.max(0, (e.nb.unknown || 0) - kUnk);
+      }
+    }
+    for (const o of seen.values()) { nb++; if (o === 1) open++; else if (o === -1) unknown++; }
+    out.nb = nb; out.open = open; out.unknown = unknown;
+  }
   if (usableSrc(S.risk)) out.risk = Math.round(sum((e) => e.risk?.score) * 10) / 10;
   if (usableSrc(S.threat_activity)) out.ta = sum((e) => e.ta?.n);
   if (usableSrc(S.ip_intel)) out.ti = sum((e) => e.ti?.length);
@@ -640,7 +666,7 @@ export class EsContextFetcher {
         st.warnings += warnings.length;
         const asked = [...(part.ips || []), ...(part.users || [])];
         const by = notablesByValue(rows, asked, probe.plan);
-        for (const v of asked) by[v] ||= { n: 0, open: 0, closed: 0, unknown: 0, last: null, urgency: 0, items: [] };
+        for (const v of asked) by[v] ||= { n: 0, open: 0, closed: 0, unknown: 0, last: null, urgency: 0, items: [], keys: [] };
         merge(res.ips, "nb", by); merge(res.users, "nb", by);
       }
       st.status_known = probe.plan !== "raw";
