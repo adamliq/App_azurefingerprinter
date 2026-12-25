@@ -16,10 +16,12 @@ from pathlib import Path
 from .enrich import Context, finish
 from .config import Config
 from .engine import Records, State, build_baseline, detect, tune
+from .ipscan import scan as ip_scan
 from .parser import iter_records
 from .synth import generate
 from .uidata import state_info, state_sessions, state_tune, ui_rows
 
+DEMO_SCANS = 6  # IP scans precomputed for the demo (the riskiest Threat IPs rows)
 UI_DIST = Path(__file__).resolve().parents[1] / "splunk" / "ui" / "dist"
 
 INDEX = """<!DOCTYPE html>
@@ -60,6 +62,12 @@ def demo_data(seed: int = 7) -> dict:
         aggs = live.aggs(state.cfg)
         report = finish(detect(aggs, state, detail=True), Context(state.cfg, state, aggs, live.signins, live.audits))
         rows = [json.loads(r["json"]) for r in ui_rows(report, live, 0, "default")]
+        # the IP scans of the riskiest Threat IPs rows, so "Scan this IP" works in the demo
+        scans = {}
+        for r in report["blocks"]["ips"]["rows"][:DEMO_SCANS]:
+            sc = ip_scan(aggs, live.signins, r["ip"], state)["scan"]
+            scans[r["ip"]] = {**sc, "baseline": "default", "records": live.records, "skipped": 0,
+                              "source": {"kind": "demo"}}
         info = state_info("default", d, state)
         sessions = list(state_sessions(state, text=True))
         tuned = state_tune(state)
@@ -71,7 +79,7 @@ def demo_data(seed: int = 7) -> dict:
     tuned["at"] = end
     return {
         "about": {"seed": seed, "tenant": "synthetic (entraprint synth)", "records": {"baseline": base.records, "live": live.records}},
-        "run": rows, "info": info, "sessions": sessions, "tune": tuned,
+        "run": rows, "ipscans": scans, "info": info, "sessions": sessions, "tune": tuned,
         "list": [{"baseline": "default", "sessions": info["sessions"], "identities": info["identities"], "_time": info["built"]}],
     }
 

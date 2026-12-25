@@ -165,7 +165,10 @@ def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "ha
     store = make_store(emb.dim)
     prog.step("embed", f"Embedding fingerprints ({emb.dim}-dimension vectors)", len(fps))
     _embed_into(store, emb, fps, prog)
-    return State(cfg, embedder_name, profiles, store, emb, fingerprints="in-order")
+    state = State(cfg, embedder_name, profiles, store, emb, fingerprints="in-order")
+    from . import ipstats  # the IPs and networks the baseline saw (Threat IPs: new vs returning)
+    ipstats.remember(state, aggs)
+    return state
 
 
 def extend_baseline(state: State, aggs: list[SessionAgg], prog: Progress | None = None) -> int:
@@ -181,6 +184,8 @@ def extend_baseline(state: State, aggs: list[SessionAgg], prog: Progress | None 
         fps = fingerprint_in_order(new, state.profiles, state.cfg, prog)
         prog.step("embed", "Embedding the new fingerprints", len(fps))
         _embed_into(state.store, state.embedder, fps, prog)
+        from . import ipstats
+        ipstats.remember(state, new)
     return len(new)
 
 

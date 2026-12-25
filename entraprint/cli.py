@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .aggregate import SessionAgg
 from .enrich import Context, finish
+from .ipstats import summary_lines
 from .config import Config
 from .engine import State, build_baseline, detect, to_aggs, tune
 from .fingerprint import fingerprint_agg
@@ -91,7 +92,9 @@ def _is_aggregate_file(p: str) -> bool:
     return '"sessions"' in head and '"records"' not in head
 
 
-def _load_aggs(paths: list[str], cfg: Config) -> list[SessionAgg]:
+def _load_aggs(paths: list[str], cfg: Config, signins: list | None = None) -> list[SessionAgg]:
+    """Session aggregates of log files (and aggregate files); ``signins``, if given, receives the
+    parsed sign-ins of the log files (the enrich steps read them)."""
     aggs: list[SessionAgg] = []
     raw = []
     for p in _expand(paths):
@@ -102,7 +105,10 @@ def _load_aggs(paths: list[str], cfg: Config) -> list[SessionAgg]:
             raw.append(p)
     if raw:
         # AuditLogs streamed to the same Event Hub join the sessions of the identities that made them.
-        aggs.extend(to_aggs(sessionize(read_signins(raw), cfg), cfg, read_audits(raw)))
+        si = list(read_signins(raw))
+        if signins is not None:
+            signins.extend(si)
+        aggs.extend(to_aggs(sessionize(si, cfg), cfg, read_audits(raw)))
     aggs.sort(key=lambda s: (s.start, s.entity))
     return aggs
 
@@ -230,12 +236,13 @@ def cmd_detect(a):
     if a.cluster_threshold is not None:
         cfg.cluster_threshold = a.cluster_threshold
     _apply_watch(cfg, a)
-    aggs = _load_aggs(a.logs, cfg)
+    signins: list = []
+    aggs = _load_aggs(a.logs, cfg, signins)
     print("--- Running Anomaly Detection and Classification ---")
     print(f"Searching for nearest neighbours for {len(aggs)} new sessions "
           f"against {len(state.store)} baseline sessions...")
     report = detect(aggs, state, learn=a.learn)
-    report = finish(report, Context(cfg, state, aggs, learn=bool(a.learn)), a.analyst, a.model)
+    report = finish(report, Context(cfg, state, aggs, signins, learn=bool(a.learn)), a.analyst, a.model)
     outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
     clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
     print(f"Found {len(outl)} potential Outlier anomalies (score < {cfg.outlier_threshold}).")
@@ -252,6 +259,10 @@ def cmd_detect(a):
         print(f"    > {an['summary'][:300]}")
         if an.get("catalogue"):
             print(f"    catalogue: {', '.join(an['catalogue'])}")
+    ips = summary_lines(report.get("blocks", {}).get("ips"))
+    if ips:
+        print("\n--- Top threat IPs ---")
+        print("\n".join(ips))
     if a.report:
         Path(a.report).write_text(json.dumps(report, indent=2, default=str))
         print(f"\nFull report: {a.report}")

@@ -104,6 +104,23 @@ def _iso(t: float) -> str:
     return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def ip_row(r: dict) -> dict:
+    """One Threat IPs row (ipstats.py) as a Splunk result: the metrics as fields, all of it in json."""
+    return {
+        "_time": r["last"], "ip": r["ip"], "threat_verdict": r["threat_verdict"], "threat_risk": r["threat_risk"],
+        "verdict": r["verdict"], "risk_score": r["risk_score"], "sign_ins": r["sign_ins"], "successes": r["successes"],
+        "failures": r["failures"], "interrupts": r["interrupts"], "blocked": r["blocked"],
+        "identities": r["identities"], "account_names_tried": r["account_names_tried"], "baseline": r["baseline"],
+        "aggressiveness": r["aggressiveness"], "sessions": r["sessions"], "anomalous_sessions": r["anomalous_sessions"],
+        "worst_verdict": r["worst_verdict"], "max_risk": r["max_risk"],
+        "attack_techniques": [t for t, _ in r["attack_types"]], "asns": [f"AS{a}" for a in r["asns"]],
+        "hosting": r["hosting"], "locations": [x for x, _ in r["locations"]], "first_seen": _iso(r["first"]),
+        "last_seen": _iso(r["last"]), "active_days": r["active_days"], "time_to_detect": r["time_to_detect"],
+        "time_to_block": r["time_to_block"], "success_after_block": r["success_after_block"],
+        "findings": [f["text"] for f in r["findings"]], "json": json.dumps(r, separators=(",", ":")),
+    }
+
+
 def anomaly_row(a: dict) -> dict:
     an = a["analysis"]
     c = a.get("cluster") or {}
@@ -243,21 +260,24 @@ class EntraprintDetectCommand(_Collecting):
 
     ##Syntax
     entraprintdetect [baseline=<string>] [recent=<int>] [outlier_threshold=<number>]
-    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui]
+    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui|ips]
 
     ##Description
     Returns one row per OUTLIER or CLUSTER session with the analyst's risk score (0-10),
     verdict, signals and catalogue ids. recent=<seconds> keeps only sessions that ended in
     the last <seconds> of the search's time range (0, the default, keeps them all).
     output=ui returns a summary row (session_id="_run") and one row per session, anomalous
-    or not, with everything about it as JSON in the field "json".
+    or not, with everything about it as JSON in the field "json". output=ips returns one row per
+    client IP of the Threat IPs block (every anomalous IP and the busiest others, ipstats.py),
+    with its metrics as fields and the whole row, time lapse included, in "json"; min_risk
+    keeps the IPs whose threat risk is at least that.
     """
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
     recent = Option(require=False, default=0, validate=validators.Integer(0))
     outlier_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     cluster_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     min_risk = Option(require=False, default=0, validate=validators.Integer(0, 10))
-    output = Option(require=False, default="alert", validate=validators.Set("alert", "ui"))
+    output = Option(require=False, default="alert", validate=validators.Set("alert", "ui", "ips"))
 
     def work(self, records, skipped):
         d = state_dir(self.baseline)
@@ -275,6 +295,11 @@ class EntraprintDetectCommand(_Collecting):
         report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, self.prog))
         if self.output == "ui":
             yield from ui_rows(report, records, skipped, self.baseline)
+            return
+        if self.output == "ips":
+            for r in (report.get("blocks", {}).get("ips") or {}).get("rows", []):
+                if r["threat_risk"] >= self.min_risk:
+                    yield ip_row(r)
             return
         anomalies = report["anomalies"]
         if self.recent and aggs:

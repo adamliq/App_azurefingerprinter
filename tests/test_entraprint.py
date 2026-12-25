@@ -1277,12 +1277,26 @@ def test_splunk_commands_match_cli(tmp_path):
 
     # output=ui: one _run row, then every session; anomalies carry analysis, prompt and neighbours
     ui = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ui"], lraw, env)
+    blocks = [r for r in ui if r["session_id"].startswith("_x:")]  # report blocks (enrich steps)
+    ui = [r for r in ui if not r["session_id"].startswith("_x:")]
     run = json.loads(ui[0]["json"])
     assert ui[0]["session_id"] == "_run" and run["anomalies"] == len(cli) and run["sessions"] == len(ui) - 1
     sess = [json.loads(r["json"]) for r in ui[1:]]
     anom = [x for x in sess if x.get("analysis")]
     assert sorted(x["session_id"] for x in anom) == sorted(a["session_id"] for a in cli)
     assert all(x["prompt"] and x["neighbours"]["any"] and x["vector"] for x in anom)
+    # a long block (Threat IPs) arrives in parts of at most BLOCK_PART characters, joined in order
+    parts = [json.loads(r["json"]) for r in blocks if r["session_id"] == "_x:ips"]
+    assert len(parts) > 1 and [p["part"] for p in parts] == list(range(parts[0]["parts"]))
+    ips = json.loads("".join(p["text"] for p in parts))
+    assert ips["rows"][0]["ip"] == "192.0.2.140" and ips["totals"]["ips"] == ips["rows_total"]
+
+    # output=ips: one row per Threat IPs row, the same rows as the block; min_risk filters them
+    ipr = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ips"], lraw, env)
+    assert [r["ip"] for r in ipr] == [r["ip"] for r in ips["rows"]]
+    hot = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ips", "min_risk=7"], lraw, env)
+    assert {r["ip"] for r in hot} == {r["ip"] for r in ips["rows"] if r["threat_risk"] >= 7}
+    assert all(r["threat_verdict"] == "likely_malicious" and json.loads(r["json"])["timeline"] for r in hot)
 
     # entraprintstate: list, info, tune, sessions, query (by session and by vector); set needs admin
     st = lambda *a: _chunked(bin_ / "entraprintstate.py", ["baseline=t1", *a], [], env)  # noqa: E731
@@ -1436,7 +1450,8 @@ def test_ipscan_with_and_without_baseline(tmp_path):
     assert head["compare"] and head["baseline"] == "default" and head["anomalies"] >= 1
     run = json.loads(rows[1]["json"])
     assert rows[1]["session_id"] == "_run" and run["ip"] == "192.0.2.140"
-    assert {r["session_id"] for r in rows[2:]} == {s["session_id"] for s in head["sessions"]}
+    assert {r["session_id"] for r in rows[2:] if not r["session_id"].startswith("_x:")} == \
+        {s["session_id"] for s in head["sessions"]}
     assert all(isinstance(s["nn_score"], float) for s in head["sessions"])
     assert "select" in {p["step"] for p in _progress(log[-1])}
 
@@ -1495,4 +1510,152 @@ def test_enrich_steps_blocks_and_state_ext(tmp_path):
     assert len(blk) == 1 and _json.loads(blk[0]["json"])["block"] == {"n": len(aggs)}
     state.ext["demo"] = {"a": [1, 2]}
     state.save(tmp_path / "st")
-    assert State.load(tmp_path / "st").ext == {"demo": {"a": [1, 2]}}
+    ext = State.load(tmp_path / "st").ext
+    assert ext["demo"] == {"a": [1, 2]} and set(ext) == {"demo", "ipseen"}
+
+
+def _ips_run(tmp_path, seed=7, learn=False):
+    from entraprint import enrich
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    bfile, lfile = generate(tmp_path / "s", seed=seed)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config()
+    cfg.outlier_threshold = 0.82
+    state = build_baseline(base.aggs(cfg), cfg)
+    aggs = live.aggs(cfg)
+    report = enrich.finish(detect(aggs, state, detail=True, learn=learn),
+                           enrich.Context(cfg, state, aggs, live.signins, live.audits, learn=learn))
+    return report["blocks"]["ips"], state, live, aggs, base
+
+
+def test_threat_ips_block(tmp_path):
+    """Threat IPs (ipstats.py): one row per client IP from the raw sign-ins and the sessions; the
+    IP's own verdict is the IP scan's; anomalous sessions add the threat, ATT&CK, time to detect;
+    blocks (lockout, Conditional Access) give time to block and successes after it."""
+    from entraprint.ipscan import scan
+    from entraprint.ipstats import BLOCK_CODES, TL_COLS
+    blk, state, live, aggs, base = _ips_run(tmp_path)
+    assert blk["available"] and blk["version"] == 1 and blk["baseline_source"] == "ext"
+    rows = {r["ip"]: r for r in blk["rows"]}
+    t = blk["totals"]
+    assert t["ips"] == blk["rows_total"] == len({s.ip for s in live.signins}) == blk["rows_kept"] + blk["other"]["ips"]
+    assert t["sign_ins"] == len(live.signins) and t["blocked"] == sum(1 for s in live.signins if s.error_code in BLOCK_CODES)
+    # the 40-name enumeration agent: a spray, new to the baseline, likely malicious on its own and by its sessions
+    agent = rows["192.0.2.140"]
+    assert blk["rows"][0]["ip"] == "192.0.2.140"
+    assert (agent["aggressiveness"], agent["baseline"], agent["verdict"], agent["threat_verdict"]) == \
+        ("spray", "new", "likely_malicious", "likely_malicious")
+    assert agent["account_names_tried"] >= 30 and agent["implicated_sessions"] >= 1
+    assert any(tq.startswith("T1110") for tq, _ in agent["attack_types"]) and agent["time_to_detect"] == 0
+    # the office address many users share: anomalous sessions pass through it, but it did not bring them
+    office = rows["203.0.113.45"]
+    assert (office["aggressiveness"], office["baseline"], office["threat_verdict"]) == ("shared", "returning", "benign")
+    assert office["anomalous_sessions"] >= 1 and office["implicated_sessions"] == 0 and not office["attack_types"]
+    # the IP's own verdict, profile and findings are the IP scan's
+    for ip in ("192.0.2.140", "203.0.113.45", "192.0.2.150"):
+        sc = scan(aggs, live.signins, ip, state)["scan"]
+        r = rows[ip]
+        assert (r["verdict"], r["risk_score"], r["findings"]) == (sc["verdict"], sc["risk_score"], sc["findings"])
+        assert {k: r[k] for k in sc["profile"]} == sc["profile"]
+        # the scan carries the same time lapse of the IP's sign-ins
+        cols = slice(1, 12)
+        assert [x[cols] for x in sc["timeline"]["rows"] if x[1]] == [x[cols] for x in r["timeline"]["rows"] if x[1]]
+    # blocks: first block, time to block, successes after it
+    blocked = [r for r in blk["rows"] if r["blocked"]]
+    assert blocked and all(r["time_to_block"] >= 0 and r["block_code"] in BLOCK_CODES for r in blocked)
+    assert t["success_after_block"] == sum(r["success_after_block"] for r in blk["rows"]) + 0
+    # time lapse: the columns add up to the row's counts; every bucket inside the row's span
+    for r in blk["rows"]:
+        tl = r["timeline"]
+        col = lambda k: sum(x[TL_COLS.index(k)] for x in tl["rows"])  # noqa: E731
+        assert (col("sign_ins"), col("succeeded"), col("failed"), col("interrupted"), col("blocked")) == \
+            (r["sign_ins"], r["successes"], r["failures"], r["interrupts"], r["blocked"])
+        assert col("failed") == sum(col(f"err_{c}") for c in blk["timeline"]["error_classes"])
+        assert col("sessions_started") == r["sessions"] and col("anomalous_started") == r["anomalous_sessions"]
+        assert all(0 <= x[0] < tl["nb"] <= 400 for x in tl["rows"]) and tl["t0"] % tl["step"] == 0
+    # series and compare
+    assert blk["unit"] == "hour" and len(blk["series"]["sign_ins"]) == blk["buckets"]
+    assert sum(blk["series"]["sign_ins"]) == t["sign_ins"] and blk["compare"]["mode"] == "halves"
+    assert sum(blk["compare"]["metrics"]["sign_ins"]) == t["sign_ins"]
+    assert {a["technique"] for a in blk["attack_types"]} >= {"T1110.003 Brute Force: Password Spraying"}
+    json.dumps(blk)  # JSON-ready
+
+
+def test_threat_ips_caps_and_counters(tmp_path, monkeypatch):
+    """Every cap has a counter: rows beyond ips_top go to "other", time lapses beyond the points cap
+    are dropped with timeline_omitted, and the row order decides which."""
+    from entraprint import ipstats
+    monkeypatch.setattr(ipstats, "IPS_ANOMALOUS_MAX", 5)
+    monkeypatch.setattr(ipstats, "TL_POINTS_MAX", 60)
+    from entraprint import enrich
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config(ips_top=3)
+    state = build_baseline(base.aggs(cfg), cfg)
+    aggs = live.aggs(cfg)
+    blk = enrich.finish(detect(aggs, state), enrich.Context(cfg, state, aggs, live.signins))["blocks"]["ips"]
+    assert blk["rows_kept"] == 5 + 3 == len(blk["rows"]) and blk["caps"]["top"] == 3
+    assert blk["other"]["ips"] == blk["rows_total"] - 8 and blk["other"]["anomalous_ips"] == blk["rows_anomalous"] - 5
+    assert blk["other"]["sign_ins"] + sum(r["sign_ins"] for r in blk["rows"]) == blk["totals"]["sign_ins"]
+    tl = blk["timeline"]
+    assert tl["omitted_rows"] >= 1 and tl["points"] <= 60 and tl["rows_with"] + tl["omitted_rows"] == len(blk["rows"])
+    assert sum(1 for r in blk["rows"] if r["timeline_omitted"]) == tl["omitted_rows"]
+    assert all((r["timeline"] is None) == r["timeline_omitted"] for r in blk["rows"])
+
+
+def test_threat_ips_baseline_ip_history(tmp_path):
+    """The baseline remembers its IPs and networks (state.ext["ipseen"], bounded); a learning run
+    never makes its own IPs returning, so re-scoring gives the same classes; an older baseline falls
+    back to the identities' IPs; an IP scan run has a block for the scanned IP only."""
+    from entraprint import enrich, ipstats
+    from entraprint.engine import State, detect
+    from entraprint.ipscan import scan
+    blk, state, live, aggs, base = _ips_run(tmp_path, learn=True)
+    seen = state.ext["ipseen"]
+    assert set(seen["ips"]) >= {ipstats.norm(s.ip) for s in base.signins}
+    assert "203.0.113.0/24" in seen["nets"] and seen["evicted"] == {"ips": 0, "nets": 0}
+    state.save(tmp_path / "st")
+    again = State.load(tmp_path / "st")
+    assert again.ext["ipseen"]["ips"] == json.loads(json.dumps(seen["ips"]))
+    rep = enrich.finish(detect(aggs, again, detail=True), enrich.Context(again.cfg, again, aggs, live.signins))
+    assert {r["ip"]: r["baseline"] for r in rep["blocks"]["ips"]["rows"]} == {r["ip"]: r["baseline"] for r in blk["rows"]}
+    assert {r["ip"]: r["baseline"] for r in blk["rows"]}["192.0.2.140"] == "new"
+    # bounded: the oldest last sign-in goes first, and is counted
+    st = State(again.cfg, again.embedder_name, again.profiles, again.store)
+    with_cap = ipstats.IPSEEN_MAX
+    try:
+        ipstats.IPSEEN_MAX = 10
+        st.ext = {}
+        ipstats.remember(st, aggs)
+    finally:
+        ipstats.IPSEEN_MAX = with_cap
+    assert len(st.ext["ipseen"]["ips"]) == 10 and st.ext["ipseen"]["evicted"]["ips"] > 0
+    # an older baseline (no ipseen): the identities' successful IPs and their networks
+    again.ext.pop("ipseen")
+    old = enrich.finish(detect(aggs, again), enrich.Context(again.cfg, again, aggs, live.signins))["blocks"]["ips"]
+    assert old["baseline_source"] == "profiles" and {r["baseline"] for r in old["rows"]} <= {"returning", "new_in_known_net", "new"}
+    # an IP scan with the baseline: the block covers the scanned IP
+    out = scan(aggs, live.signins, "192.0.2.150", again)
+    rep = enrich.finish(out["report"], enrich.Context(again.cfg, again, out["aggs"], live.signins, mode="ipscan",
+                                                      target={"ip": "192.0.2.150"}))
+    b = rep["blocks"]["ips"]
+    assert b["target"] == "192.0.2.150" and [r["ip"] for r in b["rows"]] == ["192.0.2.150"]
+    assert b["rows"][0]["verdict"] == out["scan"]["verdict"]
+
+
+def test_threat_ips_timeline_step():
+    from entraprint.ipstats import TL_BUCKETS_MAX, timeline_step
+    assert [timeline_step(0, s) for s in (0, 7200, 7201, 28800, 172800, 14 * 86400, 30 * 86400)] == \
+        [60, 60, 300, 300, 900, 3600, 86400]
+    g = timeline_step(0, 2000 * 86400)
+    assert g % 86400 == 0 and 2000 * 86400 // g + 1 <= TL_BUCKETS_MAX
+    # every step divides the larger ones (the page re-bins exactly)
+    steps = [60, 300, 900, 3600, 86400]
+    assert all(b % a == 0 for i, a in enumerate(steps) for b in steps[i:])

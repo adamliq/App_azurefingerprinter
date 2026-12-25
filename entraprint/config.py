@@ -239,6 +239,9 @@ class Config:
     cluster_require_signals: bool = True  # identical *benign* sessions are not interesting
     cluster_max_nn: float = 0.98      # a member's best baseline match must be below this
 
+    # --- Threat IPs (ipstats.py) ----------------------------------------------
+    ips_top: int = 200                # non-anomalous IPs listed by sign-ins (every anomalous IP is listed)
+
     def to_dict(self) -> dict:
         return asdict(self)
 

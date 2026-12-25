@@ -182,12 +182,14 @@ comment1 = Build the baseline "default" from the last 30 days.
 related = entraprintdetect
 
 [entraprintdetect-command]
-syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)?
+syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)? (output=(alert|ui|ips))?
 shortdesc = Scores Entra ID sessions against an entraprint baseline and returns the anomalous ones.
-description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals and catalogue ids. recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range.
+description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals and catalogue ids. recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range. output=ips returns one row per client IP instead (Threat IPs: sign-ins, outcomes, blocks, baseline class, anomalous sessions, ATT&CK, time to detect and to block).
 usage = public
 example1 = `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
 comment1 = The anomalous sessions that ended in the last hour.
+example2 = `entraprint_base` earliest=-24h | fields _raw | entraprintdetect output=ips min_risk=7
+comment2 = The client IPs of the last day whose threat risk is 7 or more.
 related = entraprintbaseline
 
 [entraprintcollect-command]
@@ -233,7 +235,8 @@ main("{command}")
 # The engine modules the commands need (not the CLI, the generators or the Event Hub consumer).
 ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "datasets", "embed",
                   "engine", "enrich", "fingerprint", "graph", "ipscan", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
-                  "vectors")
+                  "vectors",
+                  "ipstats")
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 
