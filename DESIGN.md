@@ -1390,3 +1390,70 @@ carries the verdict, risk, start, identity kind, types and edges the filter need
 * **Seams.** `graphMatch`, `filterCounts`, `PRESETS` and `nodeRows` take plain data, so a later
   campaign or classification filter adds a filter key to `NO_FILTER` / `filterSessions` and, if
   wanted, a preset entry.
+
+## Export and import
+
+Ported from webprint's Data tab (Source card, Runs list, Baseline card; webprint README "How to use",
+step 9), adapted to a page whose engine runs on the Splunk search head.
+
+* **One file format, two writers.** A Report JSON is the parsed output of `entraprintdetect
+  output=ui` (`uidata.ui_rows`) in a versioned envelope: `{format: "entraprint-run", version: 1,
+  engine, exported_at, exported_by, label?, run: {meta, blocks, results}}`. `meta` is the `_run`
+  row (`buildRun` keeps it as `run.meta` for every run, live, demo or imported, so `engine`,
+  `score_distribution` and any key a later feature adds pass through; the page adds only the
+  `source` and an IP scan's `ip` when the row has none), `blocks` the `_x:<name>` rows (`report["blocks"]`, the page's `run.x`), `results` the session
+  rows. The page writes it from the run it holds (`src/app/transfer.js` `reportFromRun`); the CLI
+  writes it with `detect --ui-report FILE` (`entraprint/transfer.py` `report_from_rows`), on the
+  same path as Splunk (parsed records, `detect(detail=True)`, `enrich.finish`). Opening a file goes
+  back through `rowsFromReport` and the same `EngineClient.buildRun` as a live run, so a feature
+  that adds a block or a per-session key (`uidata.ANOMALY_UI_KEYS`) is exported and imported with
+  no change here. `risk` and `signal_kinds`, which `buildRun` derives, are not written.
+* **Validation, the same in both languages.** `validateReport` (JS) and `validate_report` (Python)
+  check the format name, the version (newer than 1 is refused and says so), the size (64 MB, on
+  the `File` before it is read), `meta.baseline` and `meta.at`, and per session the fields the page
+  reads (`session_id`, `entity`, `start`, `types`, `signals`, `nn_score`; an anomaly needs its
+  `analysis.risk_score`), and the shapes `buildRun` and the views rely on: every type is a string,
+  every signal an object with a string `kind`, `edges` (if present) a list of objects, `cluster`
+  null or an object. Numbers must be finite and not booleans in both. Errors name the file and the
+  session, so a hand-edited file fails with the reason, not a TypeError. Both validators are
+  checked against the same cases: pytest feeds each refused document to `validate_report` and, when
+  Node is installed, to `parseReport` (the test is skipped, and says so, without Node), and
+  expects the same reason.
+* **Read-only, by the engine, not only the buttons.** While a report is open `EngineClient.call`
+  refuses the calls that would mix it with live Splunk data (`LIVE_CALLS`: `loadSplunk`,
+  `buildBaseline`, `detect`, `tune`, `ipScan`, `openIpScanRun`; `setConfig` with thresholds), and
+  the page disables those buttons with the reason. Reading stays on: session detail, query by
+  example, the graph, the embedding map. The run that was open comes back on *Leave*. Nothing of
+  the import is stored: a reload starts from the baseline again.
+* **Config import applies only what is safe.** `configDiff` lists every key of the file against
+  the baseline's `cfg` and the page preferences. Applied: `outlier_threshold` and
+  `cluster_threshold` (numbers in [-1, 1], through `entraprintstate action=set`, which checks
+  `admin_all_objects` on the search head) and the page's time ranges (Splunk time syntax only).
+  Not applied, with the reason: session and signal settings (a baseline is built with them, so
+  changing them means rebuilding), watch lists (CLI options at build time), the baseline name (chosen
+  in Settings) and the base search (SPL from a file is never saved, it would run as the user).
+* **Config apply is all or nothing.** The thresholds are saved first (`action=set`); the page
+  preferences are written only once that succeeds, so a non-admin user, a network error or a
+  report opened after the preview leaves nothing changed, and the page says which key failed and
+  why. The demo and read-only checks are made again at apply time.
+* **CSV.** One row per session, key columns first (start, end, identity, display, kind, types,
+  verdict, risk, nn_score, own_history_score, cluster, the triage summary, signals, catalogue, ATT&CK
+  techniques, IPs, session_id). Data > Export writes every session; the Anomalies tab's *Export
+  CSV* writes the rows its table shows, with its scope, type, search and risk filters; cells that start with `= + - @` are prefixed
+  with `'` (CSV injection), numbers are left as they are. IPs come from the session's top 25 edges.
+
+What differs from webprint, and why:
+
+* webprint runs its engine in the browser and keeps many runs (in memory and in IndexedDB), so it
+  has a Runs list with an Export button per run and exports baselines as state archives that it
+  can import again. entraprint's page holds one run (the last, or the IP scan's) and the baseline
+  lives on the search head, so there is no Runs list; the baseline export is its statistics and
+  session list as JSON, for reading, and a baseline moves as its state directory (`--state DIR`,
+  copied to `$SPLUNK_HOME/var/lib/entraprint/<baseline>/`).
+* webprint reopens a report and can analyse IR files on it; here an imported report is a view,
+  never an input to detection. webprint's gzip and context-input handling are not ported: Report
+  JSON is plain JSON (1.2 MB for the demo's 127 sessions).
+* webprint's config import covers its web-only settings (Front Door backends, APIM VIPs, trusted
+  proxies, scanners, sensitive routes). entraprint's configuration is built into the baseline, so
+  only the two thresholds can change on a built baseline.
+

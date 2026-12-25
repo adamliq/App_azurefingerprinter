@@ -91,7 +91,7 @@ export function SettingsView() {
         {cfg ? <div class="fp-row">
           <label class="fp-field">OUTLIER threshold<input type="number" step="0.005" min="-1" max="1" value={th.outlier} onInput={(e) => setTh((t) => ({ ...t, outlier: e.target.value }))} style={{ width: "110px" }} /></label>
           <label class="fp-field">CLUSTER threshold<input type="number" step="0.001" min="-1" max="1" value={th.cluster} onInput={(e) => setTh((t) => ({ ...t, cluster: e.target.value }))} style={{ width: "110px" }} /></label>
-          <button class="fp-btn" type="button" style={{ alignSelf: "flex-end" }} onClick={() => {
+          <button class="fp-btn" type="button" style={{ alignSelf: "flex-end" }} disabled={!!status.imported} title={status.imported ? "An imported report is open (read-only)" : undefined} onClick={() => {
             const o = Number(th.outlier), c = Number(th.cluster);
             if (th.outlier === "" || th.cluster === "" || !Number.isFinite(o) || !Number.isFinite(c) || Math.abs(o) > 1 || Math.abs(c) > 1) { toast("Thresholds are numbers from -1 to 1", "error"); return; }
             runOp("setConfig", { cfg: { outlier_threshold: o, cluster_threshold: c } }).then(() => toast("Thresholds saved to the baseline")).catch(() => {});

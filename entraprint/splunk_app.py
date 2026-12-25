@@ -591,6 +591,10 @@ are passed as threat_ips= for that run only. The app declares no ES dependency.
 The graph's filters hide or dim (Dim keeps the layout and greys what does not match), with
 presets (Likely malicious, Suspicious or worse, Anomalous, CLUSTER members, Failed sign-ins,
 Workload identities), per-option counts, and a Table view of the shown nodes or links with CSV.
+The Data tab exports the open run (Report JSON, Results JSONL, CSV), the baseline and the
+configuration, and reopens an exported Report JSON read-only (also one written by
+`entraprint detect --ui-report FILE`); a config JSON dropped there is compared, and only its
+thresholds (admin_all_objects) and the page's time ranges are applied.
 A fourth command reads a saved baseline and runs those steps:
     | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)

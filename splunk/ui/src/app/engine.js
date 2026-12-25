@@ -18,6 +18,10 @@
 //   context, runContext Splunk ES context (escontext.js): notables, risk, threat_activity, ip_intel
 //                       of IPs and users, as the user; detect's ip_intel pre-pass reads
 //                       | entraprintstate action=ips and passes threat_ips="..." to action=detect
+//   export / import     the open run as Report JSON, JSONL or CSV; a Report JSON reopened
+//                       read-only (importReport / leaveImport); the baseline (action=info +
+//                       action=sessions) and the configuration as JSON; a config JSON compared
+//                       and applied (previewConfig / applyConfig). Formats: transfer.js
 //
 // The last run is kept in page memory only. Page preferences (base search,
 // baseline name, time ranges, theme) are kept in localStorage.
@@ -26,6 +30,7 @@ import { buildGraph, columnsLayout, forceLayout } from "./graph.js";
 import { pca2, umapLayout, sparseStats } from "./project.js";
 import { cidrWhere, errorText, parseTargets, prefilterTerms, shortCidr, splitItems } from "./target.js";
 import * as ES from "./escontext.js";
+import { reportFromRun, runFileName, resultsJsonl, resultsCsv, parseReport, rowsFromReport, configDoc, parseConfig, configDiff, configPatch, baselineDoc } from "./transfer.js";
 
 const PREFS_KEY = "entraprint:prefs";
 const PROGRESS_TAG = "ENTRAPRINT_PROGRESS ";
@@ -134,10 +139,11 @@ function rowsOf(pages) {
   return out;
 }
 
-function csvCell(v) {
-  const s = v === null || v === undefined ? "" : Array.isArray(v) ? v.join("; ") : String(v);
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-}
+/** engine calls that need live Splunk data: refused while an imported report is open (read-only) */
+export const LIVE_CALLS = new Set(["loadSplunk", "buildBaseline", "detect", "tune", "ipScan", "openIpScanRun"]);
+export const READ_ONLY = "An imported report is open (read-only): leave it (the banner's button) to search, build, analyse, tune or save thresholds.";
+// eslint-disable-next-line no-undef
+const PAGE_VERSION = typeof __EP_VERSION__ === "string" ? __EP_VERSION__ : "";
 
 /** The scan of entraprintipscan's "_ipscan" rows: one row with the JSON, or, for a long scan,
  * rows of {part, parts, text} slices joined in part order (as a long report block is). */
@@ -165,6 +171,8 @@ export class EngineClient {
     this.abort = null;
     this.sid = null;
     this.es = { settings: ES.loadSettings(), gen: 0, store: null, fetcher: null };
+    this.imported = null; // {file, at, baseline, engine, exported_at, exported_by} while a Report JSON is open
+    this.beforeImport = null; // the run that was open before it, back when it is left
   }
 
   async start() { return this; }
@@ -222,6 +230,7 @@ export class EngineClient {
   async call(name, args = {}) {
     const fn = this[`m_${name}`];
     if (!fn) throw new Error(`unknown engine call ${name}`);
+    if (this.imported && LIVE_CALLS.has(name)) throw new Error(READ_ONLY);
     return fn.call(this, args);
   }
 
@@ -255,6 +264,7 @@ export class EngineClient {
       settings: this.settings,
       tune: this.tuneResult,
       run: this.run ? this.run.summary : null,
+      imported: this.imported,
     };
   }
 
@@ -269,6 +279,7 @@ export class EngineClient {
       if (this.settings.baseline !== before) { this.tuneResult = null; this.vectors = null; }
     }
     if (cfg) {
+      if (this.imported) throw new Error(READ_ONLY);
       const parts = [];
       if (cfg.outlier_threshold !== undefined) parts.push(`outlier_threshold=${Number(cfg.outlier_threshold)}`);
       if (cfg.cluster_threshold !== undefined) parts.push(`cluster_threshold=${Number(cfg.cluster_threshold)}`);
@@ -408,6 +419,7 @@ export class EngineClient {
     const at = meta.at * 1000;
     source = source || { ...(meta.source || {}), range: this.datasets.live?.source?.range };
     this.run = {
+      meta, // the "_run" row as the engine sent it: a Report JSON exports it unchanged (transfer.js runMeta)
       at, baseline: meta.baseline, results, anomalies, thresholds: meta.thresholds, score_hist: hist, x,
       summary: {
         at, baseline: meta.baseline, records: meta.records, skipped: meta.skipped, sessions: results.length, anomalies: anomalies.length,
@@ -641,18 +653,94 @@ export class EngineClient {
     return { method: method === "umap" && items.length > 5 ? "umap" : "pca", points, sampled: { baseline: [b.length, base.length], live: [l.length, live.length] } };
   }
 
-  // ---- export
-  m_exportRun({ format }) {
-    const a = this.run?.anomalies || [];
-    if (format === "json") return { text: JSON.stringify({ summary: this.run?.summary, anomalies: a.map((x) => ({ ...x, vector: undefined })) }, null, 2), mime: "application/json" };
-    const cols = ["session_id", "entity", "display", "kind", "start", "end", "types", "nn_score", "own_history_score", "risk_score", "verdict", "summary", "signals", "catalogue", "attack_techniques"];
-    const lines = [cols.join(",")];
-    for (const x of a) {
-      const v = { ...x, start: new Date(x.start * 1000).toISOString(), end: new Date(x.end * 1000).toISOString(), risk_score: x.analysis.risk_score,
-                  verdict: x.analysis.verdict, summary: x.analysis.summary, signals: x.signals.map((s) => s.text), catalogue: x.analysis.catalogue,
-                  attack_techniques: x.analysis.attack_techniques };
-      lines.push(cols.map((c) => csvCell(v[c])).join(","));
+  // ---- export and import (transfer.js; DESIGN.md "Export and import")
+  /**
+   * the open run as a file: format json (Report JSON, always the whole run), jsonl (one session per
+   * line) or csv; scope all|anomalies; ids (optional): only these sessions, in this order (what a
+   * filtered table shows; the Anomalies tab passes them)
+   */
+  m_exportRun({ format = "json", scope = "all", ids = null } = {}) {
+    const run = this.run;
+    if (!run) throw new Error("No run to export: analyse a window or open a report first");
+    if (format === "json") {
+      const doc = reportFromRun(run, { version: PAGE_VERSION, label: this.imported?.file });
+      return { name: runFileName(run, "json"), text: JSON.stringify(doc), mime: "application/json" };
     }
-    return { text: lines.join("\n"), mime: "text/csv" };
+    let rows = scope === "anomalies" ? run.anomalies : run.results;
+    let suffix = scope === "anomalies" ? "anomalies." : "";
+    if (Array.isArray(ids)) {
+      const byId = new Map(run.results.map((r) => [r.session_id, r]));
+      rows = ids.map((id) => byId.get(id)).filter(Boolean);
+      suffix += "filtered.";
+    }
+    if (format === "jsonl") return { name: runFileName(run, `${suffix}jsonl`), text: resultsJsonl({ results: rows }), mime: "application/x-ndjson" };
+    if (format === "csv") return { name: runFileName(run, `${suffix}csv`), text: resultsCsv(rows), mime: "text/csv" };
+    throw new Error(`unknown export format ${format}`);
+  }
+
+  /** open an exported Report JSON as the run, read-only; the run open before comes back on leaveImport */
+  m_importReport({ text, name = "report.json", size }) {
+    const doc = parseReport(text, name, size);
+    const meta = doc.run.meta;
+    const keep = this.imported ? this.beforeImport : this.run;
+    this.buildRun(rowsFromReport(doc), meta.source || { imported: true });
+    if (meta.ip) this.run.summary.ip = meta.ip;
+    this.beforeImport = keep;
+    this.imported = { file: name, at: meta.at * 1000, baseline: meta.baseline, engine: doc.engine || "", exported_at: doc.exported_at || null,
+                      exported_by: doc.exported_by || null, label: doc.label || null };
+    return this.run;
+  }
+
+  m_leaveImport() {
+    if (this.imported) { this.run = this.beforeImport; this.beforeImport = null; this.imported = null; }
+    return {};
+  }
+
+  /** the baseline's statistics (action=info) and session list (action=sessions) as one JSON file */
+  async m_exportBaseline() {
+    if (!this.info) throw new Error("No baseline to export: build one first");
+    const sessions = await this.baselineVectors();
+    const doc = baselineDoc({ baseline: this.info.baseline, info: this.info, sessions, version: PAGE_VERSION });
+    const at = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    return { name: `entraprint-baseline-${this.info.baseline}-${at}.json`, text: JSON.stringify(doc), mime: "application/json" };
+  }
+
+  /** the baseline's effective configuration and thresholds, and the page's preferences */
+  m_exportConfig() {
+    const doc = configDoc({ baseline: this.settings.baseline, cfg: this.info?.cfg || {}, settings: this.settings, version: PAGE_VERSION });
+    return { name: `entraprint-config-${this.settings.baseline}.json`, text: JSON.stringify(doc, null, 2), mime: "application/json" };
+  }
+
+  /** compare a config JSON with what is in use: rows with what would be applied and why not */
+  m_previewConfig({ text, name = "config.json", size }) {
+    const doc = parseConfig(text, name, size);
+    const why = this.demo ? "the static demo cannot save thresholds (Splunk, admin_all_objects)"
+      : this.imported ? "an imported report is open (read-only)" : "";
+    const rows = configDiff({ cfg: this.info?.cfg || null, settings: this.settings }, doc, { canSetThresholds: !why, thresholdsWhy: why });
+    return { file: name, baseline: doc.baseline || null, engine: doc.engine || "", rows };
+  }
+
+  /**
+   * apply the rows previewConfig marked "apply". The thresholds go first (action=set): only when
+   * they are saved, or there are none, are the page preferences written, so a failure leaves
+   * nothing half-applied. The demo and read-only checks are made again here, not trusted from a
+   * preview that may be stale. -> {applied: [key], failed: [{key, reason}]}
+   */
+  async m_applyConfig({ rows }) {
+    const todo = (rows || []).filter((r) => r.action === "apply");
+    const { cfg, settings } = configPatch(todo);
+    const keys = (scope) => todo.filter((r) => r.scope === scope).map((r) => r.key);
+    const failed = [];
+    if (cfg) {
+      const why = this.demo ? "the static demo cannot save thresholds" : this.imported ? "an imported report is open (read-only)" : "";
+      if (why) throw new Error(`Nothing applied: ${why}. Compare the file again.`);
+      try { await this.m_setConfig({ cfg }); } catch (e) {
+        for (const key of keys("cfg")) failed.push({ key, reason: e.message });
+        for (const key of keys("page")) failed.push({ key, reason: "not applied either, as the thresholds failed: apply the file again once they can be saved" });
+        return { applied: [], failed };
+      }
+    }
+    if (settings) this.m_setConfig({ settings });
+    return { applied: todo.map((r) => r.key), failed };
   }
 }

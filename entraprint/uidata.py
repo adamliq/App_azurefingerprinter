@@ -10,6 +10,7 @@ import math
 import time
 from pathlib import Path
 
+from . import __version__
 from .analyst import atype_of, build_prompt
 from .cisa_report import table_info
 from .engine import Records, State, tune_from_scores, tune_scores
@@ -35,7 +36,8 @@ def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: 
     yield {"session_id": "_run", "json": json.dumps({
         "baseline": baseline, "records": records.records, "skipped": skipped, "sessions": report["sessions"],
         "anomalies": len(by_id), "thresholds": report.get("thresholds"),
-        "score_distribution": report.get("score_distribution"), "at": time.time(), **(extra or {})})}
+        "score_distribution": report.get("score_distribution"), "at": time.time(), "engine": __version__,
+        **(extra or {})})}
     # report-level blocks of the enrich steps (enrich.py): the page's run.x[name]
     for name, data in (report.get("blocks") or {}).items():
         yield from block_rows(name, data)

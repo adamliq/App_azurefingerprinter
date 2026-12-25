@@ -279,3 +279,13 @@
 .fp-gf-note { margin: 0 0 8px; }
 .fp-graph-table .fp-table td { vertical-align: top; }
 @media (forced-colors: active) { .fp-gf-presets .fp-btn[aria-pressed="true"] { outline: 2px solid Highlight; } }
+/* export and import (views/transfer.jsx) */
+.fp-import-banner { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin: 0 0 14px; padding: 9px 12px;
+  border: 1px solid var(--border-strong); border-left: 4px solid var(--warning); border-radius: 8px; background: var(--surface-1); font-size: 12.5px; }
+.fp-export-row { justify-content: space-between; flex-wrap: nowrap; padding: 6px 0; border-top: 1px solid var(--border); }
+.fp-export-row:first-of-type { border-top: 0; }
+.fp-export-row > .fp-row { flex-wrap: nowrap; }
+.fp-export-row .fp-btn { white-space: nowrap; }
+.fp-config-diff { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); }
+.fp-card h3 .fp-asis { text-transform: none; letter-spacing: 0; } /* file and baseline names are case-sensitive */
+.fp-root .fp-good { color: var(--good-text); }
