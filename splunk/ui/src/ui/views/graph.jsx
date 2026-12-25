@@ -80,7 +80,7 @@ function GraphFilters({ f, set, c, onClear }) {
             {c.signals.map(([k, n]) => <option key={k} value={k}>{sigLabel(k)} ({fmtNum(n)})</option>)}
           </select>
         </label>
-        <label class="fp-field">Contains (IP, app, identity, location, AS…)
+        <label class="fp-field" title="A whole IP address matches that address only; anything else (192.0.2., Graph, AS64500) matches as part of an IP, app, identity, location or network">Contains (IP, app, identity, location, AS…)
           <input class="fp-input" type="search" value={text} placeholder="e.g. 192.0.2. or Graph" style={{ width: "220px" }}
             onInput={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") set({ text }); }} onBlur={() => set({ text })} />
         </label>

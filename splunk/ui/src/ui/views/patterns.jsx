@@ -27,7 +27,7 @@ function Definition({ p }) {
 }
 
 function LibrarySection() {
-  const { engine, env, run, toast, showGraph, focus, setFocus, setTab } = useContext(Ctx);
+  const { engine, env, run, toast, showGraph, focus, setFocus, setTab, openArchetype } = useContext(Ctx);
   const [block, setBlock] = useState(null);
   const [fam, setFam] = useState("all");
   const [matchedOnly, setMatchedOnly] = useState(false);
@@ -86,8 +86,12 @@ function LibrarySection() {
     <>
       <Card title={`Pattern library (${fmtNum(lib.length)})`}
             sub={"Named Entra ID behaviours, as data: each one's required and supporting evidence (signals and session features), ATT&CK techniques and detection-catalogue ids. "
-              + (counted ? `Every session of this run was scored (${block.scope === "sessions" ? "all sessions" : "anomalies only"}): the counts are sessions with the pattern among their top ${block.top_k} matches at score ≥ ${block.min_score}.` : "Analyse a time range to see how often each one matches.")
+              + (counted ? `${block.scope === "sessions" ? "Every session of this run was scored" : "Only this run's anomalies were scored"}: the counts are sessions with the pattern among their top ${block.top_k} matches at score ≥ ${block.min_score}.`
+                : block.unscored ? "" : "Analyse a time range to see how often each one matches.")
               + " Select a pattern to list its sessions."}>
+        {block.unscored && <p class="fp-small fp-warntext" data-testid="patterns-unscored">
+          This run has no known-pattern scores: it was made before the pattern library (or is a report written without it). The library is listed
+          without counts; analyse the range again to score its sessions.</p>}
         <div class="fp-row" style={{ marginBottom: "10px" }}>
           <Seg value={fam} options={[["all", "All"], ["attack", "Attack"], ["abuse", "Abuse"], ["benign", "Benign"]]} onChange={setFam} />
           {counted && <label class="fp-check"><input type="checkbox" checked={matchedOnly} onChange={(e) => setMatchedOnly(e.target.checked)} /> matched in this run</label>}
@@ -116,9 +120,9 @@ function LibrarySection() {
                 {matched.more > 0 && <p class="fp-small fp-muted">{fmtNum(matched.more)} more sessions matched; the report lists the best {fmtNum(matched.rows.length)}.</p>}
               </div>}
           </Card>
-          <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
+          <Card style={{ position: "sticky", top: "calc(var(--fp-header-h, 49px) + var(--fp-tabs-h, 41px) + 10px)", maxHeight: "calc(100vh - var(--fp-header-h, 49px) - var(--fp-tabs-h, 41px) - 26px)", overflow: "auto" }}>
             {sid && !detail ? <div class="fp-muted">Loading…</div>
-              : detail ? <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
+              : detail ? <SessionPanel onArchetype={openArchetype} detail={detail} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
                                        onOpen={(s) => setSid(s)} onPattern={(id) => setSel(id)}>
                   {detail.collection === "live" && <SessionCampaign sessionId={detail.doc.session_id} />}
                 </SessionPanel>

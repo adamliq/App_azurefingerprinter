@@ -1,6 +1,6 @@
 // The header search box and the targeted-scan banner.
 //
-// SearchBox: "/" focuses it from anywhere but a field, Enter searches (the Search tab), Escape
+// SearchBox: "/" focuses it from anywhere but a field or an open dialog, Enter searches (the Search tab), Escape
 // clears it. A bad address or range gets an inline message under the box (src/app/lookup.js).
 // TargetBanner: on an IP scan's result, and on every view while a scan's sessions are open as
 // the run: what was targeted, and what a targeted scan does not evaluate. Not dismissible: it
@@ -19,6 +19,8 @@ export function SearchBox({ onSearch, value = "" }) {
   useEffect(() => {
     const onKey = (e) => {
       if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey || isField(e.target) || isField(document.activeElement)) return;
+      // an open dialog (the Threat IPs drawer) keeps the focus: the box is behind its backdrop
+      if (document.querySelector("[aria-modal='true']")) return;
       e.preventDefault();
       box.current?.focus();
       box.current?.select();

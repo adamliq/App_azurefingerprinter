@@ -4,6 +4,7 @@
 import Graph from "graphology";
 import forceAtlas2 from "graphology-layout-forceatlas2";
 import noverlap from "graphology-layout-noverlap";
+import { normIp } from "./target.js";
 
 const sessionKey = (sid) => `s:${sid}`;
 const idKey = (e) => `i:${e}`;
@@ -29,11 +30,14 @@ export const filterIsEmpty = (f) => !f || Object.entries(NO_FILTER).every(([k, v
 
 /**
  * The sessions the graph's filters keep. f: {type: any|anomalous|normal|OUTLIER|CLUSTER, kinds: identity
- * kinds (empty = all), verdicts: heuristic verdicts (empty = all), minRisk, signal (a signal kind), text (part of an IP, app, resource, location,
+ * kinds (empty = all), verdicts: heuristic verdicts (empty = all), minRisk, signal (a signal kind), text (a whole IP address, matched exactly, or part of an IP, app, resource, location,
  * network "AS…", identity or session id), failedOnly (a failed sign-in), from / to (session start, epoch s)}
  */
 export function filterSessions(results, f = NO_FILTER) {
   const text = (f.text || "").trim().toLowerCase();
+  // a whole address matches that address only ("192.0.2.1" is not "192.0.2.10"); part of one
+  // ("192.0.2.") still matches by substring
+  const addr = text ? normIp(text) : null;
   const kinds = new Set(f.kinds || []);
   return results.filter((r) => {
     if (f.type === "anomalous" && !r.types.length) return false;
@@ -50,7 +54,9 @@ export function filterSessions(results, f = NO_FILTER) {
     if (f.campaign && (f.campaign === ANY_CAMPAIGN ? !r.campaign : r.campaign !== f.campaign)) return false; // campaigns.py: the members of one (or any) campaign
     if (f.patternMatched && !attackPatterns(r).length) return false;
     if (f.archetype && r.archetype?.id !== f.archetype) return false;
-    if (text) {
+    if (addr) {
+      if (!(r.edges || []).some((e) => e.ip && normIp(e.ip) === addr)) return false;
+    } else if (text) {
       const hay = [r.entity, r.display, r.session_id, ...(r.edges || []).flatMap((e) => [e.ip, e.app, e.resource, e.location, e.client, e.asn ? `as${e.asn}` : ""])];
       if (!hay.some((x) => x && String(x).toLowerCase().includes(text))) return false;
     }

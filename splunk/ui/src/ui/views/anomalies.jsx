@@ -10,7 +10,7 @@ import { ClassChip } from "../classify.jsx";
 import { INTENTS, OUTCOMES, NO_CLASS, classMatch, classSortKey, classFilterActive, intentLabel, outcomeLabel } from "../../app/classify.js";
 
 export function AnomaliesView() {
-  const { engine, env, run, status, focus, setFocus, toast, showGraph, openPattern, setTab } = useContext(Ctx);
+  const { engine, env, run, status, focus, setFocus, toast, showGraph, openPattern, openArchetype, setTab } = useContext(Ctx);
   // the scope and the class filter live in the app's focus, so the URL keeps them (#anomalies?class=…&scope=…)
   const scope = focus.anScope || "anomalies";
   const setScope = (v) => setFocus((f) => ({ ...f, anScope: v }));
@@ -128,9 +128,9 @@ export function AnomaliesView() {
           {esCtx?.cut?.invalid_users ? <span class="fp-small fp-muted" data-testid="es-invalid-users"> ES context: {esCtx.cut.invalid_users} user{esCtx.cut.invalid_users === 1 ? "" : "s"} not looked up (not a user principal name the page can search for).</span> : null}
         </p>
       </Card>
-      <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
+      <Card style={{ position: "sticky", top: "calc(var(--fp-header-h, 49px) + var(--fp-tabs-h, 41px) + 10px)", maxHeight: "calc(100vh - var(--fp-header-h, 49px) - var(--fp-tabs-h, 41px) - 26px)", overflow: "auto" }}>
         {loading && !detail ? <div class="fp-muted">Loading…</div> : (
-          <SessionPanel detail={detail} cisaTable={run.x?.cisa?.table} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
+          <SessionPanel onArchetype={openArchetype} detail={detail} cisaTable={run.x?.cisa?.table} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
                         onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))} onPattern={openPattern}>
             {detail?.collection === "live" && <SessionCampaign sessionId={detail.doc.session_id} />}
             {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}

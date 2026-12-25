@@ -91,6 +91,13 @@ test("feed guard: exact listings of window IPs, ranges within the blast radius, 
   const big = ES.guardFeed(Array.from({ length: 300 }, (_, i) => [`198.51.${100 + (i >> 8)}.${i & 255}`, 1]), [], many);
   assert.equal(big.ranges, 0);
   assert.equal(big.dropped.ranges_total, 5);
+  // the blast radius past 16: one range may cover at most 5% of the window (50 of 1,000 addresses)
+  const win = (inRange) => Array.from({ length: 1000 }, (_, i) => [i < inRange ? `20.1.0.${i}` : `20.2.${i >> 8}.${i & 255}`, 1]);
+  const at50 = ES.guardFeed(win(50), [], [{ ip: "20.1.0.0/26" }]);
+  assert.deepEqual(at50.entries, ["20.1.0.0/26"]);
+  const at51 = ES.guardFeed(win(51), [], [{ ip: "20.1.0.0/26" }]);
+  assert.deepEqual(at51.entries, []);
+  assert.equal(at51.dropped.blast_radius, 1);
 });
 
 // ---- a mocked splunkd: REST objects and search jobs (the search text decides the rows)

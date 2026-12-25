@@ -133,7 +133,7 @@ function Neighbours({ title, hits, onOpen }) {
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "unknown account (probe)", source: "source network" };
 
 /** Everything about one session: verdict, signals, fingerprint, vector-store neighbours, sign-in edges. */
-export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, onPattern, cisaTable, children }) {
+export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, onPattern, onArchetype, cisaTable, children }) {
   if (!detail) return <Empty title="Select a session">Pick a row to see its fingerprint, key signals and nearest baseline sessions.</Empty>;
   const { doc, anomaly, neighbours, spl, collection } = detail;
   const a = anomaly?.analysis || doc?.analysis;
@@ -158,7 +158,10 @@ export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, 
         {doc.nn_score !== undefined && <><dt>NN similarity</dt><dd>{fmtScore(doc.nn_score)} (own history {fmtScore(doc.own_history_score)})</dd></>}
         {anomaly?.cluster && <><dt>Cluster</dt><dd>{anomaly.cluster.id}: {anomaly.cluster.identities.length} identities, similarity {anomaly.cluster.min_similarity}–{anomaly.cluster.max_similarity}</dd></>}
         {doc.archetype && <><dt>Archetype</dt><dd data-testid="session-archetype">{doc.archetype.id
-          ? <><span class="fp-mono">{doc.archetype.id}</span> {doc.archetype.label}{doc.archetype.emerging ? <> <span class={`fp-tag arch-${doc.archetype.status}`}>emerging ({doc.archetype.status === "new" ? "new behaviour" : doc.archetype.status})</span></> : ""}</>
+          ? <>{onArchetype
+              ? <button class="fp-link" type="button" data-testid="session-archetype-link" title="Open this archetype in the Patterns tab"
+                  onClick={() => onArchetype(doc.archetype.id)}><span class="fp-mono">{doc.archetype.id}</span> {doc.archetype.label}</button>
+              : <><span class="fp-mono">{doc.archetype.id}</span> {doc.archetype.label}</>}{doc.archetype.emerging ? <> <span class={`fp-tag arch-${doc.archetype.status}`}>emerging ({doc.archetype.status === "new" ? "new behaviour" : doc.archetype.status})</span></> : ""}</>
           : <span class="fp-muted">none: unlike every baseline archetype</span>}</dd></>}
       </dl>
       {a && (

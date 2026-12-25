@@ -154,7 +154,7 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
         <Card title={many ? "Sessions with a sign-in from these addresses" : "Sessions with a sign-in from this IP"} sub={`Sorted by risk. The whole session is scored: its other IPs are the context of what came from ${many ? "the targets" : "this one"}.`}>
           <DataTable rows={scan.sessions} columns={columns} selectedKey={sel} maxHeight={560} onRowClick={(r) => setSel(r.session_id)} />
         </Card>
-        <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
+        <Card style={{ position: "sticky", top: "calc(var(--fp-header-h, 49px) + var(--fp-tabs-h, 41px) + 10px)", maxHeight: "calc(100vh - var(--fp-header-h, 49px) - var(--fp-tabs-h, 41px) - 26px)", overflow: "auto" }}>
           {cur ? <IpSession s={cur} ip={scan.ip} compare={scan.compare} cidrs={scan.target?.cidrs} /> : <p class="fp-muted">Select a session.</p>}
         </Card>
       </div>

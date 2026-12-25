@@ -126,7 +126,10 @@ export function lookup(run, text) {
   const incomplete = results.filter((r) => !hit.has(r.session_id) && capped(r, c.kind)).length;
   return {
     query: c.query, kind: c.kind, check: c, total: rows.length, rows: rows.slice(0, MAX_ROWS),
-    identities: new Set(rows.map((x) => x.r.entity)).size, verdicts: verdicts(rows),
+    // identities as Campaigns and Threat IPs count them: a probe ("probe:…", sign-in attempts
+    // from a network for names that do not exist) is counted apart
+    identities: new Set(rows.filter((x) => !isProbe(x.r)).map((x) => x.r.entity)).size,
+    probes: new Set(rows.filter((x) => isProbe(x.r)).map((x) => x.r.entity)).size, verdicts: verdicts(rows),
     anomalies: rows.filter((x) => x.r.types.length).length, addresses, neighbours, incomplete,
     threatIps: threatIpRows(run, c),
     campaigns: findCampaigns(run, c), archetypes: findArchetypes(run, c),
@@ -149,6 +152,8 @@ export function threatIpRows(run, c) {
   hit.sort((a, b) => b.threat_risk - a.threat_risk || b.sign_ins - a.sign_ins || (a.ip < b.ip ? -1 : 1));
   return { rows: hit.slice(0, MAX_THREAT_IPS), more: Math.max(0, hit.length - MAX_THREAT_IPS) };
 }
+
+const isProbe = (r) => r.kind === "probe" || String(r.entity || "").startsWith("probe:");
 
 const q = (v) => `"${String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 

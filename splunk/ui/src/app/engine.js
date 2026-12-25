@@ -14,7 +14,8 @@
 //   sessionDetail       the last run (in memory), or | entraprintstate action=session
 //   query / tune        | entraprintstate action=query / action=tune
 //   setConfig (cfg)     | entraprintstate action=set (admin_all_objects)
-//   patterns            the run's block run.x.patterns, or | entraprintstate action=patterns
+//   patterns            the run's block run.x.patterns, or | entraprintstate action=patterns (unscored: a run
+//                       is open but carries no pattern scores, e.g. an older imported report)
 //   context, runContext Splunk ES context (escontext.js): notables, risk, threat_activity, ip_intel
 //                       of IPs and users, as the user; detect's ip_intel pre-pass reads
 //                       | entraprintstate action=ips and passes threat_ips="..." to action=detect
@@ -546,7 +547,7 @@ export class EngineClient {
     const rows = await this.state("action=patterns", { phase: "Reading the pattern library" });
     const r0 = rows[0] || {};
     return { version: r0.version, library: rows.length, scope: null, source: r0.source || null,
-             ...(r0.error ? { error: r0.error } : {}), patterns: rows.map((r) => JSON.parse(r.json)) };
+             ...(r0.error ? { error: r0.error } : {}), ...(this.run ? { unscored: true } : {}), patterns: rows.map((r) => JSON.parse(r.json)) };
   }
 
   // ---- campaigns (entraprint/campaigns.py): the run's block "campaigns"; the campaigns the

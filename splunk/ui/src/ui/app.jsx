@@ -17,6 +17,8 @@ import { SearchView } from "./views/search.jsx";
 import { SearchBox, TargetBanner } from "./searchbox.jsx";
 import { ImportBanner } from "./views/transfer.jsx";
 import { parseAnomaliesHash, anomaliesHash, focusForSession } from "../app/classify.js";
+import { archetypeBlock, archetypeIndex } from "../app/archetypes.js";
+import { archetypeSection } from "../app/crosslinks.js";
 
 export const Ctx = createContext(null);
 
@@ -138,6 +140,54 @@ export function App({ engine, env }) {
   }, []);
 
   useEffect(() => { if (tab) history.replaceState(null, "", tab === "search" && searchQuery ? `#search?q=${encodeURIComponent(searchQuery)}` : tab === "anomalies" ? anomaliesHash({ cls: focus.cls, scope: focus.anScope }) : `#${tab}`); }, [tab, searchQuery, focus.cls, focus.anScope]);
+  // a link pasted or edited in the open page ("#search?q=…", "#anomalies?class=…") applies at once,
+  // as it does on a reload (the page itself writes the hash with replaceState, which fires no event)
+  useEffect(() => {
+    const on = () => {
+      const t = hashTab();
+      if (!t) return;
+      setTab(t);
+      if (t === "search") setSearchQuery(hashQuery());
+      if (t === "anomalies") {
+        const an = parseAnomaliesHash(location.hash);
+        setFocus((f) => ({ ...f, cls: an?.cls || null, anScope: an?.scope || "anomalies" }));
+      }
+    };
+    addEventListener("hashchange", on);
+    return () => removeEventListener("hashchange", on);
+  }, []);
+  // The sticky tab bar sits under the header whatever its height (the header can wrap on a narrow
+  // window): --fp-header-h follows the header's measured height. A tab bar wider than the window
+  // fades at the side that has more tabs, and the selected tab is scrolled into view.
+  const headerRef = useRef(null);
+  const tabsRef = useRef(null);
+  useEffect(() => {
+    const h = headerRef.current;
+    const t = tabsRef.current;
+    if (!h || !t) return undefined;
+    const root = h.closest(".fp-root") || document.documentElement;
+    const update = () => {
+      root.style.setProperty("--fp-header-h", `${Math.ceil(h.getBoundingClientRect().height)}px`);
+      root.style.setProperty("--fp-tabs-h", `${Math.ceil(t.getBoundingClientRect().height)}px`);
+      t.classList.toggle("more-left", t.scrollLeft > 1);
+      t.classList.toggle("more-right", t.scrollLeft + t.clientWidth < t.scrollWidth - 1);
+    };
+    update();
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(update) : null;
+    ro?.observe(h);
+    ro?.observe(t);
+    t.addEventListener("scroll", update, { passive: true });
+    addEventListener("resize", update);
+    return () => { ro?.disconnect(); t.removeEventListener("scroll", update); removeEventListener("resize", update); };
+  }, [!!status]);
+  useEffect(() => {
+    const t = tabsRef.current;
+    const b = t?.querySelector("[aria-selected='true']");
+    if (b && t.scrollWidth > t.clientWidth) {
+      const l = b.offsetLeft - t.offsetLeft;
+      if (l < t.scrollLeft || l + b.offsetWidth > t.scrollLeft + t.clientWidth) t.scrollLeft = Math.max(0, l - 40);
+    }
+  }, [tab]);
   // a new tab starts at its top: Analyse, at the foot of the Data tab, opens the overview
   const firstTab = useRef(true);
   useEffect(() => {
@@ -168,10 +218,20 @@ export function App({ engine, env }) {
   const openSession = useCallback((sid) => { setFocus((f) => focusForSession(f, runRef.current, sid)); setTab("anomalies"); }, []);
   const showGraph = useCallback((entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }, []);
   const openPattern = useCallback((id) => { setFocus((f) => ({ ...f, pattern: id })); setTab("patterns"); }, []);
+  // an archetype (a session panel's, a Search result): its section of the Patterns tab, scrolled to
+  const openArchetype = useCallback((id) => {
+    const a = archetypeIndex(archetypeBlock(runRef.current)).get(id);
+    const section = archetypeSection(a);
+    if (!section) { toast(`${id} is in no section of the Patterns tab: it had too few sessions in this run to compare`, "warn"); return; }
+    setFocus((f) => ({ ...f, archetype: { id, section, scroll: true } }));
+    setTab("patterns");
+  }, []);
 
   // Threat IPs: "Scan this IP" pre-fills the IP scan tab; "Show in graph" sets the graph's text filter
   const scanIp = useCallback((ip) => { setFocus((f) => ({ ...f, scanIp: ip })); setTab("ipscan"); }, []);
-  const graphText = useCallback((text) => { setFocus((f) => ({ ...f, graphFilter: { text } })); setTab("graph"); }, []);
+  // (scope "all", as Search does: an IP used only by identities with no anomaly is still drawn;
+  // a whole address in the text filter matches that address only, src/app/graph.js)
+  const graphText = useCallback((text) => { setFocus((f) => ({ ...f, graphFilter: { text }, graphScope: "all" })); setTab("graph"); }, []);
   useEffect(() => { if (tab !== "graph") setFocus((f) => (f.graphFilter ? { ...f, graphFilter: null } : f)); }, [tab]);
 
   const search = useCallback((q) => { setSearchQuery(q); setTab("search"); }, []);
@@ -179,12 +239,12 @@ export function App({ engine, env }) {
   // (a selected session the filter would hide is closed, so the panel never shows a row the table hides)
   const openClass = useCallback((cls, scope = "anomalies") => { setFocus((f) => ({ ...f, cls, anScope: scope, session: null })); setTab("anomalies"); }, []);
 
-  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search, openClass };
+  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, openArchetype, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search, openClass };
   const anomalies = run?.anomalies?.length || 0;
 
   return (
     <Ctx.Provider value={ctx}>
-      <header class="fp-header">
+      <header class="fp-header" ref={headerRef}>
         <div class="fp-brand">entraprint<small>behaviour fingerprinting · Entra ID sign-ins and audit logs</small></div>
         <SearchBox onSearch={search} value={searchQuery} />
         <div class="fp-pills">
@@ -192,8 +252,8 @@ export function App({ engine, env }) {
             {engine.demo
               ? <span class="fp-pill warn" title="A static demo: one detection run, computed with entraprint on a synthetic tenant">demo <b>synthetic tenant</b></span>
               : <span class="fp-pill" title="The engine runs as Splunk search commands on the search head">engine <b>Splunk search head</b></span>}
-            <span class="fp-pill" title="The baseline the page reads and detects against">baseline <b>{status.baseline.name}</b>{status.baseline.sessions ? <> · <b>{fmtNum(status.baseline.sessions)}</b> sessions · <b>{fmtNum(status.baseline.identities)}</b> identities</> : " · not built"}</span>
-            {status.run && <span class="fp-pill">last run <b>{fmtWhen(status.run.at)}</b></span>}
+            <span class="fp-pill" title={`The baseline the page reads and detects against${status.baseline.sessions ? `: ${fmtNum(status.baseline.sessions)} sessions, ${fmtNum(status.baseline.identities)} identities` : ""}`}>baseline <b>{status.baseline.name}</b>{status.baseline.sessions ? <span class="fp-pill-more"> · <b>{fmtNum(status.baseline.sessions)}</b> sessions · <b>{fmtNum(status.baseline.identities)}</b> identities</span> : " · not built"}</span>
+            {status.run && <span class="fp-pill fp-pill-opt">last run <b>{fmtWhen(status.run.at)}</b></span>}
           </>}
           <button class="fp-iconbtn" type="button" title="Toggle light/dark" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? "☀" : "☾"}</button>
           {engine.demo && <a class="fp-iconbtn" href="https://github.com/adamliq/App_azurefingerprinter" title="entraprint on GitHub">GitHub ↗</a>}
@@ -202,7 +262,7 @@ export function App({ engine, env }) {
           {env.inSplunk && <a class="fp-iconbtn" href={`${env.root}/${env.locale}/app/launcher/home`} title="Back to Splunk">Splunk ↗</a>}
         </div>
       </header>
-      <nav class="fp-tabs" role="tablist">
+      <nav class="fp-tabs" role="tablist" ref={tabsRef}>
         {TABS.map(([k, label]) => (
           <button key={k} class="fp-tab" role="tab" type="button" aria-selected={tab === k ? "true" : "false"} onClick={() => {
             // the Anomalies tab opened from the tab bar starts unfiltered, as its other filters do

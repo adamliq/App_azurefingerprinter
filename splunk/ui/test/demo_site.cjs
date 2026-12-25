@@ -112,6 +112,31 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const sa = "section[data-section=emerging] [data-testid=session-archetype]";
     await page.waitForSelector(sa);
     check("the session panel shows the archetype", /^N1 .*emerging/.test(await page.textContent(sa)), await page.textContent(sa));
+    // the archetype in a session panel opens it in the Patterns tab (here from Search)
+    {
+      const n1sid = await page.evaluate(async () => {
+        const d = await (await fetch("demo/data.json")).json();
+        const r = d.run.find((x) => x.archetype?.id === "N1");
+        return r ? r.session_id : null;
+      });
+      if (n1sid) {
+        await page.fill("[data-testid=search-box]", n1sid);
+        await page.press("[data-testid=search-box]", "Enter");
+        const link = page.locator("[data-testid=search-view] [data-testid=session-archetype-link]");
+        await link.waitFor();
+        await link.click();
+        await page.waitForSelector("section[data-section=emerging] [data-testid=archetype-detail]");
+        await page.waitForTimeout(500);
+        const top = await page.locator("section[data-section=emerging]").evaluate((e) => e.getBoundingClientRect().top);
+        check("the session panel's archetype opens it in the Patterns tab, scrolled to its section",
+          /Patterns/.test(await page.textContent("[role=tab][aria-selected=true]"))
+          && /^N1 /.test(await page.textContent("[data-testid=archetypes-emerging] tbody tr[aria-selected=true]")) && top >= 0 && top < 200, `section top ${top}`);
+      } else check("the session panel's archetype opens it in the Patterns tab, scrolled to its section", false, "no N1 session in the demo's run rows");
+      await tab("Patterns");
+      await page.locator("[data-testid=archetypes-emerging] tbody tr", { hasText: "N1 " }).click();
+      await page.locator("[data-testid=archetype-sessions] tbody tr.clickable").first().click();
+      await page.waitForSelector(sa);
+    }
     await page.locator("section[data-section=emerging]").scrollIntoViewIfNeeded();
     await shot("archetypes-emerging");
     await page.locator("[data-testid=archetypes-drift] tbody tr").first().click();
@@ -303,6 +328,12 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const d = nums(dimmed);
     check("graph Dim keeps every node: Highlighting N of M nodes and K of L links · X of Y sessions match",
       /^Highlighting [\d,]+ of [\d,]+ nodes and [\d,]+ of [\d,]+ links · [\d,]+ of [\d,]+ sessions match/.test(dimmed) && d[0] === hn && d[1] > d[0] && d[2] < d[3] && d[4] === hm && d[5] > d[4], dimmed);
+    // README's section "Identity graph: Dim, presets and Table view" quotes this line: keep it current
+    {
+      const readme = fs.readFileSync(path.join(__dirname, "..", "..", "..", "README.md"), "utf8").replace(/\s+/g, " ");
+      const quoted = /says "(Highlighting [^"]+)" \(on the demo with \*Likely malicious\*\)/.exec(readme);
+      check("README quotes the current Dim status line of Likely malicious", quoted && quoted[1] === dimmed.replace(/\s+/g, " ").trim(), `${quoted && quoted[1]} | ${dimmed}`);
+    }
     await shot("graph-dim");
     const before = fs.readFileSync(path.join(OUT, "graph-export.png"));
     await page.getByRole("button", { name: "Export image" }).click();
@@ -570,6 +601,19 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       `${tdl.suggestedFilename()} ${csv.length - 1} rows`);
     await dlg2.locator("select[aria-label='Bucket size']").selectOption({ index: 1 });
     check("time lapse: a coarser bucket", Number(await scrub.getAttribute("max")) + 1 < nb);
+    // scrubbed to the end, then the coarsest bucket: the cursor moves to the bucket that holds the
+    // same time, and nothing throws (the cursor was past the new last bucket)
+    await dlg2.locator("select[aria-label='Bucket size']").selectOption({ index: 0 });
+    await scrub.focus();
+    await page.keyboard.press("End");
+    const errsBefore = errors.length;
+    const bopts = await dlg2.locator("select[aria-label='Bucket size'] option").count();
+    await dlg2.locator("select[aria-label='Bucket size']").selectOption({ index: bopts - 1 });
+    await page.waitForTimeout(300);
+    const cmax = Number(await scrub.getAttribute("max"));
+    check("time lapse: the coarsest bucket after scrubbing to the end keeps the cursor on the last bucket, no error",
+      errors.length === errsBefore && Number(await cur()) === cmax && cmax + 1 < nb
+      && /UTC:/.test(await dlg2.locator(".fp-tl-readout").textContent()), `${bopts} sizes, cursor ${await cur()} of ${cmax} ${errors.slice(errsBefore).join(" | ")}`);
     await page.keyboard.press("Escape");
     check("Threat IPs drawer: Esc closes it", (await page.getByRole("dialog").count()) === 0);
 
@@ -581,6 +625,21 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("Show in graph: sets the graph's text filter", (await page.inputValue(".fp-graph-filters input[type=search]")) === tlIp);
     await page.waitForTimeout(1200);
     await shot("threat-ips-graph");
+    // an IP only identities with no anomaly used: the graph opens on all identities, and the
+    // whole address matches that address only
+    {
+      const quiet = "198.51.100.52";
+      await tab("Threat IPs");
+      await page.fill(".fp-ips input[type=search]", quiet);
+      await page.locator(".fp-ips .fp-table tbody tr").first().click();
+      await page.getByRole("dialog", { name: `Threat IP ${quiet}` }).getByRole("button", { name: "Show in graph" }).click();
+      await idle();
+      await page.waitForSelector(".fp-gf-status");
+      await page.waitForTimeout(800); await idle();
+      const gs = await page.textContent(".fp-gf-status");
+      const m = /([\d,]+) of ([\d,]+) sessions match/.exec(gs);
+      check("Show in graph from Threat IPs: an IP of identities with no anomaly is drawn (scope all)", m && Number(m[1]) > 0 && !/No session matches the filters/.test(await page.textContent(".fp-main")), gs);
+    }
 
     // Scan this IP: pre-fills the IP scan tab; the demo has the scan, with the same time lapse
     await tab("Threat IPs");
@@ -597,6 +656,19 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("IP scan: the time lapse of the scanned IP", (await page.locator(".fp-ipscan-tl canvas").count()) === 1
       && new RegExp(`of ${tlRow.timeline.nb} buckets of 15 min have activity`).test(await page.textContent(".fp-ipscan-tl")));
     await shot("ipscan-timelapse");
+    // scrubbed to the end, then a scan with fewer buckets: the time lapse starts over, no error
+    {
+      await page.locator(".fp-ipscan-tl input[type=range]").focus();
+      await page.keyboard.press("End");
+      const before = errors.length;
+      await page.fill("[data-testid=ipscan-input]", "192.0.2.140");
+      await page.getByRole("button", { name: "Scan IP" }).click();
+      await page.waitForFunction(() => !/192\.0\.2\.150/.test(document.querySelector(".fp-ipscan-tl")?.textContent || "x"), null, { timeout: 15000 }).catch(() => {});
+      await page.waitForTimeout(600);
+      const sc = page.locator(".fp-ipscan-tl input[type=range]");
+      check("IP scan: a shorter scan after scrubbing a longer one starts its time lapse over, no error",
+        errors.length === before && (await sc.count()) === 1 && (await sc.inputValue()) === "0", `${errors.slice(before).join(" | ")}`);
+    }
     await tab("Identity graph");
     await idle();
     check("the graph's text filter from Threat IPs is dropped once the graph is left", /Filters \(0 active\)/.test(await page.locator(".fp-gf-bar").getByRole("button", { name: /Filters \(\d+ active\)$/ }).textContent()));
@@ -834,6 +906,25 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await tab("Data & baseline");
     }
 
+    // a report made before the pattern library: the Patterns tab says so, and still lists the library
+    {
+      const old = JSON.parse(JSON.stringify(doc));
+      delete old.run.blocks.patterns;
+      for (const r of old.run.results) delete r.patterns;
+      const oldFile = path.join(OUT, "old-report.json");
+      fs.writeFileSync(oldFile, JSON.stringify(old));
+      await page.setInputFiles("[data-testid=import-file]", oldFile);
+      await page.waitForFunction(() => /old-report\.json/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
+      await tab("Patterns");
+      await page.waitForSelector("[data-testid=patterns-unscored]");
+      const n = await page.locator("[data-testid=pattern-library] tbody tr").count();
+      const ptext = await page.textContent("main");
+      check("an old report without pattern scores: the Patterns tab says so and lists the library without counts",
+        n >= 18 && /Pattern library \(\d+\)/.test(ptext) && !/This is the static demo/.test(ptext), `${n} patterns`);
+      await shot("import-old-patterns");
+      await tab("Data & baseline");
+    }
+
     // leave the imported report: the demo run is back
     await page.getByRole("button", { name: "Leave imported report" }).click();
     await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
@@ -962,6 +1053,51 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await shot("classes-anomalies-dark");
     check("classification in the dark theme", (await page.locator("main [data-testid=class-chip]").count()) >= 2);
     await page.locator("[data-testid=class-filter] button").click();
+  }
+
+  {
+    // a deep link edited in the open page applies at once (hashchange), without a reload
+    await page.evaluate(() => { location.hash = "#anomalies?class=attack/attempted"; });
+    await page.waitForSelector("[data-testid=class-filter]", { timeout: 10000 });
+    await page.waitForTimeout(400);
+    const okAn = (await page.inputValue("select[aria-label='Class outcome']")) === "attempted";
+    await page.evaluate(() => { location.hash = "#search?q=192.0.2.140"; });
+    await page.waitForSelector("text=Search: 192.0.2.140", { timeout: 10000 }).catch(() => {});
+    check("a deep link changed in the open page applies without a reload", okAn && /Search: 192\.0\.2\.140/.test(await page.textContent(".fp-main")));
+    if (await page.locator("[data-testid=class-filter] button").count()) await page.locator("[data-testid=class-filter] button").click();
+
+    // "/" while the Threat IPs drawer is open keeps the focus in the drawer
+    await tab("Threat IPs");
+    await page.fill(".fp-ips input[type=search]", "192.0.2.140");
+    await page.locator(".fp-ips .fp-table tbody tr").first().click();
+    await page.getByRole("dialog").waitFor();
+    await page.getByRole("dialog").getByRole("button", { name: "Scan this IP" }).focus();
+    await page.keyboard.press("/");
+    check("'/' with the Threat IPs drawer open keeps the focus in the drawer", await page.evaluate(() => !!document.activeElement?.closest(".fp-drawer")));
+    await page.keyboard.press("Escape");
+
+    // at 1024 px the header keeps one line and the sticky tab bar sits under it, not behind it
+    await page.setViewportSize({ width: 1024, height: 800 });
+    await tab("Anomalies");
+    await page.waitForTimeout(300);
+    await page.evaluate(() => window.scrollTo(0, 600));
+    await page.waitForTimeout(300);
+    const geo = await page.evaluate(() => {
+      const h = document.querySelector(".fp-header").getBoundingClientRect();
+      const t = document.querySelector(".fp-tabs");
+      return { hb: h.bottom, hh: h.height, tt: t.getBoundingClientRect().top, over: t.scrollWidth > t.clientWidth, fade: t.classList.contains("more-right") || t.classList.contains("more-left") };
+    });
+    check("1024 px: one-line header, the tab bar below it when scrolled, a fade when tabs overflow",
+      geo.hh < 60 && Math.abs(geo.tt - geo.hb) <= 1.5 && (!geo.over || geo.fade), JSON.stringify(geo));
+    await shot("header-1024");
+    await tab("Settings");
+    await page.waitForTimeout(200);
+    check("1024 px: the selected tab is scrolled into view", await page.evaluate(() => {
+      const t = document.querySelector(".fp-tabs").getBoundingClientRect();
+      const b = document.querySelector(".fp-tab[aria-selected=true]").getBoundingClientRect();
+      return b.left >= t.left - 1 && b.right <= t.right + 1;
+    }));
+    await page.setViewportSize({ width: 1440, height: 1000 });
   }
 
   check("no page errors", !errors.length, errors.join(" | "));

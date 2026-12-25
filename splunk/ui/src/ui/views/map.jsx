@@ -10,7 +10,7 @@ import { fmtNum, fmtScore, fmtTime } from "../format.js";
 let cache = null; // survives tab switches: {key, params, data}
 
 export function MapView() {
-  const { engine, env, status, run, runOp, toast, openSession, showGraph, setTab, theme } = useContext(Ctx);
+  const { engine, env, status, run, runOp, toast, openSession, showGraph, setTab, theme, openArchetype } = useContext(Ctx);
   const key = `${status.baseline.name}|${status.baseline.built_at || ""}|${run?.at || ""}`;
   const [method, setMethod] = useState(cache?.params.method || "pca");
   const [maxBaseline, setMaxBaseline] = useState(cache?.params.maxBaseline || 3000);
@@ -71,8 +71,8 @@ export function MapView() {
           </div>
         )}
       </Card>
-      <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
-        {detail ? <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onOpen={showDetail} onShowGraph={showGraph} />
+      <Card style={{ position: "sticky", top: "calc(var(--fp-header-h, 49px) + var(--fp-tabs-h, 41px) + 10px)", maxHeight: "calc(100vh - var(--fp-header-h, 49px) - var(--fp-tabs-h, 41px) - 26px)", overflow: "auto" }}>
+        {detail ? <SessionPanel onArchetype={openArchetype} detail={detail} env={env} toast={toast} engine={engine} onOpen={showDetail} onShowGraph={showGraph} />
           : <div class="fp-empty"><h2>Click a dot</h2>See its fingerprint and nearest baseline sessions here. Live sessions can be opened in the Anomalies view.</div>}
         {detail?.collection === "live" && <div class="fp-row" style={{ marginTop: "10px" }}><button class="fp-btn sm" type="button" onClick={() => openSession(detail.doc.session_id)}>Open in Anomalies</button></div>}
         {detail && <div class="fp-small fp-muted" style={{ marginTop: "8px" }}>Started {fmtTime(detail.doc.start)}</div>}

@@ -1,12 +1,13 @@
 import { useContext, useEffect, useMemo, useState } from "preact/hooks";
 import { Ctx } from "../app.jsx";
-import { Card, DataTable, Empty, Risk, SessionPanel, Tile, TypeBadges, Verdict } from "../components.jsx";
+import { Card, DataTable, Empty, FamilyIcon, Risk, SessionPanel, Tile, TypeBadges, Verdict } from "../components.jsx";
+import { ClassChip } from "../classify.jsx";
+import { classSortKey } from "../../app/classify.js";
 import { SessionCampaign } from "./campaigns.jsx";
 import { fmtNum, fmtTime } from "../format.js";
 import { lookup, rawSearch, scannable } from "../../app/lookup.js";
 import { CisaBadge } from "../cisa.jsx";
 import { StageChips } from "../killchain.jsx";
-import { archetypeSection } from "../../app/crosslinks.js";
 import { ContextPanel, sessionValues } from "../escontext.jsx";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe", source: "source network" };
@@ -31,7 +32,7 @@ function graphText(found) {
  * for an address, the other sessions of its /24 (/64). Nothing is computed: it reads the run.
  */
 export function SearchView() {
-  const { engine, env, run, status, toast, setFocus, setTab, searchQuery, search, openPattern } = useContext(Ctx);
+  const { engine, env, run, status, toast, setFocus, setTab, searchQuery, search, openPattern, openArchetype } = useContext(Ctx);
   const found = useMemo(() => (searchQuery ? lookup(run, searchQuery) : null), [run, searchQuery]);
   const [sel, setSel] = useState(null);
   const [detail, setDetail] = useState(null);
@@ -71,9 +72,15 @@ export function SearchView() {
     { key: "why", label: "Matched", sort: (x) => x.why.join(","), render: (x) => <span class="fp-small">{x.why.join(", ")}</span> },
     ...(found.kind !== "text" ? [{ key: "ips", label: "Addresses", sort: (x) => x.ips[0], render: (x) => <span class="fp-mono fp-small">{x.ips.slice(0, 3).join(", ")}{x.ips.length > 3 ? ` +${x.ips.length - 3}` : ""}</span> },
       { key: "signIns", label: "Sign-ins from them", num: true, sort: (x) => x.signIns, render: (x) => (x.signIns ? `${fmtNum(x.signIns)}${x.failed ? ` (${fmtNum(x.failed)} failed)` : ""}` : "–") }] : []),
-    { key: "types", label: "Type", sort: (x) => x.r.types.length, render: (x) => <TypeBadges types={x.r.types} /> },
+    // as on Anomalies: the CISA strength and the two-axis class in the Type cell, the best known pattern under the verdict
+    { key: "types", label: "Type · class", sort: (x) => x.r.types.join(",") + (x.r.class ? `|${classSortKey(x.r.class)}` : ""),
+      render: (x) => <><TypeBadges types={x.r.types} />{x.r.cisa?.strength && <div><CisaBadge cisa={x.r.cisa} /></div>}{x.r.class && <div class="fp-class-line"><ClassChip cls={x.r.class} compact /></div>}</> },
     { key: "risk", label: "Risk", sort: (x) => x.r.analysis?.risk_score ?? -1, render: (x) => (x.r.analysis ? <Risk score={x.r.analysis.risk_score} /> : <span class="fp-muted">not triaged</span>) },
-    { key: "verdict", label: "Verdict", sort: (x) => x.r.analysis?.risk_score ?? -1, render: (x) => (x.r.analysis ? <Verdict verdict={x.r.analysis.verdict} /> : <span class="fp-muted">normal</span>) },
+    { key: "verdict", label: "Verdict · pattern", sort: (x) => x.r.analysis?.risk_score ?? -1, render: (x) => {
+      const m = x.r.patterns?.[0];
+      return <>{x.r.analysis ? <Verdict verdict={x.r.analysis.verdict} /> : <span class="fp-muted">normal</span>}
+        {m && <div class="fp-pat-line" data-testid="search-pattern" title={(x.r.patterns || []).map((p) => `${p.name} (${p.family}, ${Number(p.score).toFixed(2)}, ${p.confidence})`).join("\n")}><FamilyIcon family={m.family} /> {m.name}</div>}</>;
+    } },
   ];
   const rowKey = (x) => x.r.session_id;
   return (
@@ -87,7 +94,7 @@ export function SearchView() {
         </>}>
         <div class="fp-tiles" data-search-total={found.total}>
           <Tile label="Matching sessions" value={fmtNum(found.total)} note={found.total > found.rows.length ? `the ${fmtNum(found.rows.length)} riskiest listed` : `${fmtNum(found.anomalies)} anomalous`} />
-          <Tile label="Identities" value={fmtNum(found.identities)} />
+          <Tile label="Identities" value={fmtNum(found.identities)} note={found.probes ? `+ ${fmtNum(found.probes)} probe${found.probes === 1 ? "" : "s"} (unknown names tried)` : ""} />
           <Tile label="Likely malicious" value={fmtNum(v.likely_malicious || 0)} note={`${fmtNum(v.suspicious || 0)} suspicious · ${fmtNum(v.benign || 0)} benign${v.unscored ? ` · ${fmtNum(v.unscored)} normal (not triaged)` : ""}`} />
           {found.kind !== "text" && <Tile label="Addresses seen" value={fmtNum(found.addresses.length)} note={found.neighbours ? `${fmtNum(found.neighbours.total)} more sessions in ${found.neighbours.cidr}` : ""} />}
         </div>
@@ -136,8 +143,7 @@ export function SearchView() {
               { key: "sessions", label: "Sessions", num: true, render: (c) => fmtNum(c.sessions) },
             ]} />{found.campaigns.more > 0 && <p class="fp-small fp-muted">{fmtNum(found.campaigns.more)} more not listed.</p>}</div>}
           {found.archetypes.rows.length > 0 && <div data-testid="search-archetypes" style={{ marginTop: found.campaigns.rows.length ? "10px" : 0 }}><DataTable rows={found.archetypes.rows} rowKey={(a) => a.id} maxHeight={240}
-            onRowClick={(a) => { const s = archetypeSection(a); if (!s) { toast(`${a.id} is in no section of the Patterns tab: it had too few sessions in this run to compare`, "warn"); return; }
-              setFocus((f) => ({ ...f, archetype: { id: a.id, section: s } })); setTab("patterns"); }} columns={[
+            onRowClick={(a) => openArchetype(a.id)} columns={[
               { key: "id", label: "Archetype", sort: (a) => a.id, render: (a) => <><span class="fp-mono fp-small">{a.id}</span> {a.label}</> },
               { key: "status", label: "Status", render: (a) => <span class={`fp-tag arch-${a.status}`}>{a.status}</span> },
               { key: "sessions", label: "Sessions in this run", num: true, render: (a) => fmtNum(a.sessions ?? 0) },
@@ -157,8 +163,8 @@ export function SearchView() {
             </Card>
           )}
         </div>
-        <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
-          <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onOpen={setSel} onPattern={openPattern} cisaTable={run.x?.cisa?.table}
+        <Card style={{ position: "sticky", top: "calc(var(--fp-header-h, 49px) + var(--fp-tabs-h, 41px) + 10px)", maxHeight: "calc(100vh - var(--fp-header-h, 49px) - var(--fp-tabs-h, 41px) - 26px)", overflow: "auto" }}>
+          <SessionPanel onArchetype={openArchetype} detail={detail} env={env} toast={toast} engine={engine} onOpen={setSel} onPattern={openPattern} cisaTable={run.x?.cisa?.table}
             onShowGraph={(entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }}>
             {detail?.collection === "live" && <SessionCampaign sessionId={detail.doc.session_id} />}
             {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}

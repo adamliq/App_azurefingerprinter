@@ -225,6 +225,11 @@ test("graph filters: type, kind, risk, signal, text, failures, time, shared node
   assert.deepEqual(ids({ signal: "novel_ip" }), ["a@contoso.com"]);
   assert.deepEqual(ids({ text: "198.51.100" }), ["a@contoso.com"]);
   assert.deepEqual(ids({ text: "203.0.113.9" }), ["d@contoso.com"]);
+  // a whole address matches that address only; part of one matches by substring
+  const ten = [...rs, { ...rs[0], session_id: "z@1", entity: "z@contoso.com", edges: [{ ip: "192.0.2.10", app: "Teams" }] }];
+  const tids = (text) => filterSessions(ten, { ...NO_FILTER, text }).map((r) => r.entity);
+  assert.ok(!tids("192.0.2.1").includes("z@contoso.com") && tids("192.0.2.1").includes("a@contoso.com"));
+  assert.ok(tids("192.0.2.").includes("z@contoso.com") && tids("192.0.2.10").includes("z@contoso.com"));
   assert.deepEqual(ids({ failedOnly: true }), ["a@contoso.com"]);
   assert.deepEqual(ids({ from: 1150, to: 1350 }), ["b@contoso.com", "c@contoso.com"]);
   assert.deepEqual(ids({ kinds: ["sp"] }), []);
@@ -416,6 +421,14 @@ test("lookup: a session whose address index is capped still matches on its edges
   assert.equal(lookup(run, "Teams").incomplete, 0);
 });
 
+test("lookup: probe pseudo-identities are counted apart from identities, as Campaigns and Threat IPs count them", () => {
+  const s = (entity, kind) => ({ session_id: `${entity}@1`, entity, display: entity, kind, start: 1, end: 2, types: [], edges: [edge("192.0.2.140", "Teams")] });
+  const f = lookup({ results: [s("a@x", "user"), s("b@x", "user"), s("probe:AS64500", "probe")] }, "192.0.2.140");
+  assert.equal(f.total, 3);
+  assert.equal(f.identities, 2);
+  assert.equal(f.probes, 1);
+});
+
 // ---- export and import (src/app/transfer.js)
 import { reportFromRun, parseReport, rowsFromReport, resultsJsonl, resultsCsv, csvCell, runFileName, configDoc, parseConfig, configDiff, configPatch, kindOf, MAX_BYTES } from "../src/app/transfer.js";
 
@@ -483,6 +496,9 @@ test("transfer: JSONL is one session per line; CSV has the key columns and defus
   assert.match(csv[2], /,,,$/);
   assert.equal(csvCell(-0.5), "-0.5");
   assert.equal(csvCell("-cmd"), "'-cmd");
+  assert.equal(csvCell("@SUM(A1)"), "'@SUM(A1)");
+  assert.equal(csvCell("+1"), "'+1");
+  assert.equal(csvCell("=1"), "'=1");
   assert.equal(csvCell('a,"b"'), '"a,""b"""');
 });
 

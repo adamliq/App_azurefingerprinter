@@ -63,7 +63,10 @@ export function IpTimelapse({ timeline, cols, ip, fileName, omitted }) {
   const [playing, setPlaying] = useState(false);
   const binned = useMemo(() => (timeline ? rebin(timeline, cols, step || timeline.step) : null), [timeline, cols, step]);
   const nb = binned?.nb || 0;
-  useEffect(() => { setStep(null); setCursor(0); setPlaying(false); }, [timeline]);
+  // A new timeline (another IP, a rescan) starts over. This is done during render, not in an
+  // effect, so the first render of a shorter timeline never reads a cursor past its end.
+  const [seen, setSeen] = useState(timeline);
+  if (seen !== timeline) { setSeen(timeline); setStep(null); setCursor(0); setPlaying(false); }
   useEffect(() => { setCursor((c) => Math.min(c, Math.max(0, nb - 1))); }, [nb]);
   const last = useRef(nb);
   last.current = nb;
@@ -73,31 +76,41 @@ export function IpTimelapse({ timeline, cols, ip, fileName, omitted }) {
     return () => clearInterval(id);
   }, [playing]);
   useEffect(() => { if (playing && cursor >= nb - 1) setPlaying(false); }, [playing, cursor, nb]);
-  const option = useMemo(() => (binned && view === "chart" ? ipTimelapseOption({ binned, cursor, mode }) : null), [binned, cursor, mode, view]);
+  // The cursor clamped to the current buckets: a coarser bucket or a shorter timeline can leave
+  // the stored cursor past the end until the effects above catch up.
+  const at = Math.min(cursor, Math.max(0, nb - 1));
+  const option = useMemo(() => (binned && view === "chart" ? ipTimelapseOption({ binned, cursor: at, mode }) : null), [binned, at, mode, view]);
 
   if (!timeline) {
     return <p class="fp-muted fp-small">{omitted ? "This IP's time lapse was left out: the run's time lapses reached their size cap (40,000 buckets in all); the riskiest IPs keep theirs." : "No time lapse for this IP."}</p>;
   }
-  const cur = binned.rows[cursor];
+  const cur = binned.rows[at];
+  // A new bucket size keeps the cursor on the bucket that holds the same time.
+  const pickStep = (s) => {
+    const k0 = Math.floor(timeline.t0 / s);
+    const n = Math.floor((timeline.t0 + (timeline.nb - 1) * timeline.step) / s) - k0 + 1;
+    setStep(s);
+    setCursor(cur ? Math.max(0, Math.min(n - 1, Math.floor(cur.t / s) - k0)) : 0);
+  };
   const go = (c) => { setPlaying(false); setCursor(Math.max(0, Math.min(nb - 1, c))); };
   const onKey = (e) => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-    if (e.key === "ArrowLeft") { go(cursor - 1); e.preventDefault(); }
-    if (e.key === "ArrowRight") { go(cursor + 1); e.preventDefault(); }
+    if (e.key === "ArrowLeft") { go(at - 1); e.preventDefault(); }
+    if (e.key === "ArrowRight") { go(at + 1); e.preventDefault(); }
     if (e.key === " " && e.target.tagName !== "BUTTON") { setPlaying((p) => !p); e.preventDefault(); }
   };
   const csv = () => download(`${fileName || "entraprint"}.${ip.replace(/:/g, "_")}.timelapse.csv`, timelineCsv(binned), "text/csv");
   return (
     <div class="fp-timelapse" onKeyDown={onKey}>
       <div class="fp-row fp-tl-controls" role="toolbar" aria-label={`Time lapse of ${ip}`}>
-        <button class="fp-btn sm" type="button" onClick={() => go(cursor - 1)} disabled={cursor <= 0} aria-label="Step back">◀ Step</button>
-        <button class="fp-btn sm primary" type="button" onClick={() => { if (cursor >= nb - 1) setCursor(0); setPlaying((p) => !p); }}
+        <button class="fp-btn sm" type="button" onClick={() => go(at - 1)} disabled={at <= 0} aria-label="Step back">◀ Step</button>
+        <button class="fp-btn sm primary" type="button" onClick={() => { if (at >= nb - 1) setCursor(0); setPlaying((p) => !p); }}
           aria-pressed={playing ? "true" : "false"}>{playing ? "❚❚ Pause" : "▶ Play"}</button>
-        <button class="fp-btn sm" type="button" onClick={() => go(cursor + 1)} disabled={cursor >= nb - 1} aria-label="Step forward">Step ▶</button>
-        <input class="fp-tl-scrub" type="range" min="0" max={Math.max(0, nb - 1)} value={cursor} aria-label="Time lapse position"
+        <button class="fp-btn sm" type="button" onClick={() => go(at + 1)} disabled={at >= nb - 1} aria-label="Step forward">Step ▶</button>
+        <input class="fp-tl-scrub" type="range" min="0" max={Math.max(0, nb - 1)} value={at} aria-label="Time lapse position"
           aria-valuetext={bucketText(cur.t, binned.step)} onInput={(e) => go(Number(e.target.value))} />
         <label class="fp-check fp-small">bucket
-          <select class="fp-input" value={binned.step} onChange={(e) => setStep(Number(e.target.value))} aria-label="Bucket size">
+          <select class="fp-input" value={binned.step} onChange={(e) => pickStep(Number(e.target.value))} aria-label="Bucket size">
             {steps.map((s) => <option key={s} value={s}>{stepLabel(s)}</option>)}
           </select>
         </label>
@@ -105,11 +118,11 @@ export function IpTimelapse({ timeline, cols, ip, fileName, omitted }) {
         {view === "chart" && <Seg value={mode} options={[["highlight", "Highlight"], ["build", "Build up"]]} onChange={setMode} />}
         <button class="fp-btn sm" type="button" onClick={csv}>Download CSV</button>
       </div>
-      <div class="fp-tl-readout fp-small" aria-live="polite" data-cursor={cursor}>{bucketSummary(cur, binned.step)}</div>
+      <div class="fp-tl-readout fp-small" aria-live="polite" data-cursor={at}>{bucketSummary(cur, binned.step)}</div>
       {view === "chart"
         ? <Chart option={option} height={250} label={`Time lapse of ${ip}: ${nb} buckets of ${stepLabel(binned.step)}, ${binned.active} with activity; cursor at ${bucketText(cur.t, binned.step)}`}
             onClick={(p) => { if (typeof p.dataIndex === "number") go(p.dataIndex); }} />
-        : <TimelapseTable binned={binned} cursor={cursor} onPick={go} />}
+        : <TimelapseTable binned={binned} cursor={at} onPick={go} />}
       <p class="fp-small fp-muted" style={{ margin: "4px 0 0" }}>
         {fmtNum(binned.active)} of {fmtNum(nb)} buckets of {stepLabel(binned.step)} have activity. A session counts from its first sign-in from this IP to its last; the diamonds mark anomalous sessions starting.
       </p>

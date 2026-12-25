@@ -30,8 +30,20 @@ export class DemoEngine extends EngineClient {
       this.vectors = { key: `${this.info.baseline}|${this.info.built}`, rows: this.data.sessions };
       this.byId = new Map(this.data.sessions.map((s) => [s.session_id, s]));
       this.runFromRows(this.data.run, { earliest: "demo", latest: "day" });
+      // the demo's pattern library, without its counts: what "| entraprintstate action=patterns"
+      // would answer, for an imported report that carries no pattern scores
+      const lib = this.run?.x?.patterns;
+      this.library = lib ? { version: lib.version, library: (lib.patterns || []).length, scope: null, source: lib.source || null,
+        patterns: (lib.patterns || []).map(({ sessions, identities, anomalies, top, ...p }) => p) } : null;
     }
     return this.data;
+  }
+
+  async m_patterns() {
+    await this.load();
+    if (this.run?.x?.patterns) return this.run.x.patterns;
+    if (this.library) return { ...this.library, ...(this.run ? { unscored: true } : {}) };
+    return super.m_patterns();
   }
 
   /** the same post-processing as m_detect, from already-parsed rows */

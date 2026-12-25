@@ -126,13 +126,21 @@ function ArchetypeDetail({ a, which, block, onSession, selectedSid }) {
 }
 
 export function ArchetypeSection({ which }) {
-  const { engine, env, run, toast, showGraph, focus, setFocus, setTab, openPattern } = useContext(Ctx);
+  const { engine, env, run, toast, showGraph, focus, setFocus, setTab, openPattern, openArchetype } = useContext(Ctx);
   const block = archetypeBlock(run);
   const rows = useMemo(() => sectionRows(block, which), [block, which]);
   const sel = focus.archetype?.section === which ? focus.archetype.id : null;
   const setSel = (id) => { setFocus((f) => ({ ...f, archetype: id ? { id, section: which } : null })); setSid(null); };
   const [sid, setSid] = useState(null);
   const [detail, setDetail] = useState(null);
+  // opened from elsewhere (a session panel's archetype): scroll this section into view, once
+  const wantScroll = !!(sel && focus.archetype?.scroll);
+  useEffect(() => {
+    if (!wantScroll) return;
+    // after the tab change has scrolled the page to its top (app.jsx)
+    setTimeout(() => document.querySelector(`[data-section='${which}']`)?.scrollIntoView?.({ block: "start" }), 80);
+    setFocus((f) => (f.archetype?.scroll ? { ...f, archetype: { id: f.archetype.id, section: f.archetype.section } } : f));
+  }, [wantScroll]);
   useEffect(() => {
     if (!sid) { setDetail(null); return; }
     let alive = true;
@@ -159,9 +167,9 @@ export function ArchetypeSection({ which }) {
       {a && (
         <div class="fp-grid split" style={{ marginTop: "14px" }}>
           <ArchetypeDetail a={a} which={which} block={block} selectedSid={sid} onSession={setSid} />
-          <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
+          <Card style={{ position: "sticky", top: "calc(var(--fp-header-h, 49px) + var(--fp-tabs-h, 41px) + 10px)", maxHeight: "calc(100vh - var(--fp-header-h, 49px) - var(--fp-tabs-h, 41px) - 26px)", overflow: "auto" }}>
             {sid && !detail ? <div class="fp-muted">Loading…</div>
-              : detail ? <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
+              : detail ? <SessionPanel onArchetype={openArchetype} detail={detail} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
                                        onOpen={(x) => setSid(x)} onPattern={openPattern} />
                 : <Empty title="Select a session">Pick a session to see its archetype, triage and key signals.</Empty>}
           </Card>
