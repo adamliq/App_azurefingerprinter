@@ -10,7 +10,7 @@ import math
 import time
 from pathlib import Path
 
-from .analyst import build_prompt
+from .analyst import atype_of, build_prompt
 from .cisa_report import table_info
 from .engine import Records, State, tune_from_scores, tune_scores
 from .progress import silent
@@ -42,7 +42,7 @@ def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: 
     for r in report.get("results", []):
         a = by_id.get(r["session_id"])
         if a:
-            atype = "CLUSTER" if "CLUSTER" in a["types"] else "OUTLIER"
+            atype = atype_of(a["types"])
             r = {**r, "cluster": a.get("cluster"), "analysis": a["analysis"], "related": a.get("related"),
                  "privileged": a.get("privileged"), "features": a.get("features"),
                  "prompt": build_prompt(a, atype), **{k: a[k] for k in ANOMALY_UI_KEYS if k in a}}

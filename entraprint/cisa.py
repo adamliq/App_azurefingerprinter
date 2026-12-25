@@ -760,18 +760,21 @@ def ip_profile(signins, audits, ip: str, same, m: Matcher | None = None) -> dict
 
 
 def ip_finding(c: dict | None) -> dict | None:
-    """The IP scan finding of a profile's CISA entry (severity as the verdict factors weigh it)."""
+    """The IP scan finding of a profile's CISA entry.
+
+    ``severity`` is the display level on the findings' 0-3 scale (a strong hit is 3, high);
+    ``weight`` is what it adds to the IP's risk score (a strong hit weighs 4)."""
     if not c:
         return None
     cats = ", ".join(sorted(c["categories"]))
     n = c["signins"] + c["audits"]
     if c["strength"] == "strong":
-        sev = 4
+        sev, weight = 3, 4
     elif c["strength"] == "medium":
-        sev = 2
+        sev = weight = 2
     else:
-        sev = 2 if c["ip"] == "attributed" else 0
+        sev = weight = 2 if c["ip"] == "attributed" else 0
     what = "the address itself is on the list" if c["ip"] == "attributed" else f"{cats}"
-    return {"severity": sev, "kind": "cisa_ioc",
+    return {"severity": sev, "weight": weight, "kind": "cisa_ioc",
             "text": f"CISA ARTEX indicators ({c['strength']}): {what}, in {n} record{'s' if n != 1 else ''}"
                     + ("" if c["strength"] == "strong" else " (corroborate before blocking: CISA's guidance)")}

@@ -56,7 +56,7 @@ export function CisaRulesCard({ info, Card }) {
         <dt>Retrieved</dt><dd>{p.retrieved || "–"} · rule dated {t.rule?.date}, modified {t.rule?.modified} · {p.modified === false ? "vendored unmodified" : "modified"}</dd>
         <dt>Rule sha256</dt><dd class="fp-mono" style={{ wordBreak: "break-all" }}>{p.sha256}</dd>
         <dt>Table</dt><dd><span class="fp-mono">{t.tag}</span> <span class="fp-small fp-muted">digest</span> <span class="fp-mono" style={{ wordBreak: "break-all" }}>{t.digest}</span></dd>
-        <dt>Indicators</dt><dd>{fmtNum(t.indicators)} · {fmtNum(t.shared_egress)} shared egress ranges</dd>
+        <dt>Indicators</dt><dd>{fmtNum(t.indicators)} · {fmtNum(t.shared_egress)} shared-egress addresses</dd>
         <dt>By kind</dt><dd>{counts(t.by_category)}</dd>
         <dt>By match</dt><dd>{counts(t.by_mode)}</dd>
         <dt>Log sources</dt><dd>{(t.sources || []).join(", ")}</dd>

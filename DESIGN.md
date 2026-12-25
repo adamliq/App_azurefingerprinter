@@ -792,7 +792,7 @@ not shipped in the app (`ENGINE_MODULES` has `cisa`, `cisa_c261455`, `cisa_repor
   additional details as text; the initiator's user or app `ipAddress` as `@a`). No headers,
   opaque fields, host sources, browser table or SPL macros.
 * `COVERAGE` and `NOT_OBSERVABLE` describe Entra fields. The indicator list, the IP set, the
-  clause lists and the shared egress ranges are webprint's, so the ids are the same (`c261455:N`)
+  clause lists and the shared-egress addresses are webprint's, so the ids are the same (`c261455:N`)
   and a record gets the same ids from either matcher (`tests/test_cisa.py` keeps two vectors).
 * The table digest therefore differs from webprint's (`c261455@923f45cee025` here): the
   digest covers the field map. `entraprint cisa check` checks the rule's sha256, the overrides
@@ -821,12 +821,17 @@ medium hits in two categories; **medium** with a medium indicator or clause; **w
 
 * Signal `cisa_ioc`, pillar structure, severity 3 / 2 / 1 by strength; the text names the
   categories and the address's role, never an indicator value; details are the ids.
-* A weak `cisa_ioc` does not enter the fingerprint text (`fingerprint.py` skips it), so a listed
-  address alone cannot move a session's embedding: **a weak hit never makes an anomaly on its own**
+* A weak `cisa_ioc` enters neither the fingerprint text (which the sentence-transformers and
+  OpenAI embedders embed) nor its token bag (the hashing embedder): `fingerprint._weak_cisa`
+  skips it in both, so a listed address alone cannot move a session's embedding: **a weak hit never makes an anomaly on its own**
   (`test_weak_hit_never_makes_an_anomaly_alone`). A strong or medium hit adds the **CISA**
-  anomaly type in `engine.detect`, after the OUTLIER and CLUSTER hunts; the session is then an
-  anomaly whatever its nearest-neighbour score, and the analyst's atype stays OUTLIER/CLUSTER
-  when either applies.
+  anomaly type in `engine.detect`, after the OUTLIER hunt (before the CLUSTER hunt, so types read
+  e.g. `OUTLIER+CISA+CLUSTER`); the session is then an
+  anomaly whatever its nearest-neighbour score. `analyst.atype_of(types)` picks the type the
+  analyst reads it as (CLUSTER, else OUTLIER, else CISA, else IP); `analyse_all`, the page's
+  copied LLM prompt (`uidata.ui_rows`) and the IP scan's triage all use it, so a CISA-only
+  anomaly gets the CISA context, not the OUTLIER one. `entraprint detect` prints a third count,
+  "Found N CISA indicator anomalies".
 * Analyst (`cisa.factors`): strong +4; medium +2 when corroborated (another signal of severity
   2 or more, or two categories), +1 when not; weak with an attributed, non-shared address +2;
   other weak 0. Uncorroborated weak or medium caps the score at 6. ATT&CK: T1078.004 plus the
@@ -842,9 +847,12 @@ medium hits in two categories; **medium** with a medium indicator or clause; **w
   identities (<= 50 each, with `*_more` counts). Records are counted from the parsed records when
   the command has them (every Splunk command, the demo); the CLI's `detect` counts from the
   sessions, where a sign-in in both a probe source session and its account's session counts twice.
+  In an IP scan (`Context.mode == "ipscan"`) the context holds every record of the search window,
+  so only the records from the scanned address count (`test_ip_scan_block_counts_only_the_scanned_ip`).
 * IP scan: `profile.cisa` (the address's own sign-ins and audit events: ids, categories,
-  strength, listed, identities), a `cisa_ioc` finding (severity 4 strong, 2 medium or an
-  attributed weak address), and `cisa` on each session.
+  strength, listed, identities), a `cisa_ioc` finding (display severity 3, high, for strong,
+  weighing 4 in the IP's risk score through the finding's `weight`; 2 for medium or an attributed
+  weak address), and `cisa` on each session.
 * `entraprintdetect` alert rows gain `cisa_strength` and `cisa_ids`; `entraprintstate action=info`
   gains `cisa` (the table and whether matching is on), which the page's Settings card shows.
 
@@ -860,6 +868,13 @@ its own random stream after every other scenario so their records do not change:
 listed address (45.87.53.3, `c261455:280`) with ARTEX's user agent tries the rule's three probe
 account names and then xavier.mitchell's password by ROPC. Two sessions (the probe source and
 his account) are flagged OUTLIER+CISA, strong. The baseline has no hits.
+
+**Cost.** Matching every raw record makes parsing about 4x slower (9,185 synthetic baseline
+records: 0.77 s on, 0.19 s off); memory stays bounded (ids only). `entraprintdetect` and
+`entraprintipscan` read the baseline's `cisa` setting before they parse (`match_cisa`), so
+`entraprintstate action=set cisa=f` also removes the cost there; `entraprintcollect` and
+`entraprintbaseline` always match, so a collected dataset carries the ids. The Settings card shows
+the switch read-only.
 
 **AppInspect.** The compiled table holds addresses, so `check_hostnames_and_ips` warns about
 `bin/lib/entraprint/cisa_c261455.py`. They are detection data and never contacted.

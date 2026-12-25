@@ -350,6 +350,17 @@ class ClaudeAnalyst:
         return json.loads(text)
 
 
+def atype_of(types) -> str:
+    """The anomaly type the analyst reads a session as: CLUSTER, else OUTLIER, else the first
+    type (e.g. CISA), else "IP" (a session the IP scan triages that is not an anomaly)."""
+    types = list(types or ())
+    if "CLUSTER" in types:
+        return "CLUSTER"
+    if "OUTLIER" in types:
+        return "OUTLIER"
+    return types[0] if types else "IP"
+
+
 def analyse_all(report: dict, backend: str = "heuristic", model: str | None = None) -> dict:
     llm = None
     if backend == "claude":
@@ -359,7 +370,7 @@ def analyse_all(report: dict, backend: str = "heuristic", model: str | None = No
             report["analyst_error"] = f"Claude analyst unavailable ({e!r}); used heuristic analyst"
             print(f"warning: {report['analyst_error']}")
     for a in report["anomalies"]:
-        atype = "CLUSTER" if "CLUSTER" in a["types"] else "OUTLIER" if "OUTLIER" in a["types"] else a["types"][0]
+        atype = atype_of(a["types"])
         if llm:
             try:
                 a["analysis"] = {"backend": "claude", **llm.analyse(a, atype)}

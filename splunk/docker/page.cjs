@@ -289,7 +289,10 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     await page.getByRole("button", { name: "Scan IP" }).click();
     await watch("ipscan-cisa");
     const c = await page.getAttribute("[data-ipcisa]", "data-ipcisa").catch(() => null);
-    check("IP scan: CISA ARTEX hits of the address (entraprintipscan)", c === "strong" && /CISA ARTEX indicators/.test(await page.textContent(".fp-findings"))
+    const cf = page.locator(".fp-findings li", { hasText: "CISA ARTEX indicators" }).first();
+    const cfSev = await cf.locator(".fp-badge").textContent().catch(() => "");
+    check("IP scan: CISA ARTEX hits of the address (entraprintipscan)", c === "strong" && cfSev === "high"
+      && (await cf.getAttribute("class")) === "sev-3"
       && (await page.locator(".fp-table tbody .fp-badge.cisa-strong").count()) >= 1, String(c));
     await shot("ipscan-cisa");
     await page.getByLabel("IP address").fill("192.0.2.140");

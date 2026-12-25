@@ -243,7 +243,11 @@ def cmd_detect(a):
     outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
     clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
     print(f"Found {len(outl)} potential Outlier anomalies (score < {cfg.outlier_threshold}).")
-    print(f"Found {len(clus)} potential Cluster anomalies (cross-identity score > {cfg.cluster_threshold}).\n")
+    print(f"Found {len(clus)} potential Cluster anomalies (cross-identity score > {cfg.cluster_threshold}).")
+    cisa_n = sum(1 for x in report["anomalies"] if "CISA" in x["types"])
+    if cfg.cisa:
+        print(f"Found {cisa_n} CISA indicator anomalies (strong or medium ARTEX hits).")
+    print()
     for x in report["anomalies"]:
         an = x["analysis"]
         tag = "+".join(x["types"])

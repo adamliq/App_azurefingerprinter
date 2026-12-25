@@ -175,7 +175,7 @@ class _Collecting(ReportingCommand):
 
     def reduce(self, events):
         if getattr(self, "_ep_records", None) is None:
-            self._ep_records, self._ep_skipped = Records(), 0
+            self._ep_records, self._ep_skipped = Records(self.match_cisa()), 0
             # progress lines on stderr: Splunk copies them into the job's search.log as they come
             self.prog = progress_to_log(self.progress_op)
             self.prog.step("read", "Reading and parsing the search's Entra ID records")
@@ -190,6 +190,11 @@ class _Collecting(ReportingCommand):
             return
         yield from self.work(self._ep_records, self._ep_skipped)
         self.prog.finish()
+
+    def match_cisa(self) -> bool:
+        """Match the CISA table while parsing (about 4x the parse time). On, except where the
+        command reads a saved baseline that turned matching off (entraprintstate cisa=f)."""
+        return True
 
     def work(self, records: Records, skipped: int):  # pragma: no cover - overridden
         raise NotImplementedError
@@ -260,6 +265,12 @@ class EntraprintDetectCommand(_Collecting):
     cluster_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     min_risk = Option(require=False, default=0, validate=validators.Integer(0, 10))
     output = Option(require=False, default="alert", validate=validators.Set("alert", "ui"))
+
+    def match_cisa(self) -> bool:
+        try:
+            return bool(getattr(_baseline_cfg(self.baseline), "cisa", True))
+        except Exception:  # a missing or unreadable baseline: work() reports it
+            return True
 
     def work(self, records, skipped):
         d = state_dir(self.baseline)
@@ -351,6 +362,8 @@ class EntraprintIpscanCommand(_Collecting):
     ip = Option(require=True)
     compare = Option(require=False, default=True, validate=validators.Boolean())
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
+
+    match_cisa = EntraprintDetectCommand.match_cisa
 
     def work(self, records, skipped):
         ip = _ip(self.ip)

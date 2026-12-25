@@ -110,7 +110,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const t = await card.textContent();
     check("Settings: CISA table card (provenance, sha256, TLP, digest, counts, matching on)", /TLP:CLEAR/.test(t)
       && /96969c4fa87c60628847d2c47c1352b588de9ca61674187b0eff39a9bf7a0767/.test(t) && /c261455@[0-9a-f]{12}/.test(t)
-      && /454 · 4 shared egress/.test(t) && /ip 209/.test(t) && (await card.locator("[data-cisa-enabled]").getAttribute("data-cisa-enabled")) === "on",
+      && /454 · 4 shared-egress addresses/.test(t) && /ip 209/.test(t) && (await card.locator("[data-cisa-enabled]").getAttribute("data-cisa-enabled")) === "on",
       t.replace(/\s+/g, " ").slice(0, 160));
     await card.scrollIntoViewIfNeeded();
     await shot("settings-cisa");

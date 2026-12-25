@@ -125,6 +125,11 @@ def build_fingerprint(s: Session, profiles: ProfileStore, cfg: Config) -> Finger
     return fingerprint_agg(aggregate(s, cfg), profiles, cfg)
 
 
+def _weak_cisa(sig) -> bool:
+    """A weak cisa_ioc signal: shown to the analyst, kept out of the fingerprint (text and tokens)."""
+    return sig.kind == "cisa_ioc" and sig.severity < 2
+
+
 def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fingerprint:
     edges = agg.edges
     n = agg.events
@@ -604,7 +609,10 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
 
     # ------------------------------------------------------------ text
     when = datetime.fromtimestamp(agg.start, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    key = " | ".join(sig.text for sig in signals if sig.kind != "new_identity") or "None"
+    # a weak CISA match (a listed address alone) stays out of the text too: the text-based
+    # embedders (sentence-transformers, OpenAI) embed it, so it must not move a session either
+    key = " | ".join(sig.text for sig in signals
+                     if sig.kind != "new_identity" and not _weak_cisa(sig)) or "None"
     err_txt = ", ".join(f"{c} {ERROR_NAMES.get(int(c), '')} x{v}".replace("  ", " ")
                         for c, v in sorted(errors.items(), key=lambda kv: (-kv[1], kv[0]))[:4]) or "none"
     who = agg.display if agg.display == agg.entity else f"{agg.display} ({agg.entity})"
@@ -636,7 +644,7 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     # token-space equivalent of PLoB's "front-loading".
     tokens: dict[str, float] = defaultdict(float)
     for sig in signals:
-        if sig.kind == "cisa_ioc" and sig.severity < 2:
+        if _weak_cisa(sig):
             continue  # a weak CISA match (a listed address alone) never moves a session on its own
         w = SEVERITY_WEIGHT[sig.severity]
         tokens[f"sig:{sig.kind}"] += w

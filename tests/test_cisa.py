@@ -136,17 +136,23 @@ def tenant(tmp_path_factory):
     state = build_baseline(base.aggs(cfg), cfg)
     aggs = live.aggs(cfg)
     report = finish(detect(aggs, state, detail=True), Context(cfg, state, aggs, live.signins, live.audits))
-    return state, live, aggs, report
+    return state, live, aggs, report, base
 
 
 def test_baseline_has_no_hits(tenant):
-    state, live, aggs, report = tenant
+    base = tenant[4]
+    assert base.signins and not any(s.cisa for s in base.signins)
+    assert not any(a.cisa for a in base.audits)
+
+
+def test_live_hits_only_in_the_planted_sessions(tenant):
+    state, live, aggs, report, _ = tenant
     hits = [a for a in aggs if a.cisa]
     assert {a.entity for a in hits} == {PROBE, XAVIER}
 
 
 def test_planted_artex_scenario_end_to_end(tenant):
-    _, live, aggs, report = tenant
+    _, live, aggs, report, _ = tenant
     by = {(a["entity"], "CISA" in a["types"]): a for a in report["anomalies"]}
     probe, xav = by[(PROBE, True)], by[(XAVIER, True)]
     for a in (probe, xav):
@@ -183,13 +189,18 @@ def test_planted_artex_scenario_end_to_end(tenant):
 
 def test_weak_hit_never_makes_an_anomaly_alone(tenant):
     from dataclasses import replace
-    state, live, aggs, report = tenant
+    state, live, aggs, report, _ = tenant
     normal = next(a for a in aggs if a.kind == "user" and not a.cisa and a.session_id not in
                   {x["session_id"] for x in report["anomalies"]})
     weak = replace(normal, cisa={})
     cisa.add(weak.cisa, "c261455:280@a", normal.edges[0].ip, "signin")
     r = detect([weak], state)
     assert r["anomalies"] == []
+    # nor its fingerprint: the weak hit stays out of the text (the text embedders) and the tokens
+    from entraprint.fingerprint import fingerprint_agg
+    fw, fn = fingerprint_agg(weak, state.profiles, state.cfg), fingerprint_agg(normal, state.profiles, state.cfg)
+    assert "cisa_ioc" in {s.kind for s in fw.signals}
+    assert fw.text == fn.text and "CISA" not in fw.text and fw.tokens == fn.tokens
     rd = detect([weak], state, detail=True)["results"][0]
     assert "cisa_ioc" in {s["kind"] for s in rd["signals"]} and rd["types"] == []
 
@@ -209,15 +220,28 @@ def test_matching_off():
 
 def test_ip_scan_profile_and_findings(tenant):
     from entraprint.ipscan import scan
-    state, live, aggs, _ = tenant
+    state, live, aggs, _, _ = tenant
     out = scan(aggs, live.signins, ARTEX_NET[0], None, Config(), audits=live.audits)["scan"]
     c = out["profile"]["cisa"]
     assert c["strength"] == "strong" and c["listed"] and c["signins"] == 4 and c["identities"] == 2
-    assert any(f.get("kind") == "cisa_ioc" and f["severity"] == 4 for f in out["findings"])
+    assert any(f.get("kind") == "cisa_ioc" and f["severity"] == 3 and f["weight"] == 4 for f in out["findings"])
     assert all(s["cisa"] and s["cisa"]["strength"] == "strong" for s in out["sessions"])
     assert out["verdict"] == "likely_malicious"
     other = scan(aggs, live.signins, "203.0.113.45", None, Config(), audits=live.audits)["scan"]
     assert other["profile"]["cisa"] is None
+
+
+def test_ip_scan_block_counts_only_the_scanned_ip(tenant):
+    from entraprint.ipscan import scan
+    state, live, aggs, _, _ = tenant
+    for ip, records in (("203.0.113.45", 0), (ARTEX_NET[0], 4)):
+        out = scan(aggs, live.signins, ip, state, audits=live.audits)
+        rep = finish(out["report"], Context(state.cfg, state, out.get("aggs") or [], live.signins, live.audits,
+                                            mode="ipscan", target={"ip": ip}))
+        h = rep["blocks"]["cisa"]["hits"]
+        assert h["records"] == records
+        assert (h["ips"], h["ips_listed"]) == ((0, 0) if records == 0 else (1, 1))
+        assert (h["sessions"] > 0) == (records > 0)
 
 
 def test_splunk_package_carries_the_table_and_notice():

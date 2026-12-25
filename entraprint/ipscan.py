@@ -20,7 +20,7 @@ from collections import Counter, defaultdict
 
 from . import cisa
 from .aggregate import SessionAgg
-from .analyst import heuristic_analysis
+from .analyst import atype_of, heuristic_analysis
 from .baseline import ProfileStore
 from .catalogue import signal_ids
 from .config import HOSTING_ASNS, LEGACY_CLIENTS, Config
@@ -191,7 +191,7 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
             cv = cisa.view(a.cisa) if getattr(cfg, "cisa", True) else None
             if cv:
                 item["cisa"] = cv
-            atype = "CLUSTER" if "CLUSTER" in r["types"] else "OUTLIER" if r["types"] else "IP"
+            atype = atype_of(r["types"])
             item.pop("vector", None)
             item.pop("neighbours", None)
             out["sessions"].append({**_row(a, ip), "types": r["types"], "nn_score": r["nn_score"],
@@ -225,7 +225,7 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
             signal_count[k] += 1
     # the IP is judged on what came from it; a session's verdict can come from its other IPs
     out["findings"] = findings(out["profile"], cfg)
-    score = max(0, min(10, sum(f["severity"] for f in out["findings"])))
+    score = max(0, min(10, sum(f.get("weight", f["severity"]) for f in out["findings"])))
     out["verdict"] = "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
     out["risk_score"] = score
     out["worst_session"] = ({"verdict": worst["verdict"], "risk_score": worst["risk_score"]} if worst else None)

@@ -24,8 +24,9 @@ A PRE step, so the analyst reads what it adds:
      "identities": [{entity, display, sessions, strength}], "identities_more": n}
 
 Records are counted from the parsed sign-ins and audit events the path has (the context's
-signins / audits); a path without them (the CLI's detect on aggregates) counts from the
-sessions. Indicator values in the block are the rule's public indicators, for hit ids only;
+signins / audits); in an IP scan (``ctx.mode == "ipscan"``) only the records from the scanned
+address (``ctx.target["ip"]``) count, since the context holds the whole window. A path without
+records (the CLI's detect on aggregates) counts from the sessions. Indicator values in the block are the rule's public indicators, for hit ids only;
 the matched log text is never kept.
 """
 from __future__ import annotations
@@ -67,11 +68,17 @@ def block(report: dict, ctx) -> dict:
     ip_ids: dict[str, set] = defaultdict(set)
     rec_signins = rec_audits = 0
     cat_records: Counter = Counter()
+    # an IP scan's context holds every record of the window: count only the scanned IP's records
+    target = (ctx.target or {}).get("ip") if ctx.mode == "ipscan" else None
+    if target:
+        from .ipscan import _same
     if ctx.signins or ctx.audits:
         for kind, xs in (("signin", ctx.signins), ("audit", ctx.audits)):
             for x in xs:
                 c = getattr(x, "cisa", "")
                 if not c:
+                    continue
+                if target and not (x.ip and _same(x.ip, target)):
                     continue
                 if kind == "signin":
                     rec_signins += 1
