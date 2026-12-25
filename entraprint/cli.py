@@ -5,6 +5,7 @@
   entraprint baseline  LOG... --state DIR              learn normal behaviour
   entraprint tune      --state DIR [--apply]           suggest thresholds from the baseline
   entraprint detect    LOG... --state DIR              hunt outliers + clusters, triage them
+                       [--ui-report FILE]              ...and write the run as the page's Report JSON
   entraprint show      LOG... --state DIR [--entity X] print fingerprints (debugging)
   entraprint graph     LOG... --out FILE.cypher        export sessions as Neo4j Cypher
   entraprint export    LOG... --out FILE.json          export session aggregates
@@ -230,12 +231,23 @@ def cmd_detect(a):
     if a.cluster_threshold is not None:
         cfg.cluster_threshold = a.cluster_threshold
     _apply_watch(cfg, a)
-    aggs = _load_aggs(a.logs, cfg)
+    recs = None
+    if a.ui_report and not any(_is_aggregate_file(p) for p in _expand(a.logs)):
+        # the page's path (entraprintcollect, then action=detect): parsed records, so the run's
+        # record count and the enrich steps' sign-ins and audit events are the same as in Splunk
+        from .engine import Records
+        from .parser import iter_records
+        recs = Records()
+        recs.add(iter_records(_expand(a.logs)))
+        aggs = recs.aggs(cfg)
+    else:
+        aggs = _load_aggs(a.logs, cfg)
     print("--- Running Anomaly Detection and Classification ---")
     print(f"Searching for nearest neighbours for {len(aggs)} new sessions "
           f"against {len(state.store)} baseline sessions...")
-    report = detect(aggs, state, learn=a.learn)
-    report = finish(report, Context(cfg, state, aggs, learn=bool(a.learn)), a.analyst, a.model)
+    report = detect(aggs, state, learn=a.learn, detail=bool(a.ui_report))
+    ctx = Context(cfg, state, aggs, recs.signins if recs else [], recs.audits if recs else [], learn=bool(a.learn))
+    report = finish(report, ctx, a.analyst, a.model)
     outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
     clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
     print(f"Found {len(outl)} potential Outlier anomalies (score < {cfg.outlier_threshold}).")
@@ -253,8 +265,19 @@ def cmd_detect(a):
         if an.get("catalogue"):
             print(f"    catalogue: {', '.join(an['catalogue'])}")
     if a.report:
-        Path(a.report).write_text(json.dumps(report, indent=2, default=str))
+        Path(a.report).write_text(json.dumps({k: v for k, v in report.items() if k != "results"}, indent=2, default=str))
         print(f"\nFull report: {a.report}")
+    if a.ui_report:
+        # the page's Report JSON (transfer.py): Data > Import opens it read-only
+        from .transfer import report_from_rows
+        from .uidata import ui_rows
+        n = recs.records if recs else 0
+        rows = ui_rows(report, type("R", (), {"records": n})(), 0, Path(a.state).name,
+                       {"source": {"files": [Path(p).name for p in _expand(a.logs)][:50], "cli": True},
+                        "learned": report.get("learned", 0)})
+        doc = report_from_rows(rows, label=Path(a.ui_report).stem)
+        Path(a.ui_report).write_text(json.dumps(doc, separators=(",", ":"), default=str))
+        print(f"Report for the page: {a.ui_report} (Data > Import in the entraprint app)")
     if a.learn:
         state.save(Path(a.state))
         print("Non-anomalous sessions added to the baseline.")
@@ -375,6 +398,8 @@ def main(argv=None) -> int:
     s.add_argument("--analyst", default="heuristic", choices=["heuristic", "claude"])
     s.add_argument("--model", help="Claude model for --analyst claude (default claude-opus-5-5)")
     s.add_argument("--report", help="write full JSON report here")
+    s.add_argument("--ui-report", metavar="FILE",
+                   help="also write the run as the page's Report JSON (entraprint-run v1), to open on the Data tab")
     s.add_argument("--learn", action="store_true", help="add non-anomalous sessions to the baseline")
     s.add_argument("--outlier-threshold", type=float)
     s.add_argument("--cluster-threshold", type=float)

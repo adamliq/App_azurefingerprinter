@@ -539,6 +539,10 @@ Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: 
 with a sign-in from one IP, with or without the baseline. The graph has filters (session type,
 identity kind, risk, signal, IP / app / identity text, time) and exports a high-definition PNG or
 JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have a date and time picker.
+The Data tab exports the open run (Report JSON, Results JSONL, CSV), the baseline and the
+configuration, and reopens an exported Report JSON read-only (also one written by
+`entraprint detect --ui-report FILE`); a config JSON dropped there is compared, and only its
+thresholds (admin_all_objects) and the page's time ranges are applied.
 A fourth command reads a saved baseline and runs those steps:
     | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)

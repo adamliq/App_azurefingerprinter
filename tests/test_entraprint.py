@@ -1496,3 +1496,60 @@ def test_enrich_steps_blocks_and_state_ext(tmp_path):
     state.ext["demo"] = {"a": [1, 2]}
     state.save(tmp_path / "st")
     assert State.load(tmp_path / "st").ext == {"demo": {"a": [1, 2]}}
+
+
+# ---------------------------------------------------------------- export and import (transfer.py)
+
+def test_cli_ui_report_is_the_pages_report_json(demo_data, tmp_path):
+    """detect --ui-report writes the page's Report JSON: the rows Splunk returns, versioned, valid."""
+    import shutil
+    import subprocess
+    from entraprint import __version__
+    from entraprint.transfer import ReportError, load_report, validate_report
+    _, _, _, d = demo_data
+    st = tmp_path / "state"
+    assert main(["baseline", str(d / "baseline.jsonl"), "--state", str(st)]) == 0
+    ui, rep = tmp_path / "run.json", tmp_path / "r.json"
+    assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep), "--ui-report", str(ui)]) == 2
+    doc = load_report(ui)
+    assert (doc["format"], doc["version"], doc["engine"], doc["exported_by"]) == ("entraprint-run", 1, __version__, "cli")
+    meta, results = doc["run"]["meta"], doc["run"]["results"]
+    assert meta["baseline"] == "state" and meta["sessions"] == len(results) == 127 and meta["engine"] == __version__
+    assert meta["records"] > 1000 and meta["source"]["files"] == ["live.jsonl"]
+    flagged = [r for r in results if r["types"]]
+    assert len(flagged) == meta["anomalies"] == len(json.loads(rep.read_text())["anomalies"])
+    assert all(r["analysis"]["risk_score"] >= 0 and r["prompt"] for r in flagged)
+    assert all(r["vector"] and "edges" in r for r in results)
+    assert "results" not in json.loads(rep.read_text())  # --report keeps its shape
+    for mut, msg in [(lambda x: x.update(format="webprint-run"), "not an entraprint report"),
+                     (lambda x: x.update(version=2), "newer entraprint"),
+                     (lambda x: x["run"]["results"][0].pop("start"), "session 1 has no start"),
+                     (lambda x: x.update(format="entraprint-config"), "a config JSON")]:
+        bad = json.loads(ui.read_text())
+        mut(bad)
+        with pytest.raises(ReportError, match=msg):
+            validate_report(bad, "f.json")
+    # the page's own validator (splunk/ui/src/app/transfer.js) accepts what the CLI wrote
+    node = shutil.which("node")
+    js = Path(__file__).resolve().parents[1] / "splunk" / "ui" / "src" / "app" / "transfer.js"
+    if node:
+        code = (f"import {{ parseReport, rowsFromReport }} from {json.dumps(js.as_uri())};"
+                f"import {{ readFileSync }} from 'node:fs';"
+                f"const d = parseReport(readFileSync({json.dumps(str(ui))}, 'utf8'), 'run.json');"
+                f"console.log(rowsFromReport(d).length);")
+        out = subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, text=True, check=True)
+        assert int(out.stdout.strip()) == 1 + len(doc["run"]["blocks"]) + 127
+
+
+def test_report_from_rows_keeps_blocks_and_config_doc():
+    from entraprint.transfer import config_doc, report_from_rows, validate_report
+    rows = [{"session_id": "_run", "json": json.dumps({"baseline": "b", "at": 1.0})},
+            {"session_id": "_x:k", "json": json.dumps({"session_id": "_x:k", "block": {"n": [1]}})},
+            {"session_id": "s1", "json": json.dumps({"session_id": "s1", "entity": "e", "start": 1, "types": [],
+                                                      "signals": [], "nn_score": 0.99})}]
+    doc = validate_report(report_from_rows(rows, label="x"))
+    assert doc["run"]["blocks"] == {"k": {"n": [1]}} and doc["label"] == "x" and len(doc["run"]["results"]) == 1
+    with pytest.raises(ValueError, match="no _run row"):
+        report_from_rows(rows[1:])
+    c = config_doc(Config().to_dict(), "default")
+    assert c["format"] == "entraprint-config" and c["cfg"]["outlier_threshold"] == 0.9 and c["page"] == {}

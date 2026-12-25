@@ -21,6 +21,8 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `sessionDetail` | the last run, or `\| entraprintstate action=session` for a baseline session |
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
 | `ipScan`, `openIpScanRun` | `` search `entraprint_base` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
+| `exportRun`, `importReport`, `leaveImport` | on the page (`src/app/transfer.js`): the run as Report JSON (`entraprint-run` v1), JSONL or CSV; a Report JSON reopened read-only (`LIVE_CALLS` refused until `leaveImport`) |
+| `exportBaseline`, `exportConfig`, `previewConfig`, `applyConfig` | `\| entraprintstate action=info` and `action=sessions` as one JSON; the baseline's `cfg` and the page preferences as JSON; a config JSON compared (`configDiff`) and its safe keys applied (`action=set` for the thresholds) |
 | `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions`; the graph's filters are `filterSessions` and `buildGraph`'s `filter` (`src/app/graph.js`); its image export is `src/ui/graphExport.js` (`@sigma/export-image`, drawn with `devicePixelRatio` raised to the chosen scale) |
 
 | Path | What |
@@ -30,6 +32,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `src/app/demo.js` | the engine of the static demo (`window.ENTRAPRINT_DEMO`): the same calls, answered from the `data.json` that `entraprint demo-site` writes |
 | `src/app/graph.js` | identity → session → IP / application graph, ForceAtlas2 and column layouts |
 | `src/app/project.js` | PCA, exact cosine kNN and UMAP for the embedding map; store statistics |
+| `src/app/transfer.js` | export and import formats: Report JSON (`entraprint-run` v1, the Python twin is `entraprint/transfer.py`), JSONL, CSV, config JSON and its diff, baseline JSON; `src/ui/views/transfer.jsx` is the Data tab's card and the read-only banner |
 | `src/splunk/rest.js` | Splunk REST search client (fortiprint's, unchanged) |
 | `build.mjs` | esbuild: `dist/entraprint.js` (one ASCII IIFE) and `dist/THIRD-PARTY-NOTICES.txt` |
 | `test/` | `node --test` tests of the graph, kNN, PCA and store statistics; `demo_site.cjs` drives the demo in `docs/` in headless Chromium |

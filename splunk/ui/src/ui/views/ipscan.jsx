@@ -56,7 +56,7 @@ export function IpScanView() {
             <label class="fp-check"><input type="radio" name="ipcmp" checked={!compare} onChange={() => setCompare(false)} /> without a baseline</label>
           </div>
           <div class="fp-row" style={{ marginTop: "8px" }}>
-            <button class="fp-btn primary" type="button" disabled={!ip.trim()} onClick={go}>Scan IP</button>
+            <button class="fp-btn primary" type="button" disabled={!ip.trim() || !!status.imported} title={status.imported ? "An imported report is open (read-only)" : undefined} onClick={go}>Scan IP</button>
             {spl && <CopyButton text={spl} label="Copy SPL" toast={toast} />}
           </div>
         </> : <p class="fp-muted fp-small">{engine.demo ? "In Splunk, scan any IP address here, with or without the baseline." : "Open this page inside Splunk Web: the engine runs as Splunk search commands."}</p>}

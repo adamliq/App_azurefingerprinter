@@ -272,6 +272,39 @@ None of them is flagged.
   Identity → Session → Resource, and Session → IP.
 * `entraprint export LOGS --out aggs.json` writes the session aggregates. `detect` and
   `baseline` accept that file in place of raw logs.
+* **Export and import** on the page's Data tab: the open run as Report JSON, Results JSONL or
+  CSV, the baseline (statistics and session list) and the configuration as JSON; an exported
+  report reopens read-only, and a config JSON is compared and its safe keys applied.
+  `entraprint detect LOGS --state state --ui-report run.json` writes the same Report JSON from
+  the CLI. See [Export and import](#export-and-import).
+
+### Export and import
+
+The **Export and import** card on the Data tab (also in the static demo) saves:
+
+* the open run as **Report JSON**: everything the page holds for it (the run summary, every
+  session with its triage, signals, sign-ins, neighbours and vector, and the report blocks of the
+  enrich steps), in a versioned envelope `{format: "entraprint-run", version: 1, engine,
+  exported_at, run: {meta, blocks, results}}`; as **Results JSONL** (one session per line); or as
+  **CSV** (one row per session: start, end, identity, kind, types, verdict, risk, NN score,
+  signals, catalogue ids, IPs). Text a spreadsheet would run as a formula is prefixed with `'`.
+  The Anomalies tab's *Export CSV* / *Export JSON* write the same files;
+* the baseline: `entraprintstate action=info` and the session list of `action=sessions`, as one
+  JSON file (for reading and audit; a baseline is moved as its state directory);
+* the configuration: the baseline's effective settings and thresholds, and the page's
+  preferences.
+
+Drop a file on the card (or choose it):
+
+* a **Report JSON** (from this page, another Splunk, or `entraprint detect --ui-report FILE`) is
+  checked (format, version, at most 64 MB, the fields the page reads) and opens as the run on every
+  tab, **read-only**. A banner on each tab reads *Imported report (read-only): <file>, analysed
+  <date>, baseline <name>* with a button to leave it; Search Splunk, Build, Analyse, Re-score,
+  Auto-tune, IP scan and saving thresholds are off until then, and the run open before comes back;
+* a **config JSON** shows a diff against what is in use. Only the two thresholds (written with
+  `entraprintstate action=set`, admin only) and the page's time ranges are applied; every other
+  key is listed with the reason it is not (built into the baseline, a watch list set with the CLI,
+  a base search, which is SPL and is never saved from a file).
 
 ## Tests
 

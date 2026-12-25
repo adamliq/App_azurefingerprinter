@@ -270,6 +270,57 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   const runTiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
   check("the IP's sessions open as the current run", Number(runTiles["Sessions analysed"]) === rows1, JSON.stringify(runTiles));
 
+  // export and import (Data > Export and import): the run, the baseline, the configuration
+  {
+    await tab("Data & baseline");
+    const card = page.locator(".fp-card", { has: page.locator("[data-testid=export-card]") });
+    await card.scrollIntoViewIfNeeded();
+    const save = async (button) => {
+      const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 300000 }), card.getByRole("button", { name: button, exact: true }).click()]);
+      const file = path.join(OUT, dl.suggestedFilename());
+      await dl.saveAs(file);
+      return { file, name: dl.suggestedFilename(), text: fs.readFileSync(file, "utf8") };
+    };
+    const rep = await save("Report JSON");
+    const doc = JSON.parse(rep.text);
+    check("export the run as Report JSON", doc.format === "entraprint-run" && doc.version === 1 && doc.run.meta.baseline === NAME && doc.run.results.length === rows1,
+      `${rep.name}, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
+    const csv = (await save("CSV")).text.trim().split("\r\n");
+    check("export CSV (one row per session)", csv.length === rows1 + 1 && csv[0].includes(",ips,"), `${csv.length - 1} rows`);
+    const bl = JSON.parse((await save("Baseline JSON")).text);
+    check("export the baseline (entraprintstate action=info, action=sessions)", bl.format === "entraprint-baseline" && bl.info.baseline === NAME && bl.sessions.length === bl.info.sessions && bl.sessions.length > 710, `${bl.sessions.length} sessions`);
+    const cfg = JSON.parse((await save("Config JSON")).text);
+    check("export the configuration", cfg.format === "entraprint-config" && cfg.cfg.outlier_threshold === 0.81, `outlier ${cfg.cfg.outlier_threshold}`);
+    await shot("data-export");
+
+    // reopen the report read-only: banner, Splunk actions off, then leave
+    await page.setInputFiles("[data-testid=import-file]", rep.file);
+    await page.waitForSelector("[data-testid=import-banner]", { timeout: 60000 });
+    const banner = await page.textContent("[data-testid=import-banner]");
+    check("import a Report JSON: read-only, with a banner", banner.includes(`Imported report (read-only): ${rep.name}, analysed`) && banner.includes(NAME), banner.replace(/\s+/g, " ").slice(0, 160));
+    await shot("import-banner");
+    await tab("IP scan");
+    const scanOff = await page.getByRole("button", { name: "Scan IP" }).isDisabled();
+    await tab("Data & baseline");
+    const offs = await Promise.all(["Analyse", "Build baseline", "Auto-tune from baseline"].map((n) => page.getByRole("button", { name: n, exact: true }).isDisabled()));
+    const searchOff = await page.getByRole("button", { name: "Search Splunk" }).first().isDisabled();
+    check("while it is open, actions that need Splunk are off", scanOff && searchOff && offs.every(Boolean), `scan ${scanOff}, search ${searchOff}, ${offs}`);
+    await page.getByRole("button", { name: "Leave imported report" }).click();
+    await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
+
+    // a config JSON: the diff, then the thresholds through entraprintstate action=set (admin)
+    const cfgFile = path.join(OUT, "config-import.json");
+    fs.writeFileSync(cfgFile, JSON.stringify({ ...cfg, cfg: { ...cfg.cfg, outlier_threshold: 0.82, idle_gap: 3600 } }));
+    await page.setInputFiles("[data-testid=import-file]", cfgFile);
+    await page.waitForSelector("[data-testid=config-diff]");
+    const diff = await page.textContent("[data-testid=config-diff]");
+    check("import a config JSON shows the diff", /outlier_threshold[^]*Apply/.test(diff) && /idle_gap[^]*Not applied/.test(diff), diff.replace(/\s+/g, " ").slice(0, 200));
+    await page.getByRole("button", { name: /^Apply 1 setting/ }).click();
+    await idle();
+    const applied = await toastText();
+    check("apply the config's threshold (entraprintstate action=set)", /Applied outlier_threshold/.test(applied) && /Outlier\s*0\.82/.test(await page.textContent("main")), applied);
+  }
+
   // dark mode
   await page.click("button[title='Toggle light/dark']");
   await tab("Overview");

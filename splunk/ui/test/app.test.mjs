@@ -111,3 +111,86 @@ test("graph filters: type, kind, risk, signal, text, failures, time, shared node
   assert.ok(g.edges.every((e) => g.nodes.some((n) => n.key === e.target)));
   assert.equal(buildGraph(run, { scope: "all", filter: { type: "OUTLIER" } }).matched, 3);
 });
+
+// ---- export and import (src/app/transfer.js)
+import { reportFromRun, parseReport, rowsFromReport, resultsJsonl, resultsCsv, csvCell, runFileName, configDoc, parseConfig, configDiff, configPatch, kindOf, MAX_BYTES } from "../src/app/transfer.js";
+
+const sess = (id, types, extra = {}) => ({ session_id: id, entity: id.split("@20")[0], display: "X", kind: "user", start: Date.UTC(2026, 11, 14, 10) / 1000, end: Date.UTC(2026, 11, 14, 11) / 1000, types,
+  nn_score: 0.5, own_history_score: 0.4, cluster: null, signals: [{ pillar: "novelty", kind: "novel_ip", severity: 2, text: "=new IP", catalogue: ["SIN-001"] }],
+  edges: [edge("192.0.2.1", "Teams"), edge("192.0.2.1", "Outlook"), edge("198.51.100.7", "Teams")], vector: [[1, 0.5]], risk: 9, signal_kinds: ["novel_ip"],
+  ...(types.length ? { analysis: { risk_score: 9, verdict: "likely_malicious", catalogue: ["SIN-001"] } } : {}), ...extra });
+const openRun = { at: Date.UTC(2026, 11, 14, 12, 6), baseline: "default", thresholds: { outlier: 0.9, cluster: 0.97 }, x: { patterns: { n: 1 } },
+  results: [sess("a@contoso.com@20261214T100000Z", ["OUTLIER"]), sess("b@contoso.com@20261214T100000Z", [])],
+  summary: { records: 10, skipped: 0, sessions: 2, anomalies: 1, learned: 0, timing: null, source: { sid: "1" } } };
+
+test("transfer: a run exports as Report JSON and opens again through the same rows", () => {
+  const doc = reportFromRun(openRun, { version: "0.5.1", label: "x", now: Date.UTC(2026, 11, 25) });
+  assert.equal(doc.format, "entraprint-run");
+  assert.equal(doc.version, 1);
+  assert.equal(doc.engine, "0.5.1");
+  assert.equal(doc.exported_at, "2026-12-25T00:00:00Z");
+  assert.deepEqual(doc.run.blocks, { patterns: { n: 1 } });
+  assert.equal(doc.run.meta.at, Date.UTC(2026, 11, 14, 12, 6) / 1000);
+  assert.equal(doc.run.results[0].risk, undefined); // derived by buildRun, not exported
+  const back = parseReport(JSON.stringify(doc), "r.json");
+  const rows = rowsFromReport(back);
+  assert.equal(rows[0].session_id, "_run");
+  assert.equal(rows[1].session_id, "_x:patterns");
+  assert.equal(JSON.parse(rows[1].json).block.n, 1);
+  assert.equal(rows.length, 4);
+  assert.equal(runFileName(openRun, "csv"), "entraprint-run-default-202612141206.csv");
+});
+
+test("transfer: a Report JSON is refused with the reason", () => {
+  const good = reportFromRun(openRun, { version: "0.5.1" });
+  const bad = (mut) => { const d = JSON.parse(JSON.stringify(good)); mut(d); return () => parseReport(JSON.stringify(d), "f.json"); };
+  assert.throws(() => parseReport("{nope", "f.json"), /f\.json: not JSON/);
+  assert.throws(bad((d) => { d.format = "webprint-run"; }), /not an entraprint report/);
+  assert.throws(bad((d) => { d.format = "entraprint-config"; }), /a config JSON, not a report/);
+  assert.throws(bad((d) => { d.version = 2; }), /newer entraprint \(format version 2\)/);
+  assert.throws(bad((d) => { delete d.version; }), /no format version/);
+  assert.throws(bad((d) => { delete d.run.meta.baseline; }), /names no baseline/);
+  assert.throws(bad((d) => { d.run.results[1].start = "x"; }), /session 2 has no start time/);
+  assert.throws(bad((d) => { delete d.run.results[0].analysis; }), /session 1 is an anomaly without its analysis/);
+  assert.throws(() => parseReport("{}", "big.json", MAX_BYTES + 1), /the limit is/);
+  assert.equal(kindOf(good), "run");
+});
+
+test("transfer: JSONL is one session per line; CSV has the key columns and defuses formulas", () => {
+  const lines = resultsJsonl(openRun).trim().split("\n");
+  assert.equal(lines.length, 2);
+  assert.equal(JSON.parse(lines[0]).session_id, "a@contoso.com@20261214T100000Z");
+  const csv = resultsCsv(openRun.results).trim().split("\r\n");
+  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,signals,catalogue,ips,session_id");
+  assert.equal(csv.length, 3);
+  assert.match(csv[1], /^2026-12-14T10:00:00Z,2026-12-14T11:00:00Z,a@contoso\.com,X,user,OUTLIER,likely_malicious,9,0\.5,0\.4,,'=new IP,SIN-001,192\.0\.2\.1; 198\.51\.100\.7,/);
+  assert.match(csv[2], /,,normal,0,/);
+  assert.equal(csvCell(-0.5), "-0.5");
+  assert.equal(csvCell("-cmd"), "'-cmd");
+  assert.equal(csvCell('a,"b"'), '"a,""b"""');
+});
+
+test("transfer: a config JSON is compared and only safe keys are applied", () => {
+  const cfg = { outlier_threshold: 0.9, cluster_threshold: 0.97, idle_gap: 7200, break_glass: [] };
+  const settings = { baseline: "default", baseSearch: "`entraprint_base`", detectEarliest: "-24h@h", detectLatest: "now" };
+  const doc = configDoc({ baseline: "default", cfg: { ...cfg, outlier_threshold: 0.85, idle_gap: 3600, break_glass: ["bg@contoso.com"], bogus: 1 },
+    settings: { ...settings, baseSearch: "index=x | delete", detectEarliest: "-7d@d", baseline: "other" }, version: "0.5.1" });
+  const parsed = parseConfig(JSON.stringify(doc), "c.json");
+  const rows = configDiff({ cfg, settings }, parsed);
+  const by = Object.fromEntries(rows.map((r) => [`${r.scope}.${r.key}`, r]));
+  assert.equal(by["cfg.outlier_threshold"].action, "apply");
+  assert.equal(by["cfg.cluster_threshold"].action, "same");
+  assert.equal(by["cfg.idle_gap"].action, "skip");
+  assert.match(by["cfg.idle_gap"].reason, /rebuild/);
+  assert.match(by["cfg.break_glass"].reason, /--break-glass/);
+  assert.match(by["cfg.bogus"].reason, /not a setting/);
+  assert.equal(by["page.baseSearch"].action, "skip");
+  assert.equal(by["page.baseline"].action, "skip");
+  assert.equal(by["page.detectEarliest"].action, "apply");
+  assert.deepEqual(configPatch(rows), { cfg: { outlier_threshold: 0.85 }, settings: { detectEarliest: "-7d@d" } });
+  const demo = configDiff({ cfg, settings }, parsed, { canSetThresholds: false, thresholdsWhy: "the static demo" });
+  assert.equal(demo.find((r) => r.key === "outlier_threshold").reason, "the static demo");
+  assert.throws(() => parseConfig(JSON.stringify(reportFromRun(openRun, {})), "r.json"), /a report, not a config/);
+  const wild = configDiff({ cfg, settings }, { cfg: { outlier_threshold: 7 }, page: { detectLatest: "now | delete" } });
+  assert.deepEqual(wild.map((r) => r.action), ["skip", "skip"]);
+});

@@ -10,6 +10,7 @@ import { VectorDbView } from "./views/vdb.jsx";
 import { DataView } from "./views/data.jsx";
 import { SettingsView } from "./views/settings.jsx";
 import { IpScanView } from "./views/ipscan.jsx";
+import { ImportBanner } from "./views/transfer.jsx";
 
 export const Ctx = createContext(null);
 
@@ -21,6 +22,8 @@ const TABS = [
 const OP_LABEL = {
   status: "Reading the baseline", loadSplunk: "Searching Splunk", buildBaseline: "Building baseline", detect: "Detecting anomalies", tune: "Tuning thresholds",
   ipScan: "Scanning IP", openIpScanRun: "Opening the IP's sessions", graph: "Laying out graph", embeddingMap: "Projecting embeddings", setConfig: "Saving thresholds", query: "Searching",
+  exportRun: "Exporting the run", importReport: "Opening the report", leaveImport: "Leaving the imported report", exportBaseline: "Exporting the baseline",
+  exportConfig: "Exporting the configuration", previewConfig: "Comparing the config file", applyConfig: "Applying the config file",
 };
 
 const FACTS = [["records", "records"], ["signins", "sign-ins"], ["audits", "audit events"], ["skipped", "skipped"],
@@ -179,6 +182,7 @@ export function App({ engine, env }) {
         {fatal ? <div class="fp-empty"><h2>entraprint could not {engine.demo ? "load the demo" : "read its baseline"}</h2><pre class="fp-pre" style={{ textAlign: "left" }}>{fatal}</pre></div>
           : !status ? <div class="fp-empty">Reading the baseline from the search head…</div> : (
           <>
+            <ImportBanner />
             {tab === "overview" && <OverviewView />}
             {tab === "anomalies" && <AnomaliesView />}
             {tab === "graph" && <GraphView />}
