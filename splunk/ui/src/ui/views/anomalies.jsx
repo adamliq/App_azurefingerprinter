@@ -5,10 +5,16 @@ import { fmtScore, fmtTime, fmtNum, download } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { CisaBadge, cisaMatch, cisaRunText } from "../cisa.jsx";
 import { ContextPanel, EsCell, FeedLine, esSortKey, sessionValues } from "../escontext.jsx";
+import { ClassChip } from "../classify.jsx";
+import { INTENTS, OUTCOMES, NO_CLASS, classMatch, classFilterActive, intentLabel, outcomeLabel } from "../../app/classify.js";
 
 export function AnomaliesView() {
   const { engine, env, run, status, focus, setFocus, toast, showGraph, openPattern, setTab } = useContext(Ctx);
-  const [scope, setScope] = useState("anomalies");
+  // the scope and the class filter live in the app's focus, so the URL keeps them (#anomalies?class=…&scope=…)
+  const scope = focus.anScope || "anomalies";
+  const setScope = (v) => setFocus((f) => ({ ...f, anScope: v }));
+  const cls = focus.cls || NO_CLASS;
+  const setCls = (patch) => setFocus((f) => ({ ...f, cls: { ...NO_CLASS, ...(f.cls || {}), ...patch } }));
   const [type, setType] = useState("all");
   const [cisa, setCisa] = useState("any");
   const [q, setQ] = useState("");
@@ -40,11 +46,11 @@ export function AnomaliesView() {
     const anomalyById = new Map(run.anomalies.map((a) => [a.session_id, a]));
     const base = scope === "anomalies" ? run.anomalies : run.results.map((r) => anomalyById.get(r.session_id) || r);
     const needle = q.trim().toLowerCase();
-    return base.filter((r) => (type === "all" || r.types.includes(type)) && cisaMatch(r, cisa)
+    return base.filter((r) => (type === "all" || r.types.includes(type)) && cisaMatch(r, cisa) && classMatch(r, cls)
       && ((r.analysis?.risk_score ?? r.risk ?? 0) >= minRisk)
       && (!needle || r.entity.toLowerCase().includes(needle) || r.session_id.toLowerCase().includes(needle)
           || (r.display || "").toLowerCase().includes(needle) || (r.signals || []).some((sg) => (typeof sg === "string" ? sg : `${sg.kind} ${sg.text}`).toLowerCase().includes(needle))));
-  }, [run, scope, type, cisa, q, minRisk]);
+  }, [run, scope, type, cisa, q, minRisk, cls.intent, cls.outcome]);
 
   if (!run) return <Empty title="No detection run yet">Analyse recent sign-ins on <button class="fp-link" type="button" onClick={() => setTab("data")}>Data &amp; baseline</button>.</Empty>;
 
@@ -59,8 +65,9 @@ export function AnomaliesView() {
     { key: "risk", label: "Risk", num: true, sort: (r) => r.analysis?.risk_score ?? r.risk ?? 0, render: (r) => <Risk score={r.analysis?.risk_score ?? r.risk ?? 0} /> },
     { key: "verdict", label: "Verdict", sort: (r) => r.analysis?.risk_score ?? -1, render: (r) => (r.analysis ? <Verdict verdict={r.analysis.verdict} /> : <span class="fp-muted">–</span>) },
     // the CISA strength sits in the Type cell (its own column pushed "Top signal · pattern" out of the card)
-    { key: "types", label: "Type", sort: (r) => r.types.join(",") + (({ strong: 3, medium: 2, weak: 1 })[r.cisa?.strength] || 0),
-      render: (r) => <><TypeBadges types={r.types} />{r.cisa?.strength && <div><CisaBadge cisa={r.cisa} /></div>}</> },
+    // the two-axis class (classify.py) is a last line in the Type cell too: a column of its own pushed the table out of its card
+    { key: "types", label: "Type · class", sort: (r) => r.types.join(",") + (({ strong: 3, medium: 2, weak: 1 })[r.cisa?.strength] || 0),
+      render: (r) => <><TypeBadges types={r.types} />{r.cisa?.strength && <div><CisaBadge cisa={r.cisa} /></div>}{r.class && <div class="fp-class-line"><ClassChip cls={r.class} compact /></div>}</> },
     { key: "entity", label: "Identity", sort: (r) => r.display || r.entity, render: (r) => <span title={r.entity}>{r.display || r.entity}</span> },
     { key: "start", label: "Start (UTC)", render: (r) => fmtTime(r.start) },
     { key: "nn_score", label: "NN sim.", num: true, render: (r) => fmtScore(r.nn_score) },
@@ -98,6 +105,15 @@ export function AnomaliesView() {
           <label class="fp-check">CISA <select class="fp-input" value={cisa} onChange={(e) => setCisa(e.target.value)} aria-label="CISA indicators">
             <option value="any">any</option><option value="hit">any hit</option><option value="strong">strong</option><option value="medium">medium</option><option value="weak">weak (context)</option>
           </select></label>
+          <span class="fp-class-filter" data-testid="class-filter">
+            <label class="fp-check">Intent <select class="fp-input" value={cls.intent} onChange={(e) => setCls({ intent: e.target.value })} aria-label="Class intent">
+              <option value="">any</option>{INTENTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+            </select></label>
+            <label class="fp-check">Outcome <select class="fp-input" value={cls.outcome} onChange={(e) => setCls({ outcome: e.target.value })} aria-label="Class outcome">
+              <option value="">any</option>{OUTCOMES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+            </select></label>
+            {classFilterActive(cls) && <button class="fp-btn sm" type="button" title="Clear the class filter" onClick={() => setFocus((f) => ({ ...f, cls: null }))}>✕ {cls.intent ? intentLabel(cls.intent) : "any intent"} · {cls.outcome ? outcomeLabel(cls.outcome) : "any outcome"}</button>}
+          </span>
           <input class="fp-input" type="search" placeholder="Filter identity, session or signal" value={q} onInput={(e) => setQ(e.target.value)} style={{ flex: "1 1 160px" }} aria-label="Filter" />
           <label class="fp-check">risk ≥ <input class="fp-input" type="number" min="0" max="10" value={minRisk} style={{ width: "56px" }} onInput={(e) => setMinRisk(Number(e.target.value) || 0)} /></label>
         </div>

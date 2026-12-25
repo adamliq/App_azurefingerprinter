@@ -13,6 +13,7 @@ import { sigLabel } from "../signals.js";
 import { NO_FILTER, filterIsEmpty, structFilter, activeCount, PRESETS, presetActive, applyPreset, filterCounts, scopeSessions,
   graphMatch, hideCounts, statusText, nodeRows, linkRows, NODE_COLS, LINK_COLS, toCsv, sortRows, dimsSomething } from "../../app/graph.js";
 import { toLocalInput, fromLocalInput } from "./data.jsx";
+import { INTENTS, intentLabel } from "../../app/classify.js";
 
 const KINDS = [["user", "users"], ["sp", "service principals"], ["mi", "managed identities"], ["probe", "probes"]];
 
@@ -62,6 +63,12 @@ function GraphFilters({ f, set, c, onClear }) {
         </label>
         <label class="fp-field">Min risk
           <input class="fp-input" type="number" min="0" max="10" step="1" value={f.minRisk} style={{ width: "64px" }} onInput={(e) => set({ minRisk: Math.max(0, Math.min(10, Number(e.target.value) || 0)) })} />
+        </label>
+        <label class="fp-field">Intent
+          <select class="fp-input" aria-label="Intent" data-testid="graph-intent" value={f.intent || ""} onChange={(e) => set({ intent: e.target.value })}>
+            <option value="">any</option>
+            {INTENTS.map(([k, l]) => <option key={k} value={k}>{l}{cnt(c.intents?.[k])}</option>)}
+          </select>
         </label>
         <label class="fp-field">Signal
           <select class="fp-input" value={f.signal} onChange={(e) => set({ signal: e.target.value })} style={{ maxWidth: "220px" }}>
@@ -241,6 +248,7 @@ function sessionFilterText(f) {
   if (f.kinds.length) out.push(f.kinds.join("/"));
   if (f.verdicts?.length) out.push(f.verdicts.map((v) => v.replace("_", " ")).join("/"));
   if (f.minRisk) out.push(`risk ≥ ${f.minRisk}`);
+  if (f.intent) out.push(`intent ${intentLabel(f.intent)}`);
   if (f.signal) out.push(`signal ${sigLabel(f.signal)}`);
   if (f.text) out.push(`"${f.text}"`);
   if (f.failedOnly) out.push("failed sign-ins");

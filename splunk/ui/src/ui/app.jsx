@@ -15,6 +15,7 @@ import { ThreatIpsView } from "./views/ips.jsx";
 import { SearchView } from "./views/search.jsx";
 import { SearchBox, TargetBanner } from "./searchbox.jsx";
 import { ImportBanner } from "./views/transfer.jsx";
+import { parseAnomaliesHash, anomaliesHash } from "../app/classify.js";
 
 export const Ctx = createContext(null);
 
@@ -99,7 +100,11 @@ export function App({ engine, env }) {
   });
   // charts read CSS custom properties while rendering, so flip the attribute first
   const setTheme = useCallback((t) => { document.querySelector(".fp-root")?.setAttribute("data-theme", t); setThemeState(t); }, []);
-  const [focus, setFocus] = useState({ session: null, graphEntity: null, pattern: null });
+  const [focus, setFocus] = useState(() => {
+    // "#anomalies?class=attack/blocked&scope=all": the Anomalies tab's class filter and scope (classify.js)
+    const an = parseAnomaliesHash(location.hash);
+    return { session: null, graphEntity: null, pattern: null, cls: an?.cls || null, anScope: an?.scope || "anomalies" };
+  });
   const logs = useRef([]);
 
   const toast = useCallback((message, level = "info") => {
@@ -131,7 +136,7 @@ export function App({ engine, env }) {
       (e) => setFatal(e.message)).finally(() => setOp(null));
   }, []);
 
-  useEffect(() => { if (tab) history.replaceState(null, "", tab === "search" && searchQuery ? `#search?q=${encodeURIComponent(searchQuery)}` : `#${tab}`); }, [tab, searchQuery]);
+  useEffect(() => { if (tab) history.replaceState(null, "", tab === "search" && searchQuery ? `#search?q=${encodeURIComponent(searchQuery)}` : tab === "anomalies" ? anomaliesHash({ cls: focus.cls, scope: focus.anScope }) : `#${tab}`); }, [tab, searchQuery, focus.cls, focus.anScope]);
   // a new tab starts at its top: Analyse, at the foot of the Data tab, opens the overview
   const firstTab = useRef(true);
   useEffect(() => {
@@ -166,8 +171,10 @@ export function App({ engine, env }) {
   useEffect(() => { if (tab !== "graph") setFocus((f) => (f.graphFilter ? { ...f, graphFilter: null } : f)); }, [tab]);
 
   const search = useCallback((q) => { setSearchQuery(q); setTab("search"); }, []);
+  // the Overview's class matrix: a cell opens Anomalies filtered to that class (intent and/or outcome)
+  const openClass = useCallback((cls, scope = "anomalies") => { setFocus((f) => ({ ...f, cls, anScope: scope })); setTab("anomalies"); }, []);
 
-  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search };
+  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search, openClass };
   const anomalies = run?.anomalies?.length || 0;
 
   return (

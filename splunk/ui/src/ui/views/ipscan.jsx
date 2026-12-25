@@ -10,6 +10,7 @@ import { TargetBanner } from "../searchbox.jsx";
 import { errorText, inCidr, normIp, parseCidr, parseTargets, splitItems } from "../../app/target.js";
 import { targetText } from "../../app/engine.js";
 import { ContextPanel } from "../escontext.jsx";
+import { ClassChip, ClassSection } from "../classify.jsx";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe" };
 const kindsText = (k) => Object.entries(k || {}).map(([x, n]) => `${fmtNum(n)} ${KIND[x] || x}`).join(", ") || "–";
@@ -105,7 +106,8 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
     ] : []),
     { key: "cisa", label: "CISA", render: (r) => (r.cisa ? <CisaBadge cisa={r.cisa} /> : <span class="fp-muted">–</span>), sort: (r) => ({ strong: 3, medium: 2, weak: 1 })[r.cisa?.strength] || 0 },
     { key: "risk", label: "Risk", render: (r) => <Risk score={r.analysis.risk_score} />, sort: (r) => r.analysis.risk_score },
-    { key: "verdict", label: "Verdict", render: (r) => <Verdict verdict={r.analysis.verdict} />, sort: (r) => r.analysis.risk_score },
+    // the two-axis class (classify.py) is a second line under the verdict, as on Anomalies (a column of its own did not fit)
+    { key: "verdict", label: "Verdict", render: (r) => <><Verdict verdict={r.analysis.verdict} />{r.class && <div class="fp-class-line"><ClassChip cls={r.class} compact /></div>}</>, sort: (r) => r.analysis.risk_score },
   ];
   const cur = scan.sessions.find((x) => x.session_id === sel);
   const many = !!scan.by_target;
@@ -208,6 +210,7 @@ function IpSession({ s, ip, compare, cidrs }) {
         {s.cisa && <><dt>CISA ARTEX</dt><dd><CisaBadge cisa={s.cisa} /> {catsText(s.cisa.categories)} <div class="fp-mono fp-small">{s.cisa.ids.join(" ")}{s.cisa.ids_more ? ` +${fmtNum(s.cisa.ids_more)}` : ""}</div></dd></>}
         {compare && <><dt>Nearest baseline</dt><dd>{fmtScore(s.nn_score)}{s.own_history_score != null ? ` · own history ${fmtScore(s.own_history_score)}` : ""}{s.cluster ? ` · cluster ${s.cluster.id} (${s.cluster.identities.length} identities)` : ""}</dd></>}
       </dl>
+      {s.class && <ClassSection cls={s.class} />}
       <h3>Signals</h3>
       {s.signals.length ? <ul class="fp-findings">{s.signals.map((x) => <li key={x.kind + x.text} class={`sev-${x.severity}`}><span class="fp-badge">{sigLabel(x.kind)}</span> {x.text}</li>)}</ul> : <p class="fp-muted fp-small">None.</p>}
       {a.recommended_actions?.length > 0 && <><h3>Recommended actions</h3><ul style={{ margin: "0 0 0 18px", padding: 0 }}>{a.recommended_actions.map((t) => <li key={t}>{t}</li>)}</ul></>}

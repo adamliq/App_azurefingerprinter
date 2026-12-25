@@ -37,6 +37,7 @@ STEP_MODULES: tuple[str, ...] = (
     "ipstats",
     "lookup",
     "escontext",
+    "classify",        # two-axis classification (POST: reads the verdicts)
 )
 
 

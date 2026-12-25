@@ -4,10 +4,11 @@ import { Card, Tile, Empty, DataTable, Seg, TypeBadges } from "../components.jsx
 import { Chart, timelineOption, histogramOption, rankedBarsOption, heatmapOption } from "../charts.jsx";
 import { fmtNum, fmtScore, fmtTime, fmtWhen } from "../format.js";
 import { sigLabel } from "../signals.js";
+import { ClassMatrixCard } from "../classify.jsx";
 export { sigLabel };
 
 export function OverviewView() {
-  const { status, run, openSession, showGraph, setTab } = useContext(Ctx);
+  const { status, run, openSession, showGraph, setTab, openClass } = useContext(Ctx);
   const [idMetric, setIdMetric] = useState("anomalies");
   const [showTable, setShowTable] = useState(false);
 
@@ -107,6 +108,8 @@ export function OverviewView() {
           ) : <div class="fp-muted">No key signals among anomalies.</div>}
         </Card>
       </div>
+
+      {(run.x?.classes || run.results.some((r) => r.class)) && <ClassMatrixCard run={run} onPick={openClass} style={{ marginTop: "14px" }} />}
 
       {derived.clusters.length > 0 && (
         <Card title="CLUSTER groups" sub="Near-identical sessions from different identities - typical of a password spray, a phishing kit or one operator replaying the same playbook." style={{ marginTop: "14px" }}>

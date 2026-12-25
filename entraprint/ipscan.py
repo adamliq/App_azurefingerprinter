@@ -307,6 +307,9 @@ def scan(aggs: list[SessionAgg], signins: list, ip, state: State | None = None, 
                                     "patterns": item["patterns"], "cisa": item.get("cisa"),
                                     "analysis": heuristic_analysis(item, "IP")})
             prog.tick(i + 1)
+    # each session also gets its two-axis class (classify.py), as a run's sessions do
+    from .classify import classify_scan
+    classify_scan(out["sessions"], sel, cfg, state.profiles if state is not None else None)
     out["sessions"].sort(key=lambda s: (-s["analysis"]["risk_score"], s["start"]))
     worst = max((s["analysis"] for s in out["sessions"]), default=None,
                 key=lambda x: (VERDICT_RANK[x["verdict"]], x["risk_score"]))

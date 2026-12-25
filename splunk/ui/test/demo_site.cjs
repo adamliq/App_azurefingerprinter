@@ -111,6 +111,84 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.selectOption("select[aria-label='CISA indicators']", "any");
   }
 
+  {
+    // two-axis classification (entraprint/classify.py): the Overview's matrix, a cell filters Anomalies
+    // (kept in the URL), the two-part chip in a table that still fits, the session panel's explanation
+    await tab("Overview");
+    const mx = page.locator("[data-testid=class-matrix]");
+    await mx.waitFor({ timeout: 10000 });
+    const cellN = async (k) => Number((await mx.locator(`[data-cell='${k}']`).textContent().catch(() => "0")).replace(/,/g, ""));
+    const attempted = await cellN("attack/attempted"), acted = await cellN("attack/acted");
+    const rowsTxt = await mx.locator("tbody tr").allTextContents();
+    check("class matrix on the Overview: attacks attempted and acted, benign look-alikes unusual", attempted >= 30 && acted >= 5
+      && /Benign, unusual/.test(rowsTxt.join(" ")), `attack/attempted ${attempted}, attack/acted ${acted}`);
+    await mx.scrollIntoViewIfNeeded();
+    const mcard = page.locator(".fp-card", { has: mx });
+    await mcard.screenshot({ path: path.join(OUT, "classes-matrix.png") });
+    await mx.locator("[data-cell='attack/acted']").click();
+    await page.waitForSelector("[data-testid=class-filter]");
+    const anRows = () => page.locator("main .fp-grid.split .fp-table tbody tr.clickable");
+    const chips = async () => page.$$eval("main .fp-grid.split .fp-table tbody [data-testid=class-chip]", (cs) => cs.map((c) => `${c.dataset.intent}/${c.dataset.outcome}`));
+    let ch = await chips();
+    check("a matrix cell filters Anomalies to that class, in the URL", (await anRows().count()) === acted && ch.length === acted && ch.every((c) => c === "attack/acted")
+      && /#anomalies\?class=attack\/acted$/.test(page.url()), `${ch.length} rows, ${page.url().split("#")[1]}`);
+    const fit = await page.evaluate(() => { const w = document.querySelector("main .fp-grid.split .fp-table-wrap"); return w.scrollWidth <= w.clientWidth + 1; });
+    check("the Anomalies table with the class chip still fits its card", fit);
+    await anRows().filter({ hasText: "Isla Johnson" }).first().click();
+    await page.waitForSelector("[data-testid=session-class]");
+    const sc = (await page.textContent("[data-testid=session-class]")).replace(/\s+/g, " ");
+    const chipOf = await page.$eval("[data-testid=session-class] [data-testid=class-chip]", (c) => `${c.dataset.intent}/${c.dataset.outcome}`);
+    check("session panel: the class, the rule that decided each axis and why", chipOf === "attack/acted" && /Succeeded and acted/.test(sc) && /i_malicious_pattern/.test(sc)
+      && /change\(s\) in AuditLogs/.test(sc) && /never changes the verdict/.test(sc), sc.slice(0, 160));
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot("classes-anomalies");
+    // the URL keeps the filter: open it directly
+    await page.goto(URL + "#anomalies?class=attack/blocked");
+    await page.reload(); // a hash-only goto keeps the document: load it again from that URL
+    await page.waitForSelector("[data-testid=class-filter]", { timeout: 60000 });
+    await page.waitForSelector("main .fp-grid.split .fp-table tbody tr.clickable");
+    ch = await chips();
+    check("the class filter survives a reload from the URL", ch.length >= 1 && ch.every((c) => c === "attack/blocked")
+      && (await page.inputValue("select[aria-label='Class outcome']")) === "blocked", `${ch.length} rows`);
+    await page.selectOption("select[aria-label='Class intent']", "");
+    await page.selectOption("select[aria-label='Class outcome']", "partial");
+    await page.waitForFunction(() => /partial$/.test(decodeURIComponent(location.hash)), null, { timeout: 5000 }).catch(() => {});
+    ch = await chips();
+    check("the Outcome select filters the table", ch.length >= 2 && ch.every((c) => c.endsWith("/partial")) && /class=\*\/partial$/.test(decodeURIComponent(page.url())), `${ch.join(",")} ${page.url()}`);
+    const [cdl] = await Promise.all([page.waitForEvent("download", { timeout: 60000 }), page.getByRole("button", { name: "Export CSV" }).click()]);
+    const cfile = path.join(OUT, `classes-${cdl.suggestedFilename()}`);
+    await cdl.saveAs(cfile);
+    const clines = fs.readFileSync(cfile, "utf8").trim().split("\r\n");
+    check("Export CSV has the class column", clines[0].endsWith(",class") && clines.length - 1 === ch.length && clines.slice(1).every((l) => l.endsWith("/partial")), clines[1]);
+    await page.locator("[data-testid=class-filter] button").click();
+    check("clearing the class filter shows every anomaly again", (await anRows().count()) === 72 && /#anomalies$/.test(page.url()));
+    // the All sessions matrix: workloads doing their job are automation / succeeded
+    await tab("Overview");
+    await page.locator(".fp-card", { has: page.locator("[data-testid=class-matrix]") }).locator(".fp-seg button", { hasText: "All sessions" }).click();
+    const auto = await cellN("automation/succeeded");
+    await mx.locator("[data-cell='automation/succeeded']").click();
+    await page.waitForSelector("[data-testid=class-filter]");
+    ch = await chips();
+    check("All sessions matrix: a cell opens the All sessions scope", auto >= 5 && ch.length === auto && ch.every((c) => c === "automation/succeeded")
+      && /scope=all/.test(page.url()), `${auto} automation/succeeded`);
+    await page.locator("[data-testid=class-filter] button").click();
+    await page.locator("main .fp-seg button", { hasText: "Anomalies" }).first().click();
+    // the identity graph filters by intent
+    await tab("Identity graph");
+    await idle();
+    await page.waitForSelector(".fp-graph canvas");
+    const fbtn = page.getByRole("button", { name: /Filters \(/ });
+    if (!(await page.locator("[data-testid=graph-intent]").count())) await fbtn.click();
+    await page.selectOption("[data-testid=graph-intent]", "benign_unusual");
+    await page.waitForTimeout(600); await idle();
+    const gst = await page.textContent(".fp-gf-status").catch(() => "");
+    const gopt = await page.$eval("[data-testid=graph-intent] option[value=attack]", (o) => o.textContent);
+    check("identity graph: filter by class intent, with counts", /\(\d+\)/.test(gopt) && /intent|sessions|Showing|Highlighting/i.test(gst || ""), `${gopt} | ${gst}`);
+    await page.selectOption("[data-testid=graph-intent]", "");
+    await page.waitForTimeout(400); await idle();
+    await fbtn.click(); // close the panel again: the checks below open it
+  }
+
   await tab("Identity graph");
   await idle();
   await page.waitForSelector(".fp-graph canvas");
@@ -270,6 +348,23 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.locator(".fp-table tbody tr.clickable").first().click();
     check("IP scan of several targets: session detail lists the sign-ins from them", /Sign-ins from/.test(await page.textContent(".fp-ipsession"))
       && !/Only in the session's longer edge list/.test(await page.textContent(".fp-ipsession")));
+    {
+      // the scan's sessions carry their two-axis class (classify.classify_scan): a chip per row, the section in the detail
+      const srows = await page.locator(".fp-grid.cols-2 .fp-table tbody tr.clickable").count();
+      const schips = await page.$$eval(".fp-grid.cols-2 .fp-table tbody [data-testid=class-chip]", (cs) => cs.map((c) => c.dataset.intent));
+      // the chip sits under the verdict: it may not widen the table (measured with the chips hidden too; the
+      // table was already at its card's edge before the class)
+      const over = () => page.evaluate(() => { const w = document.querySelector(".fp-grid.cols-2 .fp-table-wrap"); return w.scrollWidth - w.clientWidth; });
+      const withChips = await over();
+      const hide = await page.addStyleTag({ content: ".fp-class-line { display: none }" });
+      const without = await over();
+      await hide.evaluate((el) => el.remove());
+      const sfit = withChips - without <= 4;
+      check("IP scan sessions list their class, and the detail explains it", sfit && srows > 0 && schips.length === srows && schips.includes("attack")
+        && (await page.locator(".fp-ipsession [data-testid=session-class]").count()) === 1, `${schips.length} of ${srows}: ${[...new Set(schips)].join(",")}, overflow ${withChips} px (${without} without the chips)`);
+      await page.locator(".fp-ipsession [data-testid=session-class]").scrollIntoViewIfNeeded();
+      await page.locator(".fp-grid.cols-2", { has: page.locator(".fp-ipsession") }).screenshot({ path: path.join(OUT, "classes-ipscan.png") });
+    }
     await page.evaluate(() => window.scrollTo(0, 0));
     await shot("ipscan-multi");
     await page.getByRole("button", { name: "Open in Overview & Anomalies" }).click();
@@ -455,7 +550,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("export Results JSONL (one session per line)", lines.length === 129 && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
     const csv = await save("CSV");
     const rows = csv.text.trim().split("\r\n");
-    check("export CSV (one row per session, key columns)", rows.length === 130 && rows[0].endsWith(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
+    check("export CSV (one row per session, key columns)", rows.length === 130 && rows[0].includes(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
     const bl = JSON.parse((await save("Baseline JSON")).text);
     check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === 710 && bl.sessions.length === 710, `${bl.sessions.length} sessions`);
     const cf = await save("Config JSON");
@@ -613,6 +708,24 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await shot("data-export-dark");
     await page.getByRole("button", { name: "Leave imported report" }).click();
     await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
+  }
+
+  {
+    // classification in the dark theme: the matrix and the chips
+    if (!(await page.evaluate(() => document.querySelector(".fp-root").dataset.theme === "dark"))) await page.click("button[title='Toggle light/dark']");
+    await tab("Overview");
+    const mx = page.locator("[data-testid=class-matrix]");
+    await mx.waitFor({ timeout: 10000 });
+    await mx.scrollIntoViewIfNeeded();
+    await page.locator(".fp-card", { has: mx }).screenshot({ path: path.join(OUT, "classes-matrix-dark.png") });
+    await mx.locator("[data-cell='attack/blocked']").click();
+    await page.waitForSelector("main .fp-grid.split .fp-table tbody [data-testid=class-chip]");
+    await page.locator("main .fp-grid.split .fp-table tbody tr.clickable").first().click();
+    await page.waitForSelector("[data-testid=session-class]");
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot("classes-anomalies-dark");
+    check("classification in the dark theme", (await page.locator("main [data-testid=class-chip]").count()) >= 2);
+    await page.locator("[data-testid=class-filter] button").click();
   }
 
   check("no page errors", !errors.length, errors.join(" | "));

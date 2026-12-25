@@ -469,7 +469,7 @@ test("transfer: JSONL is one session per line; CSV has the key columns and defus
   assert.equal(lines.length, 2);
   assert.equal(JSON.parse(lines[0]).session_id, "a@contoso.com@20261214T100000Z");
   const csv = resultsCsv(openRun.results).trim().split("\r\n");
-  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa");
+  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa,class");
   assert.equal(csv.length, 3);
   assert.match(csv[1], /^2026-12-14T10:00:00Z,2026-12-14T11:00:00Z,a@contoso\.com,X,user,OUTLIER,likely_malicious,9,0\.5,0\.4,,OUTLIER session,'=new IP,SIN-001,T1078 Valid Accounts,192\.0\.2\.1; 198\.51\.100\.7,/);
   assert.match(csv[2], /,,normal,0,/);
@@ -572,5 +572,43 @@ test("integration: the results CSV carries the top known pattern and the CISA st
   const r = { session_id: "s1", entity: "a@b", kind: "user", types: ["OUTLIER"], start: 0, end: 60, edges: [], signals: [],
     analysis: { verdict: "suspicious", risk_score: 5 }, patterns: [{ name: "Password spray", score: 0.812, confidence: "high" }], cisa: { strength: "weak" } };
   const lines = resultsCsv([r]).trim().split("\r\n");
-  assert.ok(lines[1].endsWith(",s1,\"Password spray (0.81, high)\",weak"));
+  assert.ok(lines[1].includes(",s1,\"Password spray (0.81, high)\",weak"));
+});
+
+test("classification: class filter, URL state, matrix and CSV column", async () => {
+  const C = await import("../src/app/classify.js");
+  const a = { session_id: "a", types: ["OUTLIER"], class: { intent: "attack", outcome: "blocked", confidence: "high", rule: "i_x + o_y", why: ["w1", "w2"] } };
+  const b = { session_id: "b", types: [], class: { intent: "benign", outcome: "succeeded" } };
+  const c = { session_id: "c", types: [] };
+  assert.ok(C.classMatch(c, C.NO_CLASS) && C.classMatch(a, { intent: "attack", outcome: "" }));
+  assert.ok(!C.classMatch(b, { intent: "attack", outcome: "" }) && !C.classMatch(c, { intent: "", outcome: "blocked" }));
+  assert.ok(C.classMatch(a, { intent: "attack", outcome: "blocked" }) && !C.classMatch(a, { intent: "attack", outcome: "acted" }));
+  // the hash round-trips; unknown values are "any"
+  assert.equal(C.anomaliesHash({ cls: { intent: "attack", outcome: "blocked" }, scope: "all" }), "#anomalies?class=attack/blocked&scope=all");
+  assert.deepEqual(C.parseAnomaliesHash("#anomalies?class=attack/blocked&scope=all"), { cls: { intent: "attack", outcome: "blocked" }, scope: "all" });
+  assert.deepEqual(C.parseAnomaliesHash("#anomalies?class=*/acted"), { cls: { intent: "", outcome: "acted" }, scope: "anomalies" });
+  assert.deepEqual(C.parseAnomaliesHash("#anomalies?class=evil/x"), { cls: { intent: "", outcome: "" }, scope: "anomalies" });
+  assert.equal(C.parseAnomaliesHash("#overview"), null);
+  assert.equal(C.anomaliesHash({ cls: C.NO_CLASS }), "#anomalies");
+  // the matrix from the block, or counted from the sessions when a report has no block
+  const run = { results: [a, b, c], anomalies: [a], x: {} };
+  let m = C.matrixRows(run, "all");
+  assert.equal(m.total, 2);
+  assert.equal(m.rows.find((r) => r.intent === "attack").cells.find((x) => x.outcome === "blocked").n, 1);
+  m = C.matrixRows(run, "anomalies");
+  assert.equal(m.total, 1);
+  const block = { intents: C.INTENTS, outcomes: C.OUTCOMES, matrix: C.INTENTS.map(() => [1, 0, 0, 0, 0]), anomaly_matrix: C.INTENTS.map(() => [0, 0, 0, 0, 2]) };
+  m = C.matrixRows({ ...run, x: { classes: block } }, "anomalies");
+  assert.equal(m.total, 10);
+  assert.equal(m.cols.find((x) => x.outcome === "acted").total, 10);
+  assert.equal(C.classText(a.class), "Attack · Blocked");
+  const { resultsCsv } = await import("../src/app/transfer.js");
+  const lines = resultsCsv([a, c]).trim().split("\r\n");
+  assert.ok(lines[0].endsWith(",class") && lines[1].endsWith(",attack/blocked") && lines[2].endsWith(","));
+  // the graph's intent filter
+  const { filterSessions, filterCounts, NO_FILTER, filterIsEmpty } = await import("../src/app/graph.js");
+  const rs = [a, b, c].map((r) => ({ ...r, kind: "user", entity: r.session_id, edges: [], signals: [] }));
+  assert.deepEqual(filterSessions(rs, { ...NO_FILTER, intent: "attack" }).map((r) => r.session_id), ["a"]);
+  assert.equal(filterCounts(rs).intents.benign, 1);
+  assert.ok(filterIsEmpty({ ...NO_FILTER }) && !filterIsEmpty({ ...NO_FILTER, intent: "benign" }));
 });

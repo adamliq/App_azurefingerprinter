@@ -2506,3 +2506,137 @@ def test_threat_ips_rows_carry_cisa_and_known_patterns(tmp_path):
         assert sum(n for _, n in r["patterns"]) <= sum(1 for s in r["flagged"] if s["pattern"]) + r["flagged_more"]
         assert all(k in named or r["flagged_more"] for k, _ in r["patterns"])
     assert any(r["patterns"] for r in blk["rows"])
+
+
+# ---------------------------------------------------------------- two-axis classification (classify.py)
+
+def test_classify_rules_are_valid_versioned_data(capsys):
+    from entraprint import classify, classify_rules as cr
+    classify.validate()
+    assert classify.VERSION == classify.rules_version() and len(classify.VERSION) == 12
+    doc = classify.rules_doc()
+    assert json.loads(json.dumps(doc)) == doc and len(doc["rules"]) == len(cr.RULES)
+    # per axis the last rule always holds, so every session gets a class
+    for axis in cr.AXES:
+        last = [r for r in cr.RULES if r["axis"] == axis][-1]
+        assert not (last["all"] or last["any"] or last["none"])
+    bad = [dict(cr.RULES[0], id="x", all=[{"what": "f", "arg": "no_such_feature"}])] + list(cr.RULES)
+    with pytest.raises(ValueError, match="unknown feature"):
+        classify.validate(bad)
+    with pytest.raises(ValueError, match="axis/class"):
+        classify.validate([dict(cr.RULES[0], **{"class": "evil"})] + list(cr.RULES))
+    # a rule edit changes the version
+    assert classify.rules_version([dict(cr.RULES[0], confidence="low")] + list(cr.RULES[1:])) != classify.VERSION
+    assert main(["classify", "rules"]) == 0
+    out = capsys.readouterr().out
+    assert "i_malicious_pattern" in out and "o_blocked" in out and classify.VERSION in out
+    assert main(["classify", "rules", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["version"] == classify.VERSION
+
+
+def _cls(res, entity, anomalous=True):
+    return [r["class"] for r in res.values() if r["entity"] == entity and bool(r["types"]) == anomalous]
+
+
+def test_classify_names_the_planted_scenarios(pattern_report):
+    report, res = pattern_report
+    # every session has a class, with the rules that decided and why
+    for r in report["results"]:
+        c = r["class"]
+        assert c["intent"] in dict(__import__("entraprint.classify_rules", fromlist=["x"]).INTENTS)
+        assert len(c["why"]) == 2 and all(c["why"]) and c["rule"] == f"{c['rules']['intent']} + {c['rules']['outcome']}"
+        assert c["confidence"] in ("low", "medium", "high")
+    # the ROPC password spray: attack, attempted (wrong passwords) or partial (the one right password, 50076)
+    spray = [c for u in SPRAYED for c in _cls(res, u)]
+    assert spray and all(c["intent"] == "attack" for c in spray)
+    assert {c["outcome"] for c in spray} <= {"attempted", "partial"} and sum(c["outcome"] == "attempted" for c in spray) >= 6
+    assert next(iter(_cls(res, "william.white@contoso.com.au")))["outcome"] == "partial"
+    src = _cls(res, "probe:AS20473")[0]
+    assert src["intent"] == "attack" and src["outcome"] in ("attempted", "blocked", "partial")
+    # Conditional Access stopped the leaked secret on Linode: attack, blocked
+    assert _cls(res, "probe:AS63949")[0]["outcome"] == "blocked"
+    # stolen sessions that then changed things: attack, succeeded and acted
+    for who in (GRACE, RUBY, "isla.johnson@contoso.com.au", "jane.citizen@contoso.com.au", HR):
+        assert any(c["intent"] == "attack" and c["outcome"] == "acted" for c in _cls(res, who)), who
+    # refused first, then in: succeeded (the explanation says so)
+    ghost = _cls(res, GHOST)[0]
+    assert (ghost["intent"], ghost["outcome"]) == ("attack", "succeeded") and "Refused first" in ghost["why"][1]
+    # a scheduled workload doing its job: automation, succeeded
+    mi = [r["class"] for r in res.values() if r["kind"] == "mi" and not r["types"]]
+    assert mi and all((c["intent"], c["outcome"], c["rules"]["intent"]) == ("automation", "succeeded", "i_scheduled")
+                      for c in mi)
+    # benign look-alikes and the traveller are unusual, never attack; ordinary users are benign
+    for who in ("sienna.baker@contoso.com.au", "max.murphy@contoso.com.au", "ben.nguyen@contoso.com.au"):
+        assert all(c["intent"] == "benign_unusual" for c in _cls(res, who)), who
+    plain = [r["class"] for r in res.values() if not r["types"] and r["kind"] == "user"]
+    assert sum(c["intent"] == "benign" for c in plain) >= len(plain) // 3
+    assert not any(c["intent"] == "attack" for c in plain)
+
+
+def test_classes_block_is_bounded_and_changes_no_verdict(pattern_report, demo_data):
+    from entraprint import classify, enrich, uidata
+    report, res = pattern_report
+    b = report["blocks"]["classes"]
+    json.dumps(b)
+    assert b["version"] == classify.VERSION and b["scope"] == "sessions" and b["classified"] == len(report["results"])
+    assert sum(map(sum, b["matrix"])) == b["classified"] and sum(map(sum, b["anomaly_matrix"])) == len(report["anomalies"])
+    for key, cell in b["cells"].items():
+        i, o = key.split("/")
+        r = classify.I_IDX[i]
+        assert cell["sessions"] == b["matrix"][r][classify.O_IDX[o]] == len(cell["ids"]) + cell["ids_more"]
+        assert all(res[s]["class"]["intent"] == i and res[s]["class"]["outcome"] == o for s in cell["ids"])
+        # anomalies are listed first
+        flags = [bool(res[s]["types"]) for s in cell["ids"]]
+        assert flags == sorted(flags, reverse=True)
+    assert b["matrix"][classify.I_IDX["attack"]][classify.O_IDX["acted"]] >= 5
+    # anomalies carry the same class; the page rows get it (ANOMALY_UI_KEYS)
+    assert all(a["class"] == res[a["session_id"]]["class"] for a in report["anomalies"])
+    assert "class" in uidata.ANOMALY_UI_KEYS
+    # a cap is counted, never silent
+    state, live_aggs, _, _ = demo_data
+    old = classify.MAX_CELL_IDS
+    classify.MAX_CELL_IDS = 2
+    try:
+        b2 = classify.classify_report({"anomalies": [], "results": [dict(r) for r in report["results"]]},
+                                      Context(state.cfg, state, live_aggs))
+    finally:
+        classify.MAX_CELL_IDS = old
+    big = max(b2["cells"].values(), key=lambda c: c["sessions"])
+    assert len(big["ids"]) == 2 and big["ids_more"] == big["sessions"] - 2
+    # classification is a lens: the same run without the step has the same verdicts and risks
+    saved = list(enrich.POST)
+    enrich.POST[:] = [(n, f) for n, f in enrich.POST if n != "classes"]
+    try:
+        plain = finish(detect(live_aggs, state, detail=True), Context(state.cfg, state, live_aggs))
+    finally:
+        enrich.POST[:] = saved
+    assert "classes" not in plain["blocks"]
+    assert {a["session_id"]: (a["analysis"]["verdict"], a["analysis"]["risk_score"]) for a in plain["anomalies"]} == \
+        {a["session_id"]: (a["analysis"]["verdict"], a["analysis"]["risk_score"]) for a in report["anomalies"]}
+    # an anomalies-only report (CLI detect without detail) classifies the anomalies
+    lite = finish(detect(live_aggs, state), Context(state.cfg, state, live_aggs))
+    assert lite["blocks"]["classes"]["scope"] == "anomalies" and all("class" in a for a in lite["anomalies"])
+    assert classify.matrix_lines(lite["blocks"]["classes"])[1].startswith("Attack")
+
+
+def test_classify_splunk_row_and_ip_scan(demo_data, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "splunk" / "vendor"))
+    from entraprint.engine import Records
+    from entraprint.ipscan import scan
+    from entraprint.parser import iter_records
+    from entraprint.splunk_commands import anomaly_row
+    state, live_aggs, _, d = demo_data
+    report = finish(detect(live_aggs, state), Context(state.cfg, state, live_aggs))
+    row = anomaly_row(report["anomalies"][0])
+    c = report["anomalies"][0]["class"]
+    assert (row["class_intent"], row["class_outcome"], row["class_rule"], row["class_why"]) == \
+        (c["intent"], c["outcome"], c["rule"], c["why"])
+    live = Records()
+    live.add(iter_records([d / "live.jsonl"]))
+    aggs = live.aggs(state.cfg)
+    for st in (state, None):
+        out = scan(aggs, live.signins, "192.0.2.140", st, state.cfg, audits=live.audits)["scan"]
+        assert out["sessions"] and all(s["class"]["intent"] in ("attack", "benign_unusual", "benign", "automation", "abuse")
+                                       for s in out["sessions"])
+        # the spraying IP's sessions are attacks
+        assert sum(s["class"]["intent"] == "attack" for s in out["sessions"]) >= len(out["sessions"]) // 2

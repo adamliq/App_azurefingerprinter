@@ -191,6 +191,30 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
       && /c261455@[0-9a-f]{12}/.test(t) && (await card.locator("[data-cisa-enabled]").getAttribute("data-cisa-enabled")) === "on", t.replace(/\s+/g, " ").slice(0, 120));
   }
 
+  {
+    // two-axis classification: the "classes" block of entraprintstate action=detect (run.x.classes) and the
+    // per-session class (classify.py), the Overview matrix filtering Anomalies, kept in the URL
+    await tab("Overview");
+    const mx = page.locator("[data-testid=class-matrix]");
+    await mx.waitFor({ timeout: 30000 });
+    const cellN = async (k) => Number((await mx.locator(`[data-cell='${k}']`).textContent().catch(() => "0")).replace(/,/g, ""));
+    const acted = await cellN("attack/acted");
+    check("Overview: class matrix from the classes block (intent × outcome)", acted >= 1 && (await cellN("attack/attempted")) >= 1, `attack/acted ${acted}`);
+    await shot("classes");
+    await mx.locator("[data-cell='attack/acted']").click();
+    await page.waitForSelector("[data-testid=class-filter]", { timeout: 30000 });
+    const ch = await page.$$eval(".fp-table tbody [data-testid=class-chip]", (cs) => cs.map((c) => `${c.dataset.intent}/${c.dataset.outcome}`));
+    check("a matrix cell filters Anomalies to that class, in the URL", ch.length === acted && ch.every((c) => c === "attack/acted")
+      && /#anomalies\?class=attack\/acted/.test(page.url()), `${ch.length} rows, ${page.url().split("#")[1]}`);
+    await page.locator(".fp-table tbody tr.clickable").first().click();
+    await page.waitForSelector("[data-testid=session-class]", { timeout: 30000 });
+    const sc = await page.textContent("[data-testid=session-class]");
+    check("session panel: the class and why (rule ids)", /o_acted/.test(sc) && /AuditLogs/.test(sc), sc.replace(/\s+/g, " ").slice(0, 120));
+    const cfit = await page.evaluate(() => { const w = document.querySelector(".fp-table-wrap"); return w.scrollWidth <= w.clientWidth + 1; });
+    check("the Anomalies table with the class chip still fits", cfit);
+    await page.locator("[data-testid=class-filter] button").click();
+  }
+
   // Threat IPs: the "ips" block of entraprintstate action=detect (rows _x:ips, in parts), the
   // drawer with the metrics and time lapse, Scan this IP and Show in graph
   await tab("Threat IPs");

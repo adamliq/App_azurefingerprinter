@@ -175,6 +175,26 @@ def cmd_patterns(a):
     return 0
 
 
+def cmd_classify(a):
+    from .classify import rules_doc
+    doc = rules_doc()
+    if a.json:
+        print(json.dumps(doc, indent=1, ensure_ascii=False))
+        return 0
+    for axis, labels in (("intent", doc["intents"]), ("outcome", doc["outcomes"])):
+        print(f"{axis.upper()}: " + ", ".join(f"{k} ({v})" for k, v in labels))
+        for r in doc["rules"]:
+            if r["axis"] != axis:
+                continue
+            preds = [f"{k} " + "; ".join(f"{p['what']}:{p['arg']}{'' if p.get('op', '>=') == '>=' and p.get('value', 1) == 1 else ' ' + p.get('op', '>=') + ' ' + str(p.get('value', 1))}" for p in r[k])
+                     for k in ("all", "any", "none") if r[k]]
+            print(f"  {r['id']:<26} -> {r['class']:<15} {r['confidence']:<7} {' | '.join(preds) or 'always'}")
+        print()
+    print(f"{len(doc['rules'])} rules, version {doc['version']} (rules format {doc['rules_version']}); "
+          "per axis the first rule that holds decides")
+    return 0
+
+
 def cmd_baseline(a):
     cfg = _pattern_file(_apply_cfg(Config(), a), a)
     aggs = _load_aggs(a.logs, cfg)
@@ -332,9 +352,17 @@ def cmd_detect(a):
         if an.get("pattern"):
             pt = an["pattern"]
             print(f"    pattern: {pt['name']} ({pt['score']:.2f}, {pt['confidence']})")
+        if x.get("class"):
+            c = x["class"]
+            print(f"    class: {c['intent']} / {c['outcome']} ({c['confidence']}; {c['rule']})")
         print(f"    > {an['summary'][:300]}")
         if an.get("catalogue"):
             print(f"    catalogue: {', '.join(an['catalogue'])}")
+    from .classify import matrix_lines
+    cls = matrix_lines(report.get("blocks", {}).get("classes"))
+    if cls:
+        print("\n--- Classes (intent x outcome) ---")
+        print("\n".join(cls))
     ips = summary_lines(report.get("blocks", {}).get("ips"))
     if ips:
         print("\n--- Top threat IPs ---")
@@ -496,6 +524,12 @@ def main(argv=None) -> int:
     s.add_argument("--json", action="store_true", help="the definitions as JSON (the --patterns file format)")
     s.add_argument("--patterns", help="JSON pattern file to merge and validate")
     s.set_defaults(func=cmd_patterns)
+
+    s = sub.add_parser("classify", help="the two-axis classification (intent x outcome)")
+    cs = s.add_subparsers(dest="action", required=True)
+    s = cs.add_parser("rules", help="list the classification rules, in the order they are tried")
+    s.add_argument("--json", action="store_true", help="the rules as JSON")
+    s.set_defaults(func=cmd_classify)
 
     s = sub.add_parser("ipscan", help="every session with a sign-in from one IP (or up to 16 addresses and ranges), "
                                       "with or without a baseline")

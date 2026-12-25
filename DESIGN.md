@@ -1485,3 +1485,68 @@ the graph filters and export were built on separate branches; where they touch:
   rather than a column of its own, which pushed "Top signal · pattern" out of the card.
 - Not done: a graph preset for "a known pattern matched" (it needs a new filter key across the
   panel, counts and presets).
+
+
+## Two-axis classification
+
+A verdict (likely malicious, suspicious, benign) mixes two questions an analyst asks separately:
+*who or what is behind this session* and *how far did it get*. Each session therefore gets a class
+on two axes, computed after triage by a POST step (`entraprint/classify.py`, block `classes`):
+
+* **intent:** `attack | abuse | automation | benign_unusual | benign`;
+* **outcome:** `attempted | blocked | partial | succeeded | acted`. *Blocked* is a control that
+  stopped it (50053 lockout, 50057 disabled, 53000-53004 and 530032 Conditional Access, 500121,
+  500122 and 50088 MFA denied); *partial* is a right password that got no token (50074, 50076,
+  50079 MFA prompted, or the engine's `confirmed_password`); *succeeded* is a token issued; *acted*
+  is a success followed by audit changes joined to the session (`agg.audits`, successful).
+
+Decisions:
+
+* **Rules as data, first match per axis.** `classify_rules.py` holds 25 rules in priority order (17
+  intent, 8 outcome). A rule has `all`, `any` and `none` predicates over `sig` (signals), `f`
+  (pattern features, `patterns.features`), `err` (error codes), `pattern` and `family` (known
+  pattern scores), `top` (the best pattern's family), `verdict`, `kind`, `type` (anomaly types)
+  and `cisa`, plus a confidence and a `why` template filled from the session's facts. The last rule
+  of each axis always holds, so every session gets a class; `classify.validate()` checks the
+  rules, and the version is a hash of them (`rules_version`), recorded in the block.
+* **Reads, never writes.** The step runs after `analyse_all` and only adds `class`; verdicts, risk
+  scores, types and the series are untouched (a test compares them with and without the step).
+  The verdict is an input: an anomaly triaged likely malicious with an attack pattern is an
+  attack at high confidence; an anomaly the analyst left benign but flagged becomes
+  `benign_unusual`, not benign. Sessions no anomaly flagged are classified from their signals and
+  patterns alone (`verdict: none`); a strong attack pattern on such a session is an attack at low
+  confidence, so the matrix shows what the detector missed.
+* **Abuse vs attack.** Abuse needs the identity's own risky changes without any compromise signal
+  (no new network, travel, spoofing, spray, CA probing...) and no strong attack pattern; otherwise
+  the same changes read as an attacker acting, i.e. attack / acted.
+* **Bounded.** Per cell the block keeps counts and at most `MAX_CELL_IDS` (200) ids, anomalies first
+  then riskiest, with `ids_more`; `by_rule` and confidence counts complete it. Constant work per
+  session, pure Python.
+* **Where it shows.** Session rows carry `class` (copied to the page through `ANOMALY_UI_KEYS`);
+  `entraprintdetect` adds `class_*` fields; the IP scan classifies its sessions
+  (`classify_scan`, no verdict changes there either). On the page the chip sits under the anomaly
+  types in the Type cell and under the verdict in the IP scan list: a column of its own pushed
+  "Top signal · pattern" out of the card. The Overview matrix (Anomalies / All sessions) filters
+  Anomalies by cell, row or column; the filter is kept in the hash
+  (`#anomalies?class=attack/acted&scope=all`, `*` for any). The graph's filter panel has an
+  intent select; no preset was added, as the presets' labels are fixed by tests.
+
+Differences from webprint (DESIGN.md 13.14) and why:
+
+* webprint's axes are *attack confidence* (tier, basis, outcome attempted / indicated / confirmed)
+  and *execution* (interactive, scripted, adaptive, AI suspected or confirmed). Web logs say little
+  about who is behind a request but much about how it was run; Entra sign-in logs are the reverse:
+  error codes say exactly what stopped a sign-in, and the identity's kind and history say who it
+  should be. So entraprint's axes are intent and outcome, and execution stays where it already is
+  (the `scripted_share` / ROPC features, the adaptive-agent pattern, the CISA ARTEX table).
+* No AI attribution axis: user agents are client-written, and sign-in logs carry no host telemetry
+  to confirm one; the adaptive-agent pattern and CISA indicators remain evidence for *attack*.
+* webprint scores evidence groups with weights and caps; entraprint's evidence is already scored
+  by the signals, the known patterns and the triage, so a class is a first-match decision over
+  them, which keeps the explanation to one rule and one sentence per axis.
+* Outcome comes from Entra error codes and AuditLogs rather than status codes, so `blocked` and
+  `partial` are observed, not inferred; `acted` needs an audit change joined to the session.
+* No JS twin: the page reads the class the engine computed, and the matrix from the block (it
+  counts the rows itself when a report has no block).
+* Not done: the demo tenant plants no insider-abuse scenario, so its abuse row is empty.
+
