@@ -15,7 +15,7 @@ import { ThreatIpsView } from "./views/ips.jsx";
 import { SearchView } from "./views/search.jsx";
 import { SearchBox, TargetBanner } from "./searchbox.jsx";
 import { ImportBanner } from "./views/transfer.jsx";
-import { parseAnomaliesHash, anomaliesHash } from "../app/classify.js";
+import { parseAnomaliesHash, anomaliesHash, focusForSession } from "../app/classify.js";
 
 export const Ctx = createContext(null);
 
@@ -161,7 +161,10 @@ export function App({ engine, env }) {
     }
   }, [engine, refresh]);
 
-  const openSession = useCallback((sid) => { setFocus((f) => ({ ...f, session: sid })); setTab("anomalies"); }, []);
+  // the class filter and scope never hide the session opened (classify.js focusForSession)
+  const runRef = useRef(null);
+  runRef.current = run;
+  const openSession = useCallback((sid) => { setFocus((f) => focusForSession(f, runRef.current, sid)); setTab("anomalies"); }, []);
   const showGraph = useCallback((entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }, []);
   const openPattern = useCallback((id) => { setFocus((f) => ({ ...f, pattern: id })); setTab("patterns"); }, []);
 
@@ -172,7 +175,8 @@ export function App({ engine, env }) {
 
   const search = useCallback((q) => { setSearchQuery(q); setTab("search"); }, []);
   // the Overview's class matrix: a cell opens Anomalies filtered to that class (intent and/or outcome)
-  const openClass = useCallback((cls, scope = "anomalies") => { setFocus((f) => ({ ...f, cls, anScope: scope })); setTab("anomalies"); }, []);
+  // (a selected session the filter would hide is closed, so the panel never shows a row the table hides)
+  const openClass = useCallback((cls, scope = "anomalies") => { setFocus((f) => ({ ...f, cls, anScope: scope, session: null })); setTab("anomalies"); }, []);
 
   const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search, openClass };
   const anomalies = run?.anomalies?.length || 0;
@@ -199,7 +203,11 @@ export function App({ engine, env }) {
       </header>
       <nav class="fp-tabs" role="tablist">
         {TABS.map(([k, label]) => (
-          <button key={k} class="fp-tab" role="tab" type="button" aria-selected={tab === k ? "true" : "false"} onClick={() => setTab(k)}>
+          <button key={k} class="fp-tab" role="tab" type="button" aria-selected={tab === k ? "true" : "false"} onClick={() => {
+            // the Anomalies tab opened from the tab bar starts unfiltered, as its other filters do
+            if (k === "anomalies" && tab !== "anomalies") setFocus((f) => ({ ...f, cls: null, anScope: "anomalies" }));
+            setTab(k);
+          }}>
             {label}{k === "anomalies" && anomalies ? <span class="count">{anomalies}</span> : null}
           </button>
         ))}

@@ -388,12 +388,12 @@ it got*, on two separate axes:
 |---|---|---|---|
 | `attack` | someone else using or trying the identity | `attempted` | sign-ins failed (bad password, unknown account), none succeeded |
 | `abuse` | the identity's own holder misusing it (bulk deletes, weakened settings, a dormant or break-glass account) | `blocked` | stopped by a control: lockout (50053), disabled account (50057), Conditional Access (53000-53004), MFA denied (500121) |
-| `automation` | a workload or a script doing its job | `partial` | the password was right but no token: MFA prompted or interrupted (50074, 50076, 50079) |
+| `automation` | a workload or a script doing its job | `partial` | the password was right but no token: MFA prompted (50072, 50074, 50076, 50079) or another interrupt that only follows a right password (50055, 50125, 50140, 50158, 50199), or a password the engine saw confirmed |
 | `benign_unusual` | new or odd, flagged or not, with nothing pointing to an attacker (travel, a new device) | `succeeded` | a token was issued |
-| `benign` | ordinary | `acted` | succeeded, then made changes in AuditLogs |
+| `benign` | ordinary | `acted` | succeeded, then made changes in AuditLogs that succeeded (only denied changes: `succeeded`) |
 
-The rules are data ([`entraprint/classify_rules.py`](entraprint/classify_rules.py), 25 rules, 17
-for intent and 8 for outcome): per axis the first rule that holds decides, and the last one always
+The rules are data ([`entraprint/classify_rules.py`](entraprint/classify_rules.py), 26 rules, 17
+for intent and 9 for outcome): per axis the first rule that holds decides, and the last one always
 holds. A rule tests the session's signals, features, error codes, known patterns, its kind, its
 anomaly types, its CISA strength and the triage verdict; it carries a confidence and a sentence
 that names the evidence. Each session keeps `class`: `{intent, outcome, rule, why, confidence}`
@@ -405,7 +405,7 @@ The class never changes a verdict, a risk score or an anomaly type.
 On the demo tenant the spray probes are attack / attempted or blocked, the user whose password the
 spray guessed is attack / partial (stopped by MFA), the device-code, consent-phishing and AiTM
 victims are attack / acted, the leaked workload secret refused first is attack / succeeded, the
-scheduled managed identities are automation / succeeded, and the travelling and new-device users
+scheduled workload identities (managed identities and service principals) are automation / succeeded, and the travelling and new-device users
 are benign_unusual.
 
 ```bash

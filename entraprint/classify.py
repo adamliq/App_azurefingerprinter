@@ -20,7 +20,7 @@ It runs as a POST step (after the analyst, whose verdict it reads) and sets ``cl
 classifies its own sessions (``classify_scan``). Report block ``report["blocks"]["classes"]``
 (the page's ``run.x.classes``)::
 
-    {"version": "<12 hex>", "rules_version": 1, "rules": 25,
+    {"version": "<12 hex>", "rules_version": 2, "rules": 26,
      "intents": [[id, label], ...], "outcomes": [[id, label], ...],
      "scope": "sessions" | "anomalies", "classified": n, "anomalies": n,
      "matrix": [[n, ...], ...],            # intent rows x outcome columns, every classified session
@@ -40,7 +40,7 @@ import json
 from collections import Counter
 
 from .classify_rules import (BLOCK_CODES, CA_CODES, CLASS_FEATURES, CONFIDENCES, DISABLED_CODES, INTENTS,
-                             LOCKOUT_CODES, MFA_DENIED_CODES, MFA_PROMPT_CODES, NOVELTY_SIGNALS, OPS, OUTCOMES,
+                             LOCKOUT_CODES, MFA_DENIED_CODES, MFA_PROMPT_CODES, PW_INTERRUPT_CODES, NOVELTY_SIGNALS, OPS, OUTCOMES,
                              PRED_KINDS, RULES, RULES_VERSION, ABUSE_SIGNALS, AXES, COMPROMISE_SIGNALS)
 from .config import ERROR_NAMES
 from .enrich import Context, step
@@ -106,6 +106,11 @@ def _errors(agg) -> Counter:
     return c
 
 
+def _audit_ok(a: dict) -> bool:
+    """An AuditLogs change that went through (result success; a missing result counts as success)."""
+    return str(a.get("result") or "success").lower() in ("success", "0")
+
+
 def view(agg, cfg, row: dict, profile=None, audit: bool = True) -> dict:
     """What the rules test: the session's features, signals, error codes, pattern matches, verdict,
     types and CISA strength. ``row``: its report entry (signals, patterns, types, analysis, cisa)."""
@@ -113,13 +118,15 @@ def view(agg, cfg, row: dict, profile=None, audit: bool = True) -> dict:
     signals = row.get("signals") or ()
     f = features(agg, cfg, profile, signals)
     errs = _errors(agg)
+    ok = [a for a in agg.audits if _audit_ok(a)]
     cnt = lambda codes: sum(errs.get(c, 0) for c in codes)  # noqa: E731
     an = row.get("analysis") or {}
     f.update({
         "anomaly": 1 if row.get("types") else 0, "risk": an.get("risk_score", 0) or 0,
         "blocks": cnt(BLOCK_CODES), "lockouts": cnt(LOCKOUT_CODES), "disabled": cnt(DISABLED_CODES),
         "ca_block_codes": cnt(CA_CODES), "mfa_denied": cnt(MFA_DENIED_CODES), "mfa_prompts": cnt(MFA_PROMPT_CODES),
-        "audits_ok": sum(1 for a in agg.audits if str(a.get("result", "success")).lower() in ("success", "0", "")),
+        "pw_interrupts": cnt(PW_INTERRUPT_CODES),
+        "audits_ok": len(ok), "audits_failed": len(agg.audits) - len(ok),
     })
     sigs: dict[str, int] = {}
     for s in signals:
@@ -128,7 +135,8 @@ def view(agg, cfg, row: dict, profile=None, audit: bool = True) -> dict:
             sigs[k] = max(sigs.get(k, 0), int(s.get("severity", 1) or 1))
     return {"kind": agg.kind, "f": f, "sigs": sigs, "errs": errs, "patterns": list(row.get("patterns") or ()),
             "verdict": an.get("verdict") or "none", "types": list(row.get("types") or ()),
-            "cisa": (row.get("cisa") or {}).get("strength") or "", "audits": [a.get("activity", "") for a in agg.audits]}
+            "cisa": (row.get("cisa") or {}).get("strength") or "", "audits": [a.get("activity", "") for a in ok],
+            "audits_failed": [a.get("activity", "") for a in agg.audits if not _audit_ok(a)]}
 
 
 def _cmp(x: float, op: str, v: float) -> bool:
@@ -192,6 +200,7 @@ def _best(patterns, families) -> str:
 def facts(v: dict) -> dict:
     f, errs, sigs = v["f"], v["errs"], v["sigs"]
     acts = [a for a in v["audits"] if a]
+    denied = v.get("audits_failed") or ()
     benign = _best(v["patterns"], ("benign",))
     return {
         "verdict": v["verdict"].replace("_", " ") if v["verdict"] != "none" else "not triaged",
@@ -205,9 +214,11 @@ def facts(v: dict) -> dict:
         "failures": _num(f.get("failures", 0)), "accounts": _num(f.get("accounts_tried", 0)),
         "confirmed": _num(f.get("passwords_confirmed", 0)),
         "scripted": f"{f.get('scripted_share', 0):.0%}", "ropc": _num(f.get("ropc", 0)),
-        "audits": _num(len(acts)), "acts": "; ".join(acts[:2]) + (f" (+{len(acts) - 2})" if len(acts) > 2 else ""),
-        "blocks": _codes(errs, BLOCK_CODES), "prompts": _codes(errs, MFA_PROMPT_CODES) if f.get("mfa_prompts") else
-        f"{_num(f.get('interrupts', 0))} interrupted",
+        "audits": _num(len(acts)), "acts": "; ".join(acts[:2]) + (f" (+{len(acts) - 2})" if len(acts) > 2 else "")
+        + (f"; {len(denied)} more failed" if denied else ""),
+        "denied": _num(len(denied)),
+        "denied_acts": "; ".join(denied[:2]) + (f" (+{len(denied) - 2})" if len(denied) > 2 else ""),
+        "blocks": _codes(errs, BLOCK_CODES), "prompts": _codes(errs, PW_INTERRUPT_CODES),
         "fails": _codes(errs, sorted(errs)),
     }
 

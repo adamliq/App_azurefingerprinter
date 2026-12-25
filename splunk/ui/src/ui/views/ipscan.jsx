@@ -107,7 +107,7 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
     { key: "cisa", label: "CISA", render: (r) => (r.cisa ? <CisaBadge cisa={r.cisa} /> : <span class="fp-muted">–</span>), sort: (r) => ({ strong: 3, medium: 2, weak: 1 })[r.cisa?.strength] || 0 },
     { key: "risk", label: "Risk", render: (r) => <Risk score={r.analysis.risk_score} />, sort: (r) => r.analysis.risk_score },
     // the two-axis class (classify.py) is a second line under the verdict, as on Anomalies (a column of its own did not fit)
-    { key: "verdict", label: "Verdict", render: (r) => <><Verdict verdict={r.analysis.verdict} />{r.class && <div class="fp-class-line"><ClassChip cls={r.class} compact /></div>}</>, sort: (r) => r.analysis.risk_score },
+    { key: "verdict", label: "Verdict", render: (r) => <><Verdict verdict={r.analysis.verdict} />{r.class && <div class="fp-class-line"><ClassChip cls={r.class} compact stacked /></div>}</>, sort: (r) => r.analysis.risk_score },
   ];
   const cur = scan.sessions.find((x) => x.session_id === sel);
   const many = !!scan.by_target;

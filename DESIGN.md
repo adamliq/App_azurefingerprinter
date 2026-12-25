@@ -1496,14 +1496,17 @@ on two axes, computed after triage by a POST step (`entraprint/classify.py`, blo
 * **intent:** `attack | abuse | automation | benign_unusual | benign`;
 * **outcome:** `attempted | blocked | partial | succeeded | acted`. *Blocked* is a control that
   stopped it (50053 lockout, 50057 disabled, 53000-53004 and 530032 Conditional Access, 500121,
-  500122 and 50088 MFA denied); *partial* is a right password that got no token (50074, 50076,
-  50079 MFA prompted, or the engine's `confirmed_password`); *succeeded* is a token issued; *acted*
-  is a success followed by audit changes joined to the session (`agg.audits`, successful).
+  500122 and 50088 MFA denied); *partial* is a right password that got no token (50072, 50074,
+  50076, 50079 MFA prompted; 50055, 50125, 50140, 50158, 50199, interrupts that only follow a right
+  password; or the engine's `passwords_confirmed`); *succeeded* is a token issued; *acted* is a
+  success followed by audit changes joined to the session that succeeded (`agg.audits` with result
+  success; a session whose changes were all denied is *succeeded*, rule `o_succeeded_denied`, and
+  its why names the failed activities).
 
 Decisions:
 
-* **Rules as data, first match per axis.** `classify_rules.py` holds 25 rules in priority order (17
-  intent, 8 outcome). A rule has `all`, `any` and `none` predicates over `sig` (signals), `f`
+* **Rules as data, first match per axis.** `classify_rules.py` holds 26 rules in priority order (17
+  intent, 9 outcome). A rule has `all`, `any` and `none` predicates over `sig` (signals), `f`
   (pattern features, `patterns.features`), `err` (error codes), `pattern` and `family` (known
   pattern scores), `top` (the best pattern's family), `verdict`, `kind`, `type` (anomaly types)
   and `cisa`, plus a confidence and a `why` template filled from the session's facts. The last rule
@@ -1549,4 +1552,18 @@ Differences from webprint (DESIGN.md 13.14) and why:
 * No JS twin: the page reads the class the engine computed, and the matrix from the block (it
   counts the rows itself when a report has no block).
 * Not done: the demo tenant plants no insider-abuse scenario, so its abuse row is empty.
+* **Only password-proving interrupts make *partial* (rules version 2).** `config.INTERRUPT_CODES`
+  also holds codes that say nothing about a password: 50058 (silent SSO without a session),
+  16000-16003 (account picker), 81010-81016 (Seamless SSO), 50097 (device authentication), 50143
+  and 530034. Version 1 counted them all (the `interrupts` feature), so wrong passwords plus one
+  50058 read as "the password was right". The `pw_interrupts` feature counts only
+  `PW_INTERRUPT_CODES`; the other interrupts leave the outcome `attempted`.
+* **Denied changes are not acting.** `agg.audits` holds every audit event of the actor joined to
+  the session, failures included; *acted* counts only those with result success (`audits_ok`), and
+  failed ones are counted (`audits_failed`) and named in the why.
+* **Opening a session never hides it.** The class filter and scope live in the app's focus (and
+  the URL). Opening a session from elsewhere (Overview, Search, Graph) keeps the filter only when
+  that session passes it and widens the scope to all sessions when it is no anomaly
+  (`focusForSession`); the tab bar opens Anomalies unfiltered, like its other filters. The IP
+  scan's chip stacks its two parts so the narrow Verdict column does not widen the table.
 

@@ -135,7 +135,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const fit = await page.evaluate(() => { const w = document.querySelector("main .fp-grid.split .fp-table-wrap"); return w.scrollWidth <= w.clientWidth + 1; });
     check("the Anomalies table with the class chip still fits its card", fit);
     await anRows().filter({ hasText: "Isla Johnson" }).first().click();
-    await page.waitForSelector("[data-testid=session-class]");
+    await page.waitForSelector("[data-testid=session-class] [data-testid=class-chip][data-outcome=acted]", { timeout: 10000 }).catch(() => {});
     const sc = (await page.textContent("[data-testid=session-class]")).replace(/\s+/g, " ");
     const chipOf = await page.$eval("[data-testid=session-class] [data-testid=class-chip]", (c) => `${c.dataset.intent}/${c.dataset.outcome}`);
     check("session panel: the class, the rule that decided each axis and why", chipOf === "attack/acted" && /Succeeded and acted/.test(sc) && /i_malicious_pattern/.test(sc)
@@ -182,11 +182,44 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.selectOption("[data-testid=graph-intent]", "benign_unusual");
     await page.waitForTimeout(600); await idle();
     const gst = await page.textContent(".fp-gf-status").catch(() => "");
+    // the sessions that match are exactly the option's count, for each intent tried
+    const optCount = async (k) => Number(((await page.$eval(`[data-testid=graph-intent] option[value=${k}]`, (o) => o.textContent)).match(/\((\d+)\)/) || [])[1]);
+    const gmatched = async () => Number(await page.getAttribute(".fp-gf-status", "data-matched"));
+    const unusualN = await optCount("benign_unusual"), unusualM = await gmatched();
+    await page.selectOption("[data-testid=graph-intent]", "attack");
+    await page.waitForTimeout(600); await idle();
+    const attackN = await optCount("attack"), attackM = await gmatched();
     const gopt = await page.$eval("[data-testid=graph-intent] option[value=attack]", (o) => o.textContent);
-    check("identity graph: filter by class intent, with counts", /\(\d+\)/.test(gopt) && /intent|sessions|Showing|Highlighting/i.test(gst || ""), `${gopt} | ${gst}`);
+    check("identity graph: filter by class intent, with counts", unusualN > 0 && attackN > 0 && unusualM === unusualN && attackM === attackN
+      && /sessions match/i.test(gst || ""), `unusual ${unusualM}/${unusualN}, attack ${attackM}/${attackN} | ${gopt} | ${gst}`);
     await page.selectOption("[data-testid=graph-intent]", "");
     await page.waitForTimeout(400); await idle();
     await fbtn.click(); // close the panel again: the checks below open it
+    // a session opened from elsewhere (here the Overview's table) is never hidden by the class filter: the
+    // filter is dropped when the session is not in it, and the scope widens when it is no anomaly
+    await tab("Overview");
+    await mx.locator("[data-cell='attack/acted']").click();
+    await page.waitForSelector("[data-testid=class-filter] button");
+    await tab("Overview");
+    const tcard = page.locator(".fp-card", { hasText: "Sessions over time" });
+    await tcard.locator(".fp-seg button", { hasText: "Table" }).click();
+    const lastRow = tcard.locator(".fp-table tbody tr.clickable").last();
+    const lastWho = (await lastRow.locator("td").nth(1).textContent()).trim();
+    await lastRow.click();
+    await page.waitForSelector("[data-testid=session-class]");
+    const selRows = await page.locator("main .fp-grid.split .fp-table tbody tr[aria-selected=true]").count();
+    check("a session opened from the Overview is shown even with a class filter set", selRows === 1
+      && !(await page.locator("[data-testid=class-filter] button").count()) && /scope=all/.test(page.url()), `${lastWho}: ${selRows} selected row, ${page.url().split("#")[1]}`);
+    await page.locator("main .fp-seg button", { hasText: "Anomalies" }).first().click();
+    // the tab bar opens Anomalies unfiltered, as its other filters start
+    await tab("Overview");
+    await tcard.locator(".fp-seg button", { hasText: "Chart" }).click();
+    await mx.locator("[data-cell='attack/acted']").click();
+    await page.waitForSelector("[data-testid=class-filter] button");
+    await tab("Overview");
+    await tab("Anomalies");
+    check("the Anomalies tab from the tab bar starts without the class filter", !(await page.locator("[data-testid=class-filter] button").count())
+      && (await anRows().count()) === 72 && /#anomalies$/.test(page.url()), page.url().split("#")[1]);
   }
 
   await tab("Identity graph");
@@ -352,14 +385,14 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       // the scan's sessions carry their two-axis class (classify.classify_scan): a chip per row, the section in the detail
       const srows = await page.locator(".fp-grid.cols-2 .fp-table tbody tr.clickable").count();
       const schips = await page.$$eval(".fp-grid.cols-2 .fp-table tbody [data-testid=class-chip]", (cs) => cs.map((c) => c.dataset.intent));
-      // the chip sits under the verdict: it may not widen the table (measured with the chips hidden too; the
-      // table was already at its card's edge before the class)
+      // the chip sits under the verdict, its two parts stacked: it may not widen the table at all (measured
+      // with the chips hidden too; the table was already at its card's edge before the class)
       const over = () => page.evaluate(() => { const w = document.querySelector(".fp-grid.cols-2 .fp-table-wrap"); return w.scrollWidth - w.clientWidth; });
       const withChips = await over();
       const hide = await page.addStyleTag({ content: ".fp-class-line { display: none }" });
       const without = await over();
       await hide.evaluate((el) => el.remove());
-      const sfit = withChips - without <= 4;
+      const sfit = withChips - without <= 0;
       check("IP scan sessions list their class, and the detail explains it", sfit && srows > 0 && schips.length === srows && schips.includes("attack")
         && (await page.locator(".fp-ipsession [data-testid=session-class]").count()) === 1, `${schips.length} of ${srows}: ${[...new Set(schips)].join(",")}, overflow ${withChips} px (${without} without the chips)`);
       await page.locator(".fp-ipsession [data-testid=session-class]").scrollIntoViewIfNeeded();

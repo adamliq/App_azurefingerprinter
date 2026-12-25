@@ -612,3 +612,25 @@ test("classification: class filter, URL state, matrix and CSV column", async () 
   assert.equal(filterCounts(rs).intents.benign, 1);
   assert.ok(filterIsEmpty({ ...NO_FILTER }) && !filterIsEmpty({ ...NO_FILTER, intent: "benign" }));
 });
+
+test("classification: opening a session never hides it behind the class filter; class sort key", async () => {
+  const C = await import("../src/app/classify.js");
+  const cls = (intent, outcome) => ({ intent, outcome });
+  const run = {
+    anomalies: [{ session_id: "a1", types: ["OUTLIER"], class: cls("attack", "acted") }, { session_id: "a2", types: ["OUTLIER"], class: cls("attack", "attempted") }],
+    results: [{ session_id: "a1", types: ["OUTLIER"] }, { session_id: "a2", types: ["OUTLIER"] }, { session_id: "n1", types: [], class: cls("benign", "succeeded") }],
+  };
+  const f0 = { session: null, cls: { intent: "attack", outcome: "acted" }, anScope: "anomalies", pattern: "x" };
+  // the session passes the filter: kept
+  assert.deepEqual(C.focusForSession(f0, run, "a1"), { ...f0, session: "a1" });
+  // an anomaly of another class: the filter goes, the scope stays
+  assert.deepEqual(C.focusForSession(f0, run, "a2"), { ...f0, session: "a2", cls: null });
+  // not an anomaly: the filter goes and the scope widens to all sessions
+  assert.deepEqual(C.focusForSession(f0, run, "n1"), { ...f0, session: "n1", cls: null, anScope: "all" });
+  // unknown session (no run yet): no filter
+  assert.equal(C.focusForSession(f0, null, "zz").cls, null);
+  // sort: attack before benign; within an intent, the furthest outcome first
+  const keys = [cls("benign", "succeeded"), cls("attack", "attempted"), cls("attack", "acted")].map(C.classSortKey);
+  assert.deepEqual([...keys].sort(), [keys[2], keys[1], keys[0]]);
+  assert.equal(C.classSortKey(null), "9/9");
+});

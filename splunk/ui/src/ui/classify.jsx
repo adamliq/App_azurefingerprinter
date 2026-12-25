@@ -26,12 +26,13 @@ function Steps({ outcome }) {
   return <span class="fp-class-steps" aria-hidden="true">{[1, 2, 3, 4, 5].map((i) => <i key={i} class={i <= n ? "on" : ""} />)}</span>;
 }
 
-/** The two-part class chip: intent | outcome. compact: the short labels (table cells). */
-export function ClassChip({ cls, compact = false }) {
+/** The two-part class chip: intent | outcome. compact: the short labels (table cells); stacked: the
+ * outcome under the intent (narrow columns, e.g. the IP scan's sessions, where side by side widens the table). */
+export function ClassChip({ cls, compact = false, stacked = false }) {
   if (!cls) return <span class="fp-muted">–</span>;
   const title = `${classText(cls)} (${cls.confidence} confidence)\n${(cls.why || []).join("\n")}\nrules: ${cls.rule}`;
   return (
-    <span class="fp-class" data-intent={cls.intent} data-outcome={cls.outcome} data-testid="class-chip" title={title}>
+    <span class={stacked ? "fp-class stack" : "fp-class"} data-intent={cls.intent} data-outcome={cls.outcome} data-testid="class-chip" title={title}>
       <span class="ci">{!compact && <IntentIcon intent={cls.intent} />}{compact ? INTENT_SHORT[cls.intent] || cls.intent : intentLabel(cls.intent)}</span>
       <span class="co">{!compact && <Steps outcome={cls.outcome} />}{compact ? OUTCOME_SHORT[cls.outcome] || cls.outcome : outcomeLabel(cls.outcome)}</span>
     </span>
@@ -103,7 +104,7 @@ export function ClassMatrixCard({ run, onPick, style }) {
       <p class="fp-small fp-muted" style={{ marginTop: "8px" }}>
         {b ? <>Rules {b.version} ({fmtNum(b.rules)} rules; per axis the first that holds decides) · confidence over all {fmtNum(b.classified)} sessions: {["high", "medium", "low"].map((k) => `${fmtNum(b.confidence?.[k] || 0)} ${k}`).join(", ")}. </>
           : "This run has no classification block (an older engine); the counts come from the sessions' classes. "}
-        Blocked: lockout, disabled account, Conditional Access or MFA denied. Partial: the password was right, but no token. Acted: changes in AuditLogs after the sign-in. The class never changes a verdict.
+        Blocked: lockout, disabled account, Conditional Access or MFA denied. Partial: the password was right, but no token. Acted: changes in AuditLogs that succeeded, after the sign-in. The class never changes a verdict.
       </p>
     </Card>
   );

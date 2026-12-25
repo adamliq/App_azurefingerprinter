@@ -6,7 +6,7 @@ import { sigLabel } from "../signals.js";
 import { CisaBadge, cisaMatch, cisaRunText } from "../cisa.jsx";
 import { ContextPanel, EsCell, FeedLine, esSortKey, sessionValues } from "../escontext.jsx";
 import { ClassChip } from "../classify.jsx";
-import { INTENTS, OUTCOMES, NO_CLASS, classMatch, classFilterActive, intentLabel, outcomeLabel } from "../../app/classify.js";
+import { INTENTS, OUTCOMES, NO_CLASS, classMatch, classSortKey, classFilterActive, intentLabel, outcomeLabel } from "../../app/classify.js";
 
 export function AnomaliesView() {
   const { engine, env, run, status, focus, setFocus, toast, showGraph, openPattern, setTab } = useContext(Ctx);
@@ -66,7 +66,7 @@ export function AnomaliesView() {
     { key: "verdict", label: "Verdict", sort: (r) => r.analysis?.risk_score ?? -1, render: (r) => (r.analysis ? <Verdict verdict={r.analysis.verdict} /> : <span class="fp-muted">–</span>) },
     // the CISA strength sits in the Type cell (its own column pushed "Top signal · pattern" out of the card)
     // the two-axis class (classify.py) is a last line in the Type cell too: a column of its own pushed the table out of its card
-    { key: "types", label: "Type · class", sort: (r) => r.types.join(",") + (({ strong: 3, medium: 2, weak: 1 })[r.cisa?.strength] || 0),
+    { key: "types", label: "Type · class", sort: (r) => r.types.join(",") + (({ strong: 3, medium: 2, weak: 1 })[r.cisa?.strength] || 0) + (r.class ? `|${classSortKey(r.class)}` : ""),
       render: (r) => <><TypeBadges types={r.types} />{r.cisa?.strength && <div><CisaBadge cisa={r.cisa} /></div>}{r.class && <div class="fp-class-line"><ClassChip cls={r.class} compact /></div>}</> },
     { key: "entity", label: "Identity", sort: (r) => r.display || r.entity, render: (r) => <span title={r.entity}>{r.display || r.entity}</span> },
     { key: "start", label: "Start (UTC)", render: (r) => fmtTime(r.start) },

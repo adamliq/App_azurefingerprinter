@@ -40,7 +40,7 @@ A predicate ``{"what": w, "arg": a, "op": ">=", "value": 1}`` (op one of ``>= <=
 """
 from __future__ import annotations
 
-RULES_VERSION = 1
+RULES_VERSION = 2
 
 INTENTS = (("attack", "Attack"), ("abuse", "Abuse"), ("automation", "Automation"),
            ("benign_unusual", "Benign, unusual"), ("benign", "Benign"))
@@ -61,7 +61,9 @@ CLASS_FEATURES = (
     "ca_block_codes", # 53000-53004, 530032 Conditional Access
     "mfa_denied",     # 500121, 500122, 50088
     "mfa_prompts",    # 50074, 50076, 50079: the password was right, MFA was asked for
+    "pw_interrupts",  # PW_INTERRUPT_CODES: interrupted after the password was checked
     "audits_ok",      # AuditLogs changes the session made that succeeded
+    "audits_failed",  # AuditLogs changes the session tried that failed (denied, error)
 )
 
 # The codes of the "blocked" outcome: an Entra control refused the sign-in (not a wrong password).
@@ -70,6 +72,12 @@ DISABLED_CODES = (50057,)
 CA_CODES = (53000, 53001, 53002, 53003, 53004, 530032)
 MFA_DENIED_CODES = (500121, 500122, 50088)
 MFA_PROMPT_CODES = (50074, 50076, 50079)
+# Interrupts that come only after a correct password: MFA asked for (50072, 50074, 50076, 50079),
+# password expired (50055) or to be reset/registered (50125), keep-me-signed-in / consent prompts
+# (50140, 50199), an external security challenge (50158). Not the other INTERRUPT_CODES (50058 silent
+# SSO without a session, 16000-16003 account picker, 81010-81016 Seamless SSO, 50097 device auth,
+# 50143, 530034): they say nothing about a password.
+PW_INTERRUPT_CODES = (50055, 50072, 50074, 50076, 50079, 50125, 50140, 50158, 50199)
 BLOCK_CODES = LOCKOUT_CODES + DISABLED_CODES + CA_CODES + MFA_DENIED_CODES
 
 # Signals that say a credential, token or session is in someone else's hands.
@@ -169,7 +177,10 @@ RULES: tuple[dict, ...] = (
     # ------------------------------------------------------------------------------ outcome
     _r("o_acted", "outcome", "acted", "high",
        "{successes} successful sign-in(s), then {audits} change(s) in AuditLogs: {acts}",
-       all_=(_f("successes", ">=", 1), _f("audits", ">=", 1))),
+       all_=(_f("successes", ">=", 1), _f("audits_ok", ">=", 1))),
+    _r("o_succeeded_denied", "outcome", "succeeded", "high",
+       "{successes} successful sign-in(s); its {denied} change(s) in AuditLogs failed: {denied_acts}",
+       all_=(_f("successes", ">=", 1), _f("audits_failed", ">=", 1))),
     _r("o_succeeded_after_block", "outcome", "succeeded", "high",
        "Refused first ({blocks}), then {successes} successful sign-in(s): a token was issued",
        all_=(_f("successes", ">=", 1),), any_=(_f("blocks", ">=", 1), _sig("ca_evasion"))),
@@ -181,7 +192,7 @@ RULES: tuple[dict, ...] = (
        all_=(_f("blocks", ">=", 1),)),
     _r("o_partial_mfa", "outcome", "partial", "high",
        "No token: the password was right but the sign-in was interrupted ({prompts})",
-       any_=(_f("mfa_prompts", ">=", 1), _f("interrupts", ">=", 1))),
+       any_=(_f("mfa_prompts", ">=", 1), _f("pw_interrupts", ">=", 1))),
     _r("o_partial_confirmed", "outcome", "partial", "medium",
        "No token, but the password was right for {confirmed} account(s) ({fails})",
        all_=(_f("passwords_confirmed", ">=", 1),)),

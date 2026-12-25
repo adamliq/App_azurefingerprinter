@@ -213,6 +213,20 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     const cfit = await page.evaluate(() => { const w = document.querySelector(".fp-table-wrap"); return w.scrollWidth <= w.clientWidth + 1; });
     check("the Anomalies table with the class chip still fits", cfit);
     await page.locator("[data-testid=class-filter] button").click();
+    // a session opened from the Overview is never hidden by a class filter (focusForSession)
+    await tab("Overview");
+    await mx.locator("[data-cell='attack/acted']").click();
+    await page.waitForSelector("[data-testid=class-filter] button", { timeout: 30000 });
+    await tab("Overview");
+    const tcard = page.locator(".fp-card", { hasText: "Sessions over time" });
+    await tcard.locator(".fp-seg button", { hasText: "Table" }).click();
+    await tcard.locator(".fp-table tbody tr.clickable").last().click();
+    await page.waitForSelector("[data-testid=session-class]", { timeout: 30000 });
+    check("a session opened from the Overview is shown even with a class filter set",
+      (await page.locator(".fp-table tbody tr[aria-selected=true]").count()) >= 1 && !(await page.locator("[data-testid=class-filter] button").count()), page.url().split("#")[1]);
+    await page.locator("main .fp-seg button", { hasText: "Anomalies" }).first().click();
+    await tab("Overview");
+    await tcard.locator(".fp-seg button", { hasText: "Chart" }).click();
   }
 
   // Threat IPs: the "ips" block of entraprintstate action=detect (rows _x:ips, in parts), the

@@ -72,3 +72,21 @@ export function matrixRows(run, which = "anomalies") {
   const cols = outcomes.map(([o, l], j) => ({ outcome: o, label: l, total: rows.reduce((a, r) => a + r.cells[j].n, 0) }));
   return { rows, cols, total: rows.reduce((a, r) => a + r.total, 0), max: Math.max(0, ...rows.flatMap((r) => r.cells.map((c) => c.n))) };
 }
+
+/** The focus after opening one session on Anomalies (Overview, Search, Graph …): the class filter
+ * stays only when the session passes it, and the scope widens to all sessions when it is no anomaly,
+ * so the selected session's row is always in the table. */
+export function focusForSession(focus, run, sid) {
+  const anomaly = (run?.anomalies || []).find((a) => a.session_id === sid);
+  const row = anomaly || (run?.results || []).find((r) => r.session_id === sid);
+  const cls = focus.cls && row && classMatch(row, focus.cls) ? focus.cls : null;
+  const anScope = row && !anomaly ? "all" : focus.anScope || "anomalies";
+  return { ...focus, session: sid, cls, anScope };
+}
+
+/** Sort key of a class: intent in INTENTS order (attack first), then outcome in OUTCOMES order. */
+export function classSortKey(c) {
+  if (!c) return "9/9";
+  const i = INTENTS.findIndex(([k]) => k === c.intent), o = OUTCOMES.findIndex(([k]) => k === c.outcome);
+  return `${i < 0 ? 9 : i}/${o < 0 ? 9 : 4 - o}`;
+}

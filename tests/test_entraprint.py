@@ -2640,3 +2640,39 @@ def test_classify_splunk_row_and_ip_scan(demo_data, monkeypatch):
                                        for s in out["sessions"])
         # the spraying IP's sessions are attacks
         assert sum(s["class"]["intent"] == "attack" for s in out["sessions"]) >= len(out["sessions"]) // 2
+
+
+def _class_view(errs=(), successes=0, failures=0, audits=(), kind="user", verdict="likely_malicious"):
+    """A hand-made classify view: error codes, success/failure counts and audit (activity, result) pairs."""
+    from collections import Counter
+    from entraprint import classify
+    errs = Counter(errs)
+    cnt = lambda codes: sum(errs.get(c, 0) for c in codes)  # noqa: E731
+    ok = [a for a, res in audits if classify._audit_ok({"result": res})]
+    f = {"sign_ins": successes + failures, "successes": successes, "failures": failures,
+         "interrupts": cnt(classify.INTERRUPT_CODES) if hasattr(classify, "INTERRUPT_CODES") else 0,
+         "risk": 8, "anomaly": 1, "blocks": cnt(classify.BLOCK_CODES), "mfa_prompts": cnt(classify.MFA_PROMPT_CODES),
+         "pw_interrupts": cnt(classify.PW_INTERRUPT_CODES), "audits_ok": len(ok), "audits_failed": len(audits) - len(ok)}
+    return {"kind": kind, "f": f, "sigs": {"failure_burst": 2}, "errs": errs, "patterns": [], "verdict": verdict,
+            "types": ["OUTLIER"], "cisa": "", "audits": ok,
+            "audits_failed": [a for a, res in audits if not classify._audit_ok({"result": res})]}
+
+
+def test_classify_outcome_needs_successful_changes_and_a_proven_password():
+    from entraprint.classify import classify_view
+    # every change the session tried was denied: it signed in, it did not act
+    c = classify_view(_class_view(successes=2, audits=[("Add user", "failure"), ("Disable account", "failure")]))
+    assert c["outcome"] == "succeeded" and c["rules"]["outcome"] == "o_succeeded_denied"
+    assert "failed" in c["why"][1] and "Add user" in c["why"][1]
+    # one change went through: acted, and the why counts only that one
+    c = classify_view(_class_view(successes=1, audits=[("Add user", "success"), ("Disable account", "failure")]))
+    assert c["outcome"] == "acted" and "1 change(s)" in c["why"][1] and "1 more failed" in c["why"][1]
+    # wrong passwords plus a silent-SSO interrupt (50058) prove no password: attempted, not partial
+    c = classify_view(_class_view(errs={50126: 5, 50058: 1}, failures=5))
+    assert c["outcome"] == "attempted", c
+    for code in (16000, 81010, 50097, 50143):
+        assert classify_view(_class_view(errs={50126: 3, code: 1}, failures=3))["outcome"] == "attempted", code
+    # an MFA prompt or a password-expired interrupt does prove the password: partial
+    for code in (50076, 50055, 50072):
+        c = classify_view(_class_view(errs={50126: 3, code: 1}, failures=3))
+        assert c["outcome"] == "partial" and str(code) in c["why"][1], code
