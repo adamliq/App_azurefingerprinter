@@ -142,6 +142,10 @@ can come from its other IPs. Without a baseline, signals that compare with the t
 (new identity, rare network, rare app, dormant identity) are left out. The CLI does the same on
 files: `entraprint ipscan LOG... --ip <address> [--state DIR]`.
 
+![The IP scan tab: the spraying IP 192.0.2.140 against the baseline, its findings and its sessions](entraprint_ipscan.png)
+
+![The identity graph filtered to the OUTLIER sessions from one IP, apps hidden](entraprint_graph_filters.png)
+
 **Progress.** While Search Splunk, Build baseline, Append, Analyse, Re-score or Auto-tune run,
 the panel at the bottom right (also for an IP scan) shows the engine's own step (reading records, cutting sessions,
 fingerprinting, embedding, nearest neighbours, clusters, tuning, triage, saving), how far it is

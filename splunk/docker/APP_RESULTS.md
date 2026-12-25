@@ -1,10 +1,10 @@
 # entraprint Splunk app: test results
 
-App version 0.4.0, 120 alerts, 25 hourly runs each.
+App version 0.5.0, 120 alerts, 25 hourly runs each.
 
 | check | result | detail |
 |---|---|---|
-| app installed and visible | pass | version 0.4.0, label entraprint |
+| app installed and visible | pass | version 0.5.0, label entraprint |
 | 120 saved searches | pass | 120 found |
 | all shipped disabled | pass |  |
 | all scheduled hourly | pass |  |
@@ -14,20 +14,20 @@ App version 0.4.0, 120 alerts, 25 hourly runs each.
 | views: the page, its classic fallback, the overview dashboard | pass | entraprint, entraprint_classic, entraprint_overview |
 | nav defaults to the page | pass |  |
 | engine searches: baseline and anomaly alert, shipped disabled | pass | entraprint engine - Anomaly detection, entraprint engine - Baseline |
-| custom search commands | pass | entraprintbaseline, entraprintcollect, entraprintdetect, entraprintstate |
+| custom search commands | pass | entraprintbaseline, entraprintcollect, entraprintdetect, entraprintipscan, entraprintstate |
 | every regex compiles in Splunk | pass | 200 regexes |
 | all enabled | pass |  |
-| every alert runs without errors or warnings | pass | 120 alerts x 25 runs in 192 s |
+| every alert runs without errors or warnings | pass | 120 alerts x 25 runs in 191 s |
 | same rows as the plain .spl searches | pass | 239 rows from 34 alerts |
-| one triggered alert per run that returned rows | pass | 153 of 153 runs with rows fired an alert |
+| one triggered alert per run that returned rows | pass | 149 of 149 runs with rows fired an alert |
 | Triggered Alerts lists every alert that fired | pass | 34 listed, 34 expected; 0 deleted by Splunk |
 | engine baseline saved search | pass | 9185 records, 710 sessions of 52 identities, outlier threshold tuned to 0.8198 (CLI: 710 sessions, 0.8198), 3.1 s |
 | the baseline Splunk saved is the CLI's, byte for byte | pass | config.json, profiles.json, vectors.npy, vectors_meta.json identical; 710 vectors in /opt/splunk/var/lib/entraprint/default |
 | entraprintdetect finds what the CLI finds | pass | 70 anomalous sessions in Splunk, 70 from the CLI engine (52 likely malicious, 17 suspicious, 1 benign) |
-| hourly anomaly alert = the engine on each 25-hour window | pass | 25 runs, 17 with anomalies, 134 rows |
+| hourly anomaly alert = the engine on each 25-hour window | pass | 25 runs, 17 with anomalies, 133 rows |
 | the anomaly alert fires for every run with anomalies | pass | 17 of 17 |
 | the anomaly alert is suppressed per session | pass | 21 sessions fired, the same run again: 0 |
-| the scheduler runs the alerts on their schedules | pass | 8 alerts run by the scheduler, status success: AUD-001, AUD-009, AUD-017, AUD-056, AUD-064, COR-011, COR-019, SIN-002 |
+| the scheduler runs the alerts on their schedules | pass | 6 alerts run by the scheduler, status success: AUD-001, AUD-009, AUD-056, AUD-064, COR-011, COR-019 |
 | the scheduler runs the engine's alert | pass | status success |
 
 | alert | rows | runs that fired |
@@ -41,12 +41,12 @@ App version 0.4.0, 120 alerts, 25 hourly runs each.
 | entraprint - AUD-045 Suspicious OAuth consent | 1 | 1 |
 | entraprint - AUD-069 Suspicious device registration | 2 | 2 |
 | entraprint - COR-001 Suspicious login followed by MFA registration | 1 | 1 |
-| entraprint - COR-002 Password reset followed by unfamiliar authentication | 1 | 15 |
-| entraprint - COR-003 Account creation followed by immediate authentication | 1 | 21 |
+| entraprint - COR-002 Password reset followed by unfamiliar authentication | 1 | 14 |
+| entraprint - COR-003 Account creation followed by immediate authentication | 1 | 20 |
 | entraprint - COR-007 Suspicious login followed by Conditional Access changes | 1 | 1 |
 | entraprint - COR-017 Service principal authentication followed by directory changes | 2 | 1 |
-| entraprint - COR-018 Suspicious user and service principal using the same IP | 1 | 21 |
-| entraprint - SIN-001 Password spraying | 14 | 23 |
+| entraprint - COR-018 Suspicious user and service principal using the same IP | 1 | 20 |
+| entraprint - SIN-001 Password spraying | 14 | 22 |
 | entraprint - SIN-003 Credential stuffing | 1 | 1 |
 | entraprint - SIN-006 Compromised guest account | 1 | 1 |
 | entraprint - SIN-008 Disabled account authentication attempts | 1 | 1 |
@@ -71,23 +71,23 @@ Engine: anomalous sessions (risk 3 or more) reported by each hourly run of "entr
 
 | run (dispatch.now, UTC) | Splunk | engine | verdicts |
 |---|---|---|---|
-| 2026-12-16 04:00 | 3 | 3 | 3 likely malicious |
-| 2026-12-16 05:00 | 21 | 21 | 21 likely malicious |
-| 2026-12-16 06:00 | 15 | 15 | 15 likely malicious |
-| 2026-12-16 07:00 | 4 | 4 | 4 likely malicious |
-| 2026-12-16 09:00 | 1 | 1 | 1 likely malicious |
-| 2026-12-16 10:00 | 3 | 3 | 2 suspicious, 1 likely malicious |
-| 2026-12-16 11:00 | 4 | 4 | 3 suspicious, 1 likely malicious |
-| 2026-12-16 12:00 | 6 | 6 | 5 suspicious, 1 likely malicious |
-| 2026-12-16 13:00 | 12 | 12 | 7 likely malicious, 5 suspicious |
-| 2026-12-16 14:00 | 10 | 10 | 6 likely malicious, 4 suspicious |
-| 2026-12-16 15:00 | 8 | 8 | 6 likely malicious, 2 suspicious |
-| 2026-12-16 16:00 | 10 | 10 | 7 likely malicious, 3 suspicious |
-| 2026-12-16 17:00 | 11 | 11 | 8 likely malicious, 3 suspicious |
-| 2026-12-16 18:00 | 8 | 8 | 6 likely malicious, 2 suspicious |
-| 2026-12-16 19:00 | 10 | 10 | 7 likely malicious, 3 suspicious |
-| 2026-12-16 20:00 | 7 | 7 | 5 likely malicious, 2 suspicious |
-| 2026-12-17 02:00 | 1 | 1 | 1 likely malicious |
+| 2026-12-24 12:00 | 3 | 3 | 3 likely malicious |
+| 2026-12-24 13:00 | 21 | 21 | 21 likely malicious |
+| 2026-12-24 14:00 | 15 | 15 | 15 likely malicious |
+| 2026-12-24 15:00 | 4 | 4 | 4 likely malicious |
+| 2026-12-24 17:00 | 1 | 1 | 1 likely malicious |
+| 2026-12-24 18:00 | 3 | 3 | 2 suspicious, 1 likely malicious |
+| 2026-12-24 19:00 | 4 | 4 | 3 suspicious, 1 likely malicious |
+| 2026-12-24 20:00 | 6 | 6 | 5 suspicious, 1 likely malicious |
+| 2026-12-24 21:00 | 12 | 12 | 7 likely malicious, 5 suspicious |
+| 2026-12-24 22:00 | 10 | 10 | 6 likely malicious, 4 suspicious |
+| 2026-12-24 23:00 | 8 | 8 | 6 likely malicious, 2 suspicious |
+| 2026-12-25 00:00 | 10 | 10 | 7 likely malicious, 3 suspicious |
+| 2026-12-25 01:00 | 11 | 11 | 8 likely malicious, 3 suspicious |
+| 2026-12-25 02:00 | 8 | 8 | 6 likely malicious, 2 suspicious |
+| 2026-12-25 03:00 | 10 | 10 | 7 likely malicious, 3 suspicious |
+| 2026-12-25 04:00 | 6 | 6 | 5 likely malicious, 1 suspicious |
+| 2026-12-25 10:00 | 1 | 1 | 1 likely malicious |
 
 ## The page (page.cjs)
 
@@ -101,25 +101,33 @@ Analyse (and Re-score, and learn); then every tab.
 | settings switch the baseline | pass |  |
 | Search Splunk collects the baseline range (entraprintcollect) | pass | Loaded710 sessions from 52 identities (1 mi, 2 probe, 5 sp, 44 user) |
 | the progress panel follows the engine's steps while it builds (search.log) | pass | aggregate → tune |
-| Search Splunk and Build show how long they took | pass | took 1.7 s, took 1.4 s |
-| Build baseline from what was collected (entraprintstate action=build) | pass | engine Splunk search headbaseline ui1797473251151 · 710 sessions · 52 identities☾Dashboard ↗Search ↗Splunk ↗ / Baseline built: 710 sessions |
+| Search Splunk and Build show how long they took | pass | took 1.6 s, took 1.4 s |
+| Build baseline from what was collected (entraprintstate action=build) | pass | engine Splunk search headbaseline ui1798193190942 · 710 sessions · 52 identities☾Dashboard ↗Search ↗Splunk ↗ / Baseline built: 710 sessions |
 | Append to baseline skips sessions it holds (mode=append) | pass | 0 sessions added (710 → 710) |
 | auto-tune (entraprintstate action=tune) | pass |  |
+| date and time pickers set the range to analyse | pass | 2026-12-24 08:13:52Z → 2036-12-21 08:13:52Z (picked in UTC, UTC+00:00; an empty To is now) |
 | Search Splunk collects the range to analyse | pass | Loaded127 sessions from 72 identities |
-| the progress panel follows the engine's steps on Search Splunk and Analyse too | pass | collect-baseline: read→aggregate; build: aggregate→tune; collect-live: –; detect: neighbours |
+| the progress panel follows the engine's steps on Search Splunk and Analyse too | pass | collect-baseline: read→save; build: aggregate→tune; collect-live: –; detect: output |
 | Analyse what was collected (entraprintstate action=detect) | pass | {"Sessions analysed":"127","Anomalous sessions":"70","OUTLIER":"70","CLUSTER groups":"3","Identities affected":"67","Baseline":"710"} |
 | overview charts render | pass | 6 canvases |
-| anomaly detail: triage, signals, fingerprint, neighbours, sign-ins | pass | probe:AS20473@20261216T052409ZRaw events in SearchCopy LLM promptShow identity in graphIdentitySign-in attempts from AS2 |
-| baseline neighbour opens (entraprintstate action=session) | pass | sp:4e3d2c1b-0a9f-48e7-b6d5-c4b3a2918f7e@20261206T112144Z |
+| anomaly detail: triage, signals, fingerprint, neighbours, sign-ins | pass | probe:AS20473@20261224T132309ZRaw events in SearchCopy LLM promptShow identity in graphIdentitySign-in attempts from AS2 |
+| baseline neighbour opens (entraprintstate action=session) | pass | sp:4e3d2c1b-0a9f-48e7-b6d5-c4b3a2918f7e@20261214T192045Z |
 | identity graph renders (sigma) | pass | 67 identities · 119 sessions · 62 IPs · 34 apps · 696 edges |
+| graph filters: OUTLIER sessions, then those from one IP | pass | 119 → OUTLIER 70 → 192.0.2.140 7 / 7 identities · 7 sessions · 1 IPs · 1 apps · 36 edges |
+| graph filters: hide apps and resources | pass | 7 identities · 7 sessions · 1 IPs · 0 apps · 29 edges |
+| graph filters clear | pass | 119 |
 | embedding map PCA (baseline vectors from the search head) | pass | baseline 710 of 710 · live 127 of 127 |
 | embedding map UMAP | pass |  |
-| vector store statistics (entraprintstate action=info) | pass | Vectors=710, Dimensions=2,048, Non-zeros / vector=20.7, Vector bytes=5.5 MB, Longest posting list=710, Saved=12/17/2026, 2:07:47 AM |
-| query by example (entraprintstate action=query) | pass | 10 hits from 710 vectors in 6.0 ms · query vector has 34 non-zero dimensions |
+| vector store statistics (entraprintstate action=info) | pass | Vectors=710, Dimensions=2,048, Non-zeros / vector=20.7, Vector bytes=5.5 MB, Longest posting list=710, Saved=12/25/2026, 10:06:46 AM |
+| query by example (entraprintstate action=query) | pass | 10 hits from 710 vectors in 6.7 ms · query vector has 34 non-zero dimensions |
 | tuning charts | pass |  |
 | thresholds saved to the baseline (entraprintstate action=set) | pass | Thresholds saved to the baseline |
 | Re-score last run (same collected data, new thresholds) | pass |  |
 | Analyse with learn folds clean sessions into the baseline | pass | 70 anomalies in 127 sessions · 57 clean sessions learned / baseline 767 |
+| IP scan without a baseline (entraprintipscan compare=f) | pass | likely_malicious, 7 sessions, steps |
+| IP scan with the baseline (OUTLIER / CLUSTER, nearest baseline) | pass | likely_malicious, 7 sessions, {"Sign-ins from it":"40","Identities":"6","Succeeded for":"0","Anomalous sessions":"7","First seen":"12-24 12:43","Last seen":"12-24 12:44"} |
+| IP scan session detail | pass |  |
+| the IP's sessions open as the current run | pass | {"Sessions analysed":"7","Anomalous sessions":"7","OUTLIER":"7","CLUSTER groups":"1","Identities affected":"7","Baseline":"767"} |
 | dark mode | pass |  |
 | classic dashboard mounts the page | pass |  |
 | overview dashboard still served | pass |  |
