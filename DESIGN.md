@@ -1258,7 +1258,7 @@ an identity product needs. Code: `entraprint/escontext.py` (the engine's half),
 | E13 | **SPL safety**: only canonical addresses (`checkIp`), user principal names (`checkUser`: one `@`, no quotes, spaces, backslashes, pipes or backticks; `#` is allowed for B2B guest UPNs such as `jane_fabrikam.com#EXT#@contoso.onmicrosoft.com`) and integers from code are interpolated, and quoted again; a search over 64 KB throws. Rule names, statuses and descriptions come back as data, are stripped of control and bidi characters and capped, and are rendered as text | injection surface |
 | E14 | **No free link templates**: the Incident Review link is built in code (same origin, `SplunkEnterpriseSecuritySuite/incident_review?earliest=…&latest=…&search=event_id=<id>`) from an event id that matches `^[A-Za-z0-9._:@-]{1,200}$`, and only when the probe found ES | link injection |
 | E15 | **Off by default**; settings per browser (`localStorage` `entraprint:escontext`), never in `Config` or the baseline; TI mode `feed` once turned on | the searches cost time and run as the user (they show in `_audit`) |
-| E16 | Every search caps its rows (`head 2001`: the 2001st row marks a cut, counted in `cut` and shown as "incomplete") | no silent truncation |
+| E16 | Every search caps its rows (`head 2001`: the 2001st row marks a cut, counted in `cut` and shown as "incomplete"); a cut notable chunk marks every value it asked for `incomplete`, so a value hidden behind a noisy one reads "notables: incomplete" (or "N+ notables"), never "no notables" | no silent truncation |
 
 ### Shapes
 

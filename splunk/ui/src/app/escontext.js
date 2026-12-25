@@ -529,6 +529,7 @@ export function summarize(ctx, ips = [], users = [], esTi = []) {
     }
     for (const o of seen.values()) { nb++; if (o === 1) open++; else if (o === -1) unknown++; }
     out.nb = nb; out.open = open; out.unknown = unknown;
+    if (ent.some((e) => e.nb?.incomplete)) out.nb_incomplete = true; // a lower bound, maybe 0 of many
   }
   if (usableSrc(S.risk)) out.risk = Math.round(sum((e) => e.risk?.score) * 10) / 10;
   if (usableSrc(S.threat_activity)) out.ta = sum((e) => e.ta?.n);
@@ -662,11 +663,17 @@ export class EsContextFetcher {
     await run("notables", async (st) => {
       for (const part of [...chunks(ips).map((c) => ({ ips: c })), ...chunks(users).map((c) => ({ users: c }))]) {
         const { rows, warnings } = await this.rows(notablesSpl(probe.plan, { ...part, splunkUser: this.user }), { earliest, latest: "now", signal });
-        if (rows.length > ROWS_MAX) { st.cut++; rows.length = ROWS_MAX; }
+        const cut = rows.length > ROWS_MAX;
+        if (cut) { st.cut++; rows.length = ROWS_MAX; }
         st.warnings += warnings.length;
         const asked = [...(part.ips || []), ...(part.users || [])];
         const by = notablesByValue(rows, asked, probe.plan);
-        for (const v of asked) by[v] ||= { n: 0, open: 0, closed: 0, unknown: 0, last: null, urgency: 0, items: [], keys: [] };
+        for (const v of asked) {
+          by[v] ||= { n: 0, open: 0, closed: 0, unknown: 0, last: null, urgency: 0, items: [], keys: [] };
+          // the newest ROWS_MAX rows of the chunk were kept: one noisy value can hide every other
+          // one, so no value of a cut chunk has a known count ("never 0 for unknown")
+          if (cut) by[v].incomplete = true;
+        }
         merge(res.ips, "nb", by); merge(res.users, "nb", by);
       }
       st.status_known = probe.plan !== "raw";

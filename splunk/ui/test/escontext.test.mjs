@@ -300,3 +300,16 @@ test("engine: Cancel during the ip_intel pre-pass stops it and the detect run do
   await assert.rejects(eng.call("detect", {}), (e) => e.name === "AbortError");
   assert.deepEqual(calls, ["action=ips"]);
 });
+
+test("fetcher: a notable search cut at its row limit leaves every value of the chunk incomplete, never 'no notables'", async () => {
+  const noisy = Array.from({ length: 2001 }, (_, i) => ({ _time: String(1765700000 - i), ep_eid: `n${i}@@notable@@${i}`, ep_rule: "Noisy", ep_u: "2", ep_se: "false", src: "203.0.113.5" }));
+  const m = mockSplunk({ ...ES_SITE, search: (spl) => (spl.startsWith("search index=notable") ? { rows: noisy } : ES_SITE.search(spl)) });
+  const r = await new ES.EsContextFetcher({ client: m.client, now: () => 1765800000 }).lookup({ ips: ["203.0.113.5", "198.51.100.7"], settings: {} });
+  assert.equal(r.sources.notables.status, "partial");
+  assert.equal(r.ips["198.51.100.7"].nb.incomplete, true);
+  const sm = ES.summarize({ enabled: true, ...r }, ["198.51.100.7"], []);
+  assert.equal(sm.nb, 0);
+  assert.equal(sm.nb_incomplete, true);
+  const { summaryText } = await import("../src/ui/escontext.jsx").catch(() => ({}));
+  if (summaryText) assert.equal(summaryText(sm, r).text.includes("no notables"), false);
+});

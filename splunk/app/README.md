@@ -166,6 +166,12 @@ can come from its other IPs. Without a baseline, signals that compare with the t
 (new identity, rare network, rare app, dormant identity) are left out. The CLI does the same on
 files: `entraprint ipscan LOG... --ip <address> [--state DIR]`.
 
+The scan returns a row `session_id=_ipscan` whose `json` is the whole scan. Past 60,000
+characters (a /24 of a busy tenant) it comes as several `_ipscan` rows, each with
+`json = {"part": i, "parts": n, "text": "..."}`: join the `text` values in `part` order, then
+parse. `output=summary` returns one `_ipscan` row without the per-session list (`sessions` is a
+count) for dashboards and `| spath input=json`.
+
 ![The IP scan tab: the spraying IP 192.0.2.140 against the baseline, its findings and its sessions](entraprint_ipscan.png)
 
 ![The identity graph filtered to the OUTLIER sessions from one IP, apps hidden](entraprint_graph_filters.png)
@@ -262,6 +268,7 @@ vendored SDK and all informational: Python files are present, the SDK version is
 SDK's `external_search_command.py` uses `subprocess`. The app does not use that module.
 A fourth is expected since the CISA ARTEX indicators: `check_hostnames_and_ips` finds the
 addresses of the compiled table `bin/lib/entraprint/cisa_c261455.py` (CISA rule 261455). They
-are detection data the engine matches against log fields and never contacts.
+are detection data the engine matches against log fields and never contacts. No other file holds a
+literal address: the `searchbnf.conf` examples use dashboard tokens.
 
 Results of the last run are in [`../docker/APP_RESULTS.md`](../docker/APP_RESULTS.md).

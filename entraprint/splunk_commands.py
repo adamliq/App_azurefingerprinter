@@ -317,7 +317,9 @@ class EntraprintDetectCommand(_Collecting):
     ##Description
     Returns one row per OUTLIER or CLUSTER session with the analyst's risk score (0-10),
     verdict, signals and catalogue ids. recent=<seconds> keeps only sessions that ended in
-    the last <seconds> of the search's time range (0, the default, keeps them all).
+    the last <seconds> of the search's time range (0, the default, keeps them all); with
+    output=ips the IPs whose last sign-in falls there, with output=campaigns the campaigns last
+    seen there (output=ui ignores it).
     output=ui returns a summary row (session_id="_run") and one row per session, anomalous
     or not, with everything about it as JSON in the field "json". output=ips returns one row per
     client IP of the Threat IPs block (every anomalous IP and the busiest others, ipstats.py),
@@ -362,20 +364,24 @@ class EntraprintDetectCommand(_Collecting):
         if self.output == "ui":
             yield from ui_rows(report, records, skipped, self.baseline)
             return
+        # recent=<seconds>: what was active in the last <seconds> of the range (an alert's window):
+        # sessions that ended, IPs that signed in, campaigns last seen then
+        since = None
+        if self.recent and aggs:
+            since = (self._search_latest() or max(a.end for a in aggs)) - self.recent
         if self.output == "ips":
             for r in (report.get("blocks", {}).get("ips") or {}).get("rows", []):
-                if r["threat_risk"] >= self.min_risk:
+                if r["threat_risk"] >= self.min_risk and (since is None or (r.get("last") or 0) > since):
                     yield ip_row(r)
             return
         if self.output == "campaigns":
             for c in (report.get("blocks", {}).get("campaigns") or {}).get("campaigns", []):
-                if c["max_risk"] >= self.min_risk:
+                if c["max_risk"] >= self.min_risk and (since is None or (c.get("last_seen") or 0) > since):
                     yield campaign_row(c)
             return
         anomalies = report["anomalies"]
-        if self.recent and aggs:
-            latest = self._search_latest() or max(a.end for a in aggs)
-            anomalies = [a for a in anomalies if a["end"] > latest - self.recent]
+        if since is not None:
+            anomalies = [a for a in anomalies if a["end"] > since]
         for a in anomalies:
             if a["analysis"]["risk_score"] >= self.min_risk:
                 yield anomaly_row(a)
@@ -432,7 +438,7 @@ class EntraprintIpscanCommand(_Collecting):
     from them, with or without a baseline.
 
     ##Syntax
-    entraprintipscan ip=<ip>[,<ip or cidr>...] [compare=<bool>] [baseline=<string>]
+    entraprintipscan ip=<ip>[,<ip or cidr>...] [compare=<bool>] [baseline=<string>] [output=full|summary]
 
     ##Description
     Cuts the search's Entra ID records into sessions and keeps those with a sign-in from ip,
@@ -444,9 +450,13 @@ class EntraprintIpscanCommand(_Collecting):
     (OUTLIER, CLUSTER, nearest baseline sessions) and adds the rows of entraprintdetect
     output=ui for them; compare=f needs no baseline and uses only the signals that need no
     history. Search the identities that used the IP (see the page's SPL) so their sessions are
-    complete.
+    complete. A long _ipscan JSON (over 60,000 characters) comes in several _ipscan rows whose
+    json is {"part", "parts", "text"}: join the texts in part order. output=summary returns one
+    _ipscan row whose json is the profile, findings and verdict without the per-session list
+    (sessions is then a count), for dashboards and | spath input=json.
     """
     ip = Option(require=True)
+    output = Option(require=False, default="full", validate=validators.Set("full", "summary"))
     compare = Option(require=False, default=True, validate=validators.Boolean())
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
 
@@ -472,6 +482,14 @@ class EntraprintIpscanCommand(_Collecting):
                            "earliest": _num(getattr(si, "earliest_time", None)),
                            "latest": _num(getattr(si, "latest_time", None))}}
         rows = []
+        if self.output == "summary":
+            head["timing"] = self.prog.summary()
+            summ = {k: v for k, v in head.items() if k != "sessions"}
+            summ["sessions"] = len(head["sessions"])
+            yield {"_time": head["at"], "session_id": "_ipscan", "ip": ip, "verdict": head["verdict"],
+                   "risk_score": head["risk_score"], "sessions": len(head["sessions"]),
+                   "json": json.dumps(summ, separators=(",", ":"))}
+            return
         if out["report"] is not None:
             self.prog.step("output", f"Returning {out['report']['sessions']:,} sessions to the page")
             report = finish(out["report"], Context(state.cfg, state, out.get("aggs") or [], records.signins,
@@ -778,7 +796,7 @@ class EntraprintStateCommand(GeneratingCommand):
         if self.outlier_threshold is None and self.cluster_threshold is None and self.cisa is None:
             raise ValueError("set needs outlier_threshold=, cluster_threshold= and/or cisa=")
         if not _admin(self.service):
-            raise ValueError("changing a baseline's thresholds needs the admin_all_objects capability")
+            raise ValueError("changing a baseline's thresholds or CISA matching needs the admin_all_objects capability")
         d = state_dir(self.baseline)
         if not (d / "config.json").exists():
             raise ValueError(f"no entraprint baseline named {self.baseline!r}")

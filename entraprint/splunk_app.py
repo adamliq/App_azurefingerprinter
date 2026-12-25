@@ -184,12 +184,14 @@ related = entraprintdetect
 [entraprintdetect-command]
 syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)? (output=(alert|ui|ips|campaigns))? (threat_ips=<string>)?
 shortdesc = Scores Entra ID sessions against an entraprint baseline and returns the anomalous ones.
-description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals, catalogue ids and known patterns (top_pattern, patterns). recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range. output=ips returns one row per client IP instead (Threat IPs: sign-ins, outcomes, blocks, baseline class, anomalous sessions, ATT&CK, time to detect and to block). output=campaigns returns one row per campaign (sessions grouped by shared evidence, with the kill chain from sign-ins and AuditLogs); the alert rows carry campaign. threat_ips="a,b,c/24" adds threat-intelligence IPs or CIDRs for this run only.
+description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals, catalogue ids and known patterns (top_pattern, patterns). recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range (with output=ips the IPs that signed in then, with output=campaigns the campaigns last seen then; output=ui ignores it). output=ips returns one row per client IP instead (Threat IPs: sign-ins, outcomes, blocks, baseline class, anomalous sessions, ATT&CK, time to detect and to block). output=campaigns returns one row per campaign (sessions grouped by shared evidence, with the kill chain from sign-ins and AuditLogs); the alert rows carry campaign. threat_ips="a,b,c/24" adds threat-intelligence IPs or CIDRs for this run only.
 usage = public
 example1 = `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
 comment1 = The anomalous sessions that ended in the last hour.
 example2 = `entraprint_base` earliest=-24h | fields _raw | entraprintdetect output=ips min_risk=7
 comment2 = The client IPs of the last day whose threat risk is 7 or more.
+example3 = `entraprint_base` earliest=-24h | fields _raw | entraprintdetect output=campaigns min_risk=7
+comment3 = The campaigns of the last day (sessions grouped by shared evidence, with their kill chain) whose risk is 7 or more.
 related = entraprintbaseline
 
 [entraprintcollect-command]
@@ -202,23 +204,29 @@ comment1 = Collect 30 days for a baseline; | entraprintstate action=build then b
 related = entraprintstate
 
 [entraprintstate-command]
-syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips|campaigns))? (threat_ips=<string>)?
+syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips|campaigns))? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (cisa=<bool>)? (mode=(replace|append))? (learn=<bool>)? (threat_ips=<string>)?
 shortdesc = Reads a saved entraprint baseline: statistics, sessions, tuning, query by example, thresholds.
-description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>, threat_ips=<list> for this run only) work on what entraprintcollect kept; action=ips lists its IPs. action=patterns lists the known-pattern library the baseline uses. action=campaigns lists the campaigns the baseline remembers (saved by action=detect learn=t).
+description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=, cisa=<bool>: CISA ARTEX indicator matching, on by default) changes the baseline's thresholds or CISA matching and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>, threat_ips=<list> for this run only) work on what entraprintcollect kept; action=ips lists its IPs. action=patterns lists the known-pattern library the baseline uses. action=campaigns lists the campaigns the baseline remembers (saved by action=detect learn=t).
 usage = public
 example1 = | entraprintstate action=info
 comment1 = Statistics of the baseline "default", as JSON.
+example2 = | entraprintstate action=campaigns
+comment2 = The campaigns the baseline remembers from earlier learning runs (first and last seen, runs).
+example3 = | entraprintstate action=set cisa=f
+comment3 = Turn CISA ARTEX indicator matching off for the baseline "default" (needs admin_all_objects).
+example4 = | entraprintstate action=patterns
+comment4 = The known-pattern library the baseline uses, one row per pattern.
 related = entraprintbaseline entraprintdetect
 
 [entraprintipscan-command]
-syntax = entraprintipscan ip=<string> (compare=<bool>)? (baseline=<string>)?
+syntax = entraprintipscan ip=<string> (compare=<bool>)? (baseline=<string>)? (output=(full|summary))?
 shortdesc = Scans one IP address, or up to 16 addresses and CIDR ranges: every Entra ID session with a sign-in from them, with or without a baseline.
-description = Returns a row (session_id=_ipscan) with the IP's profile, findings, verdict and every session from it triaged. compare=t (the default) also scores the sessions against the baseline and adds entraprintdetect output=ui rows; compare=f needs no baseline. ip= takes one address, or up to 16 addresses and ranges separated by commas (IPv4 /16 or narrower, IPv6 /48 or narrower); several add a combined verdict and a breakdown per range and per address seen.
+description = Returns a row (session_id=_ipscan) with the IP's profile, findings, verdict and every session from it triaged, as JSON in json; a JSON over 60,000 characters comes in several _ipscan rows whose json is {"part", "parts", "text"} (join the texts in part order). output=summary returns one _ipscan row without the per-session list (sessions is a count), ready for | spath input=json. compare=t (the default) also scores the sessions against the baseline and adds entraprintdetect output=ui rows; compare=f needs no baseline. ip= takes one address, or up to 16 addresses and ranges separated by commas (IPv4 /16 or narrower, IPv6 /48 or narrower); several add a combined verdict and a breakdown per range and per address seen.
 usage = public
 example1 = `entraprint_base` earliest=-7d | fields _raw | entraprintipscan ip=$ip$ compare=f
 comment1 = What the address in the dashboard token $ip$ did in the last 7 days, without a baseline (the page also searches only the identities that used it first).
-example2 = `entraprint_base` earliest=-7d | fields _raw | entraprintipscan ip="192.0.2.160/30,192.0.2.140" compare=f
-comment2 = Four addresses of a range and one more, with a combined verdict and a row per address seen.
+example2 = `entraprint_base` earliest=-7d | fields _raw | entraprintipscan ip="$range$,$ip$" compare=f output=summary
+comment2 = A range and one more address from dashboard tokens, with a combined verdict and a row per address seen, as one summary row.
 related = entraprintdetect entraprintcollect
 """
 
@@ -576,7 +584,9 @@ Search Splunk runs `entraprintcollect purpose=baseline|live`, which keeps the pa
 for your Splunk user in $SPLUNK_HOME/var/lib/entraprint/.datasets/. The next step reads them,
 so building, analysing again with other thresholds ("Re-score") or appending does not search
 Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: every session
-with a sign-in from one IP, with or without the baseline; it also takes up to 16 addresses and
+with a sign-in from one IP, with or without the baseline (one _ipscan row, or several whose json
+is {"part", "parts", "text"} when it is over 60,000 characters: join the texts in part order;
+output=summary gives one row without the per-session list, for | spath input=json); it also takes up to 16 addresses and
 CIDR ranges (IPv4 /16 or narrower, IPv6 /48 or narrower), separated by commas, and adds a
 combined verdict and a row per range and per address seen. The search box in the page's header
 ("/" focuses it) looks an address, a range, an identity, an object or app id, a session id or an
@@ -644,7 +654,8 @@ Anomalies, each session's CISA block, the hits of an IP scan, and the table's pr
 sha256 and digest in Settings. entraprintdetect rows have cisa_strength and cisa_ids.
 `| entraprintstate action=set cisa=f` turns matching off for a baseline (on by default).
 The table holds addresses, so AppInspect's check_hostnames_and_ips warns about it: they are
-detection data and never contacted.
+detection data and never contacted. No other file of the app holds a literal address (the
+searchbnf examples use dashboard tokens).
 
 By hand:
     `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline

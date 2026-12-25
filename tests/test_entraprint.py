@@ -1320,6 +1320,15 @@ def test_splunk_commands_match_cli(tmp_path):
     hot = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ips", "min_risk=7"], lraw, env)
     assert {r["ip"] for r in hot} == {r["ip"] for r in ips["rows"] if r["threat_risk"] >= 7}
     assert all(r["threat_verdict"] == "likely_malicious" and json.loads(r["json"])["timeline"] for r in hot)
+    # recent= applies to IPs (last sign-in) and campaigns (last seen) too, not only to the alert rows
+    since = end + 1 - 3600
+    rip = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ips", "recent=3600"], lraw, env, latest=end + 1)
+    assert {r["ip"] for r in rip} == {r["ip"] for r in ips["rows"] if r["last"] > since} != {r["ip"] for r in ips["rows"]}
+    camps = bd["campaigns"]["campaigns"]
+    cr = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=campaigns"], lraw, env)
+    assert sorted(r["campaign"] for r in cr) == sorted(c["id"] for c in camps)
+    rc = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=campaigns", "recent=3600"], lraw, env, latest=end + 1)
+    assert sorted(r["campaign"] for r in rc) == sorted(c["id"] for c in camps if c["last_seen"] > since)
 
     # entraprintstate: list, info, tune, sessions, query (by session and by vector); set needs admin
     st = lambda *a: _chunked(bin_ / "entraprintstate.py", ["baseline=t1", *a], [], env)  # noqa: E731
@@ -2215,6 +2224,14 @@ def test_ipscan_command_and_cli_several_targets(tmp_path):
     assert rows[0]["ip"] == "192.0.2.140, 192.0.2.160/30" and len(head["by_target"]) == 2 and head["addresses_seen"] == 5
     with pytest.raises(AssertionError, match="(?i)too broad"):
         _chunked(root / "bin" / "entraprintipscan.py", ["ip=10.0.0.0/8", "compare=f"], lraw, env, chunk=4000)
+    # a /24 comes in parts; output=summary is one row without the per-session list
+    big = _chunked(root / "bin" / "entraprintipscan.py", ["ip=192.0.2.0/24", "compare=f"], lraw, env, chunk=4000)
+    big_head = [r for r in big if r["session_id"] == "_ipscan"]
+    assert len(big_head) > 1 and json.loads(big_head[0]["json"])["parts"] == len(big_head)
+    summ = _chunked(root / "bin" / "entraprintipscan.py", ["ip=192.0.2.0/24", "compare=f", "output=summary"], lraw, env, chunk=4000)
+    assert len(summ) == 1 and summ[0]["session_id"] == "_ipscan"
+    sj = json.loads(summ[0]["json"])
+    assert sj["sessions"] == len(_scan_head(big)["sessions"]) and sj["verdict"] == _scan_head(big)["verdict"] and "findings" in sj
     run = lambda *a: subprocess.run([sys.executable, "-m", "entraprint", *a], capture_output=True, text=True)  # noqa: E731
     out = run("ipscan", str(live), "--ip", "192.0.2.140", "--ip", "192.0.2.160/30", "--report", str(tmp_path / "r.json"))
     assert out.returncode == 0, out.stderr

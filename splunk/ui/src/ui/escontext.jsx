@@ -28,7 +28,11 @@ export function summaryText(sm, ctx) {
   if (!sm.looked) return { text: "not looked up", title: "Outside the run's lookup scope (Settings: max IPs / users), or no global IP and no user principal name" };
   const S = ctx?.sources || {};
   const parts = [], why = [];
-  if (sm.nb !== null) parts.push(sm.nb ? `${fmtNum(sm.nb)} notable${sm.nb === 1 ? "" : "s"}${sm.open ? ` · ${fmtNum(sm.open)} open` : sm.unknown ? "" : " · closed"}` : "no notables");
+  if (sm.nb !== null && sm.nb_incomplete) {
+    // a search cut at its row limit: what was counted is a lower bound, never "no notables"
+    parts.push(sm.nb ? `${fmtNum(sm.nb)}+ notable${sm.nb === 1 ? "" : "s"}${sm.open ? ` · ${fmtNum(sm.open)}+ open` : ""}` : "notables: incomplete");
+    why.push("notables: too many rows for one search, not every notable was counted");
+  } else if (sm.nb !== null) parts.push(sm.nb ? `${fmtNum(sm.nb)} notable${sm.nb === 1 ? "" : "s"}${sm.open ? ` · ${fmtNum(sm.open)} open` : sm.unknown ? "" : " · closed"}` : "no notables");
   else why.push(`notables: ${reasonText(S.notables?.reason)}`);
   if (sm.risk !== null) { if (sm.risk) parts.push(`risk ${fmtNum(sm.risk, sm.risk < 10 ? 1 : 0)}`); } else if (S.risk?.status !== "off") why.push(`risk: ${reasonText(S.risk?.reason)}`);
   if (sm.ta) parts.push(`${fmtNum(sm.ta)} threat match${sm.ta === 1 ? "" : "es"}`);
@@ -96,7 +100,7 @@ export function ContextPanel({ ips = [], users = [], esTi = [], scored = null, r
   }
   const scoredSet = new Set([...(scored || esTi), ...(runScoped ? d.scored || [] : [])].map((v) => canonIp(v) || v));
   const vals = [...[...new Set(ips.map((v) => canonIp(v) || v))].filter((v) => d.ips[v]).map((v) => ["ip", v, d.ips[v]]), ...users.filter((v) => d.users[v]).map((v) => ["user", v, d.users[v]])];
-  const has = (e) => e.nb?.n || e.risk?.n || e.ta?.n || e.ti?.length;
+  const has = (e) => e.nb?.n || e.nb?.incomplete || e.risk?.n || e.ta?.n || e.ti?.length;
   const quiet = vals.filter(([, , e]) => !has(e)).map(([, v]) => v);
   const irOk = !!(env?.inSplunk && d.es?.present);
   return (
@@ -112,7 +116,8 @@ export function ContextPanel({ ips = [], users = [], esTi = [], scored = null, r
         <div class="fp-es-val" key={v} data-es-value={v}>
           <div class="fp-row" style={{ gap: "8px" }}>
             <b class="fp-mono">{v}</b><span class="fp-muted fp-small">{kind === "ip" ? "IP" : "user"}</span>
-            {e.nb?.n ? <span class="fp-badge">{fmtNum(e.nb.n)} notable{e.nb.n === 1 ? "" : "s"}{e.nb.open ? ` · ${fmtNum(e.nb.open)} open` : ""}</span> : null}
+            {e.nb?.n ? <span class="fp-badge">{fmtNum(e.nb.n)}{e.nb.incomplete ? "+" : ""} notable{e.nb.n === 1 ? "" : "s"}{e.nb.open ? ` · ${fmtNum(e.nb.open)} open` : ""}</span>
+              : e.nb?.incomplete ? <span class="fp-badge" title="The notable search was cut at its row limit by other values: not counted">notables: incomplete</span> : null}
             {e.risk?.n ? <span class="fp-badge">ES risk {fmtNum(e.risk.score, e.risk.score < 10 ? 1 : 0)}</span> : null}
             {e.ti?.length ? <span class="fp-badge fp-es-ti">TI {scoredSet.has(v) ? "· scored" : "· context only"}</span> : null}
           </div>
