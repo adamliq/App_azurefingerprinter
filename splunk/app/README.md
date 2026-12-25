@@ -96,6 +96,8 @@ runs it through Splunk searches as the logged-in user:
 | Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
 | Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
 | Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |
+| Settings → Splunk ES context | off by default. **Check now**: what your role can read (the ES app, the `notable` macro and whether it resolves to `index=notable`, `index=notable`, `index=risk`, `index=threat_activity`, the `ip_intel` lookup), each with the reason when it is not available; on/off per source, the threat-intel mode (feed to detection, show only, off), the look-back, the IP and user limits, the minimum TI weight (this browser's preferences) | REST probes, `\| eventcount`, `\| inputlookup ip_intel max=1` |
+| ES context in Anomalies and IP scan | with ES context on: an **ES context** column in Anomalies (notables and open ones, ES risk, TI) and a **Splunk ES context** panel in the session detail and the IP scan result: each notable (time, rule, urgency, open / closed / unknown, owner as unassigned / you / assigned, an Incident Review link built in code), ES risk events, threat matches and `ip_intel` entries. Display only, except `ip_intel` in feed mode: before **Analyse** the window's IPs are looked up and the guarded entries are passed as `threat_ips=` for that run (the threat_intel_ip signal) | `entraprintstate action=ips`, then `` search index=notable … \| search `notable` ``, `search index=risk`, `search index=threat_activity`, `\| inputlookup ip_intel where …`, all as the user |
 
 `entraprintdetect output=ui` returns a `_run` summary row and then one row per session, anomalous
 or not, as JSON (fingerprint, signals, top 25 sign-in edges, neighbours, sparse vector; anomalies add
@@ -114,6 +116,8 @@ the triage and the LLM prompt). For the demo's 127 sessions that is about 1.2 MB
 | `dataset` | one row per purpose (`baseline`, `live`) the user has collected with `entraprintcollect`: records, sessions, identities, span, warnings |
 | `build` | builds the baseline from the user's collected `baseline` set: `mode=replace` (tuned, unless `autotune=f`) or `mode=append` |
 | `detect` | analyses the user's collected `live` set, as `entraprintdetect output=ui`; `outlier_threshold=` and `cluster_threshold=` for this run only; `learn=t` adds the clean sessions to the baseline |
+| `detect threat_ips="a,b,c/24"` | as `detect`, with threat-intelligence IPs or CIDRs added to the baseline's `threat_ips` for this run only (global; IPv4 at least /16, IPv6 at least /32; at most 1000; refused with `learn=t`; never saved). `entraprintdetect threat_ips=` takes the same. The page's ES context feed uses it |
+| `ips` | one row: the distinct IPs of the user's collected `live` set with their sign-in counts, the most used first (at most 5000; `cut` counts the rest), for the page's `ip_intel` pre-pass |
 
 **Collected data.** Search Splunk runs `` `entraprint_base` | fields _raw | entraprintcollect
 purpose=baseline|live ``. The command parses the records and keeps the parsed sign-ins and audit
@@ -145,6 +149,19 @@ files: `entraprint ipscan LOG... --ip <address> [--state DIR]`.
 ![The IP scan tab: the spraying IP 192.0.2.140 against the baseline, its findings and its sessions](entraprint_ipscan.png)
 
 ![The identity graph filtered to the OUTLIER sessions from one IP, apps hidden](entraprint_graph_filters.png)
+
+**Splunk ES context.** Off by default (Settings → Splunk ES context). With it on, the page looks
+the run's IPs and users up in Enterprise Security, as the Splunk user: notables (`` search
+index=notable (<values>) | search `notable` ``, when the `notable` macro resolves to
+`index=notable`; else `index=notable` alone, and the review status is unknown), the risk index
+(`risk_object=`), `threat_activity` (`threat_match_value=`) and the `ip_intel` lookup (`|
+inputlookup ip_intel where ip=…`, and its CIDR rows, matched on the page). The role needs read
+access to those indexes and the lookup (an ES analyst role has it); what is missing reads "not
+available" with the reason. Owners are reduced to *unassigned*, *you* or *assigned* in the search
+itself. Only `ip_intel` changes verdicts: before Analyse, `| entraprintstate action=ips` lists the
+window's IPs, and the guarded `ip_intel` entries go to `action=detect threat_ips="…"` for that
+run only. `splunk/docker/entraprint_es_stub` is a test stand-in for these ES objects
+(`ES_STUB=1 splunk/docker/test_app.sh`).
 
 **Progress.** While Search Splunk, Build baseline, Append, Analyse, Re-score or Auto-tune run,
 the panel at the bottom right (also for an IP scan) shows the engine's own step (reading records, cutting sessions,

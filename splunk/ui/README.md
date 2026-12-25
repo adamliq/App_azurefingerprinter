@@ -22,6 +22,9 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
 | `ipScan`, `openIpScanRun` | `` search `entraprint_base` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
 | `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions`; the graph's filters are `filterSessions` and `buildGraph`'s `filter` (`src/app/graph.js`); its image export is `src/ui/graphExport.js` (`@sigma/export-image`, drawn with `devicePixelRatio` raised to the chosen scale) |
+| `context`, `runContext` (Splunk ES context, off by default) | as the user: `` search index=notable (<IPs, UPNs>) [\| search `notable`] ``, `search index=risk (risk_object=…)`, `search index=threat_activity`, `\| inputlookup ip_intel where (ip=…)` and its CIDR rows, in chunks (`src/app/escontext.js`, `EsContextFetcher`); `runContext` looks up the run's scope (`run.x.escontext.scope`). Rendered by `src/ui/escontext.jsx` (`ContextPanel`, `EsCell`) |
+| `contextSettings`, `setContextSettings`, `contextProbe` | `localStorage` `entraprint:escontext`; probes: `apps/local/SplunkEnterpriseSecuritySuite`, `configs/conf-macros/notable` (and the macro it calls), `data/transforms/lookups/ip_intel`, `\| eventcount … index=notable index=risk index=threat_activity`, `\| inputlookup ip_intel max=1` |
+| `detect` with ES context in feed mode | first `\| entraprintstate action=ips`, the `ip_intel` lookups and the guard (`guardFeed`), then `\| entraprintstate action=detect threat_ips="<entries>"` (this run only; not with learn) |
 
 | Path | What |
 |---|---|

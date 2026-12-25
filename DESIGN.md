@@ -767,3 +767,97 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
 * **Not ported.** fortiprint's in-browser engine and IndexedDB vector database. The entraprint
   page uses fortiprint's UI, but the engine runs as search commands on the search head (section 10).
   The aggregate format (`entraprint export`) is the intended interface for a Sentinel/KQL front end.
+
+## Splunk ES context
+
+Inside Splunk Web the page can look up, for the IPs and user identities of a run, what
+Enterprise Security already knows: notables that mention them, the risk index, ES threat matches
+(`threat_activity`) and the `ip_intel` threat-intelligence lookup. It is adapted from webprint's
+design section 28 (`webprint/context.py`, `context_spl.py`, `ingest/context.js`), cut down to what
+an identity product needs. Code: `entraprint/escontext.py` (the engine's half),
+`splunk/ui/src/app/escontext.js` (probes, SPL, fetcher, guard), `splunk/ui/src/ui/escontext.jsx`
+(ContextPanel, the ES context cell, the Settings card).
+
+### Decisions
+
+| # | Decision | Why |
+|---|---|---|
+| E1 | **Only `ip_intel` can change a verdict**, and only through `cfg.threat_ips` of one detect run (the `threat_intel_ip` signal, SIN-010). Notables, risk and `threat_activity` are display only | they depend on wall-clock time and on ES workflow state; a verdict must not change because an analyst closed a notable |
+| E2 | The feed is a **pre-pass before detection**: the page lists the collected window's IPs (`entraprintstate action=ips`), looks them up, guards them and passes `threat_ips="a,b,c/24"` to `action=detect` | the signal is computed in the fingerprint, before the embedding: a feed after the fact would disagree with the verdicts |
+| E3 | The feed is **run-scoped**: `_run_feed` adds the entries to the loaded `cfg.threat_ips` (static list first, duplicates skipped) and the command never saves it; `learn=t` with `threat_ips=` is refused, and the page sends no feed to a learning run | a feed must never reach the baseline's config or, through learned sessions, its vectors |
+| E4 | **The engine re-validates the feed** (`escontext.parse_feed`): canonical address or strict CIDR, global (a fixed `NON_GLOBAL` table in both engines), IPv4 at least /16, IPv6 at least /32, at most 1000 entries; anything else is refused with its reason, never cut or fixed | the option is a search argument any user can type |
+| E5 | **The page does the guard** (`guardFeed`): exact rows must equal a window address (never trust what the lookup returned), disabled and low-weight rows are dropped, a range may cover at most max(16, 5 %) of the window's addresses, the ranges together at most max(64, 10 %), and a range pull cut at 5000 rows feeds no range | webprint's blast-radius guard, with limits for identity windows (tens to thousands of addresses, not millions) |
+| E6 | **Splunk does the exact lookup, the page matches ranges**: `inputlookup ip_intel where (ip="a" OR …)` per chunk, and one `where ip="*/*"` pull of the range rows | with `match_type = CIDR(ip)` the `lookup` command stops matching bare rows (webprint prototype P1); `inputlookup` reads rows as stored |
+| E7 | The **scope** is engine-side and deterministic: the POST step `escontext` writes `report.blocks.escontext.scope` (global IPs and user UPNs of the run, ordered by anomalous first, highest risk, most sessions, value; at most 500 IPs and 250 users, with `ips_cut` / `users_cut`) | the Anomalies column looks up one bounded list, the anomalous values first; a later Threat IPs tab reads the same block |
+| E8 | **The `notable` macro is used only when it resolves to `index=notable`** (followed up to 3 zero-argument macros; definitions are matched, never kept). Plans `prefix_pipe` (`search index=notable (values) \| search \`notable\``) and `prefix_search`; otherwise `raw` (`index=notable` alone) | the macro adds the review status and owner, but must not be trusted blindly; the values go into the first segment so the macro's lookups run on few events |
+| E9 | **Open** = the last `status_end` is false; without the macro the status is **unknown**, never guessed | webprint P10 |
+| E10 | **No owner name leaves Splunk**: the search itself maps the last owner to `unassigned`, `you` (the Splunk user, validated) or `assigned`, and returns only that class | privacy; webprint did it in the fetcher, here it is one step earlier |
+| E11 | **Capability probes decide**, cached 10 minutes, **Check now** re-runs them: the ES app (`apps/local/SplunkEnterpriseSecuritySuite`), the macro chain, `eventcount` of the three indexes (an unreadable index is absent), the `ip_intel` definition and `inputlookup ip_intel max=1`. A source the probes rule out is not searched | no ES dependency, no failing searches |
+| E12 | **Missing access is not zero**: each source has a status (`ok`, `partial` when rows were cut or Splunk warned, `not_available` with a reason, `error` with a reason, `off`); `summarize` gives `null` for an unusable source and the page shows "–" or "not available: <reason>" | |
+| E13 | **SPL safety**: only canonical addresses (`checkIp`), user principal names (`checkUser`: one `@`, no quotes, spaces, backslashes, pipes or backticks) and integers from code are interpolated, and quoted again; a search over 64 KB throws. Rule names, statuses and descriptions come back as data, are stripped of control and bidi characters and capped, and are rendered as text | injection surface |
+| E14 | **No free link templates**: the Incident Review link is built in code (same origin, `SplunkEnterpriseSecuritySuite/incident_review?earliest=…&latest=…&search=event_id=<id>`) from an event id that matches `^[A-Za-z0-9._:@-]{1,200}$`, and only when the probe found ES | link injection |
+| E15 | **Off by default**; settings per browser (`localStorage` `entraprint:escontext`), never in `Config` or the baseline; TI mode `feed` once turned on | the searches cost time and run as the user (they show in `_audit`) |
+| E16 | Every search caps its rows (`head 2001`: the 2001st row marks a cut, counted in `cut` and shown as "incomplete") | no silent truncation |
+
+### Shapes
+
+`report.blocks.escontext` (also in `entraprintdetect output=ui` and `entraprintstate action=detect`
+as the row `_x:escontext`, the page's `run.x.escontext`):
+
+```json
+{"version": 1,
+ "scope": {"ips": ["203.0.113.45", "..."], "users": ["amelia.wilson@contoso.com.au", "..."],
+           "ips_total": 65, "users_total": 45, "ips_cut": 0, "users_cut": 0,
+           "anomalous_ips": 42, "anomalous_users": 43, "max_ips": 500, "max_users": 250},
+ "feed": {"entries": 2, "sha256": "…", "static_entries": 0, "hit_ips": ["198.51.100.120"],
+          "hit_ips_cut": 0, "hit_sessions": 3}}
+```
+
+Each session a feed entry hit carries `es_ti` (its IPs on the feed, at most 20; `es_ti_more`
+counts the rest) on `report.results[i]` and `report.anomalies[i]`.
+
+The page's engine calls (`src/app/engine.js`): `context({ips, users})` → `{enabled, sources:
+{notables|risk|threat_activity|ip_intel: {status, reason?, cut?}}, ips: {ip: {nb, risk, ta, ti}},
+users: {upn: {nb, risk}}, cut, scored, at, plan, es}`; `runContext()` (the block's scope);
+`contextSettings`, `setContextSettings({settings})`, `contextProbe({force})`. `nb` is `{n, open,
+closed, unknown, last, urgency, items: [{time, rule, urgency, open, status, owner, event_id}]}`
+(at most 25 items). Looked-up values are kept in page memory until the settings change.
+`ContextPanel`, `EsCell`, `summarize` and `sessionValues` are exported for other views (the
+Threat IPs tab can add the same column from `runContext`).
+
+### What differs from webprint, and why
+
+* **Identities as well as IPs.** Entra sessions belong to users, so notables are matched on the
+  user fields (`user`, `src_user`, `orig_user`, `risk_object`) as well as the address fields, and
+  the risk index is read by `risk_object` = UPN. Service principals and probe sessions are not
+  looked up as users (ES rarely names them the same way).
+* **No `ctx_input` file, no byte parity with a Python engine.** In webprint both engines build
+  the context; here the engine runs in Splunk and only the feed reaches it, as a validated search
+  argument. The CLI takes threat IPs from `--threat-ips FILE` as before.
+* **No XFF, AFD backend, APIM or trusted-proxy handling.** Sign-in logs carry the client address
+  Entra saw; there is no proxy chain to attribute.
+* **No TERM canary, no variant A2 / C, no `/16` buckets or per-priority pre-pass caps.** The
+  window's IPs come from the collected records (`action=ips`, at most 5000), not from a search
+  over the web data, and the values are few enough to search as quoted terms in chunks of 100.
+* **No dash ranges.** `ip_intel` rows of the form `a-b` are not read (`where ip="*/*"` only).
+* **Smaller blast-radius limits.** An identity window has tens to thousands of addresses, so
+  max(16, 5 %) per range and max(64, 10 %) in all, against webprint's max(256, 1 %) and 500.
+* **Owner classes in SPL**, not in the fetcher (E10), and no OPFS: settings live in
+  `localStorage` and the context in page memory only.
+
+### Tests
+
+`tests/test_entraprint.py` (`test_escontext_*`): feed validation, the scope's order and caps, the
+block and `es_ti` on the synthetic tenant, and the packaged commands (`action=ips`,
+`action=detect threat_ips=` for one run only, the baseline's config unchanged, `learn=t` with a
+feed refused, `entraprintdetect threat_ips=` equal to `action=detect`).
+`splunk/ui/test/escontext.test.mjs`: address canonicalisation against Python's `ipaddress`, the
+SPL builders refusing unvalidated values, macro plans, the guard, and the fetcher against mocked
+Splunk REST (an ES site and a role with no ES access), and the engine's feed and cache.
+`splunk/ui/test/demo_site.cjs` checks the static demo's "not available in the demo" state.
+`splunk/docker/page.cjs` checks probes, the feed, the column and the panels in real Splunk, with
+`splunk/docker/entraprint_es_stub` (`ES_STUB=1 test_app.sh`: indexes `notable`, `risk`,
+`threat_activity` with sample events, a CSV `ip_intel` with `CIDR(ip)`, an ES-shaped
+`notable` → `get_notable_index` chain) or without it (every source not available). The live ES
+checks (a real `notable` macro, the real `ip_intel` KV collection, ES 7 and 8) are **not done**,
+and the docker run with the stub has not been run yet.
