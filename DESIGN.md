@@ -785,13 +785,24 @@ carries the verdict, risk, start, identity kind, types and edges the filter need
   session filter in Dim mode only re-greys the drawn graph; nothing is laid out again.
 * **Dimming is a graphology attribute** (`dimmed`, plus a lower `z`), not a sigma node state, so
   the high-definition export (which renders the same graph again) carries it without copying
-  states. The export's caption adds the status line and the legend a "Filtered out (dimmed)" swatch.
-* **Status line.** Dim: "Highlighting N of M nodes and K of L links · X of Y sessions match"
-  (Y = the sessions drawn). Hide: "Showing N nodes and K links · X of Y sessions match" (Y = the
-  sessions in scope). Sessions the *max sessions* cap left out are counted after it.
+  states. When something is greyed (`dimsSomething`), the export's caption says "dimmed outside"
+  before the session part of the filter only (the structural part removes nodes in both modes and
+  is listed after it), adds the status line, and the legend a "Filtered out (dimmed)" swatch.
+* **Status line.** Dim: "Highlighting N of M nodes and K of L links · X of Y sessions match".
+  Hide: "Showing N nodes and K links · X of Y sessions match". In both modes X and Y count the
+  whole scope (`graphMatch(data, results, filter, scopeSessions(...))`), so switching modes never
+  changes them. What the *max sessions* cap left out follows: Hide "· N matching sessions not
+  drawn", Dim "· N sessions in scope not drawn, M of them matching". When the cap cuts the scope in
+  Dim mode, `buildGraph(..., {prefer: filter})` draws the matching sessions first (then the usual
+  anomalous-first order), so the highlighted part is not what the cap drops; in that case a change
+  of the session filter does redraw.
+* **One default for unanalysed sessions.** Normal sessions carry no analysis; `verdictOf` /
+  `riskOf` make them benign with risk 0 in the filter, the panel counts and the table alike, so
+  filtering on *benign* never lists rows with a blank Verdict.
 * **Presets** are filter patches (`PRESETS`): `verdicts` (a new filter key: the heuristic verdict),
   `type`, `failedOnly` and `kinds: [sp, mi]`. Pressing one sets its keys and leaves the rest of the
-  filter; pressing it again resets only those keys. webprint's presets (CISA, confirmed outcome,
+  filter; pressing it again resets only those keys. Arrays compare as sets, so a filter built with
+  the Verdict or Identity checkboxes in another order still shows its preset as pressed. webprint's presets (CISA, confirmed outcome,
   campaign, resource) have no counterpart in sign-in data; workload identities and failed
   sign-ins are the Entra cuts analysts reach for first.
 * **Filters panel.** Collapsed by default behind "Filters (n active)" (a start/end window counts
@@ -799,10 +810,16 @@ carries the verdict, risk, start, identity kind, types and edges the filter need
   identity kind, verdict and signal, and with failed sign-ins.
 * **Table view.** `nodeRows` / `linkRows` list the shown nodes or links (Dim: the highlighted
   ones; *list dimmed nodes too* adds the rest with Shown = Dimmed). The page renders at most 2,000
-  rows and says so; the CSV (`toCsv`, RFC 4180, formula-leading cells quoted) has every row. The
+  rows and says so. Sorting is done in `GraphTable` over every row (`sortRows`, blanks last), then
+  the cap applies, so sorting by risk always shows the riskiest sessions; only session rows are
+  clickable and focusable. The CSV (`toCsv`, RFC 4180) has every row in the table's order; any text
+  cell starting with `= + - @`, tab or CR gets a leading `'` (labels come from tenant data, such as
+  app display names), only real numbers are left as they are. The
   table is always offered and is the first view when WebGL2 is missing or `forced-colors: active`
   (the canvas cannot follow the user's system colours). Unlike webprint it uses the existing
   `DataTable` (sortable) rather than a virtual table, which is why the page cap exists.
+* The WebGL2 probe runs once per page and releases its context (`WEBGL_lose_context`), since
+  browsers cap live WebGL contexts.
 * **Not ported:** webprint's neighbour-depth and hide-isolated view options and its URL hash state.
 * **Fix:** failed-sign-in links are now red as the legend says (the colour read a field the graph
   edges never had).

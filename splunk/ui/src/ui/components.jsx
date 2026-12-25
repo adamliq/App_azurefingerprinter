@@ -38,11 +38,18 @@ export function Risk({ score }) {
   return <span class="fp-risk"><b style={{ minWidth: "18px", textAlign: "right" }}>{score ?? "–"}</b><span class="bar"><i style={{ width: `${(score || 0) * 10}%`, background: c }} /></span></span>;
 }
 
-/** Sortable table. columns: [{key, label, num, render(row), sort(row)}] */
-export function DataTable({ columns, rows, onRowClick, selectedKey, rowKey = (r) => r.session_id, maxHeight = 520, initialSort }) {
-  const [sort, setSort] = useState(initialSort || null);
+/**
+ * Sortable table. columns: [{key, label, num, render(row), sort(row)}]. sort + onSort: the caller sorts the rows
+ * itself (e.g. all of them before it caps them) and DataTable only shows the header state. isClickable(row):
+ * which rows onRowClick applies to (the others get no focus stop and no pointer).
+ */
+export function DataTable({ columns, rows, onRowClick, selectedKey, rowKey = (r) => r.session_id, maxHeight = 520, initialSort, sort: sortIn, onSort, isClickable }) {
+  const [sortOwn, setSortOwn] = useState(initialSort || null);
+  const controlled = !!onSort;
+  const sort = controlled ? sortIn || null : sortOwn;
+  const setSort = (fn) => (controlled ? onSort(fn(sort)) : setSortOwn(fn));
   const sorted = useMemo(() => {
-    if (!sort) return rows;
+    if (!sort || controlled) return rows;
     const col = columns.find((c) => c.key === sort.key);
     const val = col?.sort || ((r) => r[sort.key]);
     return [...rows].sort((a, b) => {
@@ -50,7 +57,7 @@ export function DataTable({ columns, rows, onRowClick, selectedKey, rowKey = (r)
       const r = x === y ? 0 : x === null || x === undefined ? 1 : y === null || y === undefined ? -1 : x < y ? -1 : 1;
       return sort.dir === "asc" ? r : -r;
     });
-  }, [rows, sort, columns]);
+  }, [rows, sort, columns, controlled]);
   return (
     <div class="fp-table-wrap" style={{ maxHeight: `${maxHeight}px` }}>
       <table class="fp-table">
@@ -60,13 +67,16 @@ export function DataTable({ columns, rows, onRowClick, selectedKey, rowKey = (r)
             {c.label}{sort?.key === c.key ? (sort.dir === "asc" ? " ▲" : " ▼") : ""}
           </th>))}</tr></thead>
         <tbody>
-          {sorted.map((r) => (
-            <tr key={rowKey(r)} class={onRowClick ? "clickable" : ""} aria-selected={selectedKey && rowKey(r) === selectedKey ? "true" : "false"}
-                onClick={onRowClick ? () => onRowClick(r) : undefined} tabIndex={onRowClick ? 0 : undefined}
-                onKeyDown={onRowClick ? (e) => { if (e.key === "Enter") onRowClick(r); } : undefined}>
+          {sorted.map((r) => {
+            const click = onRowClick && (!isClickable || isClickable(r));
+            return (
+            <tr key={rowKey(r)} class={click ? "clickable" : ""} aria-selected={selectedKey && rowKey(r) === selectedKey ? "true" : "false"}
+                onClick={click ? () => onRowClick(r) : undefined} tabIndex={click ? 0 : undefined}
+                onKeyDown={click ? (e) => { if (e.key === "Enter") onRowClick(r); } : undefined}>
               {columns.map((c) => <td key={c.key} class={c.num ? "num" : ""}>{c.render ? c.render(r) : r[c.key]}</td>)}
             </tr>
-          ))}
+            );
+          })}
           {!sorted.length && <tr><td colSpan={columns.length} class="fp-muted" style={{ textAlign: "center", padding: "16px" }}>No rows</td></tr>}
         </tbody>
       </table>
@@ -89,8 +99,8 @@ export function Timing({ timing }) {
 
 export const Empty = ({ title, children }) => <div class="fp-empty"><h2>{title}</h2><div>{children}</div></div>;
 
-export function Seg({ value, options, onChange }) {
-  return <span class="fp-seg" role="group">{options.map(([v, label]) => (
+export function Seg({ value, options, onChange, label }) {
+  return <span class="fp-seg" role="group" aria-label={label}>{options.map(([v, label]) => (
     <button type="button" key={v} aria-pressed={value === v ? "true" : "false"} onClick={() => onChange(v)}>{label}</button>))}</span>;
 }
 

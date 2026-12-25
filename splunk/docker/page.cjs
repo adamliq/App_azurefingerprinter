@@ -213,6 +213,17 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     const rowsN = await page.$$eval("[data-testid=graph-table] .fp-table tbody tr", (r) => r.length);
     check("graph Table view lists the highlighted nodes", rowsN === Math.min(d[0], 2000), `${rowsN} rows, ${d[0]} highlighted`);
     await shot("graph-table");
+    {
+      const tbl = page.locator("[data-testid=graph-table]");
+      await tbl.locator("thead th", { hasText: /^Risk/ }).click();
+      const first = await tbl.locator(".fp-table tbody tr").first().locator("td").allTextContents();
+      const risks = await tbl.locator(".fp-table tbody tr td:nth-child(6)").allTextContents();
+      const maxRisk = Math.max(...risks.map((x) => Number(x) || 0));
+      const focusable = await tbl.locator(".fp-table tbody tr[tabindex]").count();
+      const sessions = await tbl.locator(".fp-table tbody tr", { hasText: /^session/ }).count();
+      check("graph Table sorts by risk; only session rows are focusable", first[0] === "session" && Number(first[5]) === maxRisk && focusable === sessions && sessions > 0,
+        `first ${first[0]} risk ${first[5]} (max ${maxRisk}), ${focusable} focusable, ${sessions} sessions`);
+    }
     await page.locator("[data-testid=graph-table]").getByRole("button", { name: "Links", exact: true }).click();
     const [csvDl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download CSV" }).click()]);
     const csvFile = path.join(OUT, "graph-links.csv");

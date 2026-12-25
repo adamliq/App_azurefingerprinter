@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildGraph, columnsLayout, forceLayout, sessionLabel, NO_FILTER, structFilter, activeCount, PRESETS, presetActive, applyPreset, filterCounts,
-  graphMatch, hideCounts, statusText, nodeRows, linkRows, NODE_COLS, LINK_COLS, toCsv, scopeSessions } from "../src/app/graph.js";
+  graphMatch, hideCounts, statusText, nodeRows, linkRows, NODE_COLS, LINK_COLS, toCsv, scopeSessions, sortRows, dimsSomething, filterSessions } from "../src/app/graph.js";
 import { exactKnn, pca2, sparseStats } from "../src/app/project.js";
 
 const edge = (ip, app, failed = 0) => ({ ip, asn: 13335, location: "Sydney, AU", app, resource: "Microsoft Graph", client: "Browser", sign_ins: 1 + failed, succeeded: 1, failed, interactive: 1, errors: {}, offset_s: 0 });
@@ -58,6 +58,12 @@ test("graph presets toggle their keys; Clear resets; active filters are counted"
   assert.ok(presetActive(applyPreset(f, "clear"), "clear"));
   assert.deepEqual(PRESETS.map((p) => p[1]), ["Likely malicious", "Suspicious or worse", "Anomalous", "CLUSTER members", "Failed sign-ins", "Workload identities", "Clear"]);
   assert.deepEqual(structFilter({ ...f, showApps: false }), { ...NO_FILTER, showApps: false });
+  // the Verdict checkboxes build the array in their own order: the preset still shows as on, and pressing it turns it off
+  const byBoxes = { ...NO_FILTER, verdicts: ["likely_malicious", "suspicious"] };
+  assert.ok(presetActive(byBoxes, "suspicious"));
+  assert.deepEqual(applyPreset(byBoxes, "suspicious").verdicts, []);
+  assert.ok(presetActive({ ...NO_FILTER, verdicts: ["suspicious", "likely_malicious"] }, "suspicious"));
+  assert.ok(presetActive({ ...NO_FILTER, kinds: ["mi", "sp"] }, "workload"));
 });
 
 test("graph filter counts per option over the scope", () => {
@@ -82,9 +88,50 @@ test("graph dim mode keeps every node and highlights the matching part", () => {
   // hide: the same filter draws a smaller graph
   const hid = buildGraph(run2, { scope: "all", filter: { verdicts: ["likely_malicious"] } });
   assert.equal(hid.nodes.length, 5);
-  assert.equal(statusText(hideCounts(hid), { dropped: 2 }), "Showing 5 nodes and 4 links · 1 of 5 sessions match · 2 sessions in scope not drawn (max sessions)");
+  assert.equal(statusText(hideCounts(hid), { dropped: 2 }), "Showing 5 nodes and 4 links · 1 of 5 sessions match · 2 matching sessions not drawn (max sessions)");
+  assert.ok(dimsSomething(m.counts));
+  assert.ok(!dimsSomething(graphMatch(all, run2.results, NO_FILTER).counts)); // no session filter: nothing greyed
   // workload identities
   assert.equal(graphMatch(all, run2.results, applyPreset(NO_FILTER, "workload")).counts.matched, 1);
+});
+
+test("graph dim mode under the max-sessions cap counts the whole scope and draws the matching sessions first", () => {
+  // 10 sessions; the 5 normal ones (left out first by the cap) are the ones with failed sign-ins
+  const results = Array.from({ length: 10 }, (_, i) => ({ session_id: `u${i}@contoso.com@2026121${i}T100000Z`, entity: `u${i}@contoso.com`, kind: "user",
+    nn_score: 0.5, types: i < 5 ? ["OUTLIER"] : [], signal_kinds: [], edges: [{ ip: `192.0.2.${i}`, app: "Outlook", sign_ins: 2, failed: i < 5 ? 0 : 1, succeeded: 1 }] }));
+  const r = { results }, f = { ...NO_FILTER, failedOnly: true };
+  const scoped = scopeSessions(r, "all");
+  const hid = buildGraph(r, { scope: "all", maxSessions: 5, filter: f });
+  assert.equal(statusText(hideCounts(hid), { dropped: hid.dropped }), `Showing ${hid.nodes.length} nodes and ${hid.edges.length} links · 5 of 10 sessions match`);
+  // Dim without prefer: the cap keeps the anomalous ones, none matches; still counted over the scope
+  const plain = buildGraph(r, { scope: "all", maxSessions: 5, filter: structFilter(f) });
+  const m0 = graphMatch(plain, results, f, scoped);
+  assert.deepEqual([m0.counts.matched, m0.counts.sessions, m0.counts.notDrawn], [5, 10, 5]);
+  assert.match(statusText(m0.counts, { mode: "dim", dropped: plain.dropped }), /· 5 of 10 sessions match · 5 sessions in scope not drawn \(max sessions\), 5 of them matching$/);
+  // with prefer, the matching sessions are drawn
+  const dim = buildGraph(r, { scope: "all", maxSessions: 5, filter: structFilter(f), prefer: f });
+  const m = graphMatch(dim, results, f, scoped);
+  assert.deepEqual([m.counts.matched, m.counts.matchedDrawn, m.counts.notDrawn], [5, 5, 0]);
+  assert.match(statusText(m.counts, { mode: "dim", dropped: dim.dropped }), /· 5 of 10 sessions match · 5 sessions in scope not drawn \(max sessions\), none of them matching$/);
+});
+
+test("normal sessions are benign with risk 0 in the filter, the counts and the table alike", () => {
+  const r = { results: run.results.map((x) => ({ ...x, analysis: undefined, risk: undefined, verdict: undefined })) };
+  assert.equal(filterSessions(r.results, { ...NO_FILTER, verdicts: ["benign"] }).length, r.results.length);
+  assert.equal(filterCounts(r.results).verdicts.benign, r.results.length);
+  const ses = nodeRows(buildGraph(r, { scope: "all" })).filter((x) => x.session_id);
+  assert.ok(ses.length && ses.every((x) => x.verdict === "Benign" && x.verdictKey === "benign" && x.risk === 0));
+});
+
+test("graph table sorts every row before the cap", () => {
+  // more than 2,000 rows: the riskiest is the last one built
+  const rows = Array.from({ length: 2500 }, (_, i) => ({ key: String(i), risk: i === 2499 ? 10 : i % 7, start: i % 3 ? "2026-12-14 10:00:00" : "" }));
+  assert.equal(sortRows(rows, "risk", "desc").slice(0, 2000)[0].key, "2499");
+  assert.equal(sortRows(rows, "risk", "asc")[2499].key, "2499");
+  const byStart = sortRows(rows, "start", "asc");
+  assert.equal(byStart[byStart.length - 1].start, ""); // blanks last either way
+  assert.equal(sortRows(rows, "start", "desc").at(-1).start, "");
+  assert.equal(sortRows(rows, null), rows);
 });
 
 test("graph table rows and CSV", () => {
@@ -106,6 +153,14 @@ test("graph table rows and CSV", () => {
   assert.equal(csv[0], "Kind,Label,Identity kind,Session type,Verdict,Risk,Start (UTC),Links,Shown");
   assert.equal(csv.length, rows.length + 2);
   assert.equal(toCsv([["a", "A"]], [{ a: "=cmd()" }, { a: 'x,"y"' }, { a: -3 }]), "A\r\n'=cmd()\r\n\"x,\"\"y\"\"\"\r\n-3\r\n");
+  const one = (v) => toCsv([["a", "A"]], [{ a: v }]).split("\r\n")[1];
+  assert.equal(one("-1+1"), "'-1+1");
+  assert.equal(one("@SUM(A1)"), "'@SUM(A1)");
+  assert.equal(one('-1+HYPERLINK("http://x")'), `"'-1+HYPERLINK(""http://x"")"`);
+  assert.equal(one("+1"), "+1");
+  assert.equal(one("-2.5"), "-2.5");
+  assert.equal(one(-2.5), "-2.5");
+  assert.equal(one("\tx"), "'\tx");
   assert.ok(toCsv(LINK_COLS, links).startsWith("From,From kind,Link,To,To kind,Sign-ins,Failed,Shown"));
 });
 

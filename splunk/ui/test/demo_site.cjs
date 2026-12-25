@@ -104,6 +104,19 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("graph Table view lists the highlighted nodes (kind, label, session type, verdict, risk, start, links)", rowsN === d[0] && /Likely malicious/.test(sessRow)
       && (await page.$$eval("[data-testid=graph-table] thead th", (t) => t.map((x) => x.textContent.replace(/[ ▲▼]+$/, "")).join("|"))).startsWith("Kind|Label|Identity kind|Session type|Verdict|Risk|Start (UTC)|Links"), `${rowsN} rows, ${d[0]} highlighted`);
     await shot("graph-table");
+    {
+      // sorting covers every row (before the 2,000-row cap); only session rows are clickable / focusable
+      const tbl = page.locator("[data-testid=graph-table]");
+      await tbl.locator("thead th", { hasText: /^Risk/ }).click();
+      const first = await tbl.locator(".fp-table tbody tr").first().locator("td").allTextContents();
+      const risks = await tbl.locator(".fp-table tbody tr td:nth-child(6)").allTextContents();
+      const maxRisk = Math.max(...risks.map((x) => Number(x) || 0));
+      const focusable = await tbl.locator(".fp-table tbody tr[tabindex]").count();
+      const sessions = await tbl.locator(".fp-table tbody tr", { hasText: /^session/ }).count();
+      const named = await page.getByRole("group", { name: "Filtered-out nodes" }).count();
+      check("graph Table sorts by risk; only session rows are focusable; labelled switches", first[0] === "session" && Number(first[5]) === maxRisk && maxRisk > 0
+        && focusable === sessions && sessions > 0 && focusable < rowsN && named === 1, `first ${first[0]} risk ${first[5]} (max ${maxRisk}), ${focusable} focusable of ${rowsN}, ${sessions} sessions`);
+    }
     await page.locator("[data-testid=graph-table]").getByRole("button", { name: "Links", exact: true }).click();
     const linksN = await page.$$eval("[data-testid=graph-table] .fp-table tbody tr", (r) => r.length);
     const [csvDl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download CSV" }).click()]);
