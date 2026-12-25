@@ -250,6 +250,7 @@ ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "
 ENGINE_MODULES += ("patterns", "patternrun")    # known-pattern library
 ENGINE_MODULES += ("campaigns",)    # campaigns and the audit-log kill chain
 ENGINE_MODULES += ("classify", "classify_rules")  # two-axis classification
+ENGINE_MODULES += ("archetypes",)               # archetypes: emerging / vanished / drift
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 
@@ -619,6 +620,18 @@ benign_unusual, benign) and an outcome (attempted, blocked, partial, succeeded, 
 versioned rules that name the rule that decided each axis and why. It never changes a verdict.
 The page's Overview shows the intent x outcome matrix (a cell filters Anomalies); entraprintdetect
 rows carry class_intent, class_outcome, class_rule, class_confidence and class_why.
+
+Archetypes: entraprintbaseline (and action=build) also groups the baseline's sessions into
+behaviour kinds without labels (leader clustering of the session vectors, at most 64, each named
+from its most distinctive features) and saves them with the baseline (ext/archetypes.json); a
+learning run or an append folds new sessions in. Each detection run compares the window with them:
+emerging (a new group of similar sessions from several identities, or an archetype far above its
+baseline rate), vanished (an archetype with enough expected sessions and none or few) and drift
+(an archetype whose centre moved, with the features that moved). The Patterns tab shows them in
+the sections Emerging, Vanished and Drift; every session carries its archetype (entraprintdetect
+rows: archetype, archetype_label, archetype_emerging). Expected volume follows each archetype's
+hour-of-week profile, so a night window does not report office-hour archetypes as vanished. A baseline saved
+before archetypes still works: the run then says so.
 THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js, and the CISA
 data in bin/lib/entraprint/cisa_c261455.py (rule 261455, TLP:CLEAR).
 

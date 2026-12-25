@@ -29,6 +29,7 @@ ANOMALY_UI_KEYS: list[str] = [
 ANOMALY_UI_KEYS.append("patterns")      # patternrun.py: the session's known-pattern matches
 ANOMALY_UI_KEYS.append("campaign")      # campaigns.py: the id of the session's campaign
 ANOMALY_UI_KEYS.append("class")         # classify.py: intent x outcome
+ANOMALY_UI_KEYS.append("archetype")     # archetypes.py: the session's archetype (id, label, emerging)
 
 
 def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: dict | None = None):

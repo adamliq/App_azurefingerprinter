@@ -67,7 +67,12 @@ type `CISA`), `cisa_ids`, `start`, `end`, `top_pattern` (the id of the
 session's best known-pattern match, empty if none) and `patterns` (its matches as `name (score,
 confidence)`), `class_intent` (attack, abuse, automation, benign_unusual, benign), `class_outcome`
 (attempted, blocked, partial, succeeded, acted), `class_rule` (the rule of each axis),
-`class_confidence` and `class_why`. Lists are multivalue fields.
+`class_confidence`, `class_why`, `archetype` (the session's archetype id, `A01` ... for a baseline archetype, `N1`
+... for an emerging new group, empty when unassigned), `archetype_label` (its readable label) and
+`archetype_emerging` (1 when the archetype is emerging, new or grown; `| search
+archetype_emerging=1`). Lists are multivalue fields.
+`entraprintbaseline`'s row also has `archetypes`: how many archetypes (behaviour kinds) it found
+and saved with the baseline for the page's Patterns tab (Emerging, Vanished, Drift).
 
 Notes:
 * **NumPy.** Splunk's Python 3.13 has none. The engine then runs its pure-Python vector code
@@ -106,6 +111,7 @@ runs it through Splunk searches as the logged-in user:
 | Overview, Anomalies, IP scan: two-axis classification | the Overview's intent × outcome matrix (Anomalies or All sessions; a cell, row or column opens Anomalies filtered to it, kept in the URL); on Anomalies an intent and an outcome filter and the class chip under the types; in the session panel the class, the rule that decided each axis, why and its confidence; the class of each IP scan session; an intent filter in the graph's panel; a `class` column in the CSV export | the run's `_x:classes` row and each session's `class` (`entraprintstate action=detect`, `entraprintdetect output=ui`); the IP scan's sessions (`entraprintipscan`) |
 | Anomalies, IP scan, Settings: CISA ARTEX indicators | a **CISA** type filter, a CISA strength filter and badge column; in the session panel the session's CISA block (strength, categories with records per category, indicator ids, the table, a link to CISA rule 261455's source); in an IP scan the address's CISA hits and a CISA finding; in Settings the compiled table's provenance, rule sha256, TLP, digest, counts by kind and match mode, and whether matching is on | `entraprintstate action=info` (`cisa`), the `_x:cisa` row of `action=detect` |
 | Campaigns | the run's suspicious and likely-malicious sessions grouped into campaigns by shared evidence (the same IP, a CLUSTER, one spray, an AuditLogs change one member made to another, or two weaker traits together), each with its kill chain: eight stages from Reconnaissance to Impact, from the sign-ins and the AuditLogs (persistence, privileged roles, defense evasion, impact), with times, evidence and ATT&CK. Tiles, filters (new or continuing, verdict, reached stage, text), CSV; a campaign shows its kill chain, member sessions (open the session panel), IPs (Threat IPs drawer, IP scan), identities, link reasons and **Show in graph** (the graph filtered to its members); the session panel names a session's campaign. **Remembered by the baseline** lists the campaigns learning runs saved | the run's `_x:campaigns` row (`entraprintdetect output=ui`, `entraprintstate action=detect`); `entraprintstate action=campaigns` |
+| Patterns: Emerging, Vanished, Drift (archetypes) | the run's archetypes: behaviour kinds found in the baseline without labels, each named from its features. **Emerging**: new groups of similar sessions from several identities (and archetypes far above their baseline rate); **Vanished**: archetypes with enough expected sessions and none or few; **Drift**: archetypes whose centre moved, with the features that moved. Tables of label, status, sessions, expected, share baseline → run, nearest known pattern and anomaly share; selecting one shows its top features baseline vs run and its sessions (each opens the session panel, which shows its archetype), and **Show in graph** (the graph's Archetype filter). A baseline saved before archetypes shows a note | the run's `_x:archetypes` row (`entraprintstate action=detect`, `entraprintdetect output=ui`); the archetypes are fitted by `entraprintbaseline` / `action=build` |
 
 `entraprintdetect output=ui` returns a `_run` summary row and then one row per session, anomalous
 or not, as JSON (fingerprint, signals, top 25 sign-in edges, neighbours, sparse vector; anomalies add
@@ -131,6 +137,7 @@ campaign as `json`; `min_risk=` filters them), and the alert rows carry `campaig
 | `detect` | analyses the user's collected `live` set, as `entraprintdetect output=ui`; `outlier_threshold=` and `cluster_threshold=` for this run only; `learn=t` adds the clean sessions to the baseline |
 | `patterns` | one row per pattern of the library the baseline uses (its `pattern_file` merged over the built-in one): id, name, family, kinds, ATT&CK, catalogue ids, `version`, `builtin`, `source`, the definition as `json`; `error` on every row when the baseline's pattern file cannot be read (the built-in library is listed then) |
 | `campaigns` | one row per campaign the baseline remembers (saved by `action=detect learn=t`, newest first): id, first and last seen, runs, sessions, label, stages, the record as `json` |
+| `build`, `detect` (archetypes) | `build` fits the baseline's archetypes (a progress phase "archetypes"; `archetypes`: how many) and saves them in `ext/archetypes.json`; `mode=append` and `detect learn=t` fold the new clean sessions in after the run is compared. `detect` returns the `_x:archetypes` block and each session's `archetype` (id, label, status, emerging) |
 
 **Collected data.** Search Splunk runs `` `entraprint_base` | fields _raw | entraprintcollect
 purpose=baseline|live ``. The command parses the records and keeps the parsed sign-ins and audit

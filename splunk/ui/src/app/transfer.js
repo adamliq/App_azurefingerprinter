@@ -66,6 +66,8 @@ export const resultsJsonl = (run) => run.results.map((r) => JSON.stringify(plain
 export const CSV_COLUMNS = ["start", "end", "identity", "display", "kind", "types", "verdict", "risk", "nn_score", "own_history_score",
   "cluster", "summary", "signals", "catalogue", "attack_techniques", "ips", "session_id", "top_pattern", "cisa",
   "class"];
+// the session's archetype (archetypes.py): id, readable label and whether it is emerging (1 / 0)
+CSV_COLUMNS.push("archetype", "archetype_label", "archetype_emerging");
 const iso = (t) => (isNum(t) ? new Date(t * 1000).toISOString().replace(/\.\d+Z$/, "Z") : "");
 /** a CSV cell; text that a spreadsheet would run as a formula (= + - @) is prefixed with ' */
 export function csvCell(v) {
@@ -91,6 +93,8 @@ export function resultsCsv(rows) {
       // the two-axis class (classify.py): "intent/outcome"
       class: r.class ? `${r.class.intent}/${r.class.outcome}` : "",
     };
+    const ar = r.archetype || {};
+    Object.assign(v, { archetype: ar.id || "", archetype_label: ar.id ? ar.label : "", archetype_emerging: ar.id ? (ar.emerging ? 1 : 0) : "" });
     lines.push(CSV_COLUMNS.map((c) => csvCell(v[c])).join(","));
   }
   return lines.join("\r\n") + "\r\n";

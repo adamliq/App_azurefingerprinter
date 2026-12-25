@@ -469,10 +469,13 @@ test("transfer: JSONL is one session per line; CSV has the key columns and defus
   assert.equal(lines.length, 2);
   assert.equal(JSON.parse(lines[0]).session_id, "a@contoso.com@20261214T100000Z");
   const csv = resultsCsv(openRun.results).trim().split("\r\n");
-  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa,class");
+  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa,class,archetype,archetype_label,archetype_emerging");
   assert.equal(csv.length, 3);
   assert.match(csv[1], /^2026-12-14T10:00:00Z,2026-12-14T11:00:00Z,a@contoso\.com,X,user,OUTLIER,likely_malicious,9,0\.5,0\.4,,OUTLIER session,'=new IP,SIN-001,T1078 Valid Accounts,192\.0\.2\.1; 198\.51\.100\.7,/);
   assert.match(csv[2], /,,normal,0,/);
+  const withArch = resultsCsv([{ ...openRun.results[0], archetype: { id: "N1", label: "user, ROPC", emerging: true } }]).trim().split("\r\n");
+  assert.match(withArch[1], /,N1,"user, ROPC",1$/);
+  assert.match(csv[2], /,,,$/);
   assert.equal(csvCell(-0.5), "-0.5");
   assert.equal(csvCell("-cmd"), "'-cmd");
   assert.equal(csvCell('a,"b"'), '"a,""b"""');
@@ -572,7 +575,7 @@ test("integration: the results CSV carries the top known pattern and the CISA st
   const r = { session_id: "s1", entity: "a@b", kind: "user", types: ["OUTLIER"], start: 0, end: 60, edges: [], signals: [],
     analysis: { verdict: "suspicious", risk_score: 5 }, patterns: [{ name: "Password spray", score: 0.812, confidence: "high" }], cisa: { strength: "weak" } };
   const lines = resultsCsv([r]).trim().split("\r\n");
-  assert.ok(lines[1].includes(",s1,\"Password spray (0.81, high)\",weak"));
+  assert.ok(lines[1].includes(",s1,\"Password spray (0.81, high)\",weak,"));  // class and archetype columns follow
 });
 
 test("classification: class filter, URL state, matrix and CSV column", async () => {
@@ -604,7 +607,7 @@ test("classification: class filter, URL state, matrix and CSV column", async () 
   assert.equal(C.classText(a.class), "Attack · Blocked");
   const { resultsCsv } = await import("../src/app/transfer.js");
   const lines = resultsCsv([a, c]).trim().split("\r\n");
-  assert.ok(lines[0].endsWith(",class") && lines[1].endsWith(",attack/blocked") && lines[2].endsWith(","));
+  assert.ok(lines[0].includes(",class,") && lines[1].includes(",attack/blocked,") && lines[2].endsWith(",,,,")); // the archetype columns follow
   // the graph's intent filter
   const { filterSessions, filterCounts, NO_FILTER, filterIsEmpty } = await import("../src/app/graph.js");
   const rs = [a, b, c].map((r) => ({ ...r, kind: "user", entity: r.session_id, edges: [], signals: [] }));
@@ -693,4 +696,46 @@ test("graph filter: Show in graph keeps the members of one campaign", () => {
   assert.ok(!campFilterEmpty(f) && activeCount(f) === 1);
   assert.deepEqual(filterCampaignSessions(rows, f).map((r) => r.session_id), ["a"]);
   assert.deepEqual(structFilter(f), structFilter(NO_FILTER));
+});
+
+
+// ---- archetypes (entraprint/archetypes.py; src/app/archetypes.js)
+import { archetypeBlock, sectionRows, membersOf as archMembersOf, summaryText, featureRows, pct } from "../src/app/archetypes.js";
+
+test("archetypes: sections, members and the graph filter", () => {
+  const arch = (id, status, extra = {}) => ({ id, status, emerging: status === "new" || status === "grown", label: `label ${id}`, sessions: 2, similarity: null, moved: [], features: [], members: [], members_more: 0, ...extra });
+  const block = { available: true, summary: { emerging: 1, new: 1, grown: 0, vanished: 1, drift: 1 }, baseline: { archetypes: 3, sessions: 10, unassigned: 1 },
+    emerging: [arch("N1", "new", { members: [{ session_id: "x", entity: "e", start: 1, sim: 0.95, types: ["OUTLIER"] }], members_more: 3 })],
+    vanished: [arch("A02", "vanished", { sessions: 0 })],
+    archetypes: [arch("A01", "drift", { similarity: 0.8 }), arch("A02", "vanished", { sessions: 0 }), arch("A03", "stable", { similarity: 0.97 })] };
+  const results = [
+    { session_id: "s1", start: 3, types: [], archetype: { id: "N1", label: "label N1", emerging: true, sim: 0.91 } },
+    { session_id: "s2", start: 2, types: ["OUTLIER"], analysis: { risk_score: 9 }, archetype: { id: "N1", label: "label N1", emerging: true, sim: 0.9 } },
+    { session_id: "s3", start: 1, types: [], archetype: { id: "A01", label: "label A01", emerging: false, sim: 0.7 } },
+    { session_id: "s4", start: 1, types: [], archetype: { id: null, label: "unassigned", emerging: false, sim: 0.2 } },
+  ];
+  const run = { results, x: { archetypes: block } };
+  assert.equal(archetypeBlock(run), block);
+  assert.equal(archetypeBlock({ x: {} }), null);
+  assert.deepEqual(sectionRows(block, "emerging").map((a) => a.id), ["N1"]);
+  assert.deepEqual(sectionRows(block, "vanished").map((a) => a.id), ["A02"]);
+  // drift: every measured archetype, lowest similarity first; the drifting ones marked
+  const d = sectionRows(block, "drift");
+  assert.deepEqual(d.map((a) => [a.id, a.drifting]), [["A01", true], ["A03", false]]);
+  assert.deepEqual(sectionRows({ available: false, note: "old" }, "emerging"), []);
+  // members: the run's sessions in the archetype, anomalies first
+  assert.deepEqual(archMembersOf(run, "N1").rows.map((r) => r.session_id), ["s2", "s1"]);
+  // without per-session archetypes (an anomalies-only report): the block's bounded list and its counter
+  const m = archMembersOf({ results: [{ session_id: "y", types: [] }], x: { archetypes: block } }, "N1");
+  assert.deepEqual([m.rows.map((r) => r.session_id), m.more], [["x"], 3]);
+  assert.match(summaryText(block), /3 archetypes in the baseline .* 1 emerging \(1 new, 0 grown\), 1 vanished, 1 drifting/);
+  assert.equal(summaryText({ available: false, note: "saved before archetypes" }), "saved before archetypes");
+  assert.deepEqual(featureRows({ features: [{ key: "k", base: 0.25, live: 0.75 }, { key: "n", base: null, live: 1 }] }).map((f) => f.delta), [0.5, null]);
+  assert.equal(pct(0.125, 1), "12.5%");
+  assert.equal(pct(null), "–");
+  // the graph: an archetype filter keeps its sessions; the panel counts them, emerging first
+  assert.deepEqual(filterSessions(results, { ...NO_FILTER, archetype: "N1" }).map((r) => r.session_id), ["s1", "s2"]);
+  assert.equal(filterSessions(results, NO_FILTER).length, 4);
+  assert.deepEqual(filterCounts(results.map((r) => ({ ...r, kind: "user", edges: [] }))).archetypes, [["N1", "label N1", 2, true], ["A01", "label A01", 1, false]]);
+  assert.equal(activeCount({ ...NO_FILTER, archetype: "N1" }), 1);
 });

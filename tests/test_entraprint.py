@@ -1255,6 +1255,7 @@ def test_splunk_commands_match_cli(tmp_path):
     braw = [json.dumps(r) for r in iter_records([base])][::-1]  # Splunk returns newest first
     out = _chunked(bin_ / "entraprintbaseline.py", ["baseline=t1"], braw, env, chunk=4000)
     assert len(out) == 1 and out[0]["sessions"] == "710" and out[0]["tuned"] == "1"
+    assert int(out[0]["archetypes"]) >= 5  # archetypes.py: fitted and saved with the baseline
     lraw = [json.dumps(r) for r in iter_records([live])][::-1]
     rows = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1"], lraw, env, chunk=500)
 
@@ -1269,6 +1270,12 @@ def test_splunk_commands_match_cli(tmp_path):
     # the known-pattern library gives the alert rows the same top pattern as the CLI's report
     top = {a["session_id"]: (a.get("patterns") or [{}])[0].get("id") or "" for a in cli}
     assert all(r.get("top_pattern", "") == top[r["session_id"]] for r in rows) and any(top.values())
+    # ... and the same archetype (archetypes.py): "| search archetype_emerging=1" finds the emerging ones
+    arch = {a["session_id"]: a.get("archetype") or {} for a in cli}
+    assert all(r.get("archetype", "") == (arch[r["session_id"]].get("id") or "") for r in rows)
+    assert all(r.get("archetype_emerging", "") == ("" if not arch[r["session_id"]].get("id") else
+                                                   str(int(bool(arch[r["session_id"]].get("emerging"))))) for r in rows)
+    assert any(r.get("archetype_emerging") == "1" and r.get("archetype_label") for r in rows)
     assert len(rows) > 20 and out[0]["outlier_threshold"] == str(
         json.loads((tmp_path / "cli" / "config.json").read_text())["config"]["outlier_threshold"])
 
@@ -1375,6 +1382,7 @@ def test_splunk_two_step_workflow(tmp_path):
     assert {"load", "fingerprint", "embed", "tune", "save"} <= set(steps), steps
     fp = [p for p in bp if p["step"] == "fingerprint"]
     assert fp[0]["total"] == 710 and all(p["done"] <= p["total"] for p in fp)
+    assert "archetypes" in steps and int(b["archetypes"]) >= 5  # archetypes.py: a progress phase of its own
     timing = json.loads(b["timing"])
     assert [s["step"] for s in timing["steps"]] == steps
 
@@ -1535,7 +1543,7 @@ def test_enrich_steps_blocks_and_state_ext(tmp_path):
     state.ext["demo"] = {"a": [1, 2]}
     state.save(tmp_path / "st")
     ext = State.load(tmp_path / "st").ext
-    assert ext["demo"] == {"a": [1, 2]} and set(ext) == {"demo", "ipseen"}
+    assert ext["demo"] == {"a": [1, 2]} and {"demo", "ipseen", "archetypes"} <= set(ext)
 
 
 # ---------------------------------------------------------------- known-pattern library (patterns.py)
@@ -2676,3 +2684,220 @@ def test_classify_outcome_needs_successful_changes_and_a_proven_password():
     for code in (50076, 50055, 50072):
         c = classify_view(_class_view(errs={50126: 3, code: 1}, failures=3))
         assert c["outcome"] == "partial" and str(code) in c["why"][1], code
+# ---------------------------------------------------------------- archetypes (archetypes.py)
+
+def _arch_build(tmp_path, cfg=None):
+    from entraprint.engine import Records
+    from entraprint.parser import iter_records
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = cfg or Config()
+    state = build_baseline(base.aggs(cfg), cfg)
+    return state, live, live.aggs(cfg)
+
+
+def _arch_run(state, live, aggs, learn=False):
+    report = finish(detect(aggs, state, learn=learn, detail=True), Context(state.cfg, state, aggs, live.signins, live.audits,
+                                                                           learn=learn))
+    return report, report["blocks"]["archetypes"]
+
+
+@pytest.fixture(scope="module")
+def arch_run(tmp_path_factory):
+    state, live, aggs = _arch_build(tmp_path_factory.mktemp("arch"))
+    report, blk = _arch_run(state, live, aggs)
+    return state, live, aggs, report, blk
+
+
+def test_archetypes_are_fitted_at_baseline_and_bounded(arch_run):
+    from entraprint import archetypes as ar
+    state, *_ = arch_run
+    m = state.ext["archetypes"]
+    assert m["version"] == ar.MODEL_VERSION and m["sessions"] == len(state.store)
+    archs = m["archetypes"]
+    assert 5 <= len(archs) <= state.cfg.archetype_max
+    assert sum(a["size"] for a in archs) + m["unassigned"] == m["sessions"]
+    assert [a["id"] for a in archs] == [f"A{i:02d}" for i in range(1, len(archs) + 1)]
+    assert all(a["label"] and len(a["sum"]) <= ar.CENTRE_TERMS and len(a["features"]) <= ar.FEATURES_KEEP
+               and len(a["exemplars"]) <= ar.EXEMPLARS for a in archs)
+    labels = {a["label"] for a in archs}
+    assert any(lb.startswith("service principal, client secret") and "svc-monitoring" in lb for lb in labels)
+    assert any(lb.startswith("managed identity") for lb in labels)
+    assert any((a.get("pattern") or {}).get("id") for a in archs)
+
+
+def test_archetypes_emerging_groups_are_the_planted_campaigns(arch_run):
+    state, live, aggs, report, blk = arch_run
+    assert blk["available"] and blk["mode"] == "full" and blk["summary"]["new"] >= 3
+    groups = {r["id"]: r for r in blk["emerging"] if r["status"] == "new"}
+    members = {gid: {m["entity"] for m in r["members"]} for gid, r in groups.items()}
+    # the client-id spray (14 accounts) and the residential-proxy spray (12 source networks) are new behaviour
+    assert any(CLIENT_ID_SPRAYED <= ents for ents in members.values())
+    assert any(len(ents) == 12 and all(e.startswith("probe:") for e in ents) for ents in members.values())
+    n1 = groups["N1"]
+    assert n1["emerging"] and n1["sessions"] >= n1["identities"] >= state.cfg.emerging_min_identities
+    assert n1["pattern"]["id"] and n1["pattern"]["source"] == "live" and n1["anomaly_share"] == 1.0
+    assert n1["label"].startswith("user") and n1["share_base"] == 0.0 and n1["nearest"]["id"].startswith("A")
+    # stable everyday behaviour is not emerging, and nothing vanished on the demo day
+    assert not blk["vanished"] and all(r["status"] in ("stable", "absent", "grown", "drift") for r in blk["archetypes"])
+    s = blk["summary"]
+    assert s["emerging"] == len(blk["emerging"]) and s["new"] + s["grown"] == s["emerging"]
+    assert blk["live"]["sessions"] == report["sessions"] == blk["live"]["assigned"] + blk["live"]["unassigned"] + blk["live"]["emerging"]
+    assert set(blk["caps"]) >= {"emerging_more", "members_cap", "candidates_cap"}
+
+
+def test_archetypes_per_session_key_and_ui_rows(arch_run):
+    from entraprint.uidata import ANOMALY_UI_KEYS, ui_rows
+    state, live, aggs, report, blk = arch_run
+    assert "archetype" in ANOMALY_UI_KEYS
+    assert all("archetype" in r for r in report["results"]) and all("archetype" in a for a in report["anomalies"])
+    by_id = {r["session_id"]: r for r in report["results"]}
+    for g in blk["emerging"]:
+        for m in g["members"]:
+            x = by_id[m["session_id"]]["archetype"]
+            assert x["id"] == g["id"] and x["emerging"] and x["label"] == g["label"]
+    for a in blk["archetypes"]:
+        assert a["sessions"] == sum(1 for r in report["results"] if (r["archetype"] or {}).get("id") == a["id"])
+    rows = list(ui_rows(report, live, 0, "default"))
+    blocks = [json.loads(r["json"]) for r in rows if r["session_id"] == "_x:archetypes"]
+    assert blocks and "block" in blocks[0] and blocks[0]["block"]["summary"] == blk["summary"]
+    json.dumps(blk)  # JSON-ready
+
+
+def test_archetypes_vanished_and_drift(tmp_path):
+    """A baseline archetype whose identity is silent in the live window has vanished; drift is measured
+    for archetypes with enough live sessions."""
+    state, live, aggs = _arch_build(tmp_path)
+    monitor = "sp:2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091"
+    report, blk = _arch_run(state, live, [a for a in aggs if a.entity != monitor])
+    van = [r for r in blk["vanished"] if r["label"].startswith("service principal, client secret")]
+    assert len(van) == 1 and van[0]["sessions"] == 0 and van[0]["expected"] >= state.cfg.vanished_min_expected
+    assert van[0]["exemplars"] and all(e["entity"] == monitor for e in van[0]["exemplars"])
+    measured = [r for r in blk["archetypes"] if r["similarity"] is not None]
+    assert measured and all(r["sessions"] >= state.cfg.drift_min_sessions for r in measured)
+    assert any(r["moved"] for r in measured)
+    # a stricter drift threshold marks them as drift, with the features that moved
+    state.cfg.drift_max_cos = 0.99
+    _, blk2 = _arch_run(state, live, aggs)
+    assert blk2["drift"] and all(r["status"] == "drift" and r["similarity"] < 0.99 for r in blk2["drift"])
+
+
+def test_archetypes_old_baseline_learning_and_round_trip(tmp_path):
+    from entraprint import archetypes as ar
+    from entraprint.engine import State
+    state, live, aggs = _arch_build(tmp_path)
+    state.save(tmp_path / "st")
+    st2 = State.load(tmp_path / "st")
+    assert ar.load_model(st2)["archetypes"][0]["sum"] == ar.load_model(state)["archetypes"][0]["sum"]
+    # a baseline saved before archetypes: the run says so and assigns nothing
+    del st2.ext["archetypes"]
+    report, blk = _arch_run(st2, live, aggs)
+    assert not blk["available"] and "before archetypes" in blk["note"]
+    assert all("archetype" not in r for r in report["results"])
+    # a learning run compares with the archetypes as they were, then fits them (old baseline) ...
+    report, blk = _arch_run(st2, live, aggs, learn=True)
+    assert not blk["available"] and report["learned"] > 0
+    m = st2.ext["archetypes"]
+    assert m["sessions"] == len(st2.store) and m["archetypes"]
+    # ... and a re-run on the same window adds nothing (its sessions are already in the baseline)
+    before = m["sessions"]
+    _, blk = _arch_run(st2, live, aggs, learn=True)
+    assert blk["available"] and st2.ext["archetypes"]["sessions"] == before
+    # a learning run on a baseline with archetypes compares with them first, then folds its clean
+    # sessions in, keeping the archetypes' ids
+    state3, live3, aggs3 = _arch_build(tmp_path / "b")
+    n0, ids0 = state3.ext["archetypes"]["sessions"], [a["id"] for a in state3.ext["archetypes"]["archetypes"]]
+    report3, blk3 = _arch_run(state3, live3, aggs3, learn=True)
+    m3 = state3.ext["archetypes"]
+    assert blk3["summary"]["new"] >= 3
+    assert m3["sessions"] == n0 + report3["learned"] and m3["updated"] == report3["learned"]
+    assert [a["id"] for a in m3["archetypes"]][:len(ids0)] == ids0
+
+
+def test_archetypes_cap_and_pure_python_parity(tmp_path, monkeypatch):
+    from entraprint import vectors
+    state, _, _ = _arch_build(tmp_path, Config(archetype_max=3))
+    m = state.ext["archetypes"]
+    assert len(m["archetypes"]) <= 3 and m["overflow"] > 0
+    # a full set puts a baseline session that fits none into its nearest archetype (counted in overflow);
+    # only a session sharing no dimension with any centre stays unassigned
+    assert sum(a["size"] for a in m["archetypes"]) + m["unassigned"] == m["sessions"]
+    assert m["unassigned"] < m["overflow"] and m["unassigned"] <= 5
+    if vectors.np is None:
+        return
+    blocks = []
+    for i, numpy in enumerate((True, False)):  # the CLI (NumPy) and Splunk (pure Python) give the same block
+        monkeypatch.setattr(vectors, "NUMPY", numpy)
+        s, lv, ag = _arch_build(tmp_path / str(i))
+        blocks.append(json.dumps(_arch_run(s, lv, ag)[1], sort_keys=True))
+    assert blocks[0] == blocks[1]
+
+
+def test_archetypes_ip_scan_mode_places_sessions_only(arch_run):
+    from entraprint.enrich import Context as Ctx
+    state, live, aggs, _, _ = arch_run
+    sel = [a for a in aggs if a.entity in CLIENT_ID_SPRAYED]
+    report = finish(detect(sel, state, detail=True), Ctx(state.cfg, state, sel, live.signins, live.audits, mode="ipscan"))
+    blk = report["blocks"]["archetypes"]
+    assert blk["available"] and blk["mode"] == "ipscan" and not blk["emerging"] and not blk["vanished"] and "IP scan" in blk["note"]
+    assert all("archetype" in r for r in report["results"])
+
+
+def test_archetypes_expected_volume_follows_the_time_of_day(arch_run):
+    """Expected live volume comes from each archetype's hour-of-week profile, not a flat rate: an
+    8-hour off-hours slice of the live day reports no archetype vanished (or grown)."""
+    from entraprint import archetypes as ar
+    state, live, aggs, report, blk = arch_run
+    m = state.ext["archetypes"]
+    assert all(len(a["hist"]) == ar.HOW_BINS and sum(a["hist"]) == a["size"] for a in m["archetypes"])
+    assert blk["baseline"]["profile"] == "hour-of-day"  # the synthetic baseline holds 10 days
+    srt = sorted(aggs, key=lambda a: a.start)
+    t0 = srt[0].start
+    for h in range(0, 22):
+        sl = [a for a in srt if t0 + h * 3600 <= a.start < t0 + (h + 8) * 3600]
+        _, b = _arch_run(state, live, sl)
+        assert not b["vanished"] and not any(r["status"] == "grown" for r in b["emerging"]), (h, b["summary"])
+    # the off-hours slice with the fewest sessions: the everyday user archetype expects few there
+    sl = min(([a for a in srt if t0 + h * 3600 <= a.start < t0 + (h + 8) * 3600] for h in range(0, 16)), key=len)
+    _, b = _arch_run(state, live, sl)
+    a01 = next(r for r in b["archetypes"] if r["id"] == "A01")
+    flat = a01["baseline_sessions"] * b["live"]["hours"] / b["baseline"]["hours"]
+    assert b["live"]["hours"] >= state.cfg.vanished_min_hours and a01["expected"] < flat / 2
+
+
+def test_archetypes_expectation_unit():
+    from entraprint import archetypes as ar
+    day = 86400
+    mon = 4 * day  # 1970-01-05 was a Monday
+    assert ar.how_bin(mon) == 0 and ar.how_bin(mon + 3600 * 25) == 25 and ar.how_bin(mon - 1) == 167
+    # an archetype seen every day 02:00-03:00 for 20 days (hour-of-week profile)
+    a = {"size": 40, "hist": [0] * ar.HOW_BINS}
+    for d in range(20):
+        a["hist"][ar.how_bin(mon + d * day + 2 * 3600 + 60)] += 2
+    model = {"profile": True, "from": mon, "to": mon + 20 * day}
+    night = ar._Expect(model, mon + 21 * day + 1 * 3600, mon + 21 * day + 4 * 3600, 480)
+    day_ = ar._Expect(model, mon + 21 * day + 10 * 3600, mon + 21 * day + 18 * 3600, 480)
+    assert night.kind == "hour-of-week"
+    E, active = night(a)
+    assert 1.5 <= E <= 2.5 and active >= 2.0  # two sessions a night, the busy hour and its neighbours
+    E, active = day_(a)
+    assert E == 0.0 and active == 0.0           # no office-hour volume expected of a nightly job
+    # no profile (a model saved before profiles): the flat rate
+    flat = ar._Expect({"from": mon, "to": mon + 20 * day}, mon, mon + 8 * 3600, 480)
+    assert flat.kind == "flat" and flat({"size": 40, "hist": None}) == (40 * 8 / 480, 8.0)
+
+
+def test_archetypes_feature_counters_are_bounded_while_folding():
+    from entraprint import archetypes as ar
+    a = ar._new_arch("A01")
+    model = {"features": {}, "features_more": 0}
+    for i in range(5000):
+        feats = [f"app:x{i}", f"res:y{i}", "kind:user"]
+        ar._gdf_add(model, feats)
+        ar._fold(a, {1: 1.0}, 1.0, {"session_id": str(i), "entity": "e", "kind": "user", "start": i}, feats)
+        assert len(a["features"]) < ar.TRIM_FACTOR * ar.FEATURES_KEEP
+    ar._tidy(a)
+    assert len(a["features"]) <= ar.FEATURES_KEEP and a["features"]["kind:user"] == 5000 and a["features_more"] > 0
+    assert len(model["features"]) == 10001  # below GLOBAL_FEATURES x TRIM_FACTOR: not trimmed yet

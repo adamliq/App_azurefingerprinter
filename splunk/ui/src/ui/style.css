@@ -375,3 +375,11 @@
 .fp-class-line .fp-class { font-size: 10px; line-height: 15px; }
 .fp-class.stack { display: inline-flex; flex-direction: column; border-radius: 6px; }
 .fp-class.stack .co { border-left: 0; border-top: 1px solid var(--border-strong); }
+/* archetypes (views/archetypes.jsx): status tags shape + word, never colour alone */
+.fp-tag.arch-new { border-color: var(--series-2); border-width: 1.5px; font-weight: 600; }
+.fp-tag.arch-grown { border-color: var(--series-2); border-style: dashed; }
+.fp-tag.arch-vanished { border-style: dotted; color: var(--text-secondary); }
+.fp-tag.arch-drift { border-color: var(--series-1); border-width: 1.5px; }
+.fp-tag.arch-stable, .fp-tag.arch-absent { color: var(--text-secondary); }
+.fp-root .fp-up { color: var(--text-primary); font-weight: 600; }
+.fp-root .fp-down { color: var(--text-secondary); }

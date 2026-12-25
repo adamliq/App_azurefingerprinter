@@ -246,6 +246,25 @@ class Config:
     pattern_top_k: int = 3            # matches kept per session
     # --- Threat IPs (ipstats.py) ----------------------------------------------
     ips_top: int = 200                # non-anomalous IPs listed by sign-ins (every anomalous IP is listed)
+    # --- archetypes (archetypes.py): unsupervised behaviour kinds, emerging / vanished / drift ----
+    archetype_sim: float = 0.6        # a session belongs to an archetype whose centre it is this similar to (cosine)
+    archetype_max: int = 64           # archetypes kept (when full, a baseline session that fits none joins its
+    #                                   nearest, counted in "overflow"; one sharing no dimension stays unassigned)
+    archetype_sample: int = 5000      # baseline sessions the centres are fitted on (hashed sample); all are assigned
+    emerging_weak_sim: float = 0.7    # a live session less similar than this to its archetype may start a new one
+    emerging_link: float = 0.9        # such sessions this similar to each other form one emerging group
+    emerging_min_sessions: int = 3    # an emerging group needs this many sessions...
+    emerging_min_identities: int = 3  #   ... from this many identities
+    emerging_growth: float = 3.0      # a baseline archetype with >= this x its expected live sessions grew...
+    emerging_z: float = 3.0           #   ... and (observed - expected) / sqrt(expected + 1) >= this
+    vanished_min_expected: float = 5.0  # vanished: at least this many live sessions expected (from the
+    #                                     archetype's baseline sessions by hour of week / of day: a night window
+    #                                     does not expect office-hour volume)...
+    vanished_max_ratio: float = 0.2   #   ... and at most this share of them seen...
+    vanished_min_hours: float = 4.0   #   ... in a live window at least this long...
+    vanished_min_active_hours: float = 2.0  # ... covering at least this many of the archetype's active hours
+    drift_min_sessions: int = 5       # drift is measured for archetypes with this many live sessions:
+    drift_max_cos: float = 0.9        #   live centre less similar than this to the baseline centre = drift
 
     def to_dict(self) -> dict:
         return asdict(self)

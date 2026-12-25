@@ -176,6 +176,8 @@ def anomaly_row(a: dict) -> dict:
         **class_fields(a.get("class")),
         "start": _iso(a["start"]),
         "end": _iso(a["end"]),
+        # the session's archetype (archetypes.py): "| search archetype_emerging=1" lists the emerging ones
+        **_archetype_fields(a.get("archetype")),
     }
 
 
@@ -184,6 +186,12 @@ def class_fields(c: dict | None) -> dict:
     c = c or {}
     return {"class_intent": c.get("intent"), "class_outcome": c.get("outcome"), "class_rule": c.get("rule"),
             "class_confidence": c.get("confidence"), "class_why": list(c.get("why") or ())}
+
+
+def _archetype_fields(x: dict | None) -> dict:
+    x = x or {}
+    return {"archetype": x.get("id"), "archetype_label": x.get("label") if x.get("id") else None,
+            "archetype_emerging": (1 if x.get("emerging") else 0) if x.get("id") else None}
 
 
 def _user(cmd) -> str:
@@ -292,6 +300,7 @@ class EntraprintBaselineCommand(_Collecting):
         self.prog.step("save", "Saving the baseline on the search head")
         save_state(state, d)
         row.update({"path": str(d), "seconds": round(time.time() - t0, 1)})
+        row["archetypes"] = len((state.ext.get("archetypes") or {}).get("archetypes") or [])  # archetypes.py
         yield row
 
 
@@ -728,7 +737,8 @@ class EntraprintStateCommand(GeneratingCommand):
                "records": records.records, "added": added, "before": before, "sessions": len(state.store),
                "identities": len({m["entity"] for m in state.store.meta}),
                "outlier_threshold": state.cfg.outlier_threshold, "cluster_threshold": state.cfg.cluster_threshold,
-               "seconds": round(time.time() - t0, 1), "timing": json.dumps(prog.summary())}
+               "seconds": round(time.time() - t0, 1), "timing": json.dumps(prog.summary()),
+               "archetypes": len((state.ext.get("archetypes") or {}).get("archetypes") or [])}
 
     def _detect(self):
         prog = progress_to_log("detect")

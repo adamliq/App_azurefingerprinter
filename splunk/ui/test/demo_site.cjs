@@ -90,6 +90,43 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   check("family filter", (await page.$$eval("[data-testid=pattern-library] tbody tr", (rs) => rs.every((r) => /benign/.test(r.textContent)))));
   await page.locator("main .fp-seg button", { hasText: "All" }).click();
   await shot("patterns");
+  // archetypes (entraprint/archetypes.py): the Patterns tab's Emerging, Vanished and Drift sections
+  {
+    await page.waitForSelector("[data-testid=archetypes-emerging] tbody tr");
+    const em = await page.$$eval("[data-testid=archetypes-emerging] tbody tr", (rs) => rs.map((r) => [...r.querySelectorAll("td")].map((td) => td.textContent.trim())));
+    check("emerging archetypes: new groups with label, sessions, share and nearest pattern",
+      em.length >= 3 && em.every((r) => /new behaviour|grown/.test(r[1])) && em.some((r) => /^N1 /.test(r[0]) && Number(r[2]) >= 3 && /→/.test(r[5]) && /spray/i.test(r[6])),
+      JSON.stringify(em[0]));
+    check("vanished section shows its table or why it is empty", (await page.locator("[data-testid=archetypes-vanished], [data-testid=archetypes-vanished-empty]").count()) === 1);
+    check("drift section lists the measured archetypes", (await page.locator("[data-testid=archetypes-drift] tbody tr").count()) >= 1);
+    await page.locator("[data-testid=archetypes-emerging] tbody tr", { hasText: "N1 " }).click();
+    await page.waitForSelector("[data-testid=archetype-detail]");
+    const ns = await page.locator("[data-testid=archetype-sessions] tbody tr.clickable").count();
+    check("an archetype lists its sessions and its top features", ns >= 3 && (await page.locator("[data-testid=archetype-features] tbody tr").count()) >= 3
+      && /Nearest pattern/.test(await page.textContent("[data-testid=archetype-detail]")), `${ns} sessions`);
+    await page.locator("[data-testid=archetype-sessions] tbody tr.clickable").first().click();
+    const sa = "section[data-section=emerging] [data-testid=session-archetype]";
+    await page.waitForSelector(sa);
+    check("the session panel shows the archetype", /^N1 .*emerging/.test(await page.textContent(sa)), await page.textContent(sa));
+    await page.locator("section[data-section=emerging]").scrollIntoViewIfNeeded();
+    await shot("archetypes-emerging");
+    await page.locator("[data-testid=archetypes-drift] tbody tr").first().click();
+    await page.waitForSelector("[data-testid=archetype-moved] tbody tr");
+    check("drift shows the centre similarity and the features that moved", (await page.locator("[data-testid=archetype-moved] tbody tr").count()) >= 1
+      && /Centre similarity/.test(await page.textContent("section[data-section=drift]")));
+    await page.locator("section[data-section=drift]").scrollIntoViewIfNeeded();
+    await shot("archetypes-drift");
+    await page.locator("[data-testid=archetypes-emerging] tbody tr", { hasText: "N1 " }).click();
+    await page.locator("section[data-section=emerging] [data-testid=archetype-graph]").click();
+    await page.waitForSelector("select[aria-label=Archetype]");
+    await idle();
+    await page.waitForTimeout(800);
+    const gs = await page.textContent(".fp-gf-status").catch(() => "");
+    check("Show in graph narrows the graph to the archetype's sessions", (await page.inputValue("select[aria-label=Archetype]")) === "N1"
+      && new RegExp(`\\b${em.find((r) => /^N1 /.test(r[0]))[2]} of 129 sessions match`).test(gs), gs);
+    await shot("archetypes-graph");
+    await tab("Patterns");
+  }
   await tab("Anomalies");
   {
     // CISA ARTEX indicators: the type filter, the badge, the session block and its rule link
@@ -159,7 +196,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const cfile = path.join(OUT, `classes-${cdl.suggestedFilename()}`);
     await cdl.saveAs(cfile);
     const clines = fs.readFileSync(cfile, "utf8").trim().split("\r\n");
-    check("Export CSV has the class column", clines[0].endsWith(",class") && clines.length - 1 === ch.length && clines.slice(1).every((l) => l.endsWith("/partial")), clines[1]);
+    check("Export CSV has the class column", clines[0].split(",").includes("class") && clines.length - 1 === ch.length && clines.slice(1).every((l) => /,[a-z_]+\/partial,/.test(l)), clines[1]);
     await page.locator("[data-testid=class-filter] button").click();
     check("clearing the class filter shows every anomaly again", (await anRows().count()) === 72 && /#anomalies$/.test(page.url()));
     // the All sessions matrix: workloads doing their job are automation / succeeded
@@ -674,6 +711,10 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const csv = await save("CSV");
     const rows = csv.text.trim().split("\r\n");
     check("export CSV (one row per session, key columns)", rows.length === 130 && rows[0].includes(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
+    // the archetype columns (archetypes.py): id, label, emerging 1 / 0 - the planted sprays are emerging N groups
+    const emergingRows = rows.filter((r) => /,N\d+,"?[^,]*.*,1$/.test(r));
+    check("export CSV carries the archetype columns", rows[0].endsWith(",archetype,archetype_label,archetype_emerging") && emergingRows.length >= 14
+      && rows.slice(1).some((r) => /,A\d\d,.*,0$/.test(r)), `${emergingRows.length} rows of emerging archetypes`);
     const bl = JSON.parse((await save("Baseline JSON")).text);
     check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === 710 && bl.sessions.length === 710, `${bl.sessions.length} sessions`);
     const cf = await save("Config JSON");
@@ -792,6 +833,10 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   if (!(await page.$("[data-testid=pattern-definition]"))) await page.locator("[data-testid=pattern-library] tbody tr", { hasText: "Device-code phishing" }).click();
   await page.waitForSelector("[data-testid=pattern-sessions] tbody tr");
   await shot("patterns-dark");
+  await page.locator("[data-testid=archetypes-emerging] tbody tr", { hasText: "N1 " }).click();
+  await page.waitForSelector("[data-testid=archetype-sessions] tbody tr");
+  await page.locator("section[data-section=emerging]").scrollIntoViewIfNeeded();
+  await shot("archetypes-emerging-dark");
   await tab("Threat IPs");
   await page.waitForTimeout(800);
   await shot("threat-ips-dark");
