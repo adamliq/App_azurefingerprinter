@@ -810,8 +810,10 @@ def analyse(report: dict, ctx: Context, obs: dict) -> dict:
 @step("post", "archetypes")
 def archetypes_step(report: dict, ctx: Context) -> None:
     obs = getattr(ctx.state, "_archetype_obs", None) if ctx.state is not None else None
-    if obs is not None and len(obs["fps"]) != report.get("sessions"):
-        obs = None  # left by another detect call: not this report's sessions
+    if obs is not None:
+        ids = {fp.session_id for fp in obs["fps"]}
+        if len(obs["fps"]) != report.get("sessions") or any(a["session_id"] not in ids for a in report.get("anomalies") or ()):
+            obs = None  # left by another detect call: not this report's sessions
     if obs is None:
         if ctx.state is None:
             return  # an IP scan without a baseline: nothing to compare with
