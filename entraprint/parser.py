@@ -88,6 +88,7 @@ class SignIn:
     transfer: str = ""       # originalTransferMethod: deviceCodeFlow | authenticationTransfer | none
     agent_type: str = ""     # agent.agentType for Entra Agent ID sign-ins
     cisa: str = ""           # CISA rule indicator ids of the raw record (cisa.py), never the matched text
+    user_id: str = ""        # users: the object id (userId), for the page's search box
 
     @property
     def validation(self) -> str:
@@ -279,6 +280,7 @@ def record_to_signin(rec: dict, cisa=True) -> SignIn | None:
         transfer=p.get("originalTransferMethod") or "",
         agent_type=(agent.get("agentType") or "") if agent.get("agentType") not in (None, "notAgentic") else "",
         cisa=_cisa.record_ids(_cisa.matcher(cisa), rec, "aad_signin") if cisa else "",
+        user_id=(p.get("userId") or "") if kind == "user" else "",
     )
 
 

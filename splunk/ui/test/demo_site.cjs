@@ -118,6 +118,94 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       `${dl.suggestedFilename()} ${w} × ${h} px, ${(png.length / 1048576).toFixed(1)} MB`);
   }
 
+  {
+    // the header search box: "/" focuses it, Enter searches the open run, Escape clears
+    await page.locator("main").click({ position: { x: 5, y: 5 } });
+    await page.keyboard.press("/");
+    check("search box: / focuses it", await page.evaluate(() => document.activeElement?.dataset?.testid === "search-box"));
+    await page.keyboard.type("192.0.2.140");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("[data-testid=search-view]");
+    const total = Number(await page.getAttribute("[data-search-total]", "data-search-total"));
+    const main = (await page.textContent("main")).replace(/\s+/g, " ");
+    check("search an address: its sessions with verdicts, and its /24", total >= 5 && /Likely malicious/.test(main) && /Same \/24: 192\.0\.2\.0\/24/.test(main)
+      && (await page.evaluate(() => location.hash)) === "#search?q=192.0.2.140", `${total} sessions`);
+    await page.waitForSelector("text=Triage (heuristic)");
+    check("search: a result opens in the session panel", /Key signals/.test(await page.textContent("main")));
+    await shot("search");
+    // a range lists each address seen in it
+    await page.fill("[data-testid=search-box]", "192.0.2.160/30");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: 192.0.2.160/30");
+    const rangeTotal = Number(await page.getAttribute("[data-search-total]", "data-search-total"));
+    check("search a CIDR range", rangeTotal >= 4 && /Addresses of the range in the run \(4\)/.test(await page.textContent("main")), `${rangeTotal} sessions`);
+    // an identity by display name, and a service principal by part of its id
+    await page.fill("[data-testid=search-box]", "jane.citizen");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: jane.citizen");
+    check("search an identity", Number(await page.getAttribute("[data-search-total]", "data-search-total")) >= 1 && /UPN/.test(await page.textContent("main")));
+    await page.fill("[data-testid=search-box]", "Key Vault");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: Key Vault");
+    check("search an application", Number(await page.getAttribute("[data-search-total]", "data-search-total")) >= 1 && /application|resource/.test(await page.textContent("main")));
+    // a bad range is refused inline, and Escape clears the box
+    await page.fill("[data-testid=search-box]", "10.0.0.0/4");
+    await page.press("[data-testid=search-box]", "Enter");
+    check("search: a too-broad range is refused inline", /too broad/.test(await page.textContent("[data-testid=search-box-error]")));
+    await page.press("[data-testid=search-box]", "Escape");
+    check("search: Escape clears", (await page.inputValue("[data-testid=search-box]")) === "");
+    // show in graph: the graph opens filtered on the address
+    await page.fill("[data-testid=search-box]", "192.0.2.140");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: 192.0.2.140");
+    await page.getByRole("button", { name: "Show in graph" }).click();
+    await idle();
+    await page.waitForSelector(".fp-graph canvas");
+    const gtext = await page.inputValue("input[placeholder='e.g. 192.0.2. or Graph']").catch(() => "");
+    check("search: show in graph (text filter)", gtext === "192.0.2.140", gtext);
+    // scan this IP: the IP scan tab, filled in; the demo answers the scans it holds
+    await page.fill("[data-testid=search-box]", "192.0.2.140");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("text=Search: 192.0.2.140");
+    await page.getByRole("button", { name: "Scan this IP" }).click();
+    check("search: scan this IP opens the IP scan tab filled in", (await page.inputValue("[data-testid=ipscan-input]")) === "192.0.2.140");
+    await page.fill("[data-testid=ipscan-input]", "192.0.2.140, 10.0.0.0/8");
+    check("IP scan: a too-broad range is refused", /too broad/.test(await page.textContent("[data-testid=ipscan-error]")));
+    const demoList = await page.locator("[data-testid=demo-scans] li").allTextContents();
+    check("IP scan: the demo lists its scans one per line, each with or without the baseline",
+      demoList.length >= 3 && demoList.every((t) => /(with the baseline|without a baseline)$/.test(t.trim())) && demoList[0].startsWith("192.0.2.140, 192.0.2.160/30"), demoList.join(" | "));
+    await page.fill("[data-testid=ipscan-input]", "192.0.2.140, 192.0.2.160/30");
+    await page.getByRole("button", { name: "Scan IP" }).click();
+    await idle();
+    await page.waitForSelector("text=Per target");
+    const ipv = await page.getAttribute("[data-ipverdict]", "data-ipverdict");
+    const banner = (await page.textContent("[data-testid=target-banner]")).replace(/\s+/g, " ");
+    const perTarget = await page.locator(".fp-card:has-text('Per target') .fp-table").first().locator("tbody tr").count();
+    check("IP scan of several targets: combined verdict, banner, a row per target and per address",
+      ipv === "likely_malicious" && /Targeted scan: 192\.0\.2\.140, 192\.0\.2\.160\/30/.test(banner) && perTarget === 2 && /Addresses seen \(5\)/.test(await page.textContent("main")), `${ipv}, ${perTarget} targets | ${banner.slice(0, 120)}`);
+    await page.locator(".fp-table tbody tr.clickable").first().click();
+    check("IP scan of several targets: session detail lists the sign-ins from them", /Sign-ins from/.test(await page.textContent(".fp-ipsession"))
+      && !/Only in the session's longer edge list/.test(await page.textContent(".fp-ipsession")));
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot("ipscan-multi");
+    await page.getByRole("button", { name: "Open in Overview & Anomalies" }).click();
+    await idle();
+    await page.waitForSelector(".fp-tiles");
+    check("the scan opened as the run keeps the targeted-scan banner", await page.isVisible("[data-testid=target-banner]"));
+    // without a baseline: the banner says what is not available
+    await tab("IP scan");
+    await page.fill("[data-testid=ipscan-input]", "192.0.2.160/30");
+    await page.getByLabel("without a baseline").check();
+    await page.getByRole("button", { name: "Scan IP" }).click();
+    await idle();
+    await page.waitForSelector("[data-testid=target-banner-nobaseline]");
+    check("IP scan of a range without a baseline", /No baseline/.test(await page.textContent("[data-testid=target-banner]")) && (await page.getAttribute("[data-ipverdict]", "data-ipverdict")) !== null);
+    // back to the demo run for the rest
+    await tab("Data & baseline");
+    await page.goto(URL);
+    await page.waitForSelector(".fp-tiles", { timeout: 60000 });
+  }
+
 
   await tab("Embedding map");
   await idle();
@@ -241,8 +329,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.fill(".fp-ips input[type=search]", tlIp);
     await page.locator(".fp-ips .fp-table tbody tr").first().click();
     await page.getByRole("dialog").getByRole("button", { name: "Scan this IP" }).click();
-    await page.waitForSelector("text=Scan one IP address");
-    check("Scan this IP: pre-fills the IP scan tab", (await page.inputValue("main input.fp-mono")) === tlIp);
+    await page.waitForSelector("[data-testid=ipscan-input]");
+    check("Scan this IP: pre-fills the IP scan tab", (await page.inputValue("[data-testid=ipscan-input]")) === tlIp);
+    await page.locator("input[name=ipcmp]").first().check();   // the demo's Threat IPs scans are with the baseline
     await page.getByRole("button", { name: "Scan IP" }).click();
     await page.waitForSelector("[data-ipverdict]");
     await page.waitForTimeout(600);
@@ -294,6 +383,11 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   check("Threat IPs drawer in dark", (await page.getByRole("dialog").count()) === 1);
   await shot("threat-ips-drawer-dark");
   await page.keyboard.press("Escape");
+  await page.fill("[data-testid=search-box]", "192.0.2.160/30");
+  await page.press("[data-testid=search-box]", "Enter");
+  await page.waitForSelector("[data-testid=search-view]");
+  await page.waitForTimeout(500);
+  await shot("search-dark");
 
   check("no page errors", !errors.length, errors.join(" | "));
   await browser.close();

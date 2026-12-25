@@ -48,7 +48,8 @@ from . import datasets
 from .enrich import Context, finish
 from .config import Config
 from .engine import Records, State, build_baseline, detect, extend_baseline, tune as tune_state
-from .ipscan import normalise_ip, scan as ip_scan
+from .ipscan import scan as ip_scan
+from .target import Target, TargetError
 from .progress import stderr as progress_to_log
 from .uidata import BLOCK_PART, state_info, state_sessions, state_tune, ui_rows
 from .vectors import SparseRows, f32
@@ -361,25 +362,29 @@ class EntraprintCollectCommand(_Collecting):
                "identities": summ["identities"], "json": json.dumps(summ)}
 
 
-def _ip(v: str) -> str:
+def _target(v: str) -> Target:
+    """ip=: one address, or up to 16 addresses and CIDR ranges separated by commas."""
     try:
-        return normalise_ip(v)
-    except ValueError as e:
-        raise ValueError(f"ip={v!r} is not an IPv4 or IPv6 address") from e
+        return Target.parse(v)
+    except TargetError as e:
+        raise ValueError(f"ip: {e}") from e
 
 
 @Configuration(requires_preop=False, run_in_preview=False)
 class EntraprintIpscanCommand(_Collecting):
     progress_op = "ipscan"
 
-    """Scan one IP address: every session with a sign-in from it, with or without a baseline.
+    """Scan one IP address, or up to 16 addresses and CIDR ranges: every session with a sign-in
+    from them, with or without a baseline.
 
     ##Syntax
-    entraprintipscan ip=<ip> [compare=<bool>] [baseline=<string>]
+    entraprintipscan ip=<ip>[,<ip or cidr>...] [compare=<bool>] [baseline=<string>]
 
     ##Description
     Cuts the search's Entra ID records into sessions and keeps those with a sign-in from ip,
-    whole. Returns a row session_id="_ipscan" with the IP's profile (identities, outcomes,
+    whole. ip is one address, or up to 16 addresses and ranges (IPv4 /16 or narrower, IPv6 /48
+    or narrower) separated by commas; several give a combined verdict and a breakdown per range
+    and per address seen. Returns a row session_id="_ipscan" with the IP's profile (identities, outcomes,
     error codes, apps, clients, networks, locations), its findings and verdict, and every
     session triaged. compare=t (the default) also scores the sessions against <baseline>
     (OUTLIER, CLUSTER, nearest baseline sessions) and adds the rows of entraprintdetect
@@ -394,7 +399,8 @@ class EntraprintIpscanCommand(_Collecting):
     match_cisa = EntraprintDetectCommand.match_cisa
 
     def work(self, records, skipped):
-        ip = _ip(self.ip)
+        target = _target(self.ip)
+        ip = target.label
         state = None
         if self.compare:
             d = state_dir(self.baseline)
@@ -404,7 +410,7 @@ class EntraprintIpscanCommand(_Collecting):
             state = State.load(d)
         cfg = state.cfg if state is not None else _baseline_cfg(self.baseline)
         aggs = records.aggs(cfg, self.prog)
-        out = ip_scan(aggs, records.signins, ip, state, cfg, self.prog, audits=records.audits)
+        out = ip_scan(aggs, records.signins, target, state, cfg, self.prog, audits=records.audits)
         si = self.metadata.searchinfo
         head = {**out["scan"], "baseline": self.baseline if state is not None else None, "records": records.records,
                 "skipped": skipped, "at": time.time(),
@@ -415,7 +421,8 @@ class EntraprintIpscanCommand(_Collecting):
         if out["report"] is not None:
             self.prog.step("output", f"Returning {out['report']['sessions']:,} sessions to the page")
             report = finish(out["report"], Context(state.cfg, state, out.get("aggs") or [], records.signins,
-                                                   records.audits, self.prog, mode="ipscan", target={"ip": ip}))
+                                                   records.audits, self.prog, mode="ipscan",
+                                                   target={"ip": ip, "cidrs": list(target.cidrs)}))
             rows = list(ui_rows(report, records, skipped, self.baseline, {"source": head["source"], "ip": ip}))
         head["timing"] = self.prog.summary()
         first = {"_time": head["at"], "session_id": "_ipscan", "ip": ip, "verdict": head["verdict"],

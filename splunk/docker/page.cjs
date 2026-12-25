@@ -229,8 +229,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("Threat IPs drawer: Esc closes it", (await page.getByRole("dialog").count()) === 0);
   await page.locator(".fp-ips .fp-table tbody tr").first().click();
   await page.getByRole("dialog").getByRole("button", { name: "Scan this IP" }).click();
-  await page.waitForSelector("text=Scan one IP address");
-  check("Scan this IP: pre-fills the IP scan tab", (await page.getByLabel("IP address").inputValue()) === "192.0.2.150");
+  await page.waitForSelector("[data-testid=ipscan-input]");
+  check("Scan this IP: pre-fills the IP scan tab", (await page.inputValue("[data-testid=ipscan-input]")) === "192.0.2.150");
   await tab("Threat IPs");
   await page.fill(".fp-ips input[type=search]", "192.0.2.150");
   await page.locator(".fp-ips .fp-table tbody tr").first().click();
@@ -382,6 +382,44 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await page.waitForSelector(".fp-tiles", { timeout: 30000 });
   const runTiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
   check("the IP's sessions open as the current run", Number(runTiles["Sessions analysed"]) === rows1, JSON.stringify(runTiles));
+
+  // IP scan of several addresses and ranges (entraprintipscan ip="a,b/30"): the cidrmatch subsearch,
+  // a combined verdict, the targeted-scan banner and a row per target and per address
+  await tab("IP scan");
+  await page.fill("[data-testid=ipscan-input]", "192.0.2.140, 192.0.2.160/30");
+  check("IP scan: a too-broad range is refused before searching", await (async () => {
+    await page.fill("[data-testid=ipscan-input]", "192.0.2.140, 10.0.0.0/8");
+    const bad = /too broad/.test(await page.textContent("[data-testid=ipscan-error]"));
+    await page.fill("[data-testid=ipscan-input]", "192.0.2.140, 192.0.2.160/30");
+    return bad;
+  })());
+  await page.getByLabel(/with the baseline/).check();
+  await page.getByRole("button", { name: "Scan IP" }).click();
+  await watch("ipscan-multi");
+  await page.waitForSelector("text=Per target", { timeout: 60000 });
+  const vm = await page.getAttribute("[data-ipverdict]", "data-ipverdict").catch(() => null);
+  const bm = (await page.textContent("[data-testid=target-banner]")).replace(/\s+/g, " ");
+  const tm = await page.locator(".fp-card:has-text('Per target') .fp-table").first().locator("tbody tr").count();
+  check("IP scan of several targets (combined verdict, banner, per target, per address)", vm === "likely_malicious" && /Targeted scan: 192\.0\.2\.140, 192\.0\.2\.160\/30/.test(bm) && tm === 2
+    && /Addresses seen \(5\)/.test(await page.textContent("main")), `${vm}, ${tm} targets`);
+  await page.locator(".fp-table tbody tr.clickable").first().click();
+  check("IP scan of several targets: session detail lists the sign-ins from the target ranges", /Sign-ins from/.test(await page.textContent(".fp-ipsession"))
+    && !/Only in the session's longer edge list/.test(await page.textContent(".fp-ipsession")));
+  await shot("ipscan-multi");
+
+  // the header search box over the open run: "/" focuses it, Enter searches, the /24, raw events link, scan this IP
+  await tab("Overview");
+  await page.locator("main").click({ position: { x: 5, y: 5 } });
+  await page.keyboard.press("/");
+  await page.keyboard.type("192.0.2.140");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("[data-testid=search-view]");
+  const st = Number(await page.getAttribute("[data-search-total]", "data-search-total"));
+  const rawHref = await page.getAttribute("a:has-text('Raw events in Search')", "href").catch(() => null);
+  check("search box: an address in the open run, its /24 and the raw events link", st > 0 && /Same \/24/.test(await page.textContent("main")) && /search\?q=/.test(rawHref || ""), `${st} sessions, ${rawHref}`);
+  await shot("search");
+  await page.getByRole("button", { name: "Scan this IP" }).click();
+  check("search box: Scan this IP fills the IP scan tab", (await page.inputValue("[data-testid=ipscan-input]")) === "192.0.2.140");
 
   // dark mode
   await page.click("button[title='Toggle light/dark']");

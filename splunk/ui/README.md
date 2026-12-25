@@ -24,12 +24,15 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `patterns` | the last run's block `run.x.patterns` (the `_x:patterns` row of `entraprintdetect output=ui` / `entraprintstate action=detect`); without a run, `\| entraprintstate action=patterns` (the library, no counts). `src/app/patterns.js` derives the library rows, a pattern's sessions (`run.results[].patterns`) and its definition's lines; `views/patterns.jsx` is the tab, `PatternMatches` in `components.jsx` the session panel's list |
 | CISA ARTEX indicators | no search of its own: `entraprintstate action=info` (`status().cisa`: the table and whether matching is on), the run's `_x:cisa` row (`run.x.cisa`: the report block) and each session's `cisa`, from `action=detect`; `src/ui/cisa.jsx` (badge, session block, IP scan entry, Settings card), `src/app/cisa.js` (filter and text helpers) |
 | Threat IPs (`run.x.ips`) | no call: the `ips` block of the last run (`_x:ips` rows, joined from parts by `buildRun`); the table's filters, re-binning and CSV are `src/app/ips.js`, the charts `src/ui/ipcharts.js`, the metrics and time lapse `src/ui/iptl.jsx` (also in the IP scan result) |
+| `ipScan` with several targets or a range | `ipScanTargetsSpl`: the subsearch starts from raw terms (`prefilterTerms` in `src/app/target.js`: `"a.b.c.d"`, `TERM(a.b.c.*)`, `TERM(a.b.*)`; none for an IPv6 range), `spath`s the sign-in IP and keeps it with `cidrmatch`, then `entraprintipscan ip="<cidrs>"`; `parseTargets` validates first (the grammar of `entraprint/target.py`); the demo answers the scans `data.json` holds (`DemoEngine.m_ipScan`) |
+| (search box) | no call: `src/app/lookup.js` looks the query up in the open run (`engine.run`), `src/ui/views/search.jsx` shows it; the raw-events link is `rawSearch` (a Splunk Search URL) |
 | `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions`; the graph's filters are `filterSessions` and `buildGraph`'s `filter` (`src/app/graph.js`); its image export is `src/ui/graphExport.js` (`@sigma/export-image`, drawn with `devicePixelRatio` raised to the chosen scale) |
 
 | Path | What |
 |---|---|
 | `src/ui/` | the page: `main.jsx` (mounts on the page template or the classic dashboard), `app.jsx` (header, tabs, progress, toasts), `components.jsx` (tables, verdicts, the session panel), `charts.jsx`, `views/*.jsx` (one per tab), `signals.js` (labels of entraprint's signal kinds), `style.css` |
 | `src/app/engine.js` | the engine calls, as Splunk searches |
+| `src/app/target.js`, `src/app/lookup.js` | the IP scan's target grammar and SPL terms; the header search box's lookup over the open run |
 | `src/app/demo.js` | the engine of the static demo (`window.ENTRAPRINT_DEMO`): the same calls, answered from the `data.json` that `entraprint demo-site` writes |
 | `src/app/graph.js` | identity → session → IP / application graph, ForceAtlas2 and column layouts |
 | `src/app/patterns.js` | the known-pattern library's rows, sessions and definitions for the Patterns tab |

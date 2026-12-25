@@ -35,6 +35,7 @@ STEP_MODULES: tuple[str, ...] = (
     "patternrun",      # known-pattern library (PRE: the analyst reads the top attack pattern)
     "cisa_report",
     "ipstats",
+    "lookup",
 )
 
 
@@ -48,7 +49,7 @@ class Context:
     audits: list = field(default_factory=list)    # parser.AuditEvent of the analysed records
     prog: Any = None               # progress.Progress or None
     mode: str = "full"             # "full" (a whole window) | "ipscan" (sessions from one IP)
-    target: dict | None = None     # mode "ipscan": {"ip": ...}
+    target: dict | None = None     # mode "ipscan": {"ip": label, "cidrs": [...]} (target.Target)
     learn: bool = False            # the run folds clean sessions into the baseline
     data: dict = field(default_factory=dict)      # scratch space shared between steps
 

@@ -25,7 +25,7 @@ A PRE step, so the analyst reads what it adds:
 
 Records are counted from the parsed sign-ins and audit events the path has (the context's
 signins / audits); in an IP scan (``ctx.mode == "ipscan"``) only the records from the scanned
-address (``ctx.target["ip"]``) count, since the context holds the whole window. A path without
+address (``ctx.target["ip"]``, or any of ``ctx.target["cidrs"]`` in a scan of several) count, since the context holds the whole window. A path without
 records (the CLI's detect on aggregates) counts from the sessions. Indicator values in the block are the rule's public indicators, for hit ids only;
 the matched log text is never kept.
 """
@@ -69,9 +69,18 @@ def block(report: dict, ctx) -> dict:
     rec_signins = rec_audits = 0
     cat_records: Counter = Counter()
     # an IP scan's context holds every record of the window: count only the scanned IP's records
-    target = (ctx.target or {}).get("ip") if ctx.mode == "ipscan" else None
+    # (several addresses and ranges: ``ctx.target["cidrs"]``, any of them)
+    t = (ctx.target or {}) if ctx.mode == "ipscan" else {}
+    target = t.get("ip")
     if target:
         from .ipscan import _same
+        if t.get("cidrs"):
+            from .target import Target
+            _tgt = Target.parse(list(t["cidrs"]))
+            if not _tgt.single:
+                _same = lambda a, _ip: _tgt.contains(a)  # noqa: E731
+            else:
+                target = _tgt.single
     if ctx.signins or ctx.audits:
         for kind, xs in (("signin", ctx.signins), ("audit", ctx.audits)):
             for x in xs:

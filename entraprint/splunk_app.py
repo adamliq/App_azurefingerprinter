@@ -212,11 +212,13 @@ related = entraprintbaseline entraprintdetect
 
 [entraprintipscan-command]
 syntax = entraprintipscan ip=<string> (compare=<bool>)? (baseline=<string>)?
-shortdesc = Scans one IP address: every Entra ID session with a sign-in from it, with or without a baseline.
-description = Returns a row (session_id=_ipscan) with the IP's profile, findings, verdict and every session from it triaged. compare=t (the default) also scores the sessions against the baseline and adds entraprintdetect output=ui rows; compare=f needs no baseline.
+shortdesc = Scans one IP address, or up to 16 addresses and CIDR ranges: every Entra ID session with a sign-in from them, with or without a baseline.
+description = Returns a row (session_id=_ipscan) with the IP's profile, findings, verdict and every session from it triaged. compare=t (the default) also scores the sessions against the baseline and adds entraprintdetect output=ui rows; compare=f needs no baseline. ip= takes one address, or up to 16 addresses and ranges separated by commas (IPv4 /16 or narrower, IPv6 /48 or narrower); several add a combined verdict and a breakdown per range and per address seen.
 usage = public
 example1 = `entraprint_base` earliest=-7d | fields _raw | entraprintipscan ip=$ip$ compare=f
 comment1 = What the address in the dashboard token $ip$ did in the last 7 days, without a baseline (the page also searches only the identities that used it first).
+example2 = `entraprint_base` earliest=-7d | fields _raw | entraprintipscan ip="192.0.2.160/30,192.0.2.140" compare=f
+comment2 = Four addresses of a range and one more, with a combined verdict and a row per address seen.
 related = entraprintdetect entraprintcollect
 """
 
@@ -240,6 +242,8 @@ ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "
                   "cisa_c261455",
                   "cisa_report",
                   "ipstats",
+                  "lookup",
+                  "target",
                   )
 ENGINE_MODULES += ("patterns", "patternrun")    # known-pattern library
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
@@ -567,7 +571,11 @@ Search Splunk runs `entraprintcollect purpose=baseline|live`, which keeps the pa
 for your Splunk user in $SPLUNK_HOME/var/lib/entraprint/.datasets/. The next step reads them,
 so building, analysing again with other thresholds ("Re-score") or appending does not search
 Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: every session
-with a sign-in from one IP, with or without the baseline. The graph has filters (session type,
+with a sign-in from one IP, with or without the baseline; it also takes up to 16 addresses and
+CIDR ranges (IPv4 /16 or narrower, IPv6 /48 or narrower), separated by commas, and adds a
+combined verdict and a row per range and per address seen. The search box in the page's header
+("/" focuses it) looks an address, a range, an identity, an object or app id, a session id or an
+application up in the open run; it computes nothing new. The graph has filters (session type,
 identity kind, risk, signal, IP / app / identity text, time) and exports a high-definition PNG or
 JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have a date and time picker.
 The Threat IPs tab ranks every client IP of the last run: sign-ins, failures, Entra blocks,

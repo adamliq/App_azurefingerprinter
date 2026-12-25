@@ -4,6 +4,7 @@
 // and the embedding map work as in Splunk; building a baseline, detecting and saving
 // thresholds need Splunk and say so.
 import { EngineClient } from "./engine.js";
+import { parseTargets, splitItems } from "./target.js";
 
 const SPLUNK_ONLY = "This is the static demo: it shows one detection run, computed with entraprint on a synthetic tenant. Building baselines, detecting and saving thresholds run in Splunk, in the entraprint app.";
 
@@ -55,18 +56,24 @@ export class DemoEngine extends EngineClient {
 
   async m_buildBaseline() { throw new Error(SPLUNK_ONLY); }
 
-  /** the IPs whose scans entraprint demo-site computed (the riskiest Threat IPs rows) */
-  demoScanIps() { return Object.keys(this.data?.ipscans || {}); }
+  /** the IP scans data.json holds (entraprint/demo_site.py DEMO_SCANS): [{query, compare}] */
+  demoScans() { return (this.data?.ipscans || []).map(({ query, compare }) => ({ query, compare })); }
 
-  async m_ipScan({ ip }) {
+  /** an IP scan, answered from data.json when it holds that target (same ranges) and baseline choice */
+  async m_ipScan({ ip, compare = true }) {
     await this.load();
-    const scan = this.data.ipscans?.[String(ip || "").trim()];
-    if (!scan) throw new Error(`The static demo has the scans of ${this.demoScanIps().join(", ")} only. In Splunk, any IP can be scanned.`);
-    this.ipScanResult = { scan, runRows: null };
-    return this.ipScanResult.scan;
+    const t = parseTargets(splitItems(String(ip || "")));
+    if (t.errors.length) return super.m_ipScan({ ip }); // the same validation message as in Splunk
+    const key = t.cidrs.join(",");
+    const hit = (this.data.ipscans || []).find((d) => d.compare === !!compare && parseTargets(splitItems(d.query)).cidrs.join(",") === key);
+    if (!hit) {
+      throw new Error(`The demo holds the scans of ${this.demoScans().map((d) => `${d.query}${d.compare ? "" : " (without a baseline)"}`).join("; ")}. Scanning any other address or range runs in Splunk.`);
+    }
+    const scan = { ...hit.scan, source: { kind: "demo", range: ["demo", "day"] } };
+    const runRows = hit.rows.length ? [{ session_id: "_run", json: JSON.stringify(hit.rows[0]) }, ...hit.rows.slice(1).map((r) => ({ session_id: r.session_id, json: JSON.stringify(r) }))] : null;
+    this.ipScanResult = { scan, runRows };
+    return scan;
   }
-
-  m_openIpScanRun() { throw new Error(SPLUNK_ONLY); }
 
   m_setConfig({ settings, cfg } = {}) {
     if (cfg) throw new Error(SPLUNK_ONLY);

@@ -1100,3 +1100,121 @@ block benefits, not only `ips`.
 * The IP history is in the baseline (`ext`), since sign-in logs carry no per-IP reputation.
 * *Shared* (5 or more identities succeed from the IP) replaces webprint's crawler and bot
   classes: in a tenant that is an office, VPN or proxy.
+
+## Search box and IP scan over ranges
+
+Ported from webprint's search box and targeted runs (its DESIGN.md section 24, `target.py`;
+`SearchBox.jsx`, `investigate.jsx`, `TargetBanner.jsx`), adapted to sign-in data.
+
+### The target (`target.py`, `splunk/ui/src/app/target.js`)
+
+* One grammar, webprint's: strict IPv4 dotted quads (no leading zeros) or IPv6 without an
+  embedded dotted quad or zone; an optional `/prefix` with the host bits cleared; at least /16
+  (IPv4) or /48 (IPv6) for a scan, /8 or /32 for the search box; at most 16 distinct ranges.
+  Error codes `empty`, `too_long`, `chars`, `address`, `prefix`, `too_broad`, `too_many`,
+  `mapped`. Items split on commas and ASCII whitespace only, so Python and JS split alike.
+  `tests/test_entraprint.py` runs the JS port in node on the same cases and compares.
+* `cidrs` are `str(ip_network)` texts sorted by (version, network, prefix); only they ever
+  reach SPL. A target that is exactly one address (`Target.single`) keeps the single-IP scan.
+* An IPv4-mapped IPv6 address is refused (`mapped`): Entra writes an IPv4 client as IPv4.
+
+### The scan (`ipscan.scan`)
+
+* `scan(aggs, signins, ip, ...)` takes a string (commas), a list or a `Target`. Sessions are
+  kept when any edge's IP is inside the target (`Target.contains`, memoised per address), and
+  kept whole, as for one IP.
+* One address: the output is unchanged, plus `target`. Several targets add `by_target` (per
+  range), `addresses` (per address seen, the riskiest `MAX_ADDRESSES` = 256 first, with
+  `addresses_seen` and `addresses_omitted`), and `ips` / `ips_more` on each session row.
+* **Combined verdict.** Each address is judged on its own sign-ins with the single-IP findings.
+  The set is also judged as a whole: a spray spread over a /30 shows as "failed sign-ins for 14
+  identities that never succeeded from these addresses", which no single address reaches. The
+  combined risk is the higher of the two; the riskiest addresses are named in a context finding
+  (severity 0, so they are not counted twice).
+* **Overlapping targets** (a range and an address or narrower range inside it) are kept as
+  typed, not merged: each `by_target` row counts every address it holds (`Target.all_which`), so
+  `192.0.2.0/24, 192.0.2.140` gives the /32 the same row as scanning 192.0.2.140 alone, and an
+  address row lists all its ranges in `cidrs` (`cidr` is the first, for display). The rows of
+  `by_target` can therefore add up to more than the totals.
+* `target` in the output (and `report["target"]`'s place in the page's run summary): `cidrs`,
+  `query`, `single`, `label`, `not_evaluated` (`learn`), `partial` (`cluster`,
+  `distributed_spray`, `related`) and `without_baseline` (`outlier`, `nearest_baseline`,
+  `novelty` when there is no baseline). The page's banner reads these.
+
+**What differs from webprint, and why.** webprint filters on correlated views (client address
+after X-Forwarded-For trust rules) and runs patterns, campaigns and archetypes read-only. A
+sign-in has one IP and no forwarding chain, so there is nothing to trust or spoof: an edge's IP
+is the address. entraprint has no campaign or archetype state yet, so only what depends on the
+whole population is listed as partial: CLUSTER (among the scanned sessions only), the spray
+across many networks (`distributed_spray` sees only the networks in the scanned records) and
+related-session linking. webprint's targeted run is a mode of `detect`; here the scan was
+already its own command (`entraprintipscan`) with a no-baseline mode, so the target extends
+that command rather than `detect`.
+
+### The SPL (`engine.js ipScanSpl` / `ipScanTargetsSpl`)
+
+One address keeps today's search byte for byte. For several targets or a range:
+
+```
+search `base` [search `base` (<raw-term prefilter>)
+  | spath output=ip path=properties.ipAddress | spath output=cip path=callerIpAddress | eval ip=coalesce(ip, cip)
+  | where cidrmatch("<cidr>", ip) OR ...                          exact: the prefilter is a superset
+  | <the identities (userId, servicePrincipalId) of those sign-ins> | stats values(t) as t values(ip) as ip
+  | eval search = (<prefilter>) OR "<id>" OR ... ]                the target's own records + its identities'
+| fields _raw | entraprintipscan ip="<cidrs>" compare=t|f
+```
+
+* **Raw-term prefilter** (`prefilterTerms`): IPv4 /32 and IPv6 /128, the quoted address (as the
+  single-IP scan always searched); IPv4 /24-/31 `TERM(a.b.c.*)`, /16-/23 `TERM(a.b.*)`, and
+  /8-/15 `TERM(a.*)` for the search box's raw-events link. In the JSON, `"` is a major breaker
+  around the address, so the address is an indexed term and the prefix term is cheap. An address
+  inside a prefiltered range gets no term of its own.
+* **Exact filter**: `cidrmatch` after `spath` of the sign-in's IP field. The engine then keeps
+  exactly the sessions in the target, so a looser prefilter costs only reading time.
+* **IPv6 ranges** have no raw term (an address has many spellings, and `:` is a minor
+  breaker): the subsearch then reads the time range whole and returns the exact addresses it
+  saw (up to 1,000, address characters only) in place of the prefilter. Webprint made the same
+  choice. A base search starting with `|` filters in the pipeline instead.
+* The page's **Copy SPL** and the scan normalise the target the same way (`engine.js
+  targetText`: one address in short form, else the normalised ranges), so the copied search is
+  the one that runs (a `/32` is the single-IP search; `2001:0DB8:0::1` becomes `2001:db8::1`).
+* Defence in depth: the builder throws unless every CIDR matches
+  `^(?:[0-9.]+/\d{1,2}|[0-9a-f:]+/\d{1,3})$`.
+* To verify in Splunk (`splunk/docker/page.cjs` checks it): `TERM(x*)` in the subsearch, and
+  `cidrmatch` on IPv4 and IPv6 addresses.
+
+### The search box (`lookup.py`, `splunk/ui/src/app/lookup.js`, `views/search.jsx`)
+
+* Page-side, over the open run only (as webprint's T8): it works on Splunk runs, opened scans
+  and the static demo alike, and never searches Splunk. Results live in their own **Search**
+  tab (the page routes by hash: `#search?q=<query>` keeps the last query), with the session
+  panel beside them, as on the Anomalies tab.
+* A query that looks like an address (three dots, or two colons) is parsed with the strict
+  grammar and the search minimum prefix; anything else is text, matched case-insensitively on
+  the UPN or service principal id, display name, session id, object id, app id, application,
+  resource and IP text. Each row says what it matched on.
+* For an address, the sessions of its /24 (IPv4) or /64 (IPv6) from other addresses are listed
+  apart: an attacker's neighbours often belong to it.
+* A session row carries only its top 25 edges, so the `lookup` POST step (`lookup.py`) adds
+  every distinct IP (normalised), application name and app id of the session, and a user's
+  object id (the parser now keeps `userId` as `SignIn.user_id`), capped at 1,024 / 32 / 32 / 4
+  with a count of the rest (the IP cap is high because a spray session is exactly what an analyst
+  searches for). `report["blocks"]["lookup"]` records the caps and how many sessions hit one.
+  The page matches on the index and the top edges together, and when sessions that did not
+  match have a capped index (`*_more` > 0) the Search tab says the result can be incomplete.
+  Runs made before the step still search their edges.
+* Links: the session panel; **Show in graph** sets the graph's text filter (an address itself;
+  a range, its octet-aligned prefix, with a warning when that is wider than the range);
+  **Raw events in Search** (in Splunk) uses the quoted address, the range's prefix term then
+  `cidrmatch`, or the matched identities (up to 20); **Scan this IP** / **Scan this range**
+  (only when the IP scan would take it) opens the IP scan tab filled in.
+* **Differs from webprint**: no `ip:`/`key:` entity syntax (entraprint's entities are UPNs and
+  `sp:<id>`, found by text), no campaigns or kill chains yet, and no "Analyse this IP over a
+  longer window" button: the IP scan tab is that.
+
+### The demo
+
+`entraprint demo-site` stores three scans (`DEMO_SCANS`): several targets and one address with
+the baseline, a range without; and the scans of the riskiest Threat IPs rows (`DEMO_THREAT_SCANS`,
+with the baseline, without run rows), so "Scan this IP" on Threat IPs works in the demo. The demo engine answers those and says which it holds for any
+other target; the Search tab works on any query.

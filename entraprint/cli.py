@@ -234,11 +234,16 @@ def cmd_ipscan(a):
     from .engine import Records
     from .ipscan import scan
     from .parser import iter_records
+    from .target import Target, TargetError
+    try:
+        target = Target.parse(a.ip)
+    except TargetError as e:
+        sys.exit(f"entraprint ipscan: --ip: {e}")
     state = State.load(Path(a.state)) if a.state else None
     cfg = state.cfg if state is not None else Config()
     recs = Records(cfg.cisa)
     recs.add(iter_records(_expand(a.logs)))
-    out = scan(recs.aggs(cfg), recs.signins, a.ip, state, cfg, audits=recs.audits)["scan"]
+    out = scan(recs.aggs(cfg), recs.signins, target, state, cfg, audits=recs.audits)["scan"]
     p = out["profile"]
     mode = f"against the baseline in {a.state}" if state is not None else "without a baseline"
     print(f"--- IP {out['ip']} ({mode}) ---")
@@ -248,7 +253,18 @@ def cmd_ipscan(a):
           + (f", {_ts(p['first'])}Z -> {_ts(p['last'])}Z" if p["first"] else ""))
     for f in out["findings"]:
         print(f"  * {f['text']}")
-    print(f"{len(out['sessions'])} sessions with a sign-in from it"
+    for t in out.get("by_target", []):
+        print(f"  {t['cidr']}: {t['addresses']} addresses seen, {t['sign_ins']} sign-ins, {t['identities']} identities, "
+              f"{t['sessions']} sessions, {t['verdict'].upper()} risk={t['risk_score']}/10")
+    if out.get("addresses"):
+        print(f"{out['addresses_seen']} addresses seen" + (f" ({out['addresses_omitted']} not listed)" if out["addresses_omitted"] else "") + ":")
+        for r in out["addresses"]:
+            print(f"  {r['ip']}: {r['sign_ins']} sign-ins ({r['failures']} failed), {r['identities']} identities, "
+                  f"{r['sessions']} sessions, {r['verdict'].upper()} risk={r['risk_score']}/10")
+    if out["target"]["partial"]:
+        print(f"(a scan never learns; partial, from the scanned records only: {', '.join(out['target']['partial'])}"
+              + (f"; without a baseline, not evaluated: {', '.join(out['target']['without_baseline'])}" if state is None else "") + ")")
+    print(f"{len(out['sessions'])} sessions with a sign-in from {'it' if target.single else 'them'}"
           + (f", {out['anomalies']} anomalous" if state is not None else "") + ":")
     for x in out["sessions"]:
         an = x["analysis"]
@@ -456,9 +472,12 @@ def main(argv=None) -> int:
     s.add_argument("--patterns", help="JSON pattern file to merge and validate")
     s.set_defaults(func=cmd_patterns)
 
-    s = sub.add_parser("ipscan", help="every session with a sign-in from one IP, with or without a baseline")
+    s = sub.add_parser("ipscan", help="every session with a sign-in from one IP (or up to 16 addresses and ranges), "
+                                      "with or without a baseline")
     s.add_argument("logs", nargs="+")
-    s.add_argument("--ip", required=True)
+    s.add_argument("--ip", required=True, action="append",
+                   help="an address or CIDR range (IPv4 /16 or narrower, IPv6 /48 or narrower); repeatable, "
+                        "commas allowed; up to 16 in all")
     s.add_argument("--state", help="baseline state directory: score the sessions against it (default: no baseline)")
     s.add_argument("--report", help="write the JSON report here")
     s.set_defaults(func=cmd_ipscan)
