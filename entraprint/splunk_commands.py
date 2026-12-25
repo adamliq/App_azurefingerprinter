@@ -44,7 +44,7 @@ from pathlib import Path
 from splunklib.searchcommands import (Configuration, GeneratingCommand, Option, ReportingCommand, dispatch,
                                       validators)
 
-from . import datasets
+from . import datasets, escontext
 from .enrich import Context, finish
 from .config import Config
 from .engine import Records, State, build_baseline, detect, extend_baseline, tune as tune_state
@@ -243,7 +243,7 @@ class EntraprintDetectCommand(_Collecting):
 
     ##Syntax
     entraprintdetect [baseline=<string>] [recent=<int>] [outlier_threshold=<number>]
-    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui]
+    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui] [threat_ips=<list>]
 
     ##Description
     Returns one row per OUTLIER or CLUSTER session with the analyst's risk score (0-10),
@@ -251,6 +251,8 @@ class EntraprintDetectCommand(_Collecting):
     the last <seconds> of the search's time range (0, the default, keeps them all).
     output=ui returns a summary row (session_id="_run") and one row per session, anomalous
     or not, with everything about it as JSON in the field "json".
+    threat_ips="a,b,c/24" adds IPs or CIDRs (global; IPv4 at least /16, IPv6 at least /32;
+    at most 1000) to the baseline's threat-intelligence list for this run only.
     """
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
     recent = Option(require=False, default=0, validate=validators.Integer(0))
@@ -258,6 +260,7 @@ class EntraprintDetectCommand(_Collecting):
     cluster_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     min_risk = Option(require=False, default=0, validate=validators.Integer(0, 10))
     output = Option(require=False, default="alert", validate=validators.Set("alert", "ui"))
+    threat_ips = Option(require=False)
 
     def work(self, records, skipped):
         d = state_dir(self.baseline)
@@ -269,10 +272,12 @@ class EntraprintDetectCommand(_Collecting):
             state.cfg.outlier_threshold = self.outlier_threshold
         if self.cluster_threshold is not None:
             state.cfg.cluster_threshold = self.cluster_threshold
+        feed = _run_feed(self.threat_ips, state.cfg)
         aggs = records.aggs(state.cfg, self.prog)
         report = detect(aggs, state, detail=self.output == "ui", prog=self.prog)
         self.prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
-        report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, self.prog))
+        report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, self.prog,
+                                        data=feed))
         if self.output == "ui":
             yield from ui_rows(report, records, skipped, self.baseline)
             return
@@ -381,6 +386,23 @@ class EntraprintIpscanCommand(_Collecting):
         yield from rows
 
 
+def _run_feed(text, cfg: Config, learn: bool = False) -> dict:
+    """threat_ips=<a,b,c/24>: the run-scoped threat-intelligence feed (the page's ip_intel pre-pass,
+    escontext.py). Validated and bounded; added to cfg.threat_ips for this run only. Refused with
+    learn=t, so a feed never reaches the baseline. Returns the enrich Context's data."""
+    if text is None:
+        return {}
+    feed = escontext.parse_feed(text)
+    if feed and learn:
+        raise ValueError("threat_ips is run-scoped: it cannot be combined with learn=t")
+    static = list(cfg.threat_ips)
+    cfg.threat_ips = escontext.run_threat_ips(static, feed)
+    return {"ti_feed": feed, "ti_static": len(static)}
+
+
+IPS_MAX = 5000  # entraprintstate action=ips
+
+
 def _num(v) -> float | None:
     try:
         f = float(v)
@@ -420,12 +442,15 @@ class EntraprintStateCommand(GeneratingCommand):
     per purpose collected. build: the baseline from purpose=baseline, mode=replace (tuned
     unless autotune=f) or mode=append (new sessions only; the thresholds stay). detect: purpose=live
     against the baseline, as entraprintdetect output=ui, with outlier_threshold= and
-    cluster_threshold= for this run only, and learn=t to add the clean sessions to the baseline.
+    cluster_threshold= for this run only, and learn=t to add the clean sessions to the baseline;
+    threat_ips="a,b,c/24" adds threat-intelligence IPs or CIDRs for this run only (not with learn=t).
+    ips: the distinct IPs of what was collected for purpose=live, with their sign-ins (at most
+    5000, the most used first; "cut" counts the rest), for the page's ip_intel pre-pass.
     """
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
     action = Option(require=False, default="info",
                     validate=validators.Set("list", "info", "sessions", "session", "tune", "query", "set",
-                                            "dataset", "build", "detect"))
+                                            "dataset", "build", "detect", "ips"))
     text = Option(require=False, default=False, validate=validators.Boolean())
     outlier_pct = Option(require=False, default=0.5, validate=validators.Float(0.0, 50.0))
     margin = Option(require=False, default=0.02, validate=validators.Float(0.0, 0.5))
@@ -442,6 +467,7 @@ class EntraprintStateCommand(GeneratingCommand):
     mode = Option(require=False, default="replace", validate=validators.Set("replace", "append"))
     autotune = Option(require=False, default=True, validate=validators.Boolean())
     learn = Option(require=False, default=False, validate=validators.Boolean())
+    threat_ips = Option(require=False)
 
     def _load(self) -> tuple[Path, State]:
         d = state_dir(self.baseline)
@@ -527,6 +553,18 @@ class EntraprintStateCommand(GeneratingCommand):
                 summ = json.loads(sp.read_text())
                 yield {"_time": summ["source"].get("saved"), "purpose": purpose, "json": json.dumps(summ)}
 
+    def _ips(self):
+        """The distinct IPs of the collected live data, the most used first (the ip_intel pre-pass)."""
+        records, _, source = datasets.load(_dataset_path(self, "live"))
+        n: dict[str, int] = {}
+        for si in records.signins:
+            if si.ip:
+                n[si.ip] = n.get(si.ip, 0) + 1
+        ips = sorted(n, key=lambda k: (-n[k], k))
+        cap = IPS_MAX
+        yield {"_time": time.time(), "json": json.dumps({"ips": [[k, n[k]] for k in ips[:cap]], "total": len(ips),
+                                                          "cut": max(0, len(ips) - cap), "source": source})}
+
     def _build(self):
         t0 = time.time()
         prog = progress_to_log("build")
@@ -569,15 +607,18 @@ class EntraprintStateCommand(GeneratingCommand):
             state.cfg.outlier_threshold = self.outlier_threshold
         if self.cluster_threshold is not None:
             state.cfg.cluster_threshold = self.cluster_threshold
+        static_ti = list(state.cfg.threat_ips)
+        feed = _run_feed(self.threat_ips, state.cfg, bool(self.learn))
         aggs = records.aggs(state.cfg, prog)
         report = detect(aggs, state, learn=self.learn, detail=True, prog=prog)
         prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
         report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, prog,
-                                        learn=bool(self.learn)))
+                                        learn=bool(self.learn), data=feed))
         if report.get("learned"):
             # this run's threshold overrides decide what is clean, but are not saved with it
             prog.step("save", f"Saving the baseline with {report['learned']:,} clean sessions added")
             state.cfg.outlier_threshold, state.cfg.cluster_threshold = saved
+            state.cfg.threat_ips = static_ti  # a run-scoped feed is never saved (it is refused with learn anyway)
             save_state(state, d)
         prog.step("output", f"Returning {report['sessions']:,} sessions to the page")
         rows = list(ui_rows(report, records, skipped, self.baseline,

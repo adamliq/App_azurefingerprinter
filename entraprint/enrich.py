@@ -32,6 +32,7 @@ POST: list[tuple[str, Callable]] = []
 
 # Modules whose @step functions run, in this order. One module per line.
 STEP_MODULES: tuple[str, ...] = (
+    "escontext",
 )
 
 
