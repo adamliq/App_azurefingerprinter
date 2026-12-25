@@ -263,6 +263,7 @@ class EntraprintBaselineCommand(_Collecting):
         self.prog.step("save", "Saving the baseline on the search head")
         save_state(state, d)
         row.update({"path": str(d), "seconds": round(time.time() - t0, 1)})
+        row["archetypes"] = len((state.ext.get("archetypes") or {}).get("archetypes") or [])  # archetypes.py
         yield row
 
 
@@ -679,7 +680,8 @@ class EntraprintStateCommand(GeneratingCommand):
                "records": records.records, "added": added, "before": before, "sessions": len(state.store),
                "identities": len({m["entity"] for m in state.store.meta}),
                "outlier_threshold": state.cfg.outlier_threshold, "cluster_threshold": state.cfg.cluster_threshold,
-               "seconds": round(time.time() - t0, 1), "timing": json.dumps(prog.summary())}
+               "seconds": round(time.time() - t0, 1), "timing": json.dumps(prog.summary()),
+               "archetypes": len((state.ext.get("archetypes") or {}).get("archetypes") or [])}
 
     def _detect(self):
         prog = progress_to_log("detect")

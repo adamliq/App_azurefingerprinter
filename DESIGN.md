@@ -1485,3 +1485,102 @@ the graph filters and export were built on separate branches; where they touch:
   rather than a column of its own, which pushed "Top signal · pattern" out of the card.
 - Not done: a graph preset for "a known pattern matched" (it needs a new filter key across the
   panel, counts and presets).
+
+
+## Archetypes
+
+The known-pattern library names behaviour someone thought of. Archetypes group **every** session
+into the behaviour kinds the tenant actually has, with no labels, and watch how a detection window
+differs: an archetype that appears (**emerging**: a new kit, a spray, a new automation), one that
+grows far beyond its baseline rate (**grown**, also emerging), one that should be there and is not
+(**vanished**: a job that stopped, a backup identity or security connector that went quiet), and
+one whose members changed (**drift**). Each is a finding even when no single session is an outlier.
+Module `entraprint/archetypes.py`; Config `archetype_*`, `emerging_*`, `vanished_*`, `drift_*`.
+
+### Decisions
+
+* **Leader clustering, not k-means.** entraprint's vectors are the hashing embedder's sparse
+  rows, and Splunk has no NumPy. Leader clustering with a cosine threshold (`archetype_sim`, 0.6)
+  needs no k: each row joins the most similar running centre or starts one, at most
+  `archetype_max` (64; a full set puts a row in its nearest and counts it in `overflow`). It runs on
+  a hashed sample (crc32 of the session id, at most `archetype_sample` = 5,000 rows, kept in time
+  order), then one refinement pass (each sample row to its best final centre), then every baseline
+  row is assigned to the fixed centres through an inverted index over the centres' dimensions
+  (cost: rows x non-zeros x archetypes per dimension; no all-pairs work). Ids are `A01, A02, ...`
+  by size. The NumPy and pure-Python paths give the same block (tested).
+* **Bounded state** (`state.ext["archetypes"]`, `ext/archetypes.json`, `MODEL_VERSION` 1): per
+  archetype the centroid sketch (the `CENTRE_TERMS` = 160 largest dimensions of the members' sum),
+  size, first/last start, the counts of its `FEATURES_KEEP` (40) most frequent readable features
+  (`features_more` counts the rest), its identity kinds, up to 50 identities (`identities_more`),
+  `EXEMPLARS` (5) sessions nearest the centre, the library pattern those exemplars match best, and
+  its label; for the whole baseline the counts of up to 4,000 features (for the labels'
+  distinctiveness). About 30 KB on the demo tenant.
+* **Readable features, not hashed tokens.** A hashed dimension cannot be read back, so each
+  session is also described by features taken from its fingerprint: identity kind, signals (not
+  `new_identity`), top apps and resources by name, client or credential type (client secret,
+  certificate, federated credential, managed identity token, Browser ...), platform, country,
+  ASN (and "hosting ASN" for the hosting list), protocol (ROPC, device code), authentication
+  requirement, AI agent type, top error codes, guest / app from another tenant, "every sign-in
+  failed". The label is the main identity kind (when it is >= 60% of the members) and up to four
+  features held by at least half of the members, most distinctive first (class-based TF-IDF:
+  `df(f, a) / n_a x log(1 + N / df(f))`, at most two signals and one feature of any other
+  category), e.g. "managed identity, managed identity token, AS8075 Microsoft Azure, mi-backup-vm,
+  Azure Storage".
+* **Live assignment before learning.** `engine.detect` calls `archetypes.observe` before a
+  learning run folds its clean sessions into the baseline, keeping a copy of the archetypes and the
+  live vectors; the POST step compares the window with the archetypes as they were, and the copy
+  is dropped when the step ends. `extend_baseline` (learning, append) then calls
+  `archetypes.update`: each new row joins its archetype (the sketch and counts are re-bounded);
+  rows that fit none are leader-clustered among themselves into new archetypes while there is room
+  (ids continue). Nothing is refitted from scratch, so ids are stable across learning runs; a full
+  refit is a baseline rebuild.
+* **Emerging groups.** Live rows with a best similarity below `emerging_weak_sim` (0.7) (a weak
+  member of a broad archetype can be new behaviour: the 14 accounts of the client-id spray are 0.61
+  like an ordinary-user archetype) are linked by `vectors.pairs_at_least` at `emerging_link` (0.9)
+  and union-find, like CLUSTER but without its signal or baseline requirements: emerging behaviour
+  need not be hostile, and it is reported, not flagged. A group of >= 3 sessions from >= 3
+  identities is a new archetype `N<n>`, labelled against the baseline's feature counts, with its
+  nearest baseline archetype. At most `MAX_CANDIDATES` (2,000) rows are linked
+  (`candidates_more`) and `archetype_max` groups listed (`emerging_more`).
+* **Expected volume from the baseline rate**, not the share: `E = size x live hours / baseline
+  hours` (the span of the baseline's session starts). Shares are shown (baseline vs live), but a
+  window full of attack sessions would deflate every share and make ordinary archetypes look
+  vanished. Grown: `O >= emerging_growth x E`, `O >= 3` and `z = (O - E) / sqrt(E + 1) >= 3`.
+  Vanished: `E >= 5`, `O <= 0.2 E`, window >= 4 h (a short window cannot show absence).
+* **Drift** compares the baseline centre with the centre of the archetype's live members
+  (cosine; drift below `drift_max_cos`, 0.9, with >= 5 live sessions) and lists the readable
+  features whose share of members moved by >= 25 points. The page's Drift section lists every
+  measured archetype, lowest similarity first, so the changes are visible below the threshold too.
+* **Per session** `archetype: {id, label, status, emerging, sim}` (on results and anomalies,
+  `uidata.ANOMALY_UI_KEYS`): the page lists an archetype's sessions from the run itself, so the
+  block keeps only `MEMBERS_CAP` (25) members per archetype (`members_more`) for reports without
+  results. An IP scan places its sessions but evaluates no population change (`mode: "ipscan"`).
+* **Old baselines** (no `ext/archetypes.json`): the block is `available: false` with a note,
+  sessions get no key, everything else runs; a learning run or an append fits the archetypes from
+  the stored vectors (features from the store's meta: kind and signals only, for the old rows).
+* **Splunk**: `entraprintbaseline` and `entraprintstate action=build` fit them as a progress phase
+  ("archetypes") of the build and return an `archetypes` count; the state is saved with the
+  baseline. Detection saves it only with learning on, like the rest of the baseline.
+
+### What differs from webprint, and why
+
+* webprint fits mini-batch spherical k-means (k = 48) over a 200,000-row sample with k-means++ and
+  dense centroid segments, needing NumPy; entraprint's tenants are far smaller per baseline and its
+  engine must run on Splunk's Python, so it uses threshold leader clustering on sparse rows, which
+  also needs no k.
+* webprint counts populations per UTC day in HyperLogLogs and calls vanished from "present on 5 of
+  the last 7 baseline days". entraprint keeps exact sizes and the baseline's time span (a learning
+  run is idempotent because `extend_baseline` skips sessions already held), so expectations are a
+  rate over the window; there is no per-day presence test.
+* webprint's labels are c-TF-IDF over bounded token prefixes (`sig:`, `op:`, `waf:` ...);
+  entraprint's tokens include raw app ids and IPs, so it labels from readable identity features
+  derived from the fingerprint instead (app names, credential types, networks).
+* webprint's drift is a per-archetype volume z-score plus a Jensen-Shannon divergence of the mix;
+  entraprint splits volume (grown, vanished) from content (drift: the centre moved, and which
+  features), because for identities a stable volume with changed content (the same accounts now
+  from new networks) is the interesting case.
+* webprint's archetype map (a coloured projection) is not ported: the Embedding map tab already
+  draws the run; the archetype is in each session's panel and is a graph filter instead.
+* The synthetic tenant gained no scenario: its planted sprays and recon form the emerging groups,
+  and the tests make a vanished archetype by removing one identity from the live window (adding a
+  baseline-only identity would have changed the counts other features' tests rely on).

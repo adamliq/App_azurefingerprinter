@@ -171,6 +171,8 @@ def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "ha
     state = State(cfg, embedder_name, profiles, store, emb, fingerprints="in-order")
     from . import ipstats  # the IPs and networks the baseline saw (Threat IPs: new vs returning)
     ipstats.remember(state, aggs)
+    from . import archetypes  # the baseline's behaviour kinds (emerging / vanished / drift at detect)
+    archetypes.fit(state, fps, aggs, prog)
     return state
 
 
@@ -191,6 +193,8 @@ def extend_baseline(state: State, aggs: list[SessionAgg], prog: Progress | None 
         prog.step("embed", "Embedding the new fingerprints", len(fps))
         _embed_into(state.store, state.embedder, fps, prog)
         ipstats.remember(state, new)
+        from . import archetypes  # fold the new sessions into the archetypes
+        archetypes.update(state, fps, new, prog)
     return len(new)
 
 
@@ -313,6 +317,8 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
         })
     _link_external_apps(anomalies, results)
 
+    from . import archetypes  # the live sessions against the baseline archetypes as they are before learning
+    archetypes.observe(state, fps, V)
     learned = 0
     if learn:
         # a session already in the baseline (a re-scored run, an overlapping range) is not added twice

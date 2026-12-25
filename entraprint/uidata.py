@@ -27,6 +27,7 @@ ANOMALY_UI_KEYS: list[str] = [
     "cisa",
 ]
 ANOMALY_UI_KEYS.append("patterns")      # patternrun.py: the session's known-pattern matches
+ANOMALY_UI_KEYS.append("archetype")     # archetypes.py: the session's archetype (id, label, emerging)
 
 
 def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: dict | None = None):

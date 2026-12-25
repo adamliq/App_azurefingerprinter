@@ -339,6 +339,11 @@ def cmd_detect(a):
     if ips:
         print("\n--- Top threat IPs ---")
         print("\n".join(ips))
+    from .archetypes import summary_lines as archetype_lines
+    arch = archetype_lines(report.get("blocks", {}).get("archetypes"))
+    if arch:
+        print("\n--- Archetypes: emerging, vanished, drift ---")
+        print("\n".join(arch))
     if a.report:
         Path(a.report).write_text(json.dumps({k: v for k, v in report.items() if k != "results"}, indent=2, default=str))
         print(f"\nFull report: {a.report}")

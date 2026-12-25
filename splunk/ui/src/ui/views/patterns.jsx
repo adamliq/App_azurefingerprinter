@@ -1,12 +1,13 @@
 // Patterns: what each session *is*, from entraprint's known-pattern library (patternrun.py).
-// The tab is built from sections; the library is the first. Archetypes (emerging / vanished /
-// drift) are meant to be added to SECTIONS as their own section later.
+// The tab is built from sections: the library, then the archetypes (views/archetypes.jsx:
+// emerging, vanished, drift; entraprint/archetypes.py).
 import { Fragment } from "preact";
 import { useContext, useEffect, useMemo, useState } from "preact/hooks";
 import { Ctx } from "../app.jsx";
 import { Card, DataTable, Empty, FamilyTag, Risk, Seg, SessionPanel, TypeBadges, Verdict } from "../components.jsx";
 import { fmtNum, fmtTime } from "../format.js";
 import { describe, libraryRows, sessionsOf } from "../../app/patterns.js";
+import { ArchetypeSection } from "./archetypes.jsx";
 
 function Definition({ p }) {
   const parts = describe(p);
@@ -126,9 +127,13 @@ function LibrarySection() {
   );
 }
 
-// The tab's sections, in order. Archetypes (emerging / vanished / drift) will be added here.
+// The tab's sections, in order.
 const SECTIONS = [
   { key: "library", title: "Known patterns", Body: LibrarySection },
+  // archetypes (archetypes.py): unsupervised behaviour kinds and how this run's population changed
+  { key: "emerging", title: "Emerging", Body: () => <ArchetypeSection which="emerging" /> },
+  { key: "vanished", title: "Vanished", Body: () => <ArchetypeSection which="vanished" /> },
+  { key: "drift", title: "Drift", Body: () => <ArchetypeSection which="drift" /> },
 ];
 
 export function PatternsView() {

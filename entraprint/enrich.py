@@ -37,6 +37,7 @@ STEP_MODULES: tuple[str, ...] = (
     "ipstats",
     "lookup",
     "escontext",
+    "archetypes",      # emerging / vanished / drifting behaviour kinds (POST: reads anomalies and patterns)
 )
 
 

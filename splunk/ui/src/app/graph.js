@@ -13,6 +13,8 @@ export const sessionLabel = (sid) => sid.slice(sid.lastIndexOf("@") + 1);
 
 export const NO_FILTER = { type: "any", kinds: [], verdicts: [], minRisk: 0, signal: "", text: "", failedOnly: false, from: null, to: null,
   showIps: true, showApps: true, minShared: 1 };
+// archetypes (entraprint/archetypes.py): an archetype id ("A03", "N1") keeps the sessions placed in it
+NO_FILTER.archetype = "";
 
 /** true when f narrows nothing */
 export const filterIsEmpty = (f) => !f || Object.entries(NO_FILTER).every(([k, v]) => JSON.stringify(f[k] ?? v) === JSON.stringify(v));
@@ -36,6 +38,7 @@ export function filterSessions(results, f = NO_FILTER) {
     if (f.failedOnly && !(r.edges || []).some((e) => e.failed > 0)) return false;
     if (f.from != null && r.start < f.from) return false;
     if (f.to != null && r.start > f.to) return false;
+    if (f.archetype && r.archetype?.id !== f.archetype) return false;
     if (text) {
       const hay = [r.entity, r.display, r.session_id, ...(r.edges || []).flatMap((e) => [e.ip, e.app, e.resource, e.location, e.client, e.asn ? `as${e.asn}` : ""])];
       if (!hay.some((x) => x && String(x).toLowerCase().includes(text))) return false;
@@ -248,6 +251,16 @@ export function filterCounts(sessions) {
     if ((r.edges || []).some((e) => e.failed > 0)) out.failed++;
   }
   out.signals = [...sig.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  // archetypes: [[id, label, n, emerging]] (emerging first, then most sessions)
+  const arch = new Map();
+  for (const r of sessions) {
+    const x = r.archetype;
+    if (!x?.id) continue;
+    const h = arch.get(x.id) || [x.id, x.label, 0, !!x.emerging];
+    h[2]++;
+    arch.set(x.id, h);
+  }
+  out.archetypes = [...arch.values()].sort((a, b) => b[3] - a[3] || b[2] - a[2] || (a[0] < b[0] ? -1 : 1));
   return out;
 }
 

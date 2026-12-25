@@ -33,6 +33,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `contextSettings`, `setContextSettings`, `contextProbe` | `localStorage` `entraprint:escontext`; probes: `apps/local/SplunkEnterpriseSecuritySuite`, `configs/conf-macros/notable` (and the macro it calls), `data/transforms/lookups/ip_intel`, `\| eventcount … index=notable index=risk index=threat_activity`, `\| inputlookup ip_intel max=1` |
 | `detect` with ES context in feed mode | first `\| entraprintstate action=ips`, the `ip_intel` lookups and the guard (`guardFeed`), then `\| entraprintstate action=detect threat_ips="<entries>"` (this run only; not with learn) |
 | `graph` in Dim mode, presets, Table view | `graph` with `structFilter(filter)` (only the IP / app / shared-by options), then on the page `graphMatch` (which nodes and links to highlight), `statusText`, `PRESETS` / `applyPreset` / `presetActive`, `filterCounts` (the panel's counts), `nodeRows` / `linkRows` / `toCsv` (the Table view), all in `src/app/graph.js`; no new search |
+| Archetypes (`run.x.archetypes`) | no call: the `archetypes` block of the last run (`_x:archetypes` rows, `entraprintstate action=detect` / `entraprintdetect output=ui`) and each session's `archetype`; `src/app/archetypes.js` (section rows, an archetype's sessions from `run.results`, summary), `views/archetypes.jsx` (the Patterns tab's Emerging, Vanished and Drift sections); *Show in graph* is the graph filter `archetype` (`filterSessions`, `filterCounts().archetypes`) |
 
 | Path | What |
 |---|---|
@@ -42,6 +43,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `src/app/demo.js` | the engine of the static demo (`window.ENTRAPRINT_DEMO`): the same calls, answered from the `data.json` that `entraprint demo-site` writes |
 | `src/app/graph.js` | identity → session → IP / application graph, ForceAtlas2 and column layouts |
 | `src/app/patterns.js` | the known-pattern library's rows, sessions and definitions for the Patterns tab |
+| `src/app/archetypes.js` | archetypes (emerging, vanished, drift) for the Patterns tab's sections |
 | `src/app/project.js` | PCA, exact cosine kNN and UMAP for the embedding map; store statistics |
 | `src/app/transfer.js` | export and import formats: Report JSON (`entraprint-run` v1, the Python twin is `entraprint/transfer.py`), JSONL, CSV, config JSON and its diff, baseline JSON; `src/ui/views/transfer.jsx` is the Data tab's card and the read-only banner |
 | `src/splunk/rest.js` | Splunk REST search client (fortiprint's, unchanged) |

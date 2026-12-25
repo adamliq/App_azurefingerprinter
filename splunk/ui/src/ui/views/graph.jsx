@@ -73,6 +73,13 @@ function GraphFilters({ f, set, c, onClear }) {
           <input class="fp-input" type="search" value={text} placeholder="e.g. 192.0.2. or Graph" style={{ width: "220px" }}
             onInput={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") set({ text }); }} onBlur={() => set({ text })} />
         </label>
+        {(c.archetypes?.length > 0 || f.archetype) && <label class="fp-field">Archetype
+          <select class="fp-input" aria-label="Archetype" value={f.archetype || ""} onChange={(e) => set({ archetype: e.target.value })} style={{ maxWidth: "220px" }}>
+            <option value="">any</option>
+            {f.archetype && !(c.archetypes || []).some((x) => x[0] === f.archetype) && <option value={f.archetype}>{f.archetype}</option>}
+            {(c.archetypes || []).map(([id, label, n, em]) => <option key={id} value={id}>{id}{em ? " (emerging)" : ""} {label} ({fmtNum(n)})</option>)}
+          </select>
+        </label>}
         <label class="fp-field">Started from
           <input class="fp-input" type="datetime-local" value={f.from != null ? toLocalInput(f.from) : ""} onInput={(e) => set({ from: e.target.value ? Number(fromLocalInput(e.target.value)) : null })} />
         </label>
@@ -243,6 +250,7 @@ function sessionFilterText(f) {
   if (f.minRisk) out.push(`risk ≥ ${f.minRisk}`);
   if (f.signal) out.push(`signal ${sigLabel(f.signal)}`);
   if (f.text) out.push(`"${f.text}"`);
+  if (f.archetype) out.push(`archetype ${f.archetype}`);
   if (f.failedOnly) out.push("failed sign-ins");
   if (f.from != null || f.to != null) out.push("start window");
   return out.join(", ");

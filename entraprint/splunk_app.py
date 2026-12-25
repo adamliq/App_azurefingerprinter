@@ -248,6 +248,7 @@ ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "
                   "target",
                   )
 ENGINE_MODULES += ("patterns", "patternrun")    # known-pattern library
+ENGINE_MODULES += ("archetypes",)               # archetypes: emerging / vanished / drift
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 
@@ -605,6 +606,15 @@ a scheduled workload or an ordinary user), each with evidence lines, ATT&CK ids 
 The page's Patterns tab lists them with their counts; entraprintdetect rows carry top_pattern and
 patterns; `| entraprintstate action=patterns` lists the library (a baseline built with
 `entraprint baseline --patterns FILE` carries the operator's own patterns).
+Archetypes: entraprintbaseline (and action=build) also groups the baseline's sessions into
+behaviour kinds without labels (leader clustering of the session vectors, at most 64, each named
+from its most distinctive features) and saves them with the baseline (ext/archetypes.json); a
+learning run or an append folds new sessions in. Each detection run compares the window with them:
+emerging (a new group of similar sessions from several identities, or an archetype far above its
+baseline rate), vanished (an archetype with enough expected sessions and none or few) and drift
+(an archetype whose centre moved, with the features that moved). The Patterns tab shows them in
+the sections Emerging, Vanished and Drift; every session carries its archetype. A baseline saved
+before archetypes still works: the run then says so.
 THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js, and the CISA
 data in bin/lib/entraprint/cisa_c261455.py (rule 261455, TLP:CLEAR).
 

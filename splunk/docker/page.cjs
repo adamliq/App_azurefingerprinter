@@ -171,6 +171,33 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("a matched session opens with the pattern's evidence and the analyst names it",
     /redeemed from a new IP/.test(await page.textContent("[data-pattern=device_code_phishing]")) && /Known pattern: Device-code phishing/.test(await page.textContent("main")));
   await shot("patterns");
+  {
+    // archetypes (entraprint/archetypes.py): fitted by the page's Build (entraprintstate action=build),
+    // compared by Analyse; the Patterns tab's Emerging, Vanished and Drift sections (as in demo_site.cjs)
+    await page.waitForSelector("[data-testid=archetypes-emerging] tbody tr", { timeout: 30000 });
+    const em = await page.$$eval("[data-testid=archetypes-emerging] tbody tr", (rs) => rs.map((r) => [...r.querySelectorAll("td")].map((td) => td.textContent.trim())));
+    check("Patterns tab: emerging archetypes from Splunk, with label, sessions, share and nearest pattern",
+      em.length >= 3 && em.some((r) => /^N1 /.test(r[0]) && /new behaviour/.test(r[1]) && Number(r[2]) >= 3 && /→/.test(r[5]) && /spray/i.test(r[6])), JSON.stringify(em[0]));
+    check("Patterns tab: vanished and drift sections", (await page.locator("[data-testid=archetypes-vanished], [data-testid=archetypes-vanished-empty]").count()) === 1
+      && (await page.locator("[data-testid=archetypes-drift] tbody tr").count()) >= 1);
+    await page.locator("[data-testid=archetypes-emerging] tbody tr", { hasText: "N1 " }).click();
+    await page.waitForSelector("[data-testid=archetype-sessions] tbody tr.clickable");
+    await page.locator("[data-testid=archetype-sessions] tbody tr.clickable").first().click();
+    const sa = "section[data-section=emerging] [data-testid=session-archetype]";
+    await page.waitForSelector(sa, { timeout: 30000 });
+    check("an emerging archetype lists its sessions; the session panel shows the archetype", /^N1 .*emerging/.test(await page.textContent(sa)), await page.textContent(sa));
+    await page.locator("section[data-section=emerging]").scrollIntoViewIfNeeded();
+    await shot("archetypes-emerging");
+    await page.locator("[data-testid=archetypes-drift] tbody tr").first().click();
+    await page.waitForSelector("[data-testid=archetype-moved] tbody tr", { timeout: 30000 });
+    await page.locator("section[data-section=drift]").scrollIntoViewIfNeeded();
+    await shot("archetypes-drift");
+    await page.locator("[data-testid=archetypes-emerging] tbody tr", { hasText: "N1 " }).click();
+    await page.locator("section[data-section=emerging] [data-testid=archetype-graph]").click();
+    await page.waitForSelector("select[aria-label=Archetype]", { timeout: 30000 });
+    check("Show in graph narrows the graph to the archetype's sessions", (await page.inputValue("select[aria-label=Archetype]")) === "N1");
+    await tab("Patterns");
+  }
   await tab("Anomalies");
   {
     // CISA ARTEX indicators (rule 261455): the synthetic tenant's planted ARTEX sessions
