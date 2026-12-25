@@ -20,6 +20,10 @@ with the key signals first. It then embeds the fingerprints and hunts for two th
   (ARTEX framework IOCs, TLP:CLEAR): listed addresses, ARTEX user agents, probe account names.
   A strong or medium hit makes a **CISA** anomaly; a weak one (a listed address alone) is context.
   See [CISA ARTEX indicators](#cisa-artex-indicators).
+* **Two-axis classification:** every session also gets an *intent* (attack, abuse, automation,
+  benign but unusual, benign) and an *outcome* (attempted, blocked, partial, succeeded, succeeded
+  and acted), from versioned rules that say which rule decided and why. It never changes a
+  verdict. See [Two-axis classification](#two-axis-classification).
 
 It also follows attacks from **outside the tenant**: account-name enumeration, applications
 registered in another tenant (consent phishing), and B2B guests. It also follows attacks on
@@ -376,6 +380,47 @@ validated, and the report records the library version (a hash of its definitions
 the best 100 sessions. In Splunk, `entraprintdetect` rows carry `top_pattern` and `patterns`,
 `| entraprintstate action=patterns` lists the library a baseline uses, and the page has a
 **Patterns** tab.
+
+### Two-axis classification
+
+A verdict says how worried to be; the class says *who or what* was behind a session and *how far
+it got*, on two separate axes:
+
+| intent | | outcome | |
+|---|---|---|---|
+| `attack` | someone else using or trying the identity | `attempted` | sign-ins failed (bad password, unknown account), none succeeded |
+| `abuse` | the identity's own holder misusing it (bulk deletes, weakened settings, a dormant or break-glass account) | `blocked` | stopped by a control: lockout (50053), disabled account (50057), Conditional Access (53000-53004), MFA denied (500121) |
+| `automation` | a workload or a script doing its job | `partial` | the password was right but no token: MFA prompted (50072, 50074, 50076, 50079) or another interrupt that only follows a right password (50055, 50125, 50140, 50158, 50199), or a password the engine saw confirmed |
+| `benign_unusual` | new or odd, flagged or not, with nothing pointing to an attacker (travel, a new device) | `succeeded` | a token was issued |
+| `benign` | ordinary | `acted` | succeeded, then made changes in AuditLogs that succeeded (only denied changes: `succeeded`) |
+
+The rules are data ([`entraprint/classify_rules.py`](entraprint/classify_rules.py), 26 rules, 17
+for intent and 9 for outcome): per axis the first rule that holds decides, and the last one always
+holds. A rule tests the session's signals, features, error codes, known patterns, its kind, its
+anomaly types, its CISA strength and the triage verdict; it carries a confidence and a sentence
+that names the evidence. Each session keeps `class`: `{intent, outcome, rule, why, confidence}`
+(the rule ids of both axes, one sentence per axis, the lower of the two confidences). The report's
+`blocks.classes` holds the intent × outcome matrix for all sessions and for the anomalies, and per
+cell the counts and up to 200 session ids, anomalies first. An IP scan classifies its sessions too.
+The class never changes a verdict, a risk score or an anomaly type.
+
+On the demo tenant the spray probes are attack / attempted or blocked, the user whose password the
+spray guessed is attack / partial (stopped by MFA), the device-code, consent-phishing and AiTM
+victims are attack / acted, the leaked workload secret refused first is attack / succeeded, the
+scheduled workload identities (managed identities and service principals) are automation / succeeded, and the travelling and new-device users
+are benign_unusual.
+
+```bash
+entraprint classify rules             # the rules in order, per axis
+entraprint classify rules --json      # the rules as data, with their version (a hash)
+```
+
+`entraprint detect` prints each anomaly's class and the matrix. In Splunk, `entraprintdetect` rows
+have `class_intent`, `class_outcome`, `class_rule`, `class_confidence` and `class_why`; the page
+has a matrix card on the Overview (a cell, a row or a column filters Anomalies, kept in the URL),
+an intent and outcome filter and the class chip on Anomalies, the class and its explanation in the
+session panel, the class on IP scan sessions and the graph's filters, and a `class` column in the
+CSV export.
 
 ### Threat IPs
 

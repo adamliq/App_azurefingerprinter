@@ -38,6 +38,7 @@ STEP_MODULES: tuple[str, ...] = (
     "lookup",
     "escontext",
     "campaigns",       # campaigns and the audit-log kill chain (POST: reads the verdicts)
+    "classify",        # two-axis classification (POST: reads the verdicts)
 )
 
 

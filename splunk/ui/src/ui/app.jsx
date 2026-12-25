@@ -16,6 +16,7 @@ import { CampaignsView } from "./views/campaigns.jsx";
 import { SearchView } from "./views/search.jsx";
 import { SearchBox, TargetBanner } from "./searchbox.jsx";
 import { ImportBanner } from "./views/transfer.jsx";
+import { parseAnomaliesHash, anomaliesHash, focusForSession } from "../app/classify.js";
 
 export const Ctx = createContext(null);
 
@@ -100,7 +101,11 @@ export function App({ engine, env }) {
   });
   // charts read CSS custom properties while rendering, so flip the attribute first
   const setTheme = useCallback((t) => { document.querySelector(".fp-root")?.setAttribute("data-theme", t); setThemeState(t); }, []);
-  const [focus, setFocus] = useState({ session: null, graphEntity: null, pattern: null });
+  const [focus, setFocus] = useState(() => {
+    // "#anomalies?class=attack/blocked&scope=all": the Anomalies tab's class filter and scope (classify.js)
+    const an = parseAnomaliesHash(location.hash);
+    return { session: null, graphEntity: null, pattern: null, cls: an?.cls || null, anScope: an?.scope || "anomalies" };
+  });
   const logs = useRef([]);
 
   const toast = useCallback((message, level = "info") => {
@@ -132,7 +137,7 @@ export function App({ engine, env }) {
       (e) => setFatal(e.message)).finally(() => setOp(null));
   }, []);
 
-  useEffect(() => { if (tab) history.replaceState(null, "", tab === "search" && searchQuery ? `#search?q=${encodeURIComponent(searchQuery)}` : `#${tab}`); }, [tab, searchQuery]);
+  useEffect(() => { if (tab) history.replaceState(null, "", tab === "search" && searchQuery ? `#search?q=${encodeURIComponent(searchQuery)}` : tab === "anomalies" ? anomaliesHash({ cls: focus.cls, scope: focus.anScope }) : `#${tab}`); }, [tab, searchQuery, focus.cls, focus.anScope]);
   // a new tab starts at its top: Analyse, at the foot of the Data tab, opens the overview
   const firstTab = useRef(true);
   useEffect(() => {
@@ -157,7 +162,10 @@ export function App({ engine, env }) {
     }
   }, [engine, refresh]);
 
-  const openSession = useCallback((sid) => { setFocus((f) => ({ ...f, session: sid })); setTab("anomalies"); }, []);
+  // the class filter and scope never hide the session opened (classify.js focusForSession)
+  const runRef = useRef(null);
+  runRef.current = run;
+  const openSession = useCallback((sid) => { setFocus((f) => focusForSession(f, runRef.current, sid)); setTab("anomalies"); }, []);
   const showGraph = useCallback((entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }, []);
   const openPattern = useCallback((id) => { setFocus((f) => ({ ...f, pattern: id })); setTab("patterns"); }, []);
 
@@ -167,8 +175,11 @@ export function App({ engine, env }) {
   useEffect(() => { if (tab !== "graph") setFocus((f) => (f.graphFilter ? { ...f, graphFilter: null } : f)); }, [tab]);
 
   const search = useCallback((q) => { setSearchQuery(q); setTab("search"); }, []);
+  // the Overview's class matrix: a cell opens Anomalies filtered to that class (intent and/or outcome)
+  // (a selected session the filter would hide is closed, so the panel never shows a row the table hides)
+  const openClass = useCallback((cls, scope = "anomalies") => { setFocus((f) => ({ ...f, cls, anScope: scope, session: null })); setTab("anomalies"); }, []);
 
-  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search };
+  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search, openClass };
   const anomalies = run?.anomalies?.length || 0;
 
   return (
@@ -193,7 +204,11 @@ export function App({ engine, env }) {
       </header>
       <nav class="fp-tabs" role="tablist">
         {TABS.map(([k, label]) => (
-          <button key={k} class="fp-tab" role="tab" type="button" aria-selected={tab === k ? "true" : "false"} onClick={() => setTab(k)}>
+          <button key={k} class="fp-tab" role="tab" type="button" aria-selected={tab === k ? "true" : "false"} onClick={() => {
+            // the Anomalies tab opened from the tab bar starts unfiltered, as its other filters do
+            if (k === "anomalies" && tab !== "anomalies") setFocus((f) => ({ ...f, cls: null, anScope: "anomalies" }));
+            setTab(k);
+          }}>
             {label}{k === "anomalies" && anomalies ? <span class="count">{anomalies}</span> : null}
           </button>
         ))}

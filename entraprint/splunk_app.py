@@ -249,6 +249,7 @@ ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "
                   )
 ENGINE_MODULES += ("patterns", "patternrun")    # known-pattern library
 ENGINE_MODULES += ("campaigns",)    # campaigns and the audit-log kill chain
+ENGINE_MODULES += ("classify", "classify_rules")  # two-axis classification
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 
@@ -612,6 +613,12 @@ a scheduled workload or an ordinary user), each with evidence lines, ATT&CK ids 
 The page's Patterns tab lists them with their counts; entraprintdetect rows carry top_pattern and
 patterns; `| entraprintstate action=patterns` lists the library (a baseline built with
 `entraprint baseline --patterns FILE` carries the operator's own patterns).
+
+Two-axis classification: every session also gets an intent (attack, abuse, automation,
+benign_unusual, benign) and an outcome (attempted, blocked, partial, succeeded, acted), from
+versioned rules that name the rule that decided each axis and why. It never changes a verdict.
+The page's Overview shows the intent x outcome matrix (a cell filters Anomalies); entraprintdetect
+rows carry class_intent, class_outcome, class_rule, class_confidence and class_why.
 THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js, and the CISA
 data in bin/lib/entraprint/cisa_c261455.py (rule 261455, TLP:CLEAR).
 

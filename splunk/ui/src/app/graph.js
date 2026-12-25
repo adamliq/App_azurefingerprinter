@@ -13,7 +13,8 @@ export const sessionLabel = (sid) => sid.slice(sid.lastIndexOf("@") + 1);
 
 export const NO_FILTER = { type: "any", kinds: [], verdicts: [], minRisk: 0, signal: "", text: "", failedOnly: false, from: null, to: null,
   showIps: true, showApps: true, minShared: 1,
-  campaign: "" }; // campaign: "Show in graph" on a campaign keeps its member sessions (entraprint/campaigns.py)
+  campaign: "", // campaign: "Show in graph" on a campaign keeps its member sessions (entraprint/campaigns.py)
+  intent: "" }; // the session's class intent (classify.py), "" for any
 
 /** true when f narrows nothing */
 export const filterIsEmpty = (f) => !f || Object.entries(NO_FILTER).every(([k, v]) => JSON.stringify(f[k] ?? v) === JSON.stringify(v));
@@ -33,6 +34,7 @@ export function filterSessions(results, f = NO_FILTER) {
     if (kinds.size && !kinds.has(r.kind)) return false;
     if (f.verdicts?.length && !f.verdicts.includes(verdictOf(r))) return false;
     if (f.minRisk && riskOf(r) < f.minRisk) return false;
+    if (f.intent && r.class?.intent !== f.intent) return false;
     if (f.signal && !(r.signal_kinds || (r.signals || []).map((x) => x.kind)).includes(f.signal)) return false;
     if (f.failedOnly && !(r.edges || []).some((e) => e.failed > 0)) return false;
     if (f.from != null && r.start < f.from) return false;
@@ -238,7 +240,7 @@ export function applyPreset(f, key) {
  *  signals: [[kind, n]] (most first), failed}
  */
 export function filterCounts(sessions) {
-  const out = { sessions: sessions.length, type: { any: sessions.length, anomalous: 0, OUTLIER: 0, CLUSTER: 0, normal: 0 }, kinds: {}, verdicts: {}, signals: [], failed: 0 };
+  const out = { sessions: sessions.length, type: { any: sessions.length, anomalous: 0, OUTLIER: 0, CLUSTER: 0, normal: 0 }, kinds: {}, verdicts: {}, signals: [], failed: 0, intents: {} };
   const sig = new Map();
   for (const r of sessions) {
     if (r.types.length) out.type.anomalous++; else out.type.normal++;
@@ -248,6 +250,7 @@ export function filterCounts(sessions) {
     out.verdicts[v] = (out.verdicts[v] || 0) + 1;
     for (const k of new Set(r.signal_kinds || (r.signals || []).map((x) => x.kind))) if (k !== "new_identity") sig.set(k, (sig.get(k) || 0) + 1);
     if ((r.edges || []).some((e) => e.failed > 0)) out.failed++;
+    if (r.class) out.intents[r.class.intent] = (out.intents[r.class.intent] || 0) + 1;
   }
   out.signals = [...sig.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   return out;

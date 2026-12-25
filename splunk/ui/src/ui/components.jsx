@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect } from "preact/hooks";
 import { fmtNum, fmtScore, fmtTime, fmtDur, copyText } from "./format.js";
 import { sigLabel, SIGNAL_HELP } from "./signals.js";
 import { CisaSection } from "./cisa.jsx";
+import { ClassSection } from "./classify.jsx";
 
 export const Card = ({ title, sub, actions, children, style }) => (
   <section class="fp-card" style={style}>
@@ -168,6 +169,7 @@ export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, 
           {a.recommended_actions?.length > 0 && <details class="fp-details"><summary>Recommended actions</summary><ul style={{ margin: "0 0 0 18px", padding: 0 }}>{a.recommended_actions.map((x, i) => <li key={i}>{x}</li>)}</ul></details>}
         </>
       )}
+      {doc.class && <ClassSection cls={doc.class} />}
       {doc.patterns !== undefined && <>
         <h3>Known patterns</h3>
         <PatternMatches matches={doc.patterns} onPattern={onPattern} />

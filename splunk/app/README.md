@@ -65,7 +65,9 @@ without a baseline, `entraprintdetect` stops with an error that says so. By hand
 when the session matched CISA ARTEX indicators, rule 261455; a strong or medium one also has the
 type `CISA`), `cisa_ids`, `start`, `end`, `top_pattern` (the id of the
 session's best known-pattern match, empty if none) and `patterns` (its matches as `name (score,
-confidence)`). Lists are multivalue fields.
+confidence)`), `class_intent` (attack, abuse, automation, benign_unusual, benign), `class_outcome`
+(attempted, blocked, partial, succeeded, acted), `class_rule` (the rule of each axis),
+`class_confidence` and `class_why`. Lists are multivalue fields.
 
 Notes:
 * **NumPy.** Splunk's Python 3.13 has none. The engine then runs its pure-Python vector code
@@ -101,14 +103,15 @@ runs it through Splunk searches as the logged-in user:
 | Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
 | Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
 | Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |
+| Overview, Anomalies, IP scan: two-axis classification | the Overview's intent × outcome matrix (Anomalies or All sessions; a cell, row or column opens Anomalies filtered to it, kept in the URL); on Anomalies an intent and an outcome filter and the class chip under the types; in the session panel the class, the rule that decided each axis, why and its confidence; the class of each IP scan session; an intent filter in the graph's panel; a `class` column in the CSV export | the run's `_x:classes` row and each session's `class` (`entraprintstate action=detect`, `entraprintdetect output=ui`); the IP scan's sessions (`entraprintipscan`) |
 | Anomalies, IP scan, Settings: CISA ARTEX indicators | a **CISA** type filter, a CISA strength filter and badge column; in the session panel the session's CISA block (strength, categories with records per category, indicator ids, the table, a link to CISA rule 261455's source); in an IP scan the address's CISA hits and a CISA finding; in Settings the compiled table's provenance, rule sha256, TLP, digest, counts by kind and match mode, and whether matching is on | `entraprintstate action=info` (`cisa`), the `_x:cisa` row of `action=detect` |
 | Campaigns | the run's suspicious and likely-malicious sessions grouped into campaigns by shared evidence (the same IP, a CLUSTER, one spray, an AuditLogs change one member made to another, or two weaker traits together), each with its kill chain: eight stages from Reconnaissance to Impact, from the sign-ins and the AuditLogs (persistence, privileged roles, defense evasion, impact), with times, evidence and ATT&CK. Tiles, filters (new or continuing, verdict, reached stage, text), CSV; a campaign shows its kill chain, member sessions (open the session panel), IPs (Threat IPs drawer, IP scan), identities, link reasons and **Show in graph** (the graph filtered to its members); the session panel names a session's campaign. **Remembered by the baseline** lists the campaigns learning runs saved | the run's `_x:campaigns` row (`entraprintdetect output=ui`, `entraprintstate action=detect`); `entraprintstate action=campaigns` |
 
 `entraprintdetect output=ui` returns a `_run` summary row and then one row per session, anomalous
 or not, as JSON (fingerprint, signals, top 25 sign-in edges, neighbours, sparse vector; anomalies add
 the triage and the LLM prompt), then one `_x:<name>` row per report block (`_x:patterns`: the
-known-pattern library with this run's counts; `_x:cisa`: the CISA ARTEX hits; `_x:campaigns`: the
-campaigns and their kill chains). `output=campaigns` returns one row per campaign instead (id,
+known-pattern library with this run's counts; `_x:cisa`: the CISA ARTEX hits; `_x:classes`: the
+intent × outcome matrix; `_x:campaigns`: the campaigns and their kill chains). `output=campaigns` returns one row per campaign instead (id,
 status, worst verdict, risk, sessions, stages, IPs, ASNs, patterns, ATT&CK, link reasons, the
 campaign as `json`; `min_risk=` filters them), and the alert rows carry `campaign`. For the demo's 129 sessions that is about 1.2 MB, in under a second.
 `| entraprintstate` is a generating command that reads a saved baseline:

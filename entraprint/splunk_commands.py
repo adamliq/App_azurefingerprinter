@@ -172,9 +172,18 @@ def anomaly_row(a: dict) -> dict:
         "cisa_strength": (a.get("cisa") or {}).get("strength") or None,
         "cisa_ids": (a.get("cisa") or {}).get("ids") or [],
         "campaign": a.get("campaign"),   # campaigns.py: the id of the session's campaign
+        # the two-axis classification (classify.py): intent x outcome, the rules that decided and why
+        **class_fields(a.get("class")),
         "start": _iso(a["start"]),
         "end": _iso(a["end"]),
     }
+
+
+def class_fields(c: dict | None) -> dict:
+    """A session's class (classify.py) as Splunk fields."""
+    c = c or {}
+    return {"class_intent": c.get("intent"), "class_outcome": c.get("outcome"), "class_rule": c.get("rule"),
+            "class_confidence": c.get("confidence"), "class_why": list(c.get("why") or ())}
 
 
 def _user(cmd) -> str:

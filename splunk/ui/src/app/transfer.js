@@ -64,7 +64,8 @@ export function runFileName(run, ext) {
 export const resultsJsonl = (run) => run.results.map((r) => JSON.stringify(plain(r))).join("\n") + (run.results.length ? "\n" : "");
 
 export const CSV_COLUMNS = ["start", "end", "identity", "display", "kind", "types", "verdict", "risk", "nn_score", "own_history_score",
-  "cluster", "summary", "signals", "catalogue", "attack_techniques", "ips", "session_id", "top_pattern", "cisa"];
+  "cluster", "summary", "signals", "catalogue", "attack_techniques", "ips", "session_id", "top_pattern", "cisa",
+  "class"];
 const iso = (t) => (isNum(t) ? new Date(t * 1000).toISOString().replace(/\.\d+Z$/, "Z") : "");
 /** a CSV cell; text that a spreadsheet would run as a formula (= + - @) is prefixed with ' */
 export function csvCell(v) {
@@ -87,6 +88,8 @@ export function resultsCsv(rows) {
       // the best known-pattern match (patternrun.py) and the CISA ARTEX strength (cisa_report.py)
       top_pattern: r.patterns?.[0] ? `${r.patterns[0].name} (${Number(r.patterns[0].score).toFixed(2)}, ${r.patterns[0].confidence})` : "",
       cisa: r.cisa?.strength || "",
+      // the two-axis class (classify.py): "intent/outcome"
+      class: r.class ? `${r.class.intent}/${r.class.outcome}` : "",
     };
     lines.push(CSV_COLUMNS.map((c) => csvCell(v[c])).join(","));
   }
