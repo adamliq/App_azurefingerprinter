@@ -588,6 +588,9 @@ page shows what Enterprise Security knows (notables, the risk index, threat_acti
 lookup), as your Splunk user, in the session panel, the IP scan and an "ES context" column. Only
 ip_intel can change a verdict: before Analyse the window's IPs are looked up and the guarded entries
 are passed as threat_ips= for that run only. The app declares no ES dependency.
+The graph's filters hide or dim (Dim keeps the layout and greys what does not match), with
+presets (Likely malicious, Suspicious or worse, Anomalous, CLUSTER members, Failed sign-ins,
+Workload identities), per-option counts, and a Table view of the shown nodes or links with CSV.
 A fourth command reads a saved baseline and runs those steps:
     | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)

@@ -263,6 +263,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   }
   const matched = async () => Number(await page.getAttribute("[data-matched]", "data-matched"));
   const allIn = await matched();
+  const filtersToggle = page.locator(".fp-gf-bar").getByRole("button", { name: /Filters \(\d+ active\)$/ });
+  await filtersToggle.click(); // the filters panel is collapsed at first
   await page.getByLabel("Sessions", { exact: true }).selectOption("OUTLIER");
   await page.waitForTimeout(500); await idle();
   const outl = await matched();
@@ -281,6 +283,53 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await page.getByRole("button", { name: "Clear filters" }).click();
   await page.waitForTimeout(500); await idle();
   check("graph filters clear", (await matched()) === allIn, String(await matched()));
+  {
+    // presets, Dim mode, the Table view and its CSV (as in splunk/ui/test/demo_site.cjs)
+    await filtersToggle.click();
+    const status = () => page.textContent(".fp-gf-status");
+    const nums = (t) => (t.match(/[\d,]+/g) || []).map((x) => Number(x.replace(/,/g, "")));
+    await page.locator("[data-preset=malicious]").click();
+    await page.waitForTimeout(600); await idle();
+    const hid = await status();
+    const [hn, , hm, hs] = nums(hid);
+    check("graph preset Likely malicious (Hide)", /^Showing [\d,]+ nodes and [\d,]+ links · [\d,]+ of [\d,]+ sessions match/.test(hid) && hm > 0 && hm <= hs, hid);
+    await page.locator(".fp-gf-bar").getByRole("button", { name: "Dim", exact: true }).click();
+    await page.waitForTimeout(800); await idle();
+    await page.waitForTimeout(1200);
+    const dimmed = await status();
+    const d = nums(dimmed);
+    check("graph Dim: Highlighting N of M nodes and K of L links · X of Y sessions match",
+      /^Highlighting [\d,]+ of [\d,]+ nodes and [\d,]+ of [\d,]+ links · [\d,]+ of [\d,]+ sessions match/.test(dimmed) && d[0] === hn && d[1] >= d[0] && d[4] === hm, dimmed);
+    await shot("graph-dim");
+    check("graph Filters (n active)", /Filters \(1 active\)/.test(await filtersToggle.textContent()), await filtersToggle.textContent());
+    await page.getByRole("button", { name: "Table", exact: true }).click();
+    await page.waitForSelector("[data-testid=graph-table] .fp-table tbody tr");
+    const rowsN = await page.$$eval("[data-testid=graph-table] .fp-table tbody tr", (r) => r.length);
+    check("graph Table view lists the highlighted nodes", rowsN === Math.min(d[0], 2000), `${rowsN} rows, ${d[0]} highlighted`);
+    await shot("graph-table");
+    {
+      const tbl = page.locator("[data-testid=graph-table]");
+      await tbl.locator("thead th", { hasText: /^Risk/ }).click();
+      const first = await tbl.locator(".fp-table tbody tr").first().locator("td").allTextContents();
+      const risks = await tbl.locator(".fp-table tbody tr td:nth-child(6)").allTextContents();
+      const maxRisk = Math.max(...risks.map((x) => Number(x) || 0));
+      const focusable = await tbl.locator(".fp-table tbody tr[tabindex]").count();
+      const sessions = await tbl.locator(".fp-table tbody tr", { hasText: /^session/ }).count();
+      check("graph Table sorts by risk; only session rows are focusable", first[0] === "session" && Number(first[5]) === maxRisk && focusable === sessions && sessions > 0,
+        `first ${first[0]} risk ${first[5]} (max ${maxRisk}), ${focusable} focusable, ${sessions} sessions`);
+    }
+    await page.locator("[data-testid=graph-table]").getByRole("button", { name: "Links", exact: true }).click();
+    const [csvDl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download CSV" }).click()]);
+    const csvFile = path.join(OUT, "graph-links.csv");
+    await csvDl.saveAs(csvFile);
+    const lines = fs.readFileSync(csvFile, "utf8").trim().split(/\r\n/);
+    check("graph Table Links CSV download", lines.length === d[2] + 1 && lines[0].startsWith("From,From kind,Link,To,To kind"), `${lines.length} lines, ${d[2]} links`);
+    await page.getByRole("button", { name: "Graph", exact: true }).click();
+    await page.locator("[data-preset=clear]").click();
+    await page.locator(".fp-gf-bar").getByRole("button", { name: "Hide", exact: true }).click();
+    await page.waitForTimeout(600); await idle();
+    check("graph presets clear", (await matched()) === allIn, String(await matched()));
+  }
 
   // embedding map
   await tab("Embedding map");

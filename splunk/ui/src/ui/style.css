@@ -271,3 +271,11 @@
 .fp-es-cell { font-size: 11.5px; display: inline-flex; flex-direction: column; min-width: 74px; line-height: 1.35; }
 .fp-es-cell > span { white-space: nowrap; }
 .fp-es-cell.open b { color: var(--accent); }
+/* graph: presets, Hide / Dim, the filters panel toggle, status line, table view */
+.fp-gf-bar { margin-bottom: 8px; }
+.fp-gf-presets { gap: 6px; flex-wrap: wrap; }
+.fp-gf-presets .fp-btn[aria-pressed="true"] { background: var(--accent-wash); border-color: var(--accent); color: var(--text-primary); font-weight: 600; }
+.fp-gf-status { margin: 0 0 8px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.fp-gf-note { margin: 0 0 8px; }
+.fp-graph-table .fp-table td { vertical-align: top; }
+@media (forced-colors: active) { .fp-gf-presets .fp-btn[aria-pressed="true"] { outline: 2px solid Highlight; } }

@@ -11,7 +11,7 @@ const ipKey = (ip) => `n:${ip}`;
 const appKey = (a) => `a:${a}`;
 export const sessionLabel = (sid) => sid.slice(sid.lastIndexOf("@") + 1);
 
-export const NO_FILTER = { type: "any", kinds: [], minRisk: 0, signal: "", text: "", failedOnly: false, from: null, to: null,
+export const NO_FILTER = { type: "any", kinds: [], verdicts: [], minRisk: 0, signal: "", text: "", failedOnly: false, from: null, to: null,
   showIps: true, showApps: true, minShared: 1 };
 
 /** true when f narrows nothing */
@@ -19,7 +19,7 @@ export const filterIsEmpty = (f) => !f || Object.entries(NO_FILTER).every(([k, v
 
 /**
  * The sessions the graph's filters keep. f: {type: any|anomalous|normal|OUTLIER|CLUSTER, kinds: identity
- * kinds (empty = all), minRisk, signal (a signal kind), text (part of an IP, app, resource, location,
+ * kinds (empty = all), verdicts: heuristic verdicts (empty = all), minRisk, signal (a signal kind), text (part of an IP, app, resource, location,
  * network "AS…", identity or session id), failedOnly (a failed sign-in), from / to (session start, epoch s)}
  */
 export function filterSessions(results, f = NO_FILTER) {
@@ -30,7 +30,8 @@ export function filterSessions(results, f = NO_FILTER) {
     if (f.type === "normal" && r.types.length) return false;
     if ((f.type === "OUTLIER" || f.type === "CLUSTER") && !r.types.includes(f.type)) return false;
     if (kinds.size && !kinds.has(r.kind)) return false;
-    if (f.minRisk && (r.risk ?? r.analysis?.risk_score ?? 0) < f.minRisk) return false;
+    if (f.verdicts?.length && !f.verdicts.includes(verdictOf(r))) return false;
+    if (f.minRisk && riskOf(r) < f.minRisk) return false;
     if (f.signal && !(r.signal_kinds || (r.signals || []).map((x) => x.kind)).includes(f.signal)) return false;
     if (f.failedOnly && !(r.edges || []).some((e) => e.failed > 0)) return false;
     if (f.from != null && r.start < f.from) return false;
@@ -43,24 +44,37 @@ export function filterSessions(results, f = NO_FILTER) {
   });
 }
 
-/**
- * run: {results: [{session_id, entity, display, nn_score, types, cluster, signal_kinds, edges}]}
- * opts: {scope: "anomalies"|"all"|"entity", entity, maxSessions}
- */
-export function buildGraph(run, { scope = "anomalies", entity = null, maxSessions = 3000, includeSimilarity = true, filter = null } = {}) {
-  const f = { ...NO_FILTER, ...(filter || {}) };
-  let picked = run.results;
+/** A session's heuristic verdict and risk; a normal session (no analysis) is benign with risk 0, everywhere (filter, counts, table). */
+export const verdictOf = (r) => r.analysis?.verdict ?? r.verdict ?? "benign";
+export const riskOf = (r) => r.risk ?? r.analysis?.risk_score ?? 0;
+
+/** The sessions a scope draws before any filter: anomalous identities (with their normal sessions for contrast), all, or one identity. */
+export function scopeSessions(run, scope = "anomalies", entity = null) {
   if (scope === "anomalies") {
     const ids = new Set(run.results.filter((r) => r.types.length).map((r) => r.entity));
-    picked = run.results.filter((r) => ids.has(r.entity)); // anomalous identities with their normal sessions for contrast
-  } else if (scope === "entity" && entity) {
-    picked = run.results.filter((r) => r.entity === entity);
+    return run.results.filter((r) => ids.has(r.entity));
   }
+  if (scope === "entity" && entity) return run.results.filter((r) => r.entity === entity);
+  return run.results;
+}
+
+/**
+ * run: {results: [{session_id, entity, display, nn_score, types, cluster, signal_kinds, edges}]}
+ * opts: {scope: "anomalies"|"all"|"entity", entity, maxSessions, filter, prefer}. prefer (Dim mode): a filter whose
+ * matching sessions are drawn first when maxSessions cuts the scope, so the highlighted part is not the part left out.
+ */
+export function buildGraph(run, { scope = "anomalies", entity = null, maxSessions = 3000, includeSimilarity = true, filter = null, prefer = null } = {}) {
+  const f = { ...NO_FILTER, ...(filter || {}) };
+  let picked = scopeSessions(run, scope, entity);
   const inScope = picked.length;
   picked = filterSessions(picked, f);
   const matched = picked.length;
   const dropped = Math.max(0, picked.length - maxSessions);
-  if (dropped) picked = [...picked].sort((a, b) => (b.types.length - a.types.length) || (a.nn_score - b.nn_score)).slice(0, maxSessions);
+  if (dropped) {
+    const first = prefer && !filterIsEmpty(prefer) ? new Set(filterSessions(picked, { ...NO_FILTER, ...prefer }).map((r) => r.session_id)) : null;
+    const pref = (r) => (first && first.has(r.session_id) ? 1 : 0);
+    picked = [...picked].sort((a, b) => (pref(b) - pref(a)) || (b.types.length - a.types.length) || (a.nn_score - b.nn_score)).slice(0, maxSessions);
+  }
   const nodes = new Map(), edges = [];
   const addNode = (key, attrs) => { if (!nodes.has(key)) nodes.set(key, { key, ...attrs }); return nodes.get(key); };
   for (const r of picked) {
@@ -71,6 +85,7 @@ export function buildGraph(run, { scope = "anomalies", entity = null, maxSession
     addNode(sessionKey(r.session_id), {
       kind: "session", label: sessionLabel(r.session_id), session_id: r.session_id, entity: r.entity, display: r.display,
       nn_score: r.nn_score, types: r.types, cluster: r.cluster?.id || r.cluster || null, signals: r.signal_kinds, signIns,
+      identityKind: r.kind, verdict: verdictOf(r), risk: riskOf(r), start: r.start ?? null,
     });
     edges.push({ source: idKey(r.entity), target: sessionKey(r.session_id), kind: "owns", weight: 1 });
     const perIp = new Map(), perApp = new Map();
@@ -166,4 +181,209 @@ export function forceLayout(data, { iterations = 300, onProgress } = {}) {
   const pos = {};
   g.forEachNode((k, a) => { pos[k] = [a.x, a.y]; });
   return pos;
+}
+
+// ------------------------------------------------------------------ dim mode, presets, counts, table
+// (adapted from webprint's graphfilter.js: the filter either hides what it drops (a new layout of the
+// matching sessions) or dims it (every node keeps its place; the matching part is highlighted).)
+
+/** The filter keys that shape the drawn graph itself (which node kinds, which IPs / apps); the rest pick sessions. */
+export const STRUCT_KEYS = ["showIps", "showApps", "minShared"];
+export const SESSION_KEYS = Object.keys(NO_FILTER).filter((k) => !STRUCT_KEYS.includes(k));
+// arrays are sets here (kinds, verdicts): the checkboxes and the presets may list them in another order
+const norm = (v) => (Array.isArray(v) ? [...v].sort() : v);
+const same = (a, b) => JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+
+/** The filter without its session part: what the graph is drawn with in Dim mode. */
+export const structFilter = (f) => ({ ...NO_FILTER, ...Object.fromEntries(STRUCT_KEYS.map((k) => [k, (f || NO_FILTER)[k] ?? NO_FILTER[k]])) });
+
+/** The keys of f that narrow something, in NO_FILTER order ("Filters (n active)"). */
+export const activeKeys = (f) => Object.keys(NO_FILTER).filter((k) => !same((f || {})[k] ?? NO_FILTER[k], NO_FILTER[k]));
+/** from and to are one time window */
+export const activeCount = (f) => { const a = activeKeys(f); return a.length - (a.includes("from") && a.includes("to") ? 1 : 0); };
+
+/** The preset buttons: [key, label, filter patch]; "clear" resets the whole filter. */
+export const PRESETS = [
+  ["malicious", "Likely malicious", { verdicts: ["likely_malicious"] }],
+  ["suspicious", "Suspicious or worse", { verdicts: ["likely_malicious", "suspicious"] }],
+  ["anomalous", "Anomalous", { type: "anomalous" }],
+  ["cluster", "CLUSTER members", { type: "CLUSTER" }],
+  ["failed", "Failed sign-ins", { failedOnly: true }],
+  ["workload", "Workload identities", { kinds: ["sp", "mi"] }],
+  ["clear", "Clear", null],
+];
+const presetPatch = (key) => PRESETS.find((p) => p[0] === key)?.[2];
+
+/** Is the preset on: every key it sets has its value (Clear: nothing is filtered). */
+export function presetActive(f, key) {
+  if (key === "clear") return filterIsEmpty(f);
+  const p = presetPatch(key);
+  return !!p && Object.entries(p).every(([k, v]) => same((f || {})[k], v));
+}
+
+/** Press a preset: on, it sets its keys (the rest of the filter stays); pressed again, those keys go back to "any". */
+export function applyPreset(f, key) {
+  if (key === "clear") return { ...NO_FILTER };
+  const p = presetPatch(key);
+  if (!p) return { ...NO_FILTER, ...f };
+  if (presetActive(f, key)) return { ...NO_FILTER, ...f, ...Object.fromEntries(Object.keys(p).map((k) => [k, NO_FILTER[k]])) };
+  return { ...NO_FILTER, ...f, ...p };
+}
+
+/**
+ * Per-option counts for the filters panel, over the scope's sessions before any filter:
+ * {sessions, type: {any, anomalous, OUTLIER, CLUSTER, normal}, kinds: {user, sp, mi, probe}, verdicts: {...},
+ *  signals: [[kind, n]] (most first), failed}
+ */
+export function filterCounts(sessions) {
+  const out = { sessions: sessions.length, type: { any: sessions.length, anomalous: 0, OUTLIER: 0, CLUSTER: 0, normal: 0 }, kinds: {}, verdicts: {}, signals: [], failed: 0 };
+  const sig = new Map();
+  for (const r of sessions) {
+    if (r.types.length) out.type.anomalous++; else out.type.normal++;
+    for (const t of ["OUTLIER", "CLUSTER"]) if (r.types.includes(t)) out.type[t]++;
+    out.kinds[r.kind] = (out.kinds[r.kind] || 0) + 1;
+    const v = verdictOf(r);
+    out.verdicts[v] = (out.verdicts[v] || 0) + 1;
+    for (const k of new Set(r.signal_kinds || (r.signals || []).map((x) => x.kind))) if (k !== "new_identity") sig.set(k, (sig.get(k) || 0) + 1);
+    if ((r.edges || []).some((e) => e.failed > 0)) out.failed++;
+  }
+  out.signals = [...sig.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  return out;
+}
+
+/**
+ * Dim mode: which drawn nodes and links the filter highlights. A session matches the filter; its
+ * identity and the IPs and apps it links to light up with it; a link lights up when both its ends do.
+ * results: the run's sessions (the graph's session nodes are looked up by session_id). scoped: the scope's
+ * sessions (scopeSessions) - then matched / sessions count the whole scope, as in Hide mode, and notDrawn
+ * the matching sessions the max-sessions cap left out; without it they count the drawn sessions.
+ * -> {nodes: Set of node keys, edges: Set of edge indexes (into data.edges),
+ *     counts: {nodes, nodesTotal, edges, edgesTotal, matched, sessions, matchedDrawn, notDrawn}}
+ */
+export function graphMatch(data, results, f = NO_FILTER, scoped = null) {
+  const ff = { ...NO_FILTER, ...(f || {}) };
+  const byId = new Map(results.map((r) => [r.session_id, r]));
+  const drawn = data.nodes.filter((n) => n.kind === "session").map((n) => byId.get(n.session_id)).filter(Boolean);
+  const ok = new Set(filterSessions(drawn, ff).map((r) => r.session_id));
+  const nodes = new Set();
+  for (const n of data.nodes) if (n.kind === "session" && ok.has(n.session_id)) nodes.add(n.key);
+  for (const e of data.edges) {
+    if (e.kind === "owns" && nodes.has(e.target)) nodes.add(e.source);
+    else if (e.kind === "flow" && nodes.has(e.source)) nodes.add(e.target);
+  }
+  const edges = new Set();
+  data.edges.forEach((e, i) => { if (nodes.has(e.source) && nodes.has(e.target)) edges.add(i); });
+  const matched = scoped ? filterSessions(scoped, ff).length : ok.size;
+  return { nodes, edges, counts: { nodes: nodes.size, nodesTotal: data.nodes.length, edges: edges.size, edgesTotal: data.edges.length,
+    matched, sessions: scoped ? scoped.length : drawn.length, matchedDrawn: ok.size, notDrawn: Math.max(0, matched - ok.size) } };
+}
+
+/** The counts of the status line in Hide mode: everything drawn is shown. */
+export const hideCounts = (data) => ({ nodes: data.nodes.length, nodesTotal: data.nodes.length, edges: data.edges.length, edgesTotal: data.edges.length,
+  matched: data.matched, sessions: data.inScope, matchedDrawn: data.sessions, notDrawn: data.dropped || 0 });
+
+/** Is anything greyed in Dim mode (else the dimmed legend entry and caption line are left out)? */
+export const dimsSomething = (counts) => !!counts && (counts.nodes < counts.nodesTotal || counts.edges < counts.edgesTotal);
+
+/**
+ * The status line. Dim: "Highlighting N of M nodes and K of L links · X of Y sessions match";
+ * Hide: "Showing N nodes and K links · X of Y sessions match" (X, Y: the whole scope in both modes); then
+ * what the max-sessions cap left out (dropped: data.dropped; Hide: matching sessions, Dim: any session).
+ */
+export function statusText(counts, { mode = "hide", dropped = 0, fmt = (n) => Number(n).toLocaleString("en-US") } = {}) {
+  if (!counts) return "";
+  let s = mode === "dim"
+    ? `Highlighting ${fmt(counts.nodes)} of ${fmt(counts.nodesTotal)} nodes and ${fmt(counts.edges)} of ${fmt(counts.edgesTotal)} links`
+    : `Showing ${fmt(counts.nodes)} nodes and ${fmt(counts.edges)} links`;
+  s += ` · ${fmt(counts.matched)} of ${fmt(counts.sessions)} sessions match`;
+  const pl = (n) => `${fmt(n)} ${n === 1 ? "session" : "sessions"}`;
+  if (mode === "dim") {
+    if (dropped > 0) s += ` · ${pl(dropped)} in scope not drawn (max sessions), ${counts.notDrawn ? `${fmt(counts.notDrawn)} of them matching` : "none of them matching"}`;
+  } else if (dropped > 0) s += ` · ${fmt(dropped)} matching ${dropped === 1 ? "session" : "sessions"} not drawn (max sessions)`;
+  return s;
+}
+
+const KIND_TEXT = { identity: "identity", session: "session", ip: "IP address", app: "app / resource" };
+const VERDICT_TEXT = { likely_malicious: "Likely malicious", suspicious: "Suspicious", benign: "Benign" };
+const isoUtc = (t) => (Number.isFinite(t) ? `${new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ")}` : "");
+const sessionType = (n) => (n.types?.length ? n.types.join("+") : "normal");
+
+/** Links per node among the given edges (indexes into data.edges; null = all). */
+function degrees(data, edgeSet) {
+  const d = new Map();
+  data.edges.forEach((e, i) => {
+    if (edgeSet && !edgeSet.has(i)) return;
+    d.set(e.source, (d.get(e.source) || 0) + 1);
+    d.set(e.target, (d.get(e.target) || 0) + 1);
+  });
+  return d;
+}
+
+/**
+ * The Table view's Nodes rows: the shown nodes (Dim: the highlighted ones; all: every drawn node, with
+ * Shown = Yes / Dimmed). Links counts the shown links. Columns NODE_COLS.
+ */
+export function nodeRows(data, match = null, { all = false } = {}) {
+  const deg = degrees(data, match ? match.edges : null);
+  const out = [];
+  for (const n of data.nodes) {
+    const shown = !match || match.nodes.has(n.key);
+    if (!shown && !all) continue;
+    const ses = n.kind === "session";
+    out.push({ key: n.key, kind: KIND_TEXT[n.kind] || n.kind, label: ses ? n.session_id : n.label, session_id: ses ? n.session_id : null, entity: n.entity || null,
+      identityKind: n.identityKind || "", type: ses ? sessionType(n) : "", verdict: ses ? VERDICT_TEXT[n.verdict] || n.verdict || "" : "", verdictKey: ses ? n.verdict : null,
+      risk: ses ? n.risk ?? null : null, start: ses ? isoUtc(n.start) : "", links: deg.get(n.key) || 0, shown: shown ? "Yes" : "Dimmed" });
+  }
+  return out;
+}
+
+/** The Links rows: the shown links (all: every drawn link). Columns LINK_COLS. */
+export function linkRows(data, match = null, { all = false } = {}) {
+  const byKey = new Map(data.nodes.map((n) => [n.key, n]));
+  const name = (n) => (n.kind === "session" ? n.session_id : n.label);
+  const out = [];
+  data.edges.forEach((e, i) => {
+    const shown = !match || match.edges.has(i);
+    if (!shown && !all) return;
+    const a = byKey.get(e.source), b = byKey.get(e.target);
+    if (!a || !b) return;
+    out.push({ key: String(i), a: name(a), ak: KIND_TEXT[a.kind], kind: e.kind === "owns" ? "owns" : e.kind === "similar" ? `same cluster ${e.cluster}` : "signed in",
+      b: name(b), bk: KIND_TEXT[b.kind], signIns: e.kind === "flow" ? e.signIns : null, failed: e.kind === "flow" ? e.failed : null,
+      session_id: a.kind === "session" ? a.session_id : b.kind === "session" ? b.session_id : null, shown: shown ? "Yes" : "Dimmed" });
+  });
+  return out;
+}
+
+/**
+ * Sort table rows by a column, nulls last (the Table view sorts every row, then shows the first rows; sorting
+ * only the shown rows would leave e.g. the riskiest sessions out). key: a row field (or sortKey(row)), dir asc|desc.
+ */
+export function sortRows(rows, key, dir = "desc", sortKey = null) {
+  if (!key) return rows;
+  const val = sortKey || ((r) => r[key]);
+  return [...rows].sort((a, b) => {
+    const x = val(a), y = val(b);
+    if (x === y) return 0;
+    if (x === null || x === undefined || x === "") return 1;
+    if (y === null || y === undefined || y === "") return -1;
+    const r = x < y ? -1 : 1;
+    return dir === "asc" ? r : -r;
+  });
+}
+
+export const NODE_COLS = [["kind", "Kind"], ["label", "Label"], ["identityKind", "Identity kind"], ["type", "Session type"], ["verdict", "Verdict"], ["risk", "Risk"],
+  ["start", "Start (UTC)"], ["links", "Links"], ["shown", "Shown"]];
+export const LINK_COLS = [["a", "From"], ["ak", "From kind"], ["kind", "Link"], ["b", "To"], ["bk", "To kind"], ["signIns", "Sign-ins"], ["failed", "Failed"], ["shown", "Shown"]];
+
+/**
+ * RFC 4180 CSV of rows over [key, header] columns. A text cell starting with = + - @ tab or CR gets a leading '
+ * against spreadsheet formulas (labels come from tenant data, e.g. app names); only real numbers are left as they are.
+ */
+export function toCsv(cols, rows) {
+  const cell = (v) => {
+    let s = v === null || v === undefined ? "" : Array.isArray(v) ? v.join("; ") : String(v);
+    if (typeof v !== "number" && /^[=+\-@\t\r]/.test(s) && !/^[-+]?\d+(\.\d+)?$/.test(s)) s = `'${s}`;
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return [cols.map(([, h]) => cell(h)).join(","), ...rows.map((r) => cols.map(([k]) => cell(r[k])).join(","))].join("\r\n") + "\r\n";
 }

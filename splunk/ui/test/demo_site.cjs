@@ -132,6 +132,76 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   }
 
   {
+    // filter presets, Dim mode, the filters panel, the Table view and its CSV
+    const status = () => page.textContent(".fp-gf-status");
+    const nums = (t) => (t.match(/[\d,]+/g) || []).map((x) => Number(x.replace(/,/g, "")));
+    await page.locator("[data-preset=malicious]").click();
+    await page.waitForTimeout(600); await idle();
+    const hid = await status();
+    const [hn, , hm, hs] = nums(hid);
+    check("graph preset Likely malicious (Hide draws only the matching sessions)", /^Showing [\d,]+ nodes and [\d,]+ links · [\d,]+ of [\d,]+ sessions match/.test(hid) && hm > 0 && hm < hs
+      && (await page.getAttribute("[data-preset=malicious]", "aria-pressed")) === "true", hid);
+    await page.locator(".fp-gf-bar").getByRole("button", { name: "Dim", exact: true }).click();
+    await page.waitForTimeout(800); await idle();
+    await page.waitForTimeout(1200);
+    const dimmed = await status();
+    const d = nums(dimmed);
+    check("graph Dim keeps every node: Highlighting N of M nodes and K of L links · X of Y sessions match",
+      /^Highlighting [\d,]+ of [\d,]+ nodes and [\d,]+ of [\d,]+ links · [\d,]+ of [\d,]+ sessions match/.test(dimmed) && d[0] === hn && d[1] > d[0] && d[2] < d[3] && d[4] === hm && d[5] > d[4], dimmed);
+    await shot("graph-dim");
+    const before = fs.readFileSync(path.join(OUT, "graph-export.png"));
+    await page.getByRole("button", { name: "Export image" }).click();
+    const dlg = page.locator(".fp-graph-export");
+    await dlg.getByRole("button", { name: "2×" }).click();
+    const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 120000 }), dlg.getByRole("button", { name: "Download" }).click()]);
+    const file = path.join(OUT, "graph-export-dim.png");
+    await dl.saveAs(file);
+    const png = fs.readFileSync(file);
+    check("graph image export in Dim mode (dimmed nodes, status in the caption)", png.slice(1, 4).toString() === "PNG" && !png.equals(before) && png.readUInt32BE(20) > before.readUInt32BE(20), `${png.readUInt32BE(16)} × ${png.readUInt32BE(20)} px`);
+    const toggle = page.locator(".fp-gf-bar").getByRole("button", { name: /^. Filters \(\d+ active\)$/ });
+    const tl = await toggle.textContent();
+    await toggle.click();
+    const panelText = await page.textContent(".fp-graph-filters");
+    const opts = await page.$$eval(".fp-graph-filters select[aria-label=Sessions] option", (os) => os.map((o) => o.textContent));
+    check("graph Filters (1 active) panel with per-option counts", /Filters \(1 active\)/.test(tl) && /OUTLIER \(\d+\)/.test(opts.join("|")) && /likely malicious \(\d+\)/.test(panelText) && /users \(\d+\)/.test(panelText), `${tl} | ${opts.join("|")}`);
+    await shot("graph-filters");
+    await toggle.click();
+    await page.getByRole("button", { name: "Table", exact: true }).click();
+    await page.waitForSelector("[data-testid=graph-table] .fp-table tbody tr");
+    const rowsN = await page.$$eval("[data-testid=graph-table] .fp-table tbody tr", (r) => r.length);
+    const sessRow = await page.textContent("[data-testid=graph-table] .fp-table tbody");
+    check("graph Table view lists the highlighted nodes (kind, label, session type, verdict, risk, start, links)", rowsN === d[0] && /Likely malicious/.test(sessRow)
+      && (await page.$$eval("[data-testid=graph-table] thead th", (t) => t.map((x) => x.textContent.replace(/[ ▲▼]+$/, "")).join("|"))).startsWith("Kind|Label|Identity kind|Session type|Verdict|Risk|Start (UTC)|Links"), `${rowsN} rows, ${d[0]} highlighted`);
+    await shot("graph-table");
+    {
+      // sorting covers every row (before the 2,000-row cap); only session rows are clickable / focusable
+      const tbl = page.locator("[data-testid=graph-table]");
+      await tbl.locator("thead th", { hasText: /^Risk/ }).click();
+      const first = await tbl.locator(".fp-table tbody tr").first().locator("td").allTextContents();
+      const risks = await tbl.locator(".fp-table tbody tr td:nth-child(6)").allTextContents();
+      const maxRisk = Math.max(...risks.map((x) => Number(x) || 0));
+      const focusable = await tbl.locator(".fp-table tbody tr[tabindex]").count();
+      const sessions = await tbl.locator(".fp-table tbody tr", { hasText: /^session/ }).count();
+      const named = await page.getByRole("group", { name: "Filtered-out nodes" }).count();
+      check("graph Table sorts by risk; only session rows are focusable; labelled switches", first[0] === "session" && Number(first[5]) === maxRisk && maxRisk > 0
+        && focusable === sessions && sessions > 0 && focusable < rowsN && named === 1, `first ${first[0]} risk ${first[5]} (max ${maxRisk}), ${focusable} focusable of ${rowsN}, ${sessions} sessions`);
+    }
+    await page.locator("[data-testid=graph-table]").getByRole("button", { name: "Links", exact: true }).click();
+    const linksN = await page.$$eval("[data-testid=graph-table] .fp-table tbody tr", (r) => r.length);
+    const [csvDl] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download CSV" }).click()]);
+    const csvFile = path.join(OUT, "graph-links.csv");
+    await csvDl.saveAs(csvFile);
+    const lines = fs.readFileSync(csvFile, "utf8").trim().split(/\r\n/);
+    check("graph Table Links and CSV download", linksN === d[2] && lines.length === linksN + 1 && lines[0].startsWith("From,From kind,Link,To,To kind,Sign-ins,Failed"), `${linksN} links, ${lines.length} CSV lines, ${csvDl.suggestedFilename()}`);
+    await page.getByRole("button", { name: "Graph", exact: true }).click();
+    await page.locator("[data-preset=clear]").click();
+    await page.locator(".fp-gf-bar").getByRole("button", { name: "Hide", exact: true }).click();
+    await page.waitForTimeout(600); await idle();
+    const cleared = nums(await status());
+    check("graph presets clear", cleared[2] === cleared[3] && (await page.getAttribute("[data-preset=malicious]", "aria-pressed")) === "false", await status());
+  }
+
+  {
     // the header search box: "/" focuses it, Enter searches the open run, Escape clears
     await page.locator("main").click({ position: { x: 5, y: 5 } });
     await page.keyboard.press("/");
@@ -415,6 +485,18 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForSelector("[data-testid=search-view]");
   await page.waitForTimeout(500);
   await shot("search-dark");
+  await tab("Identity graph");
+  await idle();
+  await page.waitForSelector(".fp-graph canvas");
+  await page.locator("[data-preset=suspicious]").click();
+  await page.locator(".fp-gf-bar").getByRole("button", { name: "Dim", exact: true }).click();
+  await page.waitForTimeout(800); await idle();
+  await page.waitForTimeout(1200);
+  check("graph Dim in the dark theme", /^Highlighting /.test(await page.textContent(".fp-gf-status")), await page.textContent(".fp-gf-status"));
+  await shot("graph-dim-dark");
+  await page.getByRole("button", { name: "Table", exact: true }).click();
+  await page.waitForSelector("[data-testid=graph-table] .fp-table tbody tr");
+  await shot("graph-table-dark");
 
   check("no page errors", !errors.length, errors.join(" | "));
   await browser.close();

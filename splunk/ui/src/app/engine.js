@@ -597,11 +597,11 @@ export class EngineClient {
   }
 
   // ---- graph and map
-  async m_graph({ scope = "anomalies", entity, layout = "force", maxSessions = 1500, filter = null }) {
+  async m_graph({ scope = "anomalies", entity, layout = "force", maxSessions = 1500, filter = null, prefer = null }) {
     if (!this.run) throw new Error("No detection run yet");
     this._progress("graph", 0, 0, "building graph");
     await new Promise((r) => setTimeout(r, 0));
-    const data = buildGraph(this.run, { scope, entity, maxSessions, filter });
+    const data = buildGraph(this.run, { scope, entity, maxSessions, filter, prefer });
     data.pos = layout === "columns" ? columnsLayout(data) : forceLayout(data, { onProgress: (d, t, p) => this._progress("graph", d, t, p) });
     return data;
   }

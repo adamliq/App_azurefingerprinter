@@ -265,6 +265,10 @@ None of them is flagged.
   * **Splunk ES context** (off by default): what Enterprise Security knows about the run's IPs
     and users (notables, the risk index, threat matches, the `ip_intel` lookup), in the page;
     only `ip_intel` can change a verdict, for one run ([below](#splunk-es-context)).
+  * identity graph **Dim mode, presets, a filters panel and a Table view**: filtered-out nodes are
+    hidden or greyed in place, one-click presets (Likely malicious, Suspicious or worse, Anomalous,
+    CLUSTER members, Failed sign-ins, Workload identities), per-option counts, and a table of the
+    shown nodes or links with CSV download ([below](#identity-graph-dim-presets-and-table-view)).
 
   It passes AppInspect, including the Splunk Cloud checks. `splunk/docker/test_app.sh` installs it in
   a fresh Splunk and tests it end to end ([results](splunk/docker/APP_RESULTS.md)).
@@ -471,6 +475,27 @@ declares no dependency on ES.
 
 `entraprintdetect threat_ips="a,b,c/24"` takes the same run-scoped list in a search. The
 section "Splunk ES context" of DESIGN.md has the design.
+
+### Identity graph: Dim, presets and Table view
+
+The identity graph's filters work in two modes. **Hide** (the default) draws and lays out only
+the matching sessions. **Dim** draws the whole scope and greys what the filter does not match, so
+nothing moves; the status line above the graph says "Highlighting 156 of 282 nodes and 354 of 696
+links · 51 of 119 sessions match" (on the demo with *Likely malicious*). A session matches the
+filter; its identity and the IPs and apps it used light up with it.
+
+Presets set one part of the filter and leave the rest: **Likely malicious** and **Suspicious or
+worse** (the heuristic verdict), **Anomalous**, **CLUSTER members**, **Failed sign-ins**, **Workload
+identities** (service principals and managed identities) and **Clear**. Press one again to undo it.
+**Filters (n active)** opens the full panel, with the number of sessions in scope for each session
+type, identity kind, verdict and signal.
+
+**View: Table** lists the shown nodes (kind, label, identity kind, session type, verdict, risk,
+start, links) or, with *Links*, the shown links (from, to, kind, sign-ins, failed), and *Download
+CSV* saves them. In Dim mode *list dimmed nodes too* adds the rest with a Shown column. The table
+is always available; it opens first when the browser has no WebGL2 (the canvas then cannot be
+drawn) or forced colours are on. *Export image* in Dim mode keeps the greying, and its caption
+carries the status line and a "Filtered out (dimmed)" legend entry.
 
 ## Tests
 

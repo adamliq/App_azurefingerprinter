@@ -30,6 +30,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `context`, `runContext` (Splunk ES context, off by default) | as the user: `` search index=notable (<IPs, UPNs>) [\| search `notable`] ``, `search index=risk (risk_object=…)`, `search index=threat_activity`, `\| inputlookup ip_intel where (ip=…)` and its CIDR rows, in chunks (`src/app/escontext.js`, `EsContextFetcher`); `runContext` looks up the run's scope (`run.x.escontext.scope`). Rendered by `src/ui/escontext.jsx` (`ContextPanel`, `EsCell`) |
 | `contextSettings`, `setContextSettings`, `contextProbe` | `localStorage` `entraprint:escontext`; probes: `apps/local/SplunkEnterpriseSecuritySuite`, `configs/conf-macros/notable` (and the macro it calls), `data/transforms/lookups/ip_intel`, `\| eventcount … index=notable index=risk index=threat_activity`, `\| inputlookup ip_intel max=1` |
 | `detect` with ES context in feed mode | first `\| entraprintstate action=ips`, the `ip_intel` lookups and the guard (`guardFeed`), then `\| entraprintstate action=detect threat_ips="<entries>"` (this run only; not with learn) |
+| `graph` in Dim mode, presets, Table view | `graph` with `structFilter(filter)` (only the IP / app / shared-by options), then on the page `graphMatch` (which nodes and links to highlight), `statusText`, `PRESETS` / `applyPreset` / `presetActive`, `filterCounts` (the panel's counts), `nodeRows` / `linkRows` / `toCsv` (the Table view), all in `src/app/graph.js`; no new search |
 
 | Path | What |
 |---|---|
