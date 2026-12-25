@@ -57,6 +57,11 @@ export class DemoEngine extends EngineClient {
 
   async m_buildBaseline() { throw new Error(SPLUNK_ONLY); }
 
+  /** the demo's baseline remembers no campaign: campaigns are remembered by learning runs, in Splunk */
+  async m_campaignHistory() {
+    return { rows: [], note: "The static demo remembers no campaign: a learning run (Analyse with Learn, in Splunk) saves the campaigns it finds with the baseline, and a campaign seen again reads as continuing." };
+  }
+
   /** the IP scans data.json holds (entraprint/demo_site.py DEMO_SCANS): [{query, compare}] */
   demoScans() { return (this.data?.ipscans || []).map(({ query, compare }) => ({ query, compare })); }
 

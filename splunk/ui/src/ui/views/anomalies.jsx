@@ -1,6 +1,7 @@
 import { useContext, useMemo, useState, useEffect } from "preact/hooks";
 import { Ctx } from "../app.jsx";
 import { Card, Empty, DataTable, Seg, TypeBadges, Verdict, Risk, SessionPanel, FamilyIcon } from "../components.jsx";
+import { SessionCampaign } from "./campaigns.jsx";
 import { fmtScore, fmtTime, fmtNum, download } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { CisaBadge, cisaMatch, cisaRunText } from "../cisa.jsx";
@@ -115,6 +116,7 @@ export function AnomaliesView() {
         {loading && !detail ? <div class="fp-muted">Loading…</div> : (
           <SessionPanel detail={detail} cisaTable={run.x?.cisa?.table} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
                         onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))} onPattern={openPattern}>
+            {detail?.collection === "live" && <SessionCampaign sessionId={detail.doc.session_id} />}
             {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}
           </SessionPanel>
         )}

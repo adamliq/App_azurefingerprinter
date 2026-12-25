@@ -549,6 +549,14 @@ export class EngineClient {
              ...(r0.error ? { error: r0.error } : {}), patterns: rows.map((r) => JSON.parse(r.json)) };
   }
 
+  // ---- campaigns (entraprint/campaigns.py): the run's block "campaigns"; the campaigns the
+  // baseline remembers from learning runs (| entraprintstate action=campaigns), newest first
+  async m_campaigns() { return this.run?.x?.campaigns || null; }
+  async m_campaignHistory() {
+    const rows = await this.state("action=campaigns", { phase: "Reading the remembered campaigns" });
+    return { rows: rows.map((r) => JSON.parse(r.json)) };
+  }
+
   // ---- sessions
   async m_sessionDetail({ sessionId }) {
     const live = this.run?.results.find((r) => r.session_id === sessionId);

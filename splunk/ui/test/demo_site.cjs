@@ -428,6 +428,88 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("the graph's text filter from Threat IPs is dropped once the graph is left", /Filters \(0 active\)/.test(await page.locator(".fp-gf-bar").getByRole("button", { name: /Filters \(\d+ active\)$/ }).textContent()));
   }
 
+  // ---- Campaigns: the list, a multi-stage kill chain with AuditLogs steps, members, IPs, graph
+  {
+    const camps = await page.evaluate(async () => {
+      const d = await (await fetch("demo/data.json")).json();
+      const parts = d.run.filter((r) => r.session_id === "_x:campaigns").sort((a, b) => a.part - b.part);
+      return JSON.parse(parts.map((p) => p.text).join(""));
+    });
+    await tab("Campaigns");
+    await page.waitForSelector(".fp-camps .fp-table tbody tr");
+    const rowsShown = await page.locator(".fp-camps .fp-table").first().locator("tbody tr").count();
+    check("Campaigns: the tab sits after Threat IPs", await page.evaluate(() => {
+      const t = [...document.querySelectorAll("[role=tab]")].map((x) => x.textContent);
+      return t.findIndex((x) => x.startsWith("Campaigns")) === t.findIndex((x) => x.startsWith("Threat IPs")) + 1;
+    }));
+    check("Campaigns: every campaign of the block listed", rowsShown === camps.campaigns.length && camps.campaigns.length >= 2, `${rowsShown}`);
+    check("Campaigns: the tile counts the campaigns", (await page.textContent(".fp-camps .fp-tile .value")) === String(camps.campaigns_total));
+    check("Campaigns: rows carry stage chips and new/continuing", (await page.locator(".fp-camps .fp-table tbody tr").first().locator(".fp-stagechip.on").count()) >= 2
+      && (await page.locator(".fp-camps .fp-table tbody .fp-tag.camp-new").count()) === camps.state.new);
+    const deep = camps.campaigns.find((c) => (c.kill_chain.audit_stages || []).includes("persistence") && c.kill_chain.stages.length >= 4
+      && c.members.some((m) => m.entity.startsWith("jane.")));
+    check("Campaigns: the AiTM campaign has a multi-stage chain with AuditLogs persistence", !!deep);
+    await shot("campaigns");
+    await page.fill(".fp-camps input[type=search]", "jane.citizen");
+    check("Campaigns: the text filter finds the campaign of an identity", (await page.locator(".fp-camps .fp-table").first().locator("tbody tr").count()) === 1);
+    await page.locator(".fp-camps .fp-table tbody tr").first().click();
+    const det = page.locator("[data-testid=campaign-detail]");
+    await det.waitFor();
+    check("Campaign detail: the clicked campaign", (await det.getAttribute("data-campaign")) === deep.id);
+    const steps = await det.locator(".fp-kc-step").evaluateAll((ls) => ls.map((l) => [l.dataset.stage, l.classList.contains("on")]));
+    check("Kill chain: eight stages left to right, the reached ones marked", steps.length === 8 && steps[0][0] === "recon" && steps[7][0] === "impact"
+      && steps.filter((s) => s[1]).length === deep.kill_chain.stages.length, JSON.stringify(steps));
+    const ktext = await det.locator("[data-testid=killchain]").textContent();
+    check("Kill chain: the AuditLogs evidence of persistence and evasion", /Certificates and secrets/.test(ktext) && /AuditLogs/.test(ktext) && /conditional access/i.test(ktext), ktext.slice(0, 300));
+    check("Kill chain: evidence in the order the stages were reached",
+      JSON.stringify(await det.locator(".fp-kc-stage").evaluateAll((ls) => ls.map((l) => l.dataset.stage))) === JSON.stringify(deep.kill_chain.progression));
+    check("Campaign detail: link reasons", /change/i.test(await det.locator("[data-testid=campaign-links]").textContent()));
+    check("Campaign detail: compromised identities", /jane\.citizen/.test(await det.locator("[data-testid=campaign-compromised]").textContent()));
+    check("Campaign detail: the campaign's IPs", (await det.locator("[data-testid=campaign-ips] tbody tr").count()) === deep.ips.length);
+    await det.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: path.join(OUT, "campaign-killchain.png"), clip: await det.boundingBox().then((b) => ({ x: b.x - 8, y: Math.max(0, b.y - 8), width: b.width + 16, height: Math.min(b.height + 16, 1400) })) }).catch(() => shot("campaign-killchain"));
+    // a member session opens in the session panel, which names its campaign
+    await det.locator(".fp-table tbody tr").first().click();
+    await page.waitForSelector("[data-testid=session-campaign]");
+    check("Session panel: shows the session's campaign", (await page.textContent("[data-testid=session-campaign]")).includes(deep.id));
+    await shot("session-campaign");
+    // back to the campaign from the session panel; then an IP to the Threat IPs drawer
+    await page.locator("[data-testid=session-campaign] button.fp-link").click();
+    await page.waitForSelector("[data-testid=campaign-detail]");
+    check("Session panel: the campaign link opens the campaign", (await page.getAttribute("[data-testid=campaign-detail]", "data-campaign")) === deep.id);
+    const ipRow = page.locator("[data-testid=campaign-ips] tbody tr", { has: page.locator("button", { hasText: "Threat IPs" }) }).first();
+    if (await ipRow.count()) {
+      const ip = await ipRow.locator("td").first().textContent();
+      await ipRow.getByRole("button", { name: "Threat IPs" }).click();
+      await page.waitForSelector("[role=dialog]");
+      check("Campaign IP: opens the Threat IPs drawer of the IP", (await page.getByRole("dialog").textContent()).includes(ip), ip);
+      await page.keyboard.press("Escape");
+      await tab("Campaigns");
+      await page.fill(".fp-camps input[type=search]", "jane.citizen");
+      await page.locator(".fp-camps .fp-table tbody tr").first().click();
+    } else check("Campaign IP: opens the Threat IPs drawer of the IP", false, "no IP of the campaign is in Threat IPs");
+    // Show in graph: the graph keeps the campaign's members
+    await page.locator("[data-testid=campaign-detail]").getByRole("button", { name: "Show in graph" }).click();
+    await idle();
+    await page.waitForSelector("[data-testid=graph-campaign-filter]");
+    await page.waitForTimeout(1200); await idle();
+    const st = await page.getAttribute(".fp-gf-status", "data-matched");
+    check("Show in graph: the graph is filtered to the campaign", (await page.textContent("[data-testid=graph-campaign-filter]")).includes(deep.id)
+      && /Filters \(1 active\)/.test(await page.locator(".fp-gf-bar").getByRole("button", { name: /Filters \(\d+ active\)$/ }).textContent()), String(st));
+    await shot("campaign-graph");
+    await page.getByRole("button", { name: "Table", exact: true }).click();
+    await page.waitForSelector("[data-testid=graph-table] .fp-table tbody tr");
+    const sess = await page.locator("[data-testid=graph-table]").textContent();
+    check("Show in graph: the campaign's identities are drawn, and no other", deep.members.every((m) => sess.includes(m.display || m.entity))
+      && !sess.includes("olivia.smith"), "");
+    await page.getByRole("button", { name: "Graph", exact: true }).click();
+    // the remembered campaigns: the demo has none, and says why
+    await tab("Campaigns");
+    await page.locator(".fp-card", { hasText: "Remembered by the baseline" }).getByRole("button", { name: "Load" }).click();
+    await page.waitForSelector("text=The static demo remembers no campaign");
+    check("Campaigns: the demo explains remembered campaigns", true);
+  }
+
   await tab("Data & baseline");
   await page.waitForSelector("text=Copy alert SPL");
   check("demo explained", /About this demo/.test(await page.textContent("main")));
@@ -582,6 +664,13 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   check("Threat IPs drawer in dark", (await page.getByRole("dialog").count()) === 1);
   await shot("threat-ips-drawer-dark");
   await page.keyboard.press("Escape");
+  await tab("Campaigns");
+  await page.waitForSelector(".fp-camps .fp-table tbody tr");
+  await page.locator(".fp-camps .fp-table tbody tr").first().click();
+  await page.waitForSelector("[data-testid=campaign-detail]");
+  await page.waitForTimeout(400);
+  check("Campaigns in dark: the kill chain marks its stages", (await page.locator("[data-testid=campaign-detail] .fp-kc-step.on").count()) >= 2);
+  await shot("campaigns-dark");
   await page.fill("[data-testid=search-box]", "192.0.2.160/30");
   await page.press("[data-testid=search-box]", "Enter");
   await page.waitForSelector("[data-testid=search-view]");

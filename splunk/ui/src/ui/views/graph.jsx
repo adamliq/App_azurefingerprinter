@@ -53,6 +53,10 @@ function GraphFilters({ f, set, c, onClear }) {
   useEffect(() => setText(f.text), [f.text]);
   return (
     <div class="fp-graph-filters" id="fp-graph-filters" role="group" aria-label="Graph filters">
+      {f.campaign && <div class="fp-row" data-testid="graph-campaign-filter">
+        <span class="fp-small">Members of campaign <b class="fp-mono">{f.campaign}</b> only</span>
+        <button class="fp-btn sm" type="button" onClick={() => set({ campaign: "" })}>Clear campaign</button>
+      </div>}
       <div class="fp-row">
         <label class="fp-field">Sessions
           <select class="fp-input" aria-label="Sessions" value={f.type} onChange={(e) => set({ type: e.target.value })}>
@@ -245,6 +249,7 @@ function sessionFilterText(f) {
   if (f.text) out.push(`"${f.text}"`);
   if (f.failedOnly) out.push("failed sign-ins");
   if (f.from != null || f.to != null) out.push("start window");
+  if (f.campaign) out.push(`campaign ${f.campaign}`);
   return out.join(", ");
 }
 function structFilterText(f) {
