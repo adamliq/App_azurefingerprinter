@@ -248,6 +248,7 @@ ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "
                   "target",
                   )
 ENGINE_MODULES += ("patterns", "patternrun")    # known-pattern library
+ENGINE_MODULES += ("campaigns",)    # campaigns and the audit-log kill chain
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 

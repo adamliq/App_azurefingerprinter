@@ -37,6 +37,7 @@ STEP_MODULES: tuple[str, ...] = (
     "ipstats",
     "lookup",
     "escontext",
+    "campaigns",       # campaigns and the audit-log kill chain (POST: reads the verdicts)
 )
 
 

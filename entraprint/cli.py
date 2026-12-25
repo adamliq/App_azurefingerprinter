@@ -339,6 +339,11 @@ def cmd_detect(a):
     if ips:
         print("\n--- Top threat IPs ---")
         print("\n".join(ips))
+    from .campaigns import summary_lines as campaign_lines
+    camps = campaign_lines(report.get("blocks", {}).get("campaigns"))
+    if camps:
+        print("\n--- Campaigns ---")
+        print("\n".join(camps))
     if a.report:
         Path(a.report).write_text(json.dumps({k: v for k, v in report.items() if k != "results"}, indent=2, default=str))
         print(f"\nFull report: {a.report}")

@@ -125,6 +125,25 @@ def ip_row(r: dict) -> dict:
     }
 
 
+def campaign_row(c: dict) -> dict:
+    """One campaign (campaigns.py) as a Splunk result: the summary as fields, all of it in json."""
+    kc = c["kill_chain"]
+    return {
+        "_time": c["first_seen"], "campaign": c["id"], "status": c["status"], "label": c["label"],
+        "worst_verdict": c["worst_verdict"], "max_risk": c["max_risk"], "sessions": c["sessions"],
+        "stages": kc["progression"], "stage_count": len(kc["stages"]), "audits_tied": kc["audits_tied"],
+        "identities_targeted": c["identities"]["targeted_total"],
+        "identities_compromised": [x["entity"] for x in c["identities"]["compromised"]],
+        "ips": [x["ip"] for x in c["ips"]], "asns": [f"AS{x['asn']}" for x in c["asns"]],
+        "patterns": [name for _, name, _ in c["patterns"]], "attack_techniques": c["attack"],
+        "link_reasons": [f"{x['label']}: {x['value']}" for x in c["links"]],
+        "cisa_strength": (c.get("cisa") or {}).get("strength"),
+        "first_seen": _iso(c["first_seen"]), "last_seen": _iso(c["last_seen"]),
+        "members": [m["session_id"] for m in c["members"]],
+        "json": json.dumps(c, separators=(",", ":")),
+    }
+
+
 def anomaly_row(a: dict) -> dict:
     an = a["analysis"]
     c = a.get("cluster") or {}
@@ -152,6 +171,7 @@ def anomaly_row(a: dict) -> dict:
         "patterns": [f"{p['name']} ({p['score']:.2f}, {p['confidence']})" for p in a.get("patterns") or ()],
         "cisa_strength": (a.get("cisa") or {}).get("strength") or None,
         "cisa_ids": (a.get("cisa") or {}).get("ids") or [],
+        "campaign": a.get("campaign"),   # campaigns.py: the id of the session's campaign
         "start": _iso(a["start"]),
         "end": _iso(a["end"]),
     }
@@ -274,7 +294,7 @@ class EntraprintDetectCommand(_Collecting):
 
     ##Syntax
     entraprintdetect [baseline=<string>] [recent=<int>] [outlier_threshold=<number>]
-    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui|ips] [threat_ips=<list>]
+    [cluster_threshold=<number>] [min_risk=<int>] [output=alert|ui|ips|campaigns] [threat_ips=<list>]
 
     ##Description
     Returns one row per OUTLIER or CLUSTER session with the analyst's risk score (0-10),
@@ -284,7 +304,10 @@ class EntraprintDetectCommand(_Collecting):
     or not, with everything about it as JSON in the field "json". output=ips returns one row per
     client IP of the Threat IPs block (every anomalous IP and the busiest others, ipstats.py),
     with its metrics as fields and the whole row, time lapse included, in "json"; min_risk
-    keeps the IPs whose threat risk is at least that.
+    keeps the IPs whose threat risk is at least that. output=campaigns returns one row per campaign
+    (campaigns.py: sessions grouped by shared evidence, with the kill chain from their signals and
+    AuditLogs), with its summary as fields and the whole campaign in "json"; min_risk keeps the
+    campaigns whose highest session risk is at least that.
     threat_ips="a,b,c/24" adds IPs or CIDRs (global; IPv4 at least /16, IPv6 at least /32;
     at most 1000) to the baseline's threat-intelligence list for this run only.
     """
@@ -293,7 +316,7 @@ class EntraprintDetectCommand(_Collecting):
     outlier_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     cluster_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     min_risk = Option(require=False, default=0, validate=validators.Integer(0, 10))
-    output = Option(require=False, default="alert", validate=validators.Set("alert", "ui", "ips"))
+    output = Option(require=False, default="alert", validate=validators.Set("alert", "ui", "ips", "campaigns"))
     threat_ips = Option(require=False)
 
     def match_cisa(self) -> bool:
@@ -325,6 +348,11 @@ class EntraprintDetectCommand(_Collecting):
             for r in (report.get("blocks", {}).get("ips") or {}).get("rows", []):
                 if r["threat_risk"] >= self.min_risk:
                     yield ip_row(r)
+            return
+        if self.output == "campaigns":
+            for c in (report.get("blocks", {}).get("campaigns") or {}).get("campaigns", []):
+                if c["max_risk"] >= self.min_risk:
+                    yield campaign_row(c)
             return
         anomalies = report["anomalies"]
         if self.recent and aggs:
@@ -509,11 +537,14 @@ class EntraprintStateCommand(GeneratingCommand):
 
     patterns: one row per pattern of the known-pattern library the baseline uses (the built-in
     library, merged with the baseline's pattern_file when it has one), with its definition as JSON.
+
+    campaigns: one row per campaign the baseline remembers (state.ext["campaigns"], written by
+    action=detect learn=t), newest first: id, first and last seen, runs, sessions, stages, as JSON.
     """
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
     action = Option(require=False, default="info",
                     validate=validators.Set("list", "info", "sessions", "session", "tune", "query", "set",
-                                            "dataset", "build", "detect", "patterns", "ips"))
+                                            "dataset", "build", "detect", "patterns", "ips", "campaigns"))
     text = Option(require=False, default=False, validate=validators.Boolean())
     outlier_pct = Option(require=False, default=0.5, validate=validators.Float(0.0, 50.0))
     margin = Option(require=False, default=0.02, validate=validators.Float(0.0, 0.5))
@@ -638,6 +669,15 @@ class EntraprintStateCommand(GeneratingCommand):
                 summ = json.loads(sp.read_text())
                 yield {"_time": summ["source"].get("saved"), "purpose": purpose, "json": json.dumps(summ)}
 
+    def _campaigns(self):
+        """The campaigns the baseline remembers (campaigns.py), newest first."""
+        from .campaigns import stored_rows
+        _, state = self._load()
+        for r in stored_rows(state):
+            yield {"_time": r.get("last_seen"), "campaign": r.get("id"), "first_seen": _iso(r.get("first_seen") or 0),
+                   "last_seen": _iso(r.get("last_seen") or 0), "runs": r.get("runs"), "sessions": r.get("sessions"),
+                   "label": r.get("label"), "stages": r.get("stages") or [], "json": json.dumps(r, separators=(",", ":"))}
+
     def _ips(self):
         """The distinct IPs of the collected live data, the most used first (the ip_intel pre-pass)."""
         records, _, source = datasets.load(_dataset_path(self, "live"))
@@ -697,9 +737,10 @@ class EntraprintStateCommand(GeneratingCommand):
         aggs = records.aggs(state.cfg, prog)
         report = detect(aggs, state, learn=self.learn, detail=True, prog=prog)
         prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
-        report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, prog,
-                                        learn=bool(self.learn), data=feed))
-        if report.get("learned"):
+        ctx = Context(state.cfg, state, aggs, records.signins, records.audits, prog, learn=bool(self.learn), data=feed)
+        report = finish(report, ctx)
+        # a learning run also saves the campaigns it remembered (campaigns.py), with or without new sessions
+        if report.get("learned") or (self.learn and ctx.data.get("campaigns_changed")):
             # this run's threshold overrides decide what is clean, but are not saved with it
             prog.step("save", f"Saving the baseline with {report['learned']:,} clean sessions added")
             state.cfg.outlier_threshold, state.cfg.cluster_threshold = saved
