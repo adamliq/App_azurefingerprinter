@@ -45,7 +45,7 @@ from splunklib.searchcommands import (Configuration, GeneratingCommand, Option, 
                                       validators)
 
 from . import datasets
-from .analyst import analyse_all
+from .enrich import Context, finish
 from .config import Config
 from .engine import Records, State, build_baseline, detect, extend_baseline, tune as tune_state
 from .ipscan import normalise_ip, scan as ip_scan
@@ -272,7 +272,7 @@ class EntraprintDetectCommand(_Collecting):
         aggs = records.aggs(state.cfg, self.prog)
         report = detect(aggs, state, detail=self.output == "ui", prog=self.prog)
         self.prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
-        report = analyse_all(report, "heuristic")
+        report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, self.prog))
         if self.output == "ui":
             yield from ui_rows(report, records, skipped, self.baseline)
             return
@@ -371,7 +371,8 @@ class EntraprintIpscanCommand(_Collecting):
         rows = []
         if out["report"] is not None:
             self.prog.step("output", f"Returning {out['report']['sessions']:,} sessions to the page")
-            report = analyse_all(out["report"], "heuristic")
+            report = finish(out["report"], Context(state.cfg, state, out.get("aggs") or [], records.signins,
+                                                   records.audits, self.prog, mode="ipscan", target={"ip": ip}))
             rows = list(ui_rows(report, records, skipped, self.baseline, {"source": head["source"], "ip": ip}))
         head["timing"] = self.prog.summary()
         yield {"_time": head["at"], "session_id": "_ipscan", "ip": ip, "verdict": head["verdict"],
@@ -568,9 +569,11 @@ class EntraprintStateCommand(GeneratingCommand):
             state.cfg.outlier_threshold = self.outlier_threshold
         if self.cluster_threshold is not None:
             state.cfg.cluster_threshold = self.cluster_threshold
-        report = detect(records.aggs(state.cfg, prog), state, learn=self.learn, detail=True, prog=prog)
+        aggs = records.aggs(state.cfg, prog)
+        report = detect(aggs, state, learn=self.learn, detail=True, prog=prog)
         prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
-        report = analyse_all(report, "heuristic")
+        report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, prog,
+                                        learn=bool(self.learn)))
         if report.get("learned"):
             # this run's threshold overrides decide what is clean, but are not saved with it
             prog.step("save", f"Saving the baseline with {report['learned']:,} clean sessions added")

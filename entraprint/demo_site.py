@@ -13,7 +13,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .analyst import analyse_all
+from .enrich import Context, finish
 from .config import Config
 from .engine import Records, State, build_baseline, detect, tune
 from .parser import iter_records
@@ -58,7 +58,7 @@ def demo_data(seed: int = 7) -> dict:
         live = Records()
         live.add(iter_records([live_file]))
         aggs = live.aggs(state.cfg)
-        report = analyse_all(detect(aggs, state, detail=True), "heuristic")
+        report = finish(detect(aggs, state, detail=True), Context(state.cfg, state, aggs, live.signins, live.audits))
         rows = [json.loads(r["json"]) for r in ui_rows(report, live, 0, "default")]
         info = state_info("default", d, state)
         sessions = list(state_sessions(state, text=True))

@@ -20,6 +20,10 @@ def _matrix(st: State):
     return st.store.rows if hasattr(st.store, "rows") else st.store.vectors
 
 
+# anomaly fields (beyond the fixed ones below) that ui_rows copies onto the session's row
+ANOMALY_UI_KEYS: list[str] = []
+
+
 def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: dict | None = None):
     """entraprintdetect output=ui: a "_run" row, then one row per session (JSON). ``extra`` adds
     to the run row (the collected dataset's source, how many clean sessions were learned)."""
@@ -28,13 +32,17 @@ def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: 
         "baseline": baseline, "records": records.records, "skipped": skipped, "sessions": report["sessions"],
         "anomalies": len(by_id), "thresholds": report.get("thresholds"),
         "score_distribution": report.get("score_distribution"), "at": time.time(), **(extra or {})})}
+    # report-level blocks of the enrich steps (enrich.py): the page's run.x[name]
+    for name, data in (report.get("blocks") or {}).items():
+        yield {"session_id": f"_x:{name}", "json": json.dumps({"session_id": f"_x:{name}", "block": data},
+                                                              separators=(",", ":"))}
     for r in report.get("results", []):
         a = by_id.get(r["session_id"])
         if a:
             atype = "CLUSTER" if "CLUSTER" in a["types"] else "OUTLIER"
             r = {**r, "cluster": a.get("cluster"), "analysis": a["analysis"], "related": a.get("related"),
                  "privileged": a.get("privileged"), "features": a.get("features"),
-                 "prompt": build_prompt(a, atype)}
+                 "prompt": build_prompt(a, atype), **{k: a[k] for k in ANOMALY_UI_KEYS if k in a}}
         yield {"_time": r["start"], "session_id": r["session_id"], "json": json.dumps(r, separators=(",", ":"))}
 
 

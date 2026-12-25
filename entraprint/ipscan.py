@@ -223,7 +223,7 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
     out["anomalies"] = sum(1 for s in out["sessions"] if s["types"])
     if state is not None:
         out["thresholds"] = {"outlier": cfg.outlier_threshold, "cluster": cfg.cluster_threshold}
-    return {"scan": out, "report": report}
+    return {"scan": out, "report": report, "aggs": sel}
 
 
 def _row(a: SessionAgg, ip: str) -> dict:

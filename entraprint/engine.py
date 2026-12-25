@@ -93,8 +93,16 @@ class State:
             self._embedder = get_embedder(self.embedder_name)
         return self._embedder
 
+    # extra state of the enrich steps (campaigns, archetypes ...): name -> JSON-ready value,
+    # saved as ext/<name>.json and loaded when present
+    ext: dict = field(default_factory=dict)
+
     def save(self, d: Path) -> None:
         d.mkdir(parents=True, exist_ok=True)
+        if self.ext:
+            (d / "ext").mkdir(exist_ok=True)
+            for k, v in self.ext.items():
+                (d / "ext" / f"{k}.json").write_text(json.dumps(v, separators=(",", ":")))
         (d / "config.json").write_text(json.dumps(
             {"config": self.cfg.to_dict(), "embedder": self.embedder_name,
              "fingerprints": self.fingerprints}, indent=2))
@@ -104,9 +112,11 @@ class State:
     @classmethod
     def load(cls, d: Path) -> "State":
         meta = json.loads((d / "config.json").read_text())
+        ext = {f.stem: json.loads(f.read_text()) for f in sorted((d / "ext").glob("*.json"))} \
+            if (d / "ext").is_dir() else {}
         return cls(Config.from_dict(meta["config"]), meta["embedder"],
                    ProfileStore.load(d / "profiles.json"), load_store(d),
-                   fingerprints=meta.get("fingerprints"))
+                   fingerprints=meta.get("fingerprints"), ext=ext)
 
 
 def _meta(fp: Fingerprint) -> dict:

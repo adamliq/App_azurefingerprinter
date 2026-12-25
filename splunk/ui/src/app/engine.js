@@ -307,7 +307,11 @@ export class EngineClient {
     const head = rows.find((r) => r.session_id === "_run");
     if (!head) throw new Error("entraprintdetect returned no run summary");
     const meta = JSON.parse(head.json);
-    const results = jsonRows(rows.filter((r) => r !== head)).sort((a, b) => a.start - b.start);
+    // report-level blocks of the engine's enrich steps (entraprint/enrich.py): rows "_x:<name>"
+    const isBlock = (r) => typeof r.session_id === "string" && r.session_id.startsWith("_x:");
+    const x = {};
+    for (const r of rows.filter(isBlock)) x[r.session_id.slice(3)] = JSON.parse(r.json).block;
+    const results = jsonRows(rows.filter((r) => r !== head && !isBlock(r))).sort((a, b) => a.start - b.start);
     for (const r of results) {
       r.risk = r.analysis?.risk_score ?? 0;
       r.signal_kinds = r.signals.map((s) => s.kind);
@@ -322,7 +326,7 @@ export class EngineClient {
     const at = meta.at * 1000;
     source = source || { ...(meta.source || {}), range: this.datasets.live?.source?.range };
     this.run = {
-      at, baseline: meta.baseline, results, anomalies, thresholds: meta.thresholds, score_hist: hist,
+      at, baseline: meta.baseline, results, anomalies, thresholds: meta.thresholds, score_hist: hist, x,
       summary: {
         at, baseline: meta.baseline, records: meta.records, skipped: meta.skipped, sessions: results.length, anomalies: anomalies.length,
         outliers: anomalies.filter((a) => a.types.includes("OUTLIER")).length, clusters: clusters.size,

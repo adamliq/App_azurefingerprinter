@@ -1463,3 +1463,36 @@ def test_cli_ipscan(tmp_path):
     assert run("baseline", str(base), "--state", str(tmp_path / "st")).returncode == 0
     out = run("ipscan", str(live), "--ip", "192.0.2.140", "--state", str(tmp_path / "st"))
     assert out.returncode == 0 and "against the baseline" in out.stdout and "nn=" in out.stdout, out.stderr
+
+
+def test_enrich_steps_blocks_and_state_ext(tmp_path):
+    """enrich.finish runs PRE, the analyst, then POST; blocks reach ui_rows as "_x:" rows; State.ext
+    round-trips through save and load."""
+    import json as _json
+    from entraprint import enrich
+    from entraprint.engine import Records, State, build_baseline, detect
+    from entraprint.parser import iter_records
+    from entraprint.uidata import ui_rows
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config()
+    state = build_baseline(base.aggs(cfg), cfg)
+    aggs = live.aggs(cfg)
+    seen = []
+    pre = lambda r, c: seen.append(("pre", "analysis" in (r["anomalies"] or [{}])[0]))
+    post = lambda r, c: (seen.append(("post", "analysis" in r["anomalies"][0])),
+                         r["blocks"].__setitem__("t", {"n": len(c.aggs)}))
+    enrich.PRE.append(("t", pre)); enrich.POST.append(("t", post))
+    try:
+        report = enrich.finish(detect(aggs, state, detail=True), enrich.Context(cfg, state, aggs, live.signins))
+    finally:
+        enrich.PRE.remove(("t", pre)); enrich.POST.remove(("t", post))
+    assert seen == [("pre", False), ("post", True)]
+    rows = list(ui_rows(report, live, 0, "default"))
+    blk = [r for r in rows if r["session_id"] == "_x:t"]
+    assert len(blk) == 1 and _json.loads(blk[0]["json"])["block"] == {"n": len(aggs)}
+    state.ext["demo"] = {"a": [1, 2]}
+    state.save(tmp_path / "st")
+    assert State.load(tmp_path / "st").ext == {"demo": {"a": [1, 2]}}

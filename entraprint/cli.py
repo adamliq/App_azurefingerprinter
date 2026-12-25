@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .aggregate import SessionAgg
-from .analyst import analyse_all
+from .enrich import Context, finish
 from .config import Config
 from .engine import State, build_baseline, detect, to_aggs, tune
 from .fingerprint import fingerprint_agg
@@ -235,7 +235,7 @@ def cmd_detect(a):
     print(f"Searching for nearest neighbours for {len(aggs)} new sessions "
           f"against {len(state.store)} baseline sessions...")
     report = detect(aggs, state, learn=a.learn)
-    report = analyse_all(report, a.analyst, a.model)
+    report = finish(report, Context(cfg, state, aggs, learn=bool(a.learn)), a.analyst, a.model)
     outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
     clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
     print(f"Found {len(outl)} potential Outlier anomalies (score < {cfg.outlier_threshold}).")

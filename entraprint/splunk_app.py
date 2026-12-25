@@ -232,7 +232,7 @@ main("{command}")
 
 # The engine modules the commands need (not the CLI, the generators or the Event Hub consumer).
 ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "datasets", "embed",
-                  "engine", "fingerprint", "graph", "ipscan", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
+                  "engine", "enrich", "fingerprint", "graph", "ipscan", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
                   "vectors")
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
