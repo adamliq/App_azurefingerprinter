@@ -96,6 +96,7 @@ runs it through Splunk searches as the logged-in user:
 | Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
 | Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
 | Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |
+| Data & baseline: Export and import | the open run as **Report JSON** (versioned `entraprint-run` v1, with the report blocks), **Results JSONL** or **CSV** (one row per session); the baseline as JSON (statistics and session list); the configuration as JSON. Drop a Report JSON (from the page, or `entraprint detect --ui-report`) to reopen it read-only: a banner on every tab, Search Splunk, Build, Analyse, Re-score, Auto-tune, IP scan and saving thresholds off until you leave it. Drop a config JSON for a diff; only the thresholds (admin only) and the page's time ranges are applied | `entraprintstate action=info`, `action=sessions` (baseline export); `action=set` (config thresholds) |
 
 `entraprintdetect output=ui` returns a `_run` summary row and then one row per session, anomalous
 or not, as JSON (fingerprint, signals, top 25 sign-in edges, neighbours, sparse vector; anomalies add
@@ -111,6 +112,7 @@ the triage and the LLM prompt). For the demo's 127 sessions that is about 1.2 MB
 | `tune` | the suggested outlier threshold (`outlier_pct=`, `margin=`) and the leave-one-out and cross-identity histograms |
 | `query` | the `k=` nearest baseline sessions to `session_id=` or `vector=<col:value,...>`; `entity=` with `scope=only\|exclude`, `min_score=`, `after=`, `before=` |
 | `set` | writes `outlier_threshold=` and/or `cluster_threshold=` into the baseline; needs `admin_all_objects`. The scheduled alert then uses them |
+| `info` + `sessions` (export) | what the Data tab's *Baseline JSON* saves (`entraprint-baseline` v1); `info.cfg` is what *Config JSON* saves (`entraprint-config` v1) |
 | `dataset` | one row per purpose (`baseline`, `live`) the user has collected with `entraprintcollect`: records, sessions, identities, span, warnings |
 | `build` | builds the baseline from the user's collected `baseline` set: `mode=replace` (tuned, unless `autotune=f`) or `mode=append` |
 | `detect` | analyses the user's collected `live` set, as `entraprintdetect output=ui`; `outlier_threshold=` and `cluster_threshold=` for this run only; `learn=t` adds the clean sessions to the baseline |
