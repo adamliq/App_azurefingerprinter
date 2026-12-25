@@ -11,11 +11,44 @@ const ipKey = (ip) => `n:${ip}`;
 const appKey = (a) => `a:${a}`;
 export const sessionLabel = (sid) => sid.slice(sid.lastIndexOf("@") + 1);
 
+export const NO_FILTER = { type: "any", kinds: [], minRisk: 0, signal: "", text: "", failedOnly: false, from: null, to: null,
+  showIps: true, showApps: true, minShared: 1 };
+
+/** true when f narrows nothing */
+export const filterIsEmpty = (f) => !f || Object.entries(NO_FILTER).every(([k, v]) => JSON.stringify(f[k] ?? v) === JSON.stringify(v));
+
+/**
+ * The sessions the graph's filters keep. f: {type: any|anomalous|normal|OUTLIER|CLUSTER, kinds: identity
+ * kinds (empty = all), minRisk, signal (a signal kind), text (part of an IP, app, resource, location,
+ * network "AS…", identity or session id), failedOnly (a failed sign-in), from / to (session start, epoch s)}
+ */
+export function filterSessions(results, f = NO_FILTER) {
+  const text = (f.text || "").trim().toLowerCase();
+  const kinds = new Set(f.kinds || []);
+  return results.filter((r) => {
+    if (f.type === "anomalous" && !r.types.length) return false;
+    if (f.type === "normal" && r.types.length) return false;
+    if ((f.type === "OUTLIER" || f.type === "CLUSTER") && !r.types.includes(f.type)) return false;
+    if (kinds.size && !kinds.has(r.kind)) return false;
+    if (f.minRisk && (r.risk ?? r.analysis?.risk_score ?? 0) < f.minRisk) return false;
+    if (f.signal && !(r.signal_kinds || (r.signals || []).map((x) => x.kind)).includes(f.signal)) return false;
+    if (f.failedOnly && !(r.edges || []).some((e) => e.failed > 0)) return false;
+    if (f.from != null && r.start < f.from) return false;
+    if (f.to != null && r.start > f.to) return false;
+    if (text) {
+      const hay = [r.entity, r.display, r.session_id, ...(r.edges || []).flatMap((e) => [e.ip, e.app, e.resource, e.location, e.client, e.asn ? `as${e.asn}` : ""])];
+      if (!hay.some((x) => x && String(x).toLowerCase().includes(text))) return false;
+    }
+    return true;
+  });
+}
+
 /**
  * run: {results: [{session_id, entity, display, nn_score, types, cluster, signal_kinds, edges}]}
  * opts: {scope: "anomalies"|"all"|"entity", entity, maxSessions}
  */
-export function buildGraph(run, { scope = "anomalies", entity = null, maxSessions = 3000, includeSimilarity = true } = {}) {
+export function buildGraph(run, { scope = "anomalies", entity = null, maxSessions = 3000, includeSimilarity = true, filter = null } = {}) {
+  const f = { ...NO_FILTER, ...(filter || {}) };
   let picked = run.results;
   if (scope === "anomalies") {
     const ids = new Set(run.results.filter((r) => r.types.length).map((r) => r.entity));
@@ -23,6 +56,9 @@ export function buildGraph(run, { scope = "anomalies", entity = null, maxSession
   } else if (scope === "entity" && entity) {
     picked = run.results.filter((r) => r.entity === entity);
   }
+  const inScope = picked.length;
+  picked = filterSessions(picked, f);
+  const matched = picked.length;
   const dropped = Math.max(0, picked.length - maxSessions);
   if (dropped) picked = [...picked].sort((a, b) => (b.types.length - a.types.length) || (a.nn_score - b.nn_score)).slice(0, maxSessions);
   const nodes = new Map(), edges = [];
@@ -45,9 +81,9 @@ export function buildGraph(run, { scope = "anomalies", entity = null, maxSession
         p.signIns += e.sign_ins || 0; p.failed += e.failed || 0; p.succeeded += e.succeeded || 0;
         return p;
       };
-      if (e.ip) add(perIp, e.ip, { asn: e.asn, location: e.location }).via.add(e.app || e.resource || "");
+      if (e.ip && f.showIps) add(perIp, e.ip, { asn: e.asn, location: e.location }).via.add(e.app || e.resource || "");
       const app = e.app || e.resource;
-      if (app) add(perApp, app, {}).via.add(e.resource || "");
+      if (app && f.showApps) add(perApp, app, {}).via.add(e.resource || "");
     }
     for (const [ip, p] of perIp) {
       const n = addNode(ipKey(ip), { kind: "ip", label: ip, ip, asn: p.asn, location: p.location, fanIn: 0, identities: new Set() });
@@ -75,8 +111,15 @@ export function buildGraph(run, { scope = "anomalies", entity = null, maxSession
       }
     }
   }
-  const out = [...nodes.values()].map((n) => (n.identities ? { ...n, identities: n.identities.size } : n));
-  return { nodes: out, edges, dropped, sessions: picked.length };
+  let out = [...nodes.values()].map((n) => (n.identities ? { ...n, identities: n.identities.size } : n));
+  let kept = edges;
+  if (f.minShared > 1) {
+    // only the IPs and apps several identities share: common infrastructure, or a campaign's
+    const gone = new Set(out.filter((n) => (n.kind === "ip" || n.kind === "app") && n.identities < f.minShared).map((n) => n.key));
+    out = out.filter((n) => !gone.has(n.key));
+    kept = edges.filter((e) => !gone.has(e.target));
+  }
+  return { nodes: out, edges: kept, dropped, sessions: picked.length, matched, inScope };
 }
 
 const COL = { identity: 0, session: 1, ip: 2, app: 3 };

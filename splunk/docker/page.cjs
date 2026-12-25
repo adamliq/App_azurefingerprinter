@@ -106,9 +106,14 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
 
   // detect
   const det = page.locator(".fp-card").nth(2);
-  await det.getByLabel("Earliest").fill(String(CUT));
-  await det.getByLabel("Latest").fill("+10y");
-  await det.getByLabel("Latest").press("Tab");
+  // the range to analyse by the date and time pickers (the browser's time zone, to the second)
+  await det.getByLabel("Range").selectOption("dates");
+  const local = (t) => page.evaluate((s) => { const d = new Date(s * 1000), p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; }, t);
+  await det.getByLabel("From", { exact: true }).fill(await local(Number(CUT)));
+  await det.getByLabel("To", { exact: true }).fill(await local(Number(CUT) + 10 * 365 * 86400));
+  const picked = await det.locator("[data-range]").textContent();
+  check("date and time pickers set the range to analyse", picked.includes(new Date(Number(CUT) * 1000).toISOString().replace("T", " ").slice(0, 19) + "Z"), picked.trim());
   await det.getByRole("button", { name: "Search Splunk" }).click();
   await watch("collect-live");
   const loadedL = await det.textContent();
@@ -148,6 +153,26 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("identity graph renders (sigma)", /identities · .* sessions · .* IPs · .* apps/.test(gstats), gstats);
   await page.waitForTimeout(1500);
   await shot("graph");
+  const matched = async () => Number(await page.getAttribute("[data-matched]", "data-matched"));
+  const allIn = await matched();
+  await page.getByLabel("Sessions", { exact: true }).selectOption("OUTLIER");
+  await page.waitForTimeout(500); await idle();
+  const outl = await matched();
+  await page.getByLabel(/^Contains/).fill("192.0.2.140");
+  await page.getByLabel(/^Contains/).press("Enter");
+  await page.waitForTimeout(500); await idle();
+  const byIp = await matched();
+  const gtext = await page.textContent(".fp-card .fp-small.fp-muted:last-child");
+  check("graph filters: OUTLIER sessions, then those from one IP", allIn > outl && outl > byIp && byIp > 0, `${allIn} → OUTLIER ${outl} → 192.0.2.140 ${byIp} | ${gtext}`);
+  await page.getByLabel("apps and resources").uncheck();
+  await page.waitForTimeout(500); await idle();
+  const noApps = await page.textContent(".fp-card .fp-small.fp-muted:last-child");
+  check("graph filters: hide apps and resources", /· 0 apps/.test(noApps), noApps);
+  await page.waitForTimeout(1200);
+  await shot("graph-filtered");
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  await page.waitForTimeout(500); await idle();
+  check("graph filters clear", (await matched()) === allIn, String(await matched()));
 
   // embedding map
   await tab("Embedding map");
@@ -200,6 +225,36 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("Analyse with learn folds clean sessions into the baseline", /clean sessions learned/.test(learnt) && grown > 710, `${learnt} | baseline ${grown}`);
   await tab("Data & baseline");
   await shot("data-after");
+
+  // IP scan: an attacker's address without and with the baseline, then as a run
+  await tab("IP scan");
+  await page.getByLabel("IP address").fill("192.0.2.140");
+  const ipCard = page.locator(".fp-card").first();
+  await ipCard.getByLabel("Range").selectOption("spl");
+  await ipCard.getByLabel("Earliest").fill("0");
+  await ipCard.getByLabel("Latest").fill("+10y");
+  await page.getByLabel("without a baseline").check();
+  await page.getByRole("button", { name: "Scan IP" }).click();
+  const pi = await watch("ipscan");
+  const v0 = await page.getAttribute("[data-ipverdict]", "data-ipverdict").catch(() => null);
+  const rows0 = await page.locator(".fp-table tbody tr.clickable").count();
+  const sum0 = (await page.textContent("main")).replace(/\s+/g, " ");
+  check("IP scan without a baseline (entraprintipscan compare=f)", v0 === "likely_malicious" && rows0 > 0 && /Without a baseline/.test(sum0) && !/NN sim/.test(sum0), `${v0}, ${rows0} sessions, steps ${[...pi.steps].join("→")}`);
+  await page.getByLabel(/with the baseline/).check();
+  await page.getByRole("button", { name: "Scan IP" }).click();
+  await watch("ipscan-baseline");
+  const v1 = await page.getAttribute("[data-ipverdict]", "data-ipverdict").catch(() => null);
+  const ipTiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+  const rows1 = await page.locator(".fp-table tbody tr.clickable").count();
+  check("IP scan with the baseline (OUTLIER / CLUSTER, nearest baseline)", v1 === "likely_malicious" && Number(ipTiles["Anomalous sessions"]) > 0 && /NN sim/.test(await page.textContent("main")), `${v1}, ${rows1} sessions, ${JSON.stringify(ipTiles)}`);
+  await page.locator(".fp-table tbody tr.clickable").first().click();
+  check("IP scan session detail", /Sign-ins from this IP/.test(await page.textContent(".fp-ipsession")));
+  await shot("ipscan");
+  await page.getByRole("button", { name: "Open in Overview & Anomalies" }).click();
+  await idle();
+  await page.waitForSelector(".fp-tiles", { timeout: 30000 });
+  const runTiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+  check("the IP's sessions open as the current run", Number(runTiles["Sessions analysed"]) === rows1, JSON.stringify(runTiles));
 
   // dark mode
   await page.click("button[title='Toggle light/dark']");

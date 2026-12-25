@@ -47,7 +47,10 @@ result says how long it took, step by step.
 Search Splunk runs `entraprintcollect purpose=baseline|live`, which keeps the parsed records
 for your Splunk user in $SPLUNK_HOME/var/lib/entraprint/.datasets/. The next step reads them,
 so building, analysing again with other thresholds ("Re-score") or appending does not search
-Splunk again. A fourth command reads a saved baseline and runs those steps:
+Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: every session
+with a sign-in from one IP, with or without the baseline. The graph has filters (session type,
+identity kind, risk, signal, IP / app / identity text, time) and the ranges a date and time picker.
+A fourth command reads a saved baseline and runs those steps:
     | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
 THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.

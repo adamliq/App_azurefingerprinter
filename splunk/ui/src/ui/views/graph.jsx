@@ -9,6 +9,66 @@ import { Card, Empty, Seg, TypeBadges } from "../components.jsx";
 import { themeVars, kindOf } from "../charts.jsx";
 import { fmtNum, fmtScore } from "../format.js";
 import { sigLabel } from "../signals.js";
+import { NO_FILTER, filterIsEmpty } from "../../app/graph.js";
+import { toLocalInput, fromLocalInput } from "./data.jsx";
+
+const KINDS = [["user", "users"], ["sp", "service principals"], ["mi", "managed identities"], ["probe", "probes"]];
+
+/** The graph's filters: which sessions to draw, and which IP / app nodes. */
+function GraphFilters({ f, set, signals, data, onClear }) {
+  const kinds = new Set(f.kinds);
+  // no kind ticked off means all kinds; ticking all back on is "all" again
+  const shown = (k) => !kinds.size || kinds.has(k);
+  const toggleKind = (k) => {
+    const next = KINDS.map(([x]) => x).filter((x) => (x === k ? !shown(x) : shown(x)));
+    set({ kinds: next.length === KINDS.length || !next.length ? [] : next });
+  };
+  const [text, setText] = useState(f.text);
+  useEffect(() => setText(f.text), [f.text]);
+  return (
+    <div class="fp-graph-filters" role="group" aria-label="Graph filters">
+      <div class="fp-row">
+        <label class="fp-field">Sessions
+          <select class="fp-input" aria-label="Sessions" value={f.type} onChange={(e) => set({ type: e.target.value })}>
+            <option value="any">all in scope</option><option value="anomalous">anomalous only</option>
+            <option value="OUTLIER">OUTLIER</option><option value="CLUSTER">CLUSTER</option><option value="normal">normal only</option>
+          </select>
+        </label>
+        <label class="fp-field">Min risk
+          <input class="fp-input" type="number" min="0" max="10" step="1" value={f.minRisk} style={{ width: "64px" }} onInput={(e) => set({ minRisk: Math.max(0, Math.min(10, Number(e.target.value) || 0)) })} />
+        </label>
+        <label class="fp-field">Signal
+          <select class="fp-input" value={f.signal} onChange={(e) => set({ signal: e.target.value })} style={{ maxWidth: "220px" }}>
+            <option value="">any</option>
+            {signals.map(([k, n]) => <option key={k} value={k}>{sigLabel(k)} ({n})</option>)}
+          </select>
+        </label>
+        <label class="fp-field">Contains (IP, app, identity, location, AS…)
+          <input class="fp-input" type="search" value={text} placeholder="e.g. 192.0.2. or Graph" style={{ width: "220px" }}
+            onInput={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") set({ text }); }} onBlur={() => set({ text })} />
+        </label>
+        <label class="fp-field">Started from
+          <input class="fp-input" type="datetime-local" value={f.from != null ? toLocalInput(f.from) : ""} onInput={(e) => set({ from: e.target.value ? Number(fromLocalInput(e.target.value)) : null })} />
+        </label>
+        <label class="fp-field">to
+          <input class="fp-input" type="datetime-local" value={f.to != null ? toLocalInput(f.to) : ""} onInput={(e) => set({ to: e.target.value ? Number(fromLocalInput(e.target.value)) : null })} />
+        </label>
+      </div>
+      <div class="fp-row">
+        <span class="fp-small fp-muted">Identities:</span>
+        {KINDS.map(([k, l]) => <label key={k} class="fp-check"><input type="checkbox" checked={shown(k)} onChange={() => toggleKind(k)} /> {l}</label>)}
+        <span class="fp-small fp-muted" style={{ marginLeft: "8px" }}>Show:</span>
+        <label class="fp-check"><input type="checkbox" checked={f.showIps} onChange={(e) => set({ showIps: e.target.checked })} /> IP addresses</label>
+        <label class="fp-check"><input type="checkbox" checked={f.showApps} onChange={(e) => set({ showApps: e.target.checked })} /> apps and resources</label>
+        <label class="fp-check">shared by ≥ <input class="fp-input" type="number" min="1" max="100" value={f.minShared} style={{ width: "56px" }} onInput={(e) => set({ minShared: Math.max(1, Number(e.target.value) || 1) })} /> identities</label>
+        <label class="fp-check"><input type="checkbox" checked={f.failedOnly} onChange={(e) => set({ failedOnly: e.target.checked })} /> with failed sign-ins</label>
+        <span style={{ flex: 1 }} />
+        {data && <span class="fp-small fp-muted" data-matched={data.matched}>{fmtNum(data.matched)} of {fmtNum(data.inScope)} sessions match</span>}
+        <button class="fp-btn sm" type="button" disabled={filterIsEmpty(f)} onClick={onClear}>Clear filters</button>
+      </div>
+    </div>
+  );
+}
 
 const SHAPE = { normal: "circle", OUTLIER: "diamond", CLUSTER: "triangle" };
 
@@ -97,6 +157,8 @@ export function GraphView() {
   const [selected, setSelected] = useState(null);
   const [search, setSearch] = useState("");
   const [glError, setGlError] = useState(null);
+  const [filter, setFilter] = useState(() => ({ ...NO_FILTER, ...(focus.graphFilter || {}) }));
+  const setF = (patch) => setFilter((f) => ({ ...f, ...patch }));
   const container = useRef(null);
   const sigma = useRef(null);
   const graphRef = useRef(null);
@@ -114,7 +176,7 @@ export function GraphView() {
     const sc = opts.scope ?? scope, en = opts.entity ?? entity;
     if (sc === "entity" && !en) { toast("Pick an identity first", "warn"); return; }
     try {
-      const d = await runOp("graph", { scope: sc, entity: en, layout: opts.layout ?? layout, maxSessions }, { refreshAfter: false });
+      const d = await runOp("graph", { scope: sc, entity: en, layout: opts.layout ?? layout, maxSessions, filter: opts.filter ?? filter }, { refreshAfter: false });
       setSelected(null);
       setData(d);
       if (d.dropped) toast(`Showing ${fmtNum(d.sessions)} sessions; ${fmtNum(d.dropped)} more were left out (raise the limit or narrow the scope)`, "warn");
@@ -127,6 +189,21 @@ export function GraphView() {
     if (focus.graphEntity) { setScope("entity"); setEntity(focus.graphEntity); draw({ scope: "entity", entity: focus.graphEntity }); setFocus((f) => ({ ...f, graphEntity: null })); }
     else if (!data) draw();
   }, [run?.at, focus.graphEntity]);
+
+  // a filter change redraws (after a pause, so typing a number does not lay out each digit)
+  const fkey = JSON.stringify(filter);
+  const firstFilter = useRef(true);
+  useEffect(() => {
+    if (firstFilter.current) { firstFilter.current = false; return; }
+    if (!run) return;
+    const t = setTimeout(() => draw({ filter }), 350);
+    return () => clearTimeout(t);
+  }, [fkey]);
+  const signals = useMemo(() => {
+    const c = new Map();
+    for (const r of run?.results || []) for (const k of new Set(r.signal_kinds || [])) if (k !== "new_identity") c.set(k, (c.get(k) || 0) + 1);
+    return [...c.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  }, [run]);
 
   // (re)build the sigma renderer whenever the data or the theme changes
   useEffect(() => {
@@ -223,9 +300,11 @@ export function GraphView() {
         </form>
         <button class="fp-btn sm" type="button" onClick={() => sigma.current?.getCamera().animatedReset()}>Fit</button>
       </div>
+      <GraphFilters f={filter} set={setF} signals={signals} data={data} onClear={() => setFilter({ ...NO_FILTER })} />
       <div class="fp-graph" ref={container}>
         {glError && <div class="fp-empty"><h2>The graph needs WebGL2</h2>{glError}</div>}
         {!data && !glError && <div class="fp-empty">Laying out…</div>}
+        {data && !data.sessions && !glError && <div class="fp-empty">No session matches the filters.</div>}
         {graphRef.current && selected && <NodeInfo graph={graphRef.current} node={selected} onOpen={openSession}
           onClose={() => { selectedRef.current = null; setSelected(null); highlightRef.current?.(null); }}
           onEntity={(h) => { setScope("entity"); setEntity(h); draw({ scope: "entity", entity: h }); }} />}

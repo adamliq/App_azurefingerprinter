@@ -1,4 +1,4 @@
-The entraprint 0.3.1 page (appserver/static/pages/entraprint.js) bundles the following
+The entraprint 0.5.0 page (appserver/static/pages/entraprint.js) bundles the following
 third-party packages (from npm). Each is redistributed under its own licence, reproduced below.
 
 ==============================================================================

@@ -164,6 +164,11 @@ python.required = 3.13
 filename = entraprintstate.py
 chunked = true
 python.required = 3.13
+
+[entraprintipscan]
+filename = entraprintipscan.py
+chunked = true
+python.required = 3.13
 """
 
 
@@ -202,9 +207,18 @@ usage = public
 example1 = | entraprintstate action=info
 comment1 = Statistics of the baseline "default", as JSON.
 related = entraprintbaseline entraprintdetect
+
+[entraprintipscan-command]
+syntax = entraprintipscan ip=<string> (compare=<bool>)? (baseline=<string>)?
+shortdesc = Scans one IP address: every Entra ID session with a sign-in from it, with or without a baseline.
+description = Returns a row (session_id=_ipscan) with the IP's profile, findings, verdict and every session from it triaged. compare=t (the default) also scores the sessions against the baseline and adds entraprintdetect output=ui rows; compare=f needs no baseline.
+usage = public
+example1 = `entraprint_base` earliest=-7d | fields _raw | entraprintipscan ip=$ip$ compare=f
+comment1 = What the address in the dashboard token $ip$ did in the last 7 days, without a baseline (the page also searches only the identities that used it first).
+related = entraprintdetect entraprintcollect
 """
 
-COMMANDS = ("entraprintbaseline", "entraprintdetect", "entraprintcollect", "entraprintstate")
+COMMANDS = ("entraprintbaseline", "entraprintdetect", "entraprintcollect", "entraprintstate", "entraprintipscan")
 LAUNCHER = """# entraprint custom search command. The code is in lib/entraprint/splunk_commands.py.
 import os
 import sys
@@ -218,7 +232,7 @@ main("{command}")
 
 # The engine modules the commands need (not the CLI, the generators or the Event Hub consumer).
 ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "datasets", "embed",
-                  "engine", "fingerprint", "graph", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
+                  "engine", "fingerprint", "graph", "ipscan", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
                   "vectors")
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
@@ -521,7 +535,10 @@ result says how long it took, step by step.
 Search Splunk runs `entraprintcollect purpose=baseline|live`, which keeps the parsed records
 for your Splunk user in $SPLUNK_HOME/var/lib/entraprint/.datasets/. The next step reads them,
 so building, analysing again with other thresholds ("Re-score") or appending does not search
-Splunk again. A fourth command reads a saved baseline and runs those steps:
+Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: every session
+with a sign-in from one IP, with or without the baseline. The graph has filters (session type,
+identity kind, risk, signal, IP / app / identity text, time) and the ranges a date and time picker.
+A fourth command reads a saved baseline and runs those steps:
     | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
 THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.

@@ -88,3 +88,26 @@ test("progress: the newest ENTRAPRINT_PROGRESS line of a search.log", async () =
   assert.equal(lastProgress("no progress here"), null);
   assert.equal(lastProgress("ENTRAPRINT_PROGRESS {broken"), null);
 });
+
+test("graph filters: type, kind, risk, signal, text, failures, time, shared nodes", async () => {
+  const { filterSessions, filterIsEmpty, NO_FILTER } = await import("../src/app/graph.js");
+  const rs = run.results.map((r, i) => ({ ...r, risk: i * 2, start: 1000 + i * 100 }));
+  const ids = (f) => filterSessions(rs, { ...NO_FILTER, ...f }).map((r) => r.entity);
+  assert.equal(filterSessions(rs).length, 5);
+  assert.deepEqual(ids({ type: "CLUSTER" }), ["b@contoso.com", "c@contoso.com"]);
+  assert.deepEqual(ids({ type: "normal" }), ["a@contoso.com", "d@contoso.com"]);
+  assert.deepEqual(ids({ minRisk: 6 }), ["c@contoso.com", "d@contoso.com"]);
+  assert.deepEqual(ids({ signal: "novel_ip" }), ["a@contoso.com"]);
+  assert.deepEqual(ids({ text: "198.51.100" }), ["a@contoso.com"]);
+  assert.deepEqual(ids({ text: "203.0.113.9" }), ["d@contoso.com"]);
+  assert.deepEqual(ids({ failedOnly: true }), ["a@contoso.com"]);
+  assert.deepEqual(ids({ from: 1150, to: 1350 }), ["b@contoso.com", "c@contoso.com"]);
+  assert.deepEqual(ids({ kinds: ["sp"] }), []);
+  assert.ok(filterIsEmpty({ ...NO_FILTER }) && !filterIsEmpty({ ...NO_FILTER, minRisk: 1 }));
+  // nodes: hide apps; keep only the IPs several identities share
+  const g = buildGraph(run, { scope: "all", filter: { showApps: false, minShared: 3 } });
+  assert.ok(!g.nodes.some((n) => n.kind === "app"));
+  assert.deepEqual(g.nodes.filter((n) => n.kind === "ip").map((n) => n.label), ["192.0.2.1"]);
+  assert.ok(g.edges.every((e) => g.nodes.some((n) => n.key === e.target)));
+  assert.equal(buildGraph(run, { scope: "all", filter: { type: "OUTLIER" } }).matched, 3);
+});

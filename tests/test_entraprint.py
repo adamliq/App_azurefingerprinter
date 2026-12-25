@@ -1029,7 +1029,7 @@ def test_splunk_app_saved_searches(tmp_path):
     assert eng["disabled"] == "1" and eng["alert.suppress.fields"] == "session_id"
     assert "| entraprintbaseline baseline=default" in conf["entraprint engine - Baseline"]["search"]
     cmds = _read_conf((root / "default" / "commands.conf").read_text())
-    assert set(cmds) == {"entraprintbaseline", "entraprintdetect", "entraprintcollect", "entraprintstate"}
+    assert set(cmds) == {"entraprintbaseline", "entraprintdetect", "entraprintcollect", "entraprintstate", "entraprintipscan"}
     for c, v in cmds.items():
         assert v["chunked"] == "true" and (root / "bin" / v["filename"]).is_file()
     for d in dets:
@@ -1383,3 +1383,83 @@ def test_splunk_two_step_workflow(tmp_path):
 
     # another user has collected nothing
     assert st("action=dataset", user="alice") == []
+
+
+def recs_signins(path):
+    from entraprint.engine import Records
+    from entraprint.parser import iter_records
+    r = Records()
+    r.add(iter_records([path]))
+    return r.signins
+
+
+def test_ipscan_with_and_without_baseline(tmp_path):
+    """entraprintipscan: the sessions with a sign-in from one IP, scored against the baseline
+    (compare=t, with the page's run rows) or on their own (compare=f, no baseline needed); a
+    spraying IP is likely malicious either way, an office IP shared by many users is not."""
+    from entraprint.config import Config
+    from entraprint.engine import Records
+    from entraprint.ipscan import scan
+    from entraprint.parser import iter_records
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    base, live = generate(tmp_path, seed=7)
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state")}
+    bin_ = root / "bin"
+    braw = [json.dumps(r) for r in iter_records([base])]
+    lraw = [json.dumps(r) for r in iter_records([live])]
+    log: list[str] = []
+    ipscan = lambda ip, *a: _chunked(bin_ / "entraprintipscan.py", [f"ip={ip}", *a], lraw, env,  # noqa: E731
+                                     chunk=4000, log=log)
+
+    # no baseline yet: compare=f works, compare=t says what is missing
+    with pytest.raises(AssertionError, match="no entraprint baseline"):
+        ipscan("192.0.2.140")
+    rows = ipscan("192.0.2.140", "compare=f")
+    head = json.loads(rows[0]["json"])
+    assert rows[0]["session_id"] == "_ipscan" and len(rows) == 1 and not head["compare"]
+    p = head["profile"]
+    assert head["verdict"] == "likely_malicious" and p["account_names_tried"] >= 3
+    # each attempt once: the identities' failures and the made-up names are all the IP's sign-ins
+    assert p["sign_ins"] == sum(1 for x in recs_signins(live) if x.ip == "192.0.2.140") > p["identities"]
+    assert all(s["nn_score"] is None and s["from_ip"]["sign_ins"] > 0 for s in head["sessions"])
+    assert not {"new_identity", "rare_network"} & set(head["signal_sessions"])
+    recs = Records()
+    recs.add(iter_records([live]))
+    direct = scan(recs.aggs(Config()), recs.signins, "192.0.2.140")["scan"]
+    assert [s["session_id"] for s in direct["sessions"]] == [s["session_id"] for s in head["sessions"]]
+
+    # with a baseline: scored like detect, plus the run rows for the page
+    _chunked(bin_ / "entraprintbaseline.py", [], braw, env, chunk=4000)
+    rows = ipscan("192.0.2.140")
+    head = json.loads(rows[0]["json"])
+    assert head["compare"] and head["baseline"] == "default" and head["anomalies"] >= 1
+    run = json.loads(rows[1]["json"])
+    assert rows[1]["session_id"] == "_run" and run["ip"] == "192.0.2.140"
+    assert {r["session_id"] for r in rows[2:]} == {s["session_id"] for s in head["sessions"]}
+    assert all(isinstance(s["nn_score"], float) for s in head["sessions"])
+    assert "select" in {p["step"] for p in _progress(log[-1])}
+
+    # an office address many users share is context, not a threat
+    office = json.loads(ipscan("203.0.113.45", "compare=f")[0]["json"])
+    assert office["verdict"] == "benign" and office["profile"]["identities_succeeded"] >= 5
+
+    # not an IP
+    with pytest.raises(AssertionError, match="not an IPv4 or IPv6 address"):
+        ipscan("example.com", "compare=f")
+
+
+def test_cli_ipscan(tmp_path):
+    """entraprint ipscan LOG... --ip X [--state DIR]: the same scan on Event Hub files."""
+    import subprocess
+    import sys
+    base, live = generate(tmp_path, seed=7)
+    run = lambda *a: subprocess.run([sys.executable, "-m", "entraprint", *a], capture_output=True, text=True)  # noqa: E731
+    out = run("ipscan", str(live), "--ip", "192.0.2.140", "--report", str(tmp_path / "r.json"))
+    assert out.returncode == 0, out.stderr
+    assert "LIKELY_MALICIOUS" in out.stdout and "without a baseline" in out.stdout
+    rep = json.loads((tmp_path / "r.json").read_text())
+    assert rep["profile"]["account_names_tried"] >= 3 and not rep["compare"]
+    assert run("baseline", str(base), "--state", str(tmp_path / "st")).returncode == 0
+    out = run("ipscan", str(live), "--ip", "192.0.2.140", "--state", str(tmp_path / "st"))
+    assert out.returncode == 0 and "against the baseline" in out.stdout and "nn=" in out.stdout, out.stderr

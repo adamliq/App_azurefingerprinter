@@ -189,6 +189,39 @@ def cmd_tune(a):
         print("outlier threshold applied")
 
 
+def cmd_ipscan(a):
+    from .engine import Records
+    from .ipscan import scan
+    from .parser import iter_records
+    state = State.load(Path(a.state)) if a.state else None
+    cfg = state.cfg if state is not None else Config()
+    recs = Records()
+    recs.add(iter_records(_expand(a.logs)))
+    out = scan(recs.aggs(cfg), recs.signins, a.ip, state, cfg)["scan"]
+    p = out["profile"]
+    mode = f"against the baseline in {a.state}" if state is not None else "without a baseline"
+    print(f"--- IP {out['ip']} ({mode}) ---")
+    print(f"{out['verdict'].upper()} risk={out['risk_score']}/10: {p['sign_ins']} sign-ins "
+          f"({p['successes']} succeeded, {p['failures']} failed) for {p['identities']} identities"
+          + (f", {p['account_names_tried']} unknown account names" if p["account_names_tried"] else "")
+          + (f", {_ts(p['first'])}Z -> {_ts(p['last'])}Z" if p["first"] else ""))
+    for f in out["findings"]:
+        print(f"  * {f['text']}")
+    print(f"{len(out['sessions'])} sessions with a sign-in from it"
+          + (f", {out['anomalies']} anomalous" if state is not None else "") + ":")
+    for x in out["sessions"]:
+        an = x["analysis"]
+        tag = "+".join(x["types"]) or ("normal" if state is not None else "-")
+        nn = f" nn={x['nn_score']}" if x["nn_score"] is not None else ""
+        print(f"[{tag}] {x['display'] or x['entity']} @{_ts(x['start'])}Z  from-ip={x['from_ip']['sign_ins']}"
+              f"{nn}  risk={an['risk_score']}/10 {an['verdict'].upper()}")
+        for sg in x["signals"][:3]:
+            print(f"    - {sg['text']}")
+    if a.report:
+        Path(a.report).write_text(json.dumps(out, indent=1, default=str))
+        print(f"report written to {a.report}")
+
+
 def cmd_detect(a):
     state = State.load(Path(a.state))
     cfg = state.cfg
@@ -347,6 +380,13 @@ def main(argv=None) -> int:
     s.add_argument("--cluster-threshold", type=float)
     _watch_args(s)
     s.set_defaults(func=cmd_detect)
+
+    s = sub.add_parser("ipscan", help="every session with a sign-in from one IP, with or without a baseline")
+    s.add_argument("logs", nargs="+")
+    s.add_argument("--ip", required=True)
+    s.add_argument("--state", help="baseline state directory: score the sessions against it (default: no baseline)")
+    s.add_argument("--report", help="write the JSON report here")
+    s.set_defaults(func=cmd_ipscan)
 
     s = sub.add_parser("show", help="print session fingerprints")
     s.add_argument("logs", nargs="+")

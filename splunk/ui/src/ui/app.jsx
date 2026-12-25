@@ -9,21 +9,22 @@ import { MapView } from "./views/map.jsx";
 import { VectorDbView } from "./views/vdb.jsx";
 import { DataView } from "./views/data.jsx";
 import { SettingsView } from "./views/settings.jsx";
+import { IpScanView } from "./views/ipscan.jsx";
 
 export const Ctx = createContext(null);
 
 const TABS = [
   ["overview", "Overview"], ["anomalies", "Anomalies"], ["graph", "Identity graph"], ["map", "Embedding map"],
-  ["vdb", "Vector DB"], ["data", "Data & baseline"], ["settings", "Settings"],
+  ["vdb", "Vector DB"], ["data", "Data & baseline"], ["ipscan", "IP scan"], ["settings", "Settings"],
 ];
 
 const OP_LABEL = {
   status: "Reading the baseline", loadSplunk: "Searching Splunk", buildBaseline: "Building baseline", detect: "Detecting anomalies", tune: "Tuning thresholds",
-  graph: "Laying out graph", embeddingMap: "Projecting embeddings", setConfig: "Saving thresholds", query: "Searching",
+  ipScan: "Scanning IP", openIpScanRun: "Opening the IP's sessions", graph: "Laying out graph", embeddingMap: "Projecting embeddings", setConfig: "Saving thresholds", query: "Searching",
 };
 
 const FACTS = [["records", "records"], ["signins", "sign-ins"], ["audits", "audit events"], ["skipped", "skipped"],
-  ["sessions", "sessions"], ["identities", "identities"], ["baseline_sessions", "in baseline"], ["already_in_baseline", "already in baseline"]];
+  ["sessions", "sessions"], ["identities", "identities"], ["baseline_sessions", "in baseline"], ["ip_sessions", "sessions from the IP"], ["already_in_baseline", "already in baseline"]];
 
 /** The progress panel: the engine's own step and counts when it reports them (Splunk), else the job status. */
 function ProgressBody({ op }) {
@@ -62,7 +63,7 @@ function StepList({ steps }) {
   if (!steps || !steps.length) return null;
   const shown = steps.slice(-6);
   return (
-    <ul class="fp-steps">
+    <ul class="fp-steplist">
       {steps.length > shown.length && <li class="fp-muted">… {steps.length - shown.length} earlier</li>}
       {shown.map(([name, label, s]) => <li key={name + s}><span>✓ {label}</span><span>{fmtSecs(s)}</span></li>)}
     </ul>
@@ -184,6 +185,7 @@ export function App({ engine, env }) {
             {tab === "map" && <MapView />}
             {tab === "vdb" && <VectorDbView />}
             {tab === "data" && <DataView />}
+            {tab === "ipscan" && <IpScanView />}
             {tab === "settings" && <SettingsView />}
           </>
         )}

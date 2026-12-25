@@ -48,6 +48,7 @@ from . import datasets
 from .analyst import analyse_all
 from .config import Config
 from .engine import Records, State, build_baseline, detect, extend_baseline, tune as tune_state
+from .ipscan import normalise_ip, scan as ip_scan
 from .progress import stderr as progress_to_log
 from .uidata import state_info, state_sessions, state_tune, ui_rows
 from .vectors import SparseRows, f32
@@ -319,6 +320,66 @@ class EntraprintCollectCommand(_Collecting):
                "identities": summ["identities"], "json": json.dumps(summ)}
 
 
+def _ip(v: str) -> str:
+    try:
+        return normalise_ip(v)
+    except ValueError as e:
+        raise ValueError(f"ip={v!r} is not an IPv4 or IPv6 address") from e
+
+
+@Configuration(requires_preop=False, run_in_preview=False)
+class EntraprintIpscanCommand(_Collecting):
+    progress_op = "ipscan"
+
+    """Scan one IP address: every session with a sign-in from it, with or without a baseline.
+
+    ##Syntax
+    entraprintipscan ip=<ip> [compare=<bool>] [baseline=<string>]
+
+    ##Description
+    Cuts the search's Entra ID records into sessions and keeps those with a sign-in from ip,
+    whole. Returns a row session_id="_ipscan" with the IP's profile (identities, outcomes,
+    error codes, apps, clients, networks, locations), its findings and verdict, and every
+    session triaged. compare=t (the default) also scores the sessions against <baseline>
+    (OUTLIER, CLUSTER, nearest baseline sessions) and adds the rows of entraprintdetect
+    output=ui for them; compare=f needs no baseline and uses only the signals that need no
+    history. Search the identities that used the IP (see the page's SPL) so their sessions are
+    complete.
+    """
+    ip = Option(require=True)
+    compare = Option(require=False, default=True, validate=validators.Boolean())
+    baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
+
+    def work(self, records, skipped):
+        ip = _ip(self.ip)
+        state = None
+        if self.compare:
+            d = state_dir(self.baseline)
+            if not (d / "config.json").exists():
+                raise ValueError(f"no entraprint baseline named {self.baseline!r}: build one, or scan with compare=f")
+            self.prog.step("load-baseline", f"Loading the baseline {self.baseline}")
+            state = State.load(d)
+        cfg = state.cfg if state is not None else _baseline_cfg(self.baseline)
+        aggs = records.aggs(cfg, self.prog)
+        out = ip_scan(aggs, records.signins, ip, state, cfg, self.prog)
+        si = self.metadata.searchinfo
+        head = {**out["scan"], "baseline": self.baseline if state is not None else None, "records": records.records,
+                "skipped": skipped, "at": time.time(),
+                "source": {"kind": "splunk", "sid": getattr(si, "sid", None),
+                           "earliest": _num(getattr(si, "earliest_time", None)),
+                           "latest": _num(getattr(si, "latest_time", None))}}
+        rows = []
+        if out["report"] is not None:
+            self.prog.step("output", f"Returning {out['report']['sessions']:,} sessions to the page")
+            report = analyse_all(out["report"], "heuristic")
+            rows = list(ui_rows(report, records, skipped, self.baseline, {"source": head["source"], "ip": ip}))
+        head["timing"] = self.prog.summary()
+        yield {"_time": head["at"], "session_id": "_ipscan", "ip": ip, "verdict": head["verdict"],
+               "risk_score": head["risk_score"], "sessions": len(head["sessions"]),
+               "json": json.dumps(head, separators=(",", ":"))}
+        yield from rows
+
+
 def _num(v) -> float | None:
     try:
         f = float(v)
@@ -545,5 +606,6 @@ class EntraprintStateCommand(GeneratingCommand):
 
 def main(command: str) -> None:  # pragma: no cover - run by Splunk
     cls = {"entraprintbaseline": EntraprintBaselineCommand, "entraprintdetect": EntraprintDetectCommand,
-           "entraprintcollect": EntraprintCollectCommand, "entraprintstate": EntraprintStateCommand}[command]
+           "entraprintcollect": EntraprintCollectCommand, "entraprintstate": EntraprintStateCommand,
+           "entraprintipscan": EntraprintIpscanCommand}[command]
     dispatch(cls, sys.argv, sys.stdin, sys.stdout)

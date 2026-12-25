@@ -115,13 +115,22 @@
 .fp-progress .track i { display: block; height: 100%; background: var(--accent); transition: width .2s; }
 .fp-progress .track.indeterminate i { width: 30% !important; animation: fp-indet 1.2s infinite ease-in-out; }
 .fp-progress .fp-small + .fp-small { margin-top: 2px; }
-.fp-steps { list-style: none; margin: 8px 0 0; padding: 6px 0 0; border-top: 1px solid var(--border); font-size: 12px; }
-.fp-steps li { display: flex; justify-content: space-between; gap: 12px; padding: 1px 0; }
-.fp-steps li span:last-child { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.fp-steplist { list-style: none; margin: 8px 0 0; padding: 6px 0 0; border-top: 1px solid var(--border); font-size: 12px; }
+.fp-steplist li { display: flex; justify-content: space-between; gap: 12px; padding: 1px 0; }
+.fp-steplist li span:last-child { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .fp-progress .fp-job { margin-top: 6px; }
 .fp-timing { display: inline-block; vertical-align: top; }
 .fp-timing summary { cursor: pointer; color: var(--text-secondary); }
-.fp-timing .fp-steps { min-width: 280px; }
+.fp-timing .fp-steplist { min-width: 280px; }
+.fp-findings { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
+.fp-findings li { border-left: 3px solid var(--border-strong); padding: 2px 0 2px 8px; }
+.fp-findings li.sev-3 { border-left-color: var(--critical); }
+.fp-findings li.sev-2 { border-left-color: var(--serious); }
+.fp-findings li.sev-1 { border-left-color: var(--warning); }
+.fp-findings .fp-badge { margin-right: 4px; }
+.fp-ipsession h3 { margin: 14px 0 6px; font-size: 13px; }
+.fp-graph-filters { display: grid; gap: 6px; padding: 8px 10px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2, transparent); }
+.fp-graph-filters .fp-row { align-items: flex-end; }
 @keyframes fp-indet { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
 .fp-toasts { position: fixed; left: 20px; bottom: 20px; z-index: 60; display: flex; flex-direction: column; gap: 8px; max-width: min(520px, calc(100vw - 420px)); }
 .fp-toast { background: var(--surface-1); border: 1px solid var(--border-strong); border-left: 4px solid var(--accent); border-radius: 8px;

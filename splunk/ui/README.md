@@ -20,7 +20,8 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `detect` | `\| entraprintstate action=detect [learn=t] [outlier_threshold=…]`, on what `loadSplunk` collected (also for Re-score) |
 | `sessionDetail` | the last run, or `\| entraprintstate action=session` for a baseline session |
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
-| `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions` |
+| `ipScan`, `openIpScanRun` | `` search `entraprint_base` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
+| `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions`; the graph's filters are `filterSessions` and `buildGraph`'s `filter` (`src/app/graph.js`) |
 
 | Path | What |
 |---|---|

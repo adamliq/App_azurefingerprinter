@@ -6,26 +6,74 @@ import { fmtNum, fmtTime, fmtWhen } from "../format.js";
 const PRESETS = {
   baseline: [["-30d@d|@d", "Previous 30 days"], ["-14d@d|@d", "Previous 14 days"], ["-7d@d|@d", "Previous 7 days"], ["-60d@d|@d", "Previous 60 days"]],
   live: [["-24h@h|now", "Last 24 hours"], ["-4h@m|now", "Last 4 hours"], ["-1d@d|@d", "Yesterday"], ["-7d@d|now", "Last 7 days"]],
+  ip: [["-24h@h|now", "Last 24 hours"], ["-7d@d|now", "Last 7 days"], ["-30d@d|now", "Last 30 days"], ["-4h@m|now", "Last 4 hours"]],
 };
 
-function TimeRange({ purpose, earliest, latest, onChange }) {
+const isEpoch = (v) => /^\d+(\.\d+)?$/.test(String(v ?? "").trim());
+const pad = (n) => String(n).padStart(2, "0");
+/** epoch seconds -> the value of an <input type="datetime-local"> (the browser's time zone), and back */
+export const toLocalInput = (t) => {
+  const d = new Date(Number(t) * 1000);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+};
+export const fromLocalInput = (v) => { const ms = new Date(v).getTime(); return Number.isFinite(ms) ? String(Math.floor(ms / 1000)) : ""; };
+/** a range end as people read it: all time, now, a UTC time for an epoch, else the Splunk time as typed */
+export const whenText = (v, empty) => (v === undefined || v === null || v === "" || v === "0" || v === 0 ? empty
+  : isEpoch(v) ? fmtTime(Number(v)) : String(v));
+const zoneText = () => {
+  const off = -new Date().getTimezoneOffset();
+  const z = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return ""; } })();
+  return `${z ? `${z}, ` : ""}UTC${off >= 0 ? "+" : "−"}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`;
+};
+
+/**
+ * The range to search: a preset, dates and times from two pickers (sent as epoch seconds), or
+ * Splunk time modifiers typed by hand (-7d@d, @d, now, an epoch). Each field reports only itself.
+ */
+export function TimeRange({ purpose, earliest, latest, onChange }) {
   const key = `${earliest}|${latest}`;
   const presets = PRESETS[purpose];
+  const preset = presets.some(([k]) => k === key);
+  const [mode, setMode] = useState(() => (preset ? "preset" : isEpoch(earliest) && Number(earliest) > 0 && (isEpoch(latest) || latest === "now") ? "dates" : "spl"));
+  const sel = mode === "preset" && preset ? key : mode === "dates" ? "dates" : "spl";
+  const pick = (v) => {
+    if (v === "dates") {
+      setMode("dates");
+      if (!(isEpoch(earliest) && Number(earliest) > 0)) {
+        const now = Math.floor(Date.now() / 60000) * 60;
+        const from = purpose === "baseline" ? now - 30 * 86400 : purpose === "ip" ? now - 7 * 86400 : now - 86400;
+        onChange({ earliest: String(from), latest: purpose === "baseline" ? String(now) : "now" });
+      }
+    } else if (v === "spl") setMode("spl");
+    else { setMode("preset"); const [a, b] = v.split("|"); onChange({ earliest: a, latest: b }); }
+  };
+  const bad = mode === "dates" && isEpoch(earliest) && isEpoch(latest) && Number(earliest) >= Number(latest);
   return (
-    <div class="fp-row">
-      <label class="fp-field">Range
-        <select class="fp-input" value={presets.some(([k]) => k === key) ? key : "custom"} onChange={(e) => {
-          if (e.target.value !== "custom") { const [a, b] = e.target.value.split("|"); onChange({ earliest: a, latest: b }); }
-        }}>
-          {presets.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-          <option value="custom">Custom…</option>
-        </select>
-      </label>
-      {/* on every keystroke (a change event comes only on blur, after a click on Search Splunk
-          has already read the range), and each field reports only itself */}
-      <label class="fp-field">Earliest<input value={earliest} onInput={(e) => onChange({ earliest: e.target.value })} style={{ width: "120px" }} /></label>
-      <label class="fp-field">Latest<input value={latest} onInput={(e) => onChange({ latest: e.target.value })} style={{ width: "120px" }} /></label>
-    </div>
+    <>
+      <div class="fp-row">
+        <label class="fp-field">Range
+          <select class="fp-input" value={sel} onChange={(e) => pick(e.target.value)}>
+            {presets.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+            <option value="dates">Date and time…</option>
+            <option value="spl">Custom (Splunk time)…</option>
+          </select>
+        </label>
+        {mode === "dates" ? <>
+          {/* onInput: a change event can come only on blur, after a click on Search Splunk has read the range */}
+          <label class="fp-field">From<input type="datetime-local" step="1" value={isEpoch(earliest) ? toLocalInput(earliest) : ""}
+            onInput={(e) => onChange({ earliest: fromLocalInput(e.target.value) || earliest })} /></label>
+          <label class="fp-field">To<input type="datetime-local" step="1" value={isEpoch(latest) ? toLocalInput(latest) : ""}
+            onInput={(e) => onChange({ latest: e.target.value ? fromLocalInput(e.target.value) : "now" })} /></label>
+          <button class="fp-btn sm" type="button" style={{ alignSelf: "flex-end" }} disabled={latest === "now"} onClick={() => onChange({ latest: "now" })}>To now</button>
+        </> : <>
+          <label class="fp-field">Earliest<input value={earliest} onInput={(e) => { setMode("spl"); onChange({ earliest: e.target.value }); }} style={{ width: "120px" }} /></label>
+          <label class="fp-field">Latest<input value={latest} onInput={(e) => { setMode("spl"); onChange({ latest: e.target.value }); }} style={{ width: "120px" }} /></label>
+        </>}
+      </div>
+      {mode === "dates" && <div class={`fp-small ${bad ? "fp-warntext" : "fp-muted"}`} style={{ margin: "-4px 0 8px" }} data-range>
+        {bad ? "From must be before To. " : ""}{whenText(earliest, "all time")} → {whenText(latest, "now")} (picked in {zoneText()}; an empty To is now)
+      </div>}
+    </>
   );
 }
 
@@ -34,7 +82,7 @@ const kindsText = (kinds) => Object.entries(kinds || {}).map(([k, n]) => `${fmtN
 function DatasetSummary({ ds }) {
   if (!ds) return null;
   const src = ds.source || {};
-  const range = src.range ? `${src.range[0] || "all time"} → ${src.range[1] || "now"}` : `${src.earliest ? fmtTime(src.earliest) : "all time"} → ${src.latest ? fmtTime(src.latest) : "now"}`;
+  const range = src.range ? `${whenText(src.range[0], "all time")} → ${whenText(src.range[1], "now")}` : `${src.earliest ? fmtTime(src.earliest) : "all time"} → ${src.latest ? fmtTime(src.latest) : "now"}`;
   return (
     <dl class="fp-kv" style={{ margin: "10px 0" }}>
       <dt>Loaded</dt><dd><b>{fmtNum(ds.sessions)}</b> sessions from <b>{fmtNum(ds.identities)}</b> identities{ds.kinds && Object.keys(ds.kinds).length ? ` (${kindsText(ds.kinds)})` : ""}</dd>
@@ -171,7 +219,7 @@ export function DataView() {
             {!b.sessions && <span class="fp-muted fp-small">Build a baseline first.</span>}
             {run && dsL?.sessions > 0 && <button class="fp-btn sm" type="button" onClick={() => detect(true)}>Re-score last run</button>}
           </div>
-          {run && <p class="fp-small fp-muted" style={{ margin: "6px 0 0" }}>last run: {fmtNum(run.summary.sessions)} sessions, {fmtNum(run.summary.anomalies)} anomalies{run.summary.learned ? `, ${fmtNum(run.summary.learned)} learned` : ""}{run.summary.source?.range ? ` · ${run.summary.source.range[0]} → ${run.summary.source.range[1]}` : ""}{run.summary.source?.rescored ? " · re-scored" : ""} <Timing timing={run.summary.timing} /></p>}
+          {run && <p class="fp-small fp-muted" style={{ margin: "6px 0 0" }}>last run: {fmtNum(run.summary.sessions)} sessions, {fmtNum(run.summary.anomalies)} anomalies{run.summary.learned ? `, ${fmtNum(run.summary.learned)} learned` : ""}{run.summary.source?.range ? ` · ${whenText(run.summary.source.range[0], "all time")} → ${whenText(run.summary.source.range[1], "now")}` : ""}{run.summary.source?.rescored ? " · re-scored" : ""}{run.summary.ip ? ` · sessions from IP ${run.summary.ip}` : ""} <Timing timing={run.summary.timing} /></p>}
         </>}
       </Card>
 

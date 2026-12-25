@@ -644,6 +644,17 @@ computed on the page from those rows. The browser holds the last run in memory a
 preferences, never the baseline. Changing a baseline's thresholds from the page needs
 `admin_all_objects`, because the scheduled alert reads them too.
 
+**One IP.** An analyst often starts from an address (a firewall alert, a threat report), not
+from a range. `ipscan.py` keeps the sessions with a sign-in from the IP whole, because the rest
+of a session is the context: a token replayed from a new IP is only visible against the same
+identity's sign-ins before it. With a baseline the sessions go through `detect`; without one each
+is fingerprinted with an empty profile store, and the signals that compare with history are
+dropped, so what is left (spraying, enumeration, risky protocols, MFA fatigue, CA failures,
+hosting networks, impossible travel) needs nothing learned. The IP's own verdict is computed from
+its own sign-ins, apart from the sessions' verdicts: an office address that an attacker's session
+also used is not malicious because the session is. To read little of the index, the page's SPL
+finds the identities that signed in from the IP in a subsearch and reads only their records.
+
 **Progress.** A search job reports only its own state (parsing, running, events scanned), not
 what a custom command is doing, and a chunked command cannot add job messages while it runs.
 But Splunk copies a chunked command's stderr into the job's `search.log` as it is written, and

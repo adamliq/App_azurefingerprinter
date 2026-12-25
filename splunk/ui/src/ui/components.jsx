@@ -82,7 +82,7 @@ export function Timing({ timing }) {
   return (
     <details class="fp-timing">
       <summary>took {fmtSecs(timing.seconds)}</summary>
-      <ul class="fp-steps">{(timing.steps || []).map((s) => <li key={s.step}><span>{s.label}</span><span>{fmtSecs(s.seconds)}</span></li>)}</ul>
+      <ul class="fp-steplist">{(timing.steps || []).map((s) => <li key={s.step}><span>{s.label}</span><span>{fmtSecs(s.seconds)}</span></li>)}</ul>
     </details>
   );
 }

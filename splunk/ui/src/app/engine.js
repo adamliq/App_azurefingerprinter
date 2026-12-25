@@ -23,6 +23,23 @@ import { pca2, umapLayout, sparseStats } from "./project.js";
 
 const PREFS_KEY = "entraprint:prefs";
 const PROGRESS_TAG = "ENTRAPRINT_PROGRESS ";
+export const IP_RE = /^(\d{1,3}(\.\d{1,3}){3}|[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)$/;
+
+/**
+ * The scan's search: the identities that signed in from the IP (a subsearch on the raw IP), then
+ * all their records in the range, so each session is complete, and the IP's own records (sign-in
+ * attempts for account names that do not exist have no identity).
+ */
+export function ipScanSpl(baseSearch, ip, compare, b) {
+  const raw = baseSearch.trim().replace(/^search\s+/, "");
+  const opts = `ip=${ip} compare=${compare ? "t" : "f"} baseline=${b}`;
+  if (raw.startsWith("|")) return `${raw}\n| search "${ip}"\n| fields _raw\n| entraprintipscan ${opts}`;
+  const ids = `[search ${raw} "${ip}"\n  | spath output=uid path=properties.userId | spath output=spid path=properties.servicePrincipalId\n`
+    + `  | eval t=coalesce(if(len(uid)>8, uid, null()), if(len(spid)>8, spid, null()))\n`
+    + `  | where isnotnull(t) AND t!="00000000-0000-0000-0000-000000000000" | stats values(t) as t\n`
+    + `  | eval search=if(isnull(t), "\\"${ip}\\"", "(\\"${ip}\\" OR \\"" . mvjoin(t, "\\" OR \\"") . "\\")") | fields search]`;
+  return `search ${raw} ${ids}\n| fields _raw\n| entraprintipscan ${opts}`;
+}
 
 /** The newest progress line the engine wrote to the job's search.log (entraprint/progress.py), or null. */
 export function lastProgress(log) {
@@ -210,9 +227,33 @@ export class EngineClient {
       detect: `| entraprintstate baseline=${b} action=detect`,
       baseline: `${base}\n| fields _raw\n| entraprintbaseline baseline=${b}`,
       alert: `${base}\n| fields _raw\n| entraprintdetect baseline=${b} recent=3600 min_risk=3`,
+      ipscan: (ip, compare) => ipScanSpl(s.baseSearch, ip, compare, b),
     };
   }
-  m_getSpl() { const { collect, ...rest } = this.spl(); return rest; }
+  m_getSpl() { const { collect, ipscan, ...rest } = this.spl(); return rest; }
+
+  // ---- one IP: every session with a sign-in from it, with or without the baseline
+  async m_ipScan({ ip, earliest, latest, compare = true }) {
+    ip = String(ip || "").trim();
+    if (!IP_RE.test(ip)) throw new Error("Enter an IPv4 or IPv6 address");
+    const rows = await this.search(this.spl().ipscan(ip, compare), { earliest, latest, op: "ipScan", follow: true,
+      phase: `Searching Splunk for ${ip} and the identities that used it` });
+    const head = rows.find((r) => r.session_id === "_ipscan");
+    if (!head) throw new Error("entraprintipscan returned no row");
+    const scan = JSON.parse(head.json);
+    scan.source = { ...scan.source, range: [earliest, latest] };
+    this.ipScanResult = { scan, runRows: compare ? rows.filter((r) => r !== head) : null };
+    return scan;
+  }
+  m_getIpScan() { return this.ipScanResult?.scan || null; }
+  /** the scan's sessions as the page's run (Overview, Anomalies, graph); with the baseline only */
+  m_openIpScanRun() {
+    const r = this.ipScanResult;
+    if (!r?.runRows) throw new Error("Scan with the baseline to open the sessions as a run");
+    const run = this.buildRun(r.runRows, { ...r.scan.source, ip: r.scan.ip });
+    run.summary.ip = r.scan.ip;
+    return run;
+  }
 
   /** SPL that finds the raw events of one identity's session */
   rawSpl(entity) {
@@ -354,11 +395,11 @@ export class EngineClient {
   }
 
   // ---- graph and map
-  async m_graph({ scope = "anomalies", entity, layout = "force", maxSessions = 1500 }) {
+  async m_graph({ scope = "anomalies", entity, layout = "force", maxSessions = 1500, filter = null }) {
     if (!this.run) throw new Error("No detection run yet");
     this._progress("graph", 0, 0, "building graph");
     await new Promise((r) => setTimeout(r, 0));
-    const data = buildGraph(this.run, { scope, entity, maxSessions });
+    const data = buildGraph(this.run, { scope, entity, maxSessions, filter });
     data.pos = layout === "columns" ? columnsLayout(data) : forceLayout(data, { onProgress: (d, t, p) => this._progress("graph", d, t, p) });
     return data;
   }

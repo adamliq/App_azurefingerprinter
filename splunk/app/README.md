@@ -15,7 +15,7 @@ entraprint splunk-app --out splunk/app        # options as for `entraprint spl`:
 | The data the searches read | macro `entraprint_base`, by default `index=azure sourcetype="mscs:azure:eventhub"` (`--index`, `--sourcetype`) |
 | The entraprint page (the app's home page): fortiprint's UI on the engine's commands | `default/data/ui/views/entraprint.xml`, `appserver/static/pages/entraprint.js` (built from [`../ui/`](../ui/README.md)); `entraprint_classic.xml` and `appserver/static/classic_boot.js` for Splunk before 10.4; `THIRD-PARTY-NOTICES.txt` |
 | Overview dashboard: detections enabled, alerts fired over time and by detection, the engine's anomalous sessions, the detection list | `default/data/ui/views/entraprint_overview.xml` |
-| The anomaly detection engine: `entraprintbaseline`, `entraprintdetect`, `entraprintcollect` and `entraprintstate` | `bin/`, `default/commands.conf`, `default/searchbnf.conf`; the engine's modules and the Splunk SDK's search command library in `bin/lib/` |
+| The anomaly detection engine: `entraprintbaseline`, `entraprintdetect`, `entraprintcollect`, `entraprintstate` and `entraprintipscan` | `bin/`, `default/commands.conf`, `default/searchbnf.conf`; the engine's modules and the Splunk SDK's search command library in `bin/lib/` |
 | Two engine searches: a nightly baseline and an hourly anomaly alert | `default/savedsearches.conf`, named `entraprint engine - ...` |
 
 ![entraprint overview dashboard after the test run](entraprint_overview.png)
@@ -88,10 +88,11 @@ runs it through Splunk searches as the logged-in user:
 
 | Tab | What it shows | Search behind it |
 |---|---|---|
-| Data & baseline | as on fortiprint's page, two steps each. Baseline: pick a range, **Search Splunk** (what was found: sessions, identities, span, warnings), then **Build baseline** or **Append to baseline**. Detect: pick a range, **Search Splunk**, then **Analyse**, with per-run threshold overrides, optionally folding the clean sessions into the baseline; **Re-score last run** after a threshold change. Auto-tune; the SPL | `entraprintcollect`, then `entraprintstate action=build` / `action=detect`; `action=tune` |
+| Data & baseline | as on fortiprint's page, two steps each. A range is a preset, **Date and time…** (two pickers, in the browser's time zone, to the second) or Splunk time modifiers. Baseline: pick a range, **Search Splunk** (what was found: sessions, identities, span, warnings), then **Build baseline** or **Append to baseline**. Detect: pick a range, **Search Splunk**, then **Analyse**, with per-run threshold overrides, optionally folding the clean sessions into the baseline; **Re-score last run** after a threshold change. Auto-tune; the SPL | `entraprintcollect`, then `entraprintstate action=build` / `action=detect`; `action=tune` |
 | Overview | sessions, anomalies, OUTLIER and CLUSTER counts; sessions over time against the threshold; the similarity histogram; the identities to look at; key signals per identity; the CLUSTER groups | (the last run) |
 | Anomalies | every anomaly (or every session) by risk, with filters and CSV/JSON export; for one session: the triage, ATT&CK and catalogue ids, recommended actions, key signals, the fingerprint, the nearest baseline sessions (any identity, own history, other identities), the sign-ins, the LLM prompt and a link to the raw events | `entraprintstate action=session` for a baseline neighbour |
-| Identity graph | identity → session → IP address and application, with failed sign-ins in red and CLUSTER members linked (sigma.js, ForceAtlas2 or columns) | (the last run) |
+| Identity graph | identity → session → IP address and application, with failed sign-ins in red and CLUSTER members linked (sigma.js, ForceAtlas2 or columns). Filters: session type (anomalous, OUTLIER, CLUSTER, normal), identity kind, minimum risk, a signal, text in an IP, app, identity, location or network (an IP prefix such as `192.0.2.` works), failed sign-ins only, a session start window; hide the IP or app nodes, or keep only those shared by at least N identities | (the last run) |
+| IP scan | one IP address over a range: every session with a sign-in from it, kept whole, and what the IP itself did (sign-ins, identities, unknown account names tried, outcomes, error codes, apps, clients, networks, locations), with findings and a verdict for the IP. **With the baseline** the sessions are scored as Analyse scores them (OUTLIER, CLUSTER, nearest baseline) and open as a run in Overview and Anomalies; **without** it only the signals that need no history count, so it works before any baseline exists | `entraprintipscan ip= compare=t\|f` |
 | Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
 | Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
 | Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |
@@ -127,8 +128,22 @@ a threshold override decides what is clean for that run but is not saved. Event 
 through the CLI instead (`entraprint baseline LOG... --state DIR`); copy the state directory to
 `$SPLUNK_HOME/var/lib/entraprint/<baseline>/` to use it here.
 
+**IP scan.** `entraprintipscan ip=<address> [compare=t|f] [baseline=<name>]` cuts the search's
+records into sessions as detection does and keeps those with a sign-in from the IP, whole: the
+rest of a session is the context of what came from the IP. The page searches in two steps
+inside one search: a subsearch finds the identities that signed in from the IP (their user or
+service principal ids), then their records in the range and the IP's own records are read, so a
+scan reads a small part of the index. The IP gets its own verdict from its own sign-ins: on the
+threat list, enumeration (unknown account names; a few from an address many people use are
+typos), a password-spraying pattern (identities that only failed), a hosting network (expected for
+workload identities), mostly failures, legacy clients; an address many identities sign in from
+successfully is noted as an office, VPN or proxy. Each session also has its own triage, which
+can come from its other IPs. Without a baseline, signals that compare with the tenant's history
+(new identity, rare network, rare app, dormant identity) are left out. The CLI does the same on
+files: `entraprint ipscan LOG... --ip <address> [--state DIR]`.
+
 **Progress.** While Search Splunk, Build baseline, Append, Analyse, Re-score or Auto-tune run,
-the panel at the bottom right shows the engine's own step (reading records, cutting sessions,
+the panel at the bottom right (also for an IP scan) shows the engine's own step (reading records, cutting sessions,
 fingerprinting, embedding, nearest neighbours, clusters, tuning, triage, saving), how far it is
 (done / total, the rate, about how long is left), what it has found so far (records, sign-ins,
 sessions, identities) and the steps done with their seconds, with the Splunk job's own state

@@ -153,7 +153,7 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
                         f"(similarity {c['min_similarity']}-{c['max_similarity']}) suggests a coordinated campaign"})
     if anomaly.get("privileged") and any(s["severity"] >= 2 for s in anomaly["signals"]):
         factors.append({"score_modifier": 1, "explanation": "A privileged identity (Config.privileged)"})
-    if anomaly["nn_score"] < 0.5:
+    if anomaly.get("nn_score") is not None and anomaly["nn_score"] < 0.5:
         factors.append({"score_modifier": 1,
                         "explanation": f"Very low similarity to any baseline session ({anomaly['nn_score']})"})
     score = max(0, min(10, sum(f["score_modifier"] for f in factors)))
@@ -174,7 +174,7 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
         techniques.add("T1110.003 Brute Force: Password Spraying")
     who = anomaly.get("display") or anomaly["entity"]
     return {
-        "summary": f"{anomaly_type} session for {who}: "
+        "summary": f"{'Session' if anomaly_type == 'IP' else anomaly_type + ' session'} for {who}: "
                    + ("; ".join(s["text"] for s in anomaly["signals"][:3]) or "no strong key signals"),
         "verdict": verdict,
         "risk_factors": factors,
