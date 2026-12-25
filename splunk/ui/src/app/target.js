@@ -199,10 +199,13 @@ function checkCidrs(cidrs) {
 /**
  * The raw-term prefilter: for each range, the term that every event of an address in it holds
  * (a superset; the exact cidrmatch follows). IPv4 /32 and IPv6 /128: the quoted address, as the
- * single-IP scan always searched; IPv4 /24-/31: TERM(a.b.c.*); /16-/23: TERM(a.b.*); /8-/15:
- * TERM(a.*) (the search box only). An IPv6 range has no term (one address has many spellings and
+ * single-IP scan always searched; IPv4 /24-/31: TERM(a.b.c.*); /17-/23: one TERM(a.b.c.*) per /24
+ * of the range (2 to 128, so a /23 reads two /24s, not a /16), or TERM(a.b.*) once the scan's
+ * terms would pass PER_24_MAX; /16: TERM(a.b.*); /8-/15: TERM(a.*) (the search box only). An IPv6 range has no term (one address has many spellings and
  * ":" is a minor breaker): {terms, complete: false}, and the caller cannot prefilter on raw terms.
  */
+const PER_24_MAX = 256; // raw terms a scan's prefilter lists before falling back to a /16 term
+
 export function prefilterTerms(cidrs) {
   checkCidrs(cidrs);
   const terms = [];
@@ -217,6 +220,14 @@ export function prefilterTerms(cidrs) {
     } else if (plen === 32) t = `"${addr}"`;
     else {
       const o = addr.split(".");
+      if (plen > 16 && plen < 24 && terms.length + 2 ** (24 - plen) <= PER_24_MAX) {
+        const third = Number(o[2]);
+        for (let i = 0; i < 2 ** (24 - plen); i++) {
+          const x = `TERM(${o[0]}.${o[1]}.${third + i}.*)`;
+          if (!terms.includes(x)) terms.push(x);
+        }
+        continue;
+      }
       t = `TERM(${o.slice(0, plen >= 24 ? 3 : plen >= 16 ? 2 : 1).join(".")}.*)`;
     }
     if (t && !terms.includes(t)) terms.push(t);

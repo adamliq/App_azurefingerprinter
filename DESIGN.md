@@ -1175,7 +1175,7 @@ search `base` [search `base` (<raw-term prefilter>)
 ```
 
 * **Raw-term prefilter** (`prefilterTerms`): IPv4 /32 and IPv6 /128, the quoted address (as the
-  single-IP scan always searched); IPv4 /24-/31 `TERM(a.b.c.*)`, /16-/23 `TERM(a.b.*)`, and
+  single-IP scan always searched); IPv4 /24-/31 `TERM(a.b.c.*)`, /17-/23 one `TERM(a.b.c.*)` per /24 (up to 256 terms a scan, then `TERM(a.b.*)`), /16 `TERM(a.b.*)`, and
   /8-/15 `TERM(a.*)` for the search box's raw-events link. In the JSON, `"` is a major breaker
   around the address, so the address is an indexed term and the prefix term is cheap. An address
   inside a prefiltered range gets no term of its own.

@@ -7,6 +7,8 @@
 //
 // CUT splits the demo data: the baseline is built from [0, CUT), detection runs on [CUT, +10y).
 // The page builds its own baseline (ui<time>), so the scheduled searches' "default" is untouched.
+// UI_REPORT=<file from `entraprint detect --ui-report`> also opens a CLI-written report (test_app.sh
+// writes one from the demo tenant). ES_STUB=1: the ES context checks expect the stand-in ES app.
 const { chromium } = require("playwright");
 const fs = require("fs");
 const path = require("path");
@@ -71,6 +73,12 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   const pill = await page.textContent(".fp-pills");
   check("page opens as the app's default view", /baseline\s*default/.test(pill), pill.replace(/\s+/g, " ").trim());
   check("reads the scheduled searches' baseline", /710\s*sessions/.test(pill), "default: 710 sessions");
+
+  // the Patterns tab before any run: the library, uncounted, and how to count it
+  await tab("Patterns");
+  await page.waitForSelector("[data-testid=pattern-library] tbody tr", { timeout: 60000 });
+  const lib0 = await page.locator("[data-testid=pattern-library] tbody tr").count();
+  check("Patterns tab with no run: the library, and Analyse to count it", lib0 >= 18 && /Analyse a time range to see how often each one matches/.test(await page.textContent("main")), `${lib0} patterns`);
 
   // a baseline of its own
   await tab("Settings");
@@ -327,6 +335,15 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("Campaigns: a member opens in the session panel, which names its campaign",
     (await page.textContent("[data-testid=session-campaign]")).includes(campId), campId);
   await shot("campaigns-session");
+  // back to the campaign, then Show in graph keeps the campaign's members
+  await page.locator("[data-testid=session-campaign] button.fp-link").click();
+  await page.waitForSelector("[data-testid=campaign-detail]");
+  await page.locator("[data-testid=campaign-detail]").getByRole("button", { name: "Show in graph" }).click();
+  await idle();
+  await page.waitForSelector("[data-testid=graph-campaign-filter]", { timeout: 60000 });
+  check("Campaigns: Show in graph filters the graph to the campaign", (await page.textContent("[data-testid=graph-campaign-filter]")).includes(campId), campId);
+  await shot("campaign-graph");
+  await tab("Overview"); // leaving the graph drops that filter: the graph checks below start unfiltered
 
   // graph
   await tab("Identity graph");
@@ -471,6 +488,17 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("Analyse with learn folds clean sessions into the baseline", /clean sessions learned/.test(learnt) && grown > 710, `${learnt} | baseline ${grown}`);
   await tab("Data & baseline");
   await shot("data-after");
+  {
+    // the learning run saved its campaigns in the baseline (entraprintstate action=campaigns)
+    await tab("Campaigns");
+    const rc = page.locator(".fp-card", { hasText: "Remembered by the baseline" });
+    await rc.getByRole("button", { name: /^(Load|Reload)$/ }).click();
+    await rc.locator(".fp-table tbody tr").first().waitFor({ timeout: 120000 }).catch(() => {});
+    const remembered = await rc.locator(".fp-table tbody tr").count();
+    check("Campaigns: the baseline remembers the learning run's campaigns", remembered >= 1, `${remembered} remembered, ${(await rc.textContent()).replace(/\s+/g, " ").slice(0, 120)}`);
+    await rc.scrollIntoViewIfNeeded();
+    await shot("campaigns-remembered");
+  }
 
   // IP scan: an attacker's address without and with the baseline, then as a run
   await tab("IP scan");
@@ -544,6 +572,19 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("IP scan of several targets: session detail lists the sign-ins from the target ranges", /Sign-ins from/.test(await page.textContent(".fp-ipsession"))
     && !/Only in the session's longer edge list/.test(await page.textContent(".fp-ipsession")));
   await shot("ipscan-multi");
+  {
+    // a /24 is a long _ipscan row, sent in parts (splunk_commands.py, engine.js joinParts): it arrives whole
+    await page.fill("[data-testid=ipscan-input]", "192.0.2.0/24");
+    await page.getByLabel(/with the baseline/).check();
+    await page.getByRole("button", { name: "Scan IP" }).click();
+    await watch("ipscan-range");
+    await page.waitForSelector("text=Per target", { timeout: 120000 });
+    const vr = await page.getAttribute("[data-ipverdict]", "data-ipverdict").catch(() => null);
+    const toasts = await toastText();
+    check("IP scan of a /24: the result in parts arrives whole", vr === "likely_malicious" && !/arrived incomplete/.test(toasts)
+      && /Addresses seen \((\d+)\)/.test(await page.textContent("main")) && Number((await page.textContent("main")).match(/Addresses seen \((\d+)\)/)[1]) >= 5, `${vr} ${toasts}`);
+    await shot("ipscan-range");
+  }
 
   // the header search box over the open run: "/" focuses it, Enter searches, the /24, raw events link, scan this IP
   await tab("Overview");
@@ -556,6 +597,27 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   const rawHref = await page.getAttribute("a:has-text('Raw events in Search')", "href").catch(() => null);
   check("search box: an address in the open run, its /24 and the raw events link", st > 0 && /Same \/24/.test(await page.textContent("main")) && /search\?q=/.test(rawHref || ""), `${st} sessions, ${rawHref}`);
   await shot("search");
+  {
+    // a range, an identity and a session id, in the same box
+    const find = async (q) => {
+      await page.fill("[data-testid=search-box]", q);
+      await page.press("[data-testid=search-box]", "Enter");
+      await page.waitForSelector(`text=Search: ${q}`, { timeout: 30000 });
+      return Number(await page.getAttribute("[data-search-total]", "data-search-total"));
+    };
+    const nr = await find("192.0.2.160/30");
+    check("search box: a CIDR range lists each address seen in it", nr >= 4 && /Addresses of the range in the run \(4\)/.test(await page.textContent("main")), `${nr} sessions`);
+    const ni = await find("jane.citizen");
+    check("search box: an identity", ni >= 1 && /UPN/.test(await page.textContent("main")), `${ni} sessions`);
+    // the selected result's session panel heads with its session id (SessionPanel)
+    await page.waitForSelector("text=Triage (heuristic)", { timeout: 30000 }).catch(() => {});
+    const sidText = ((await page.locator(".fp-card-head h2.fp-mono").first().textContent().catch(() => "")) || "").trim();
+    if (sidText) {
+      const ns = await find(sidText);
+      check("search box: a session id", ns >= 1 && /session id/.test(await page.textContent("[data-testid=search-view]")), `${sidText}: ${ns}`);
+    } else check("search box: a session id", false, "no session id shown");
+    await find("192.0.2.140");
+  }
   await page.getByRole("button", { name: "Scan this IP" }).click();
   check("search box: Scan this IP fills the IP scan tab", (await page.inputValue("[data-testid=ipscan-input]")) === "192.0.2.140");
 
@@ -627,6 +689,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     check("export the run as Report JSON", doc.format === "entraprint-run" && doc.version === 1 && doc.run.meta.baseline === NAME && doc.run.results.length === rows1
       && doc.run.meta.engine && "score_distribution" in doc.run.meta, // the _run row from entraprintdetect, unchanged
       `${rep.name}, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
+    const jl = (await save("Results JSONL")).text.trim().split("\n");
+    check("export Results JSONL (one session per line)", jl.length === rows1 && JSON.parse(jl[0]).session_id, `${jl.length} lines`);
     const csv = (await save("CSV")).text.trim().split("\r\n");
     check("export CSV (one row per session)", csv.length === rows1 + 1 && csv[0].includes(",summary,") && csv[0].includes(",attack_techniques,") && csv[0].includes(",ips,"), `${csv.length - 1} rows`);
     check("export CSV carries the archetype columns (archetypes.py)", csv[0].endsWith(",archetype,archetype_label,archetype_emerging")
@@ -636,6 +700,18 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     const cfg = JSON.parse((await save("Config JSON")).text);
     check("export the configuration", cfg.format === "entraprint-config" && cfg.cfg.outlier_threshold === 0.81, `outlier ${cfg.cfg.outlier_threshold}`);
     await shot("data-export");
+
+    // a malformed file and a newer format are refused with the reason, and nothing is opened
+    const badJson = path.join(OUT, "bad-report.json");
+    fs.writeFileSync(badJson, rep.text.slice(0, 2000));
+    await page.setInputFiles("[data-testid=import-file]", badJson);
+    await page.waitForSelector(".fp-toast.error", { timeout: 10000 });
+    check("a malformed report is refused (not JSON)", /bad-report\.json: not JSON/.test(await page.textContent(".fp-toasts")) && !(await page.$("[data-testid=import-banner]")));
+    const newer = path.join(OUT, "newer-report.json");
+    fs.writeFileSync(newer, JSON.stringify({ ...doc, version: 2 }));
+    await page.setInputFiles("[data-testid=import-file]", newer);
+    await page.waitForFunction(() => /newer entraprint \(format version 2\)/.test(document.querySelector(".fp-toasts")?.textContent || ""), null, { timeout: 10000 }).catch(() => {});
+    check("a report of a newer format is refused with the reason", /newer entraprint \(format version 2\)/.test(await page.textContent(".fp-toasts")) && !(await page.$("[data-testid=import-banner]")));
 
     // reopen the report read-only: banner, Splunk actions off, then leave
     await page.setInputFiles("[data-testid=import-file]", rep.file);
@@ -651,6 +727,18 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     check("while it is open, actions that need Splunk are off", scanOff && searchOff && offs.every(Boolean), `scan ${scanOff}, search ${searchOff}, ${offs}`);
     await page.getByRole("button", { name: "Leave imported report" }).click();
     await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
+
+    // a report written by the CLI (entraprint detect --ui-report FILE) opens the same way
+    if (process.env.UI_REPORT) {
+      await page.setInputFiles("[data-testid=import-file]", process.env.UI_REPORT);
+      await page.waitForFunction(() => /written by the entraprint CLI/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 60000 });
+      const t3 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+      check("a CLI report (detect --ui-report) opens read-only", Number(t3["Sessions analysed"]) > 0 && Number(t3["Anomalous sessions"]) > 0, JSON.stringify(t3));
+      await shot("import-cli-report");
+      await tab("Data & baseline");
+      await page.getByRole("button", { name: "Leave imported report" }).click();
+      await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
+    } else check("a CLI report (detect --ui-report) opens read-only", false, "UI_REPORT not set");
 
     // a config JSON: the diff, then the thresholds through entraprintstate action=set (admin)
     const cfgFile = path.join(OUT, "config-import.json");

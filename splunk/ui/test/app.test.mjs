@@ -343,6 +343,11 @@ test("ipScanSpl: one address keeps its search; ranges get a raw-term prefilter a
   assert.deepEqual(prefilterTerms(["10.0.0.0/8", "192.0.2.0/24", "192.0.2.7/32"]), { terms: ["TERM(10.*)", "TERM(192.0.2.*)"], complete: true });
   assert.deepEqual(prefilterTerms(["192.0.2.7/32", "198.51.100.0/24"]), { terms: ['"192.0.2.7"', "TERM(198.51.100.*)"], complete: true });
   assert.throws(() => prefilterTerms(['1.2.3.4" OR *']), /not a normalised CIDR/);
+  // /17-/23: one term per /24 of the range, not the whole /16
+  assert.deepEqual(prefilterTerms(["10.1.2.0/23"]), { terms: ["TERM(10.1.2.*)", "TERM(10.1.3.*)"], complete: true });
+  assert.equal(prefilterTerms(["10.1.128.0/17"]).terms.length, 128);
+  assert.deepEqual(prefilterTerms(["10.1.0.0/16"]), { terms: ["TERM(10.1.*)"], complete: true });
+  assert.deepEqual(prefilterTerms(["10.1.0.0/17", "10.2.0.0/17", "10.3.0.0/17"]).terms.slice(-1), ["TERM(10.3.*)"]);
   assert.throws(() => ipScanSpl("`entraprint_base`", "10.0.0.0/8, 192.0.2.1", true, '"default"'), /too broad/);
   // a base search that starts with a pipe filters in the pipeline
   assert.match(ipScanSpl("| inputlookup x", "192.0.2.0/24", true, '"d"'), /^\| inputlookup x\n\| search \(TERM\(192\.0\.2\.\*\)\)\n.*\n\| where cidrmatch\("192\.0\.2\.0\/24", ip\)/);

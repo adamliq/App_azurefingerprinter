@@ -184,13 +184,15 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.evaluate(() => window.scrollTo(0, 0));
     await shot("classes-anomalies");
     // the URL keeps the filter: open it directly
-    await page.goto(URL + "#anomalies?class=attack/blocked");
+    // (attack/attempted: the demo's only attack block came after a correct password, which reads as
+    // partial - classify_rules.py o_blocked_confirmed)
+    await page.goto(URL + "#anomalies?class=attack/attempted");
     await page.reload(); // a hash-only goto keeps the document: load it again from that URL
     await page.waitForSelector("[data-testid=class-filter]", { timeout: 60000 });
     await page.waitForSelector("main .fp-grid.split .fp-table tbody tr.clickable");
     ch = await chips();
-    check("the class filter survives a reload from the URL", ch.length >= 1 && ch.every((c) => c === "attack/blocked")
-      && (await page.inputValue("select[aria-label='Class outcome']")) === "blocked", `${ch.length} rows`);
+    check("the class filter survives a reload from the URL", ch.length >= 1 && ch.every((c) => c === "attack/attempted")
+      && (await page.inputValue("select[aria-label='Class outcome']")) === "attempted", `${ch.length} rows`);
     await page.selectOption("select[aria-label='Class intent']", "");
     await page.selectOption("select[aria-label='Class outcome']", "partial");
     await page.waitForFunction(() => /partial$/.test(decodeURIComponent(location.hash)), null, { timeout: 5000 }).catch(() => {});
@@ -952,7 +954,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await mx.waitFor({ timeout: 10000 });
     await mx.scrollIntoViewIfNeeded();
     await page.locator(".fp-card", { has: mx }).screenshot({ path: path.join(OUT, "classes-matrix-dark.png") });
-    await mx.locator("[data-cell='attack/blocked']").click();
+    await mx.locator("[data-cell='attack/partial']").click();
     await page.waitForSelector("main .fp-grid.split .fp-table tbody [data-testid=class-chip]");
     await page.locator("main .fp-grid.split .fp-table tbody tr.clickable").first().click();
     await page.waitForSelector("[data-testid=session-class]");
