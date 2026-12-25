@@ -798,6 +798,11 @@ Ported from webprint's search box and targeted runs (its DESIGN.md section 24, `
   identities that never succeeded from these addresses", which no single address reaches. The
   combined risk is the higher of the two; the riskiest addresses are named in a context finding
   (severity 0, so they are not counted twice).
+* **Overlapping targets** (a range and an address or narrower range inside it) are kept as
+  typed, not merged: each `by_target` row counts every address it holds (`Target.all_which`), so
+  `192.0.2.0/24, 192.0.2.140` gives the /32 the same row as scanning 192.0.2.140 alone, and an
+  address row lists all its ranges in `cidrs` (`cidr` is the first, for display). The rows of
+  `by_target` can therefore add up to more than the totals.
 * `target` in the output (and `report["target"]`'s place in the page's run summary): `cidrs`,
   `query`, `single`, `label`, `not_evaluated` (`learn`), `partial` (`cluster`,
   `distributed_spray`, `related`) and `without_baseline` (`outlier`, `nearest_baseline`,
@@ -837,6 +842,9 @@ search `base` [search `base` (<raw-term prefilter>)
   breaker): the subsearch then reads the time range whole and returns the exact addresses it
   saw (up to 1,000, address characters only) in place of the prefilter. Webprint made the same
   choice. A base search starting with `|` filters in the pipeline instead.
+* The page's **Copy SPL** and the scan normalise the target the same way (`engine.js
+  targetText`: one address in short form, else the normalised ranges), so the copied search is
+  the one that runs (a `/32` is the single-IP search; `2001:0DB8:0::1` becomes `2001:db8::1`).
 * Defence in depth: the builder throws unless every CIDR matches
   `^(?:[0-9.]+/\d{1,2}|[0-9a-f:]+/\d{1,3})$`.
 * To verify in Splunk (`splunk/docker/page.cjs` checks it): `TERM(x*)` in the subsearch, and
@@ -856,9 +864,12 @@ search `base` [search `base` (<raw-term prefilter>)
   apart: an attacker's neighbours often belong to it.
 * A session row carries only its top 25 edges, so the `lookup` POST step (`lookup.py`) adds
   every distinct IP (normalised), application name and app id of the session, and a user's
-  object id (the parser now keeps `userId` as `SignIn.user_id`), capped at 64 / 32 / 32 / 4
-  with a count of the rest. `report["blocks"]["lookup"]` records the caps and how many sessions
-  hit one. Runs made before the step still search their edges.
+  object id (the parser now keeps `userId` as `SignIn.user_id`), capped at 1,024 / 32 / 32 / 4
+  with a count of the rest (the IP cap is high because a spray session is exactly what an analyst
+  searches for). `report["blocks"]["lookup"]` records the caps and how many sessions hit one.
+  The page matches on the index and the top edges together, and when sessions that did not
+  match have a capped index (`*_more` > 0) the Search tab says the result can be incomplete.
+  Runs made before the step still search their edges.
 * Links: the session panel; **Show in graph** sets the graph's text filter (an address itself;
   a range, its octet-aligned prefix, with a warning when that is wider than the range);
   **Raw events in Search** (in Splunk) uses the quoted address, the range's prefix term then

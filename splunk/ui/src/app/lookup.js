@@ -2,7 +2,8 @@
 // nothing new and needs no engine, so it works the same in Splunk and in the static demo.
 //
 //   checkSearch(text)          {ok, kind: "ip"|"cidr"|"text", net?, message?}
-//   lookup(run, text)          the sessions that match, why, and (for an address) its neighbourhood
+//   lookup(run, text)          the sessions that match, why, and (for an address) its neighbourhood;
+//                              `incomplete`: sessions whose capped index may hide a match
 //   rawSearch(found, base)     {spl, earliest, latest} for Splunk Search, or null
 //
 // What a session offers to the search: its identity (UPN or sp:<id>), display name, session id,
@@ -32,7 +33,13 @@ export function checkSearch(text) {
 /** can the IP scan take it as its target (IPv4 /16, IPv6 /48 or narrower)? */
 export const scannable = (c) => c.ok && c.kind !== "text" && c.net.prefix >= MIN_PREFIX[c.net.version];
 
-const ipsOf = (r) => (r.lookup?.ips?.length ? r.lookup.ips : [...new Set((r.edges || []).filter((e) => e.ip).map((e) => normIp(e.ip) || e.ip))]);
+// the indexed addresses plus the top sign-in edges' (the edges also cover runs made before the
+// index existed, and a capped index's omitted addresses when they are among the top edges)
+const ipsOf = (r) => [...new Set([...(r.lookup?.ips || []), ...(r.edges || []).filter((e) => e.ip).map((e) => normIp(e.ip) || e.ip)])];
+
+/** did the session's index drop values (over a cap) that this kind of query looks at? Such a session
+ * may match on an omitted value: the page says the result can be incomplete. */
+export const capped = (r, kind) => (kind === "text" ? (r.lookup?.apps_more || 0) + (r.lookup?.app_ids_more || 0) : r.lookup?.ips_more || 0) > 0;
 
 /** sign-ins and failures from the matching addresses, from the session's edges (the top 25) */
 function fromEdges(r, match) {
@@ -109,10 +116,13 @@ export function lookup(run, text) {
     }
   }
   rows.sort(order);
+  const hit = new Set(rows.map((x) => x.r.session_id));
+  // sessions that did not match but whose index is capped: they may hold the query among the omitted values
+  const incomplete = results.filter((r) => !hit.has(r.session_id) && capped(r, c.kind)).length;
   return {
     query: c.query, kind: c.kind, check: c, total: rows.length, rows: rows.slice(0, MAX_ROWS),
     identities: new Set(rows.map((x) => x.r.entity)).size, verdicts: verdicts(rows),
-    anomalies: rows.filter((x) => x.r.types.length).length, addresses, neighbours,
+    anomalies: rows.filter((x) => x.r.types.length).length, addresses, neighbours, incomplete,
   };
 }
 

@@ -86,6 +86,12 @@ export function SearchView() {
           <Tile label="Likely malicious" value={fmtNum(v.likely_malicious || 0)} note={`${fmtNum(v.suspicious || 0)} suspicious · ${fmtNum(v.benign || 0)} benign${v.unscored ? ` · ${fmtNum(v.unscored)} normal (not triaged)` : ""}`} />
           {found.kind !== "text" && <Tile label="Addresses seen" value={fmtNum(found.addresses.length)} note={found.neighbours ? `${fmtNum(found.neighbours.total)} more sessions in ${found.neighbours.cidr}` : ""} />}
         </div>
+        {found.incomplete > 0 && (
+          <p class="fp-small fp-muted" data-testid="search-incomplete">
+            {fmtNum(found.incomplete)} other session{found.incomplete === 1 ? " has" : "s have"} more {found.kind === "text" ? "applications" : "addresses"} than
+            the run's index holds: the result can be incomplete (open those sessions, or run an IP scan, to be sure).
+          </p>
+        )}
         {found.kind !== "text" && found.addresses.length > 1 && (
           <details class="fp-details" open={found.addresses.length <= 8}>
             <summary>Addresses of the range in the run ({fmtNum(found.addresses.length)})</summary>

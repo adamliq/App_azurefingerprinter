@@ -115,6 +115,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("search: scan this IP opens the IP scan tab filled in", (await page.inputValue("[data-testid=ipscan-input]")) === "192.0.2.140");
     await page.fill("[data-testid=ipscan-input]", "192.0.2.140, 10.0.0.0/8");
     check("IP scan: a too-broad range is refused", /too broad/.test(await page.textContent("[data-testid=ipscan-error]")));
+    const demoList = await page.locator("[data-testid=demo-scans] li").allTextContents();
+    check("IP scan: the demo lists its scans one per line, each with or without the baseline",
+      demoList.length === 3 && demoList.every((t) => /(with the baseline|without a baseline)$/.test(t.trim())) && demoList[0].startsWith("192.0.2.140, 192.0.2.160/30"), demoList.join(" | "));
     await page.fill("[data-testid=ipscan-input]", "192.0.2.140, 192.0.2.160/30");
     await page.getByRole("button", { name: "Scan IP" }).click();
     await idle();
@@ -125,7 +128,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("IP scan of several targets: combined verdict, banner, a row per target and per address",
       ipv === "likely_malicious" && /Targeted scan: 192\.0\.2\.140, 192\.0\.2\.160\/30/.test(banner) && perTarget === 2 && /Addresses seen \(5\)/.test(await page.textContent("main")), `${ipv}, ${perTarget} targets | ${banner.slice(0, 120)}`);
     await page.locator(".fp-table tbody tr.clickable").first().click();
-    check("IP scan of several targets: session detail lists the sign-ins from them", /Sign-ins from/.test(await page.textContent(".fp-ipsession")));
+    check("IP scan of several targets: session detail lists the sign-ins from them", /Sign-ins from/.test(await page.textContent(".fp-ipsession"))
+      && !/Only in the session's longer edge list/.test(await page.textContent(".fp-ipsession")));
     await page.evaluate(() => window.scrollTo(0, 0));
     await shot("ipscan-multi");
     await page.getByRole("button", { name: "Open in Overview & Anomalies" }).click();

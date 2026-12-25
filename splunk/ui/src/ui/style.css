@@ -190,3 +190,5 @@
 .fp-banner .line { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
 .fp-banner .line + .line { margin-top: 4px; }
 .fp-banner .fp-details summary { margin: 4px 0 0; font-size: 12px; }
+.fp-demo-scans { margin: 2px 0 6px; padding-left: 18px; }
+.fp-demo-scans li { margin: 1px 0; }

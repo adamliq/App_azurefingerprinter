@@ -21,7 +21,9 @@ from collections import defaultdict
 from .enrich import step
 
 VERSION = 1
-CAPS = {"ips": 64, "apps": 32, "app_ids": 32, "object_ids": 4}
+# ips: a spray session can use hundreds of addresses, and a capped one could fall out of a
+# search, so the cap is high (short strings); the page still flags any session over a cap.
+CAPS = {"ips": 1024, "apps": 32, "app_ids": 32, "object_ids": 4}
 
 
 def norm_ip(ip: str) -> str:

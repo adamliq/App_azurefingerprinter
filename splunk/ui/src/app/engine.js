@@ -24,6 +24,7 @@ import { cidrWhere, errorText, parseTargets, prefilterTerms, shortCidr, splitIte
 
 const PREFS_KEY = "entraprint:prefs";
 const PROGRESS_TAG = "ENTRAPRINT_PROGRESS ";
+// Kept for compatibility (exported before target.js); validation now uses parseTargets.
 export const IP_RE = /^(\d{1,3}(\.\d{1,3}){3}|[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)$/;
 
 /**
@@ -31,6 +32,17 @@ export const IP_RE = /^(\d{1,3}(\.\d{1,3}){3}|[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)$/;
  * all their records in the range, so each session is complete, and the IP's own records (sign-in
  * attempts for account names that do not exist have no identity).
  */
+/**
+ * The scan's target as the engine is asked for it: one address in its short normal form (the
+ * single-IP search as it always was), else the normalised ranges joined. The page's Copy SPL and
+ * m_ipScan both use it, so the copied search is the one that runs. Throws on invalid input.
+ */
+export function targetText(text) {
+  const t = parseTargets(splitItems(String(text ?? "").trim()));
+  if (t.errors.length) throw new Error(errorText(t.errors));
+  return t.cidrs.length === 1 && /\/(32|128)$/.test(t.cidrs[0]) && t.query.length === 1 ? shortCidr(t.cidrs[0]) : t.cidrs.map(shortCidr).join(", ");
+}
+
 export function ipScanSpl(baseSearch, ip, compare, b) {
   const raw = baseSearch.trim().replace(/^search\s+/, "");
   if (/[,/\s]/.test(ip.trim())) return ipScanTargetsSpl(baseSearch, ip, compare, b);
@@ -275,11 +287,7 @@ export class EngineClient {
 
   // ---- one IP: every session with a sign-in from it, with or without the baseline
   async m_ipScan({ ip, earliest, latest, compare = true }) {
-    ip = String(ip || "").trim();
-    const t = parseTargets(splitItems(ip));
-    if (t.errors.length) throw new Error(errorText(t.errors));
-    // one address keeps the single-IP search as it always was
-    ip = t.cidrs.length === 1 && /\/(32|128)$/.test(t.cidrs[0]) && t.query.length === 1 ? shortCidr(t.cidrs[0]) : t.cidrs.map(shortCidr).join(", ");
+    ip = targetText(ip);
     const rows = await this.search(this.spl().ipscan(ip, compare), { earliest, latest, op: "ipScan", follow: true,
       phase: `Searching Splunk for ${ip} and the identities that used it` });
     const head = rows.find((r) => r.session_id === "_ipscan");

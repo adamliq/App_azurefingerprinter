@@ -289,6 +289,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   const tm = await page.locator(".fp-card:has-text('Per target') .fp-table").first().locator("tbody tr").count();
   check("IP scan of several targets (combined verdict, banner, per target, per address)", vm === "likely_malicious" && /Targeted scan: 192\.0\.2\.140, 192\.0\.2\.160\/30/.test(bm) && tm === 2
     && /Addresses seen \(5\)/.test(await page.textContent("main")), `${vm}, ${tm} targets`);
+  await page.locator(".fp-table tbody tr.clickable").first().click();
+  check("IP scan of several targets: session detail lists the sign-ins from the target ranges", /Sign-ins from/.test(await page.textContent(".fp-ipsession"))
+    && !/Only in the session's longer edge list/.test(await page.textContent(".fp-ipsession")));
   await shot("ipscan-multi");
 
   // the header search box over the open run: "/" focuses it, Enter searches, the /24, raw events link, scan this IP

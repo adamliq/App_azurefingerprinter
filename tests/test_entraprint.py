@@ -1590,6 +1590,22 @@ def test_ipscan_several_targets(tmp_path):
     st = State.load(tmp_path / "st")
     out = scan(aggs, recs.signins, "192.0.2.160/30, 192.0.2.140", st)
     assert out["scan"]["compare"] and out["report"]["sessions"] == len(out["scan"]["sessions"]) and out["scan"]["target"]["without_baseline"] == []
+    from entraprint.enrich import Context, finish
+    rep = finish(out["report"], Context(st.cfg, st, out["aggs"], recs.signins, recs.audits, mode="ipscan",
+                                        target={"ip": out["scan"]["ip"], "cidrs": out["scan"]["target"]["cidrs"]}))
+    lk = rep["blocks"]["lookup"]
+    assert lk["sessions"] == len(rep["results"]) == len(out["scan"]["sessions"]) and lk["capped_sessions"] == 0
+    assert all(r["lookup"]["ips"] and r["lookup"]["ips_more"] == 0 for r in rep["results"])
+    assert all(any(ip == "192.0.2.140" or ip.startswith("192.0.2.16") for ip in r["lookup"]["ips"]) for r in rep["results"])
+    # overlapping targets: each target's row counts every address it holds (a /32 inside a /24
+    # equals the address scanned alone, not 0 because the /24 came first)
+    ov = scan(aggs, recs.signins, "192.0.2.0/24, 192.0.2.140")["scan"]
+    row = {t["cidr"]: t for t in ov["by_target"]}
+    assert row["192.0.2.140/32"]["sign_ins"] == one["profile"]["sign_ins"] > 0
+    assert row["192.0.2.140/32"]["verdict"] == one["verdict"] and row["192.0.2.140/32"]["addresses"] == 1
+    assert row["192.0.2.140/32"]["sessions"] == len(one["sessions"])
+    assert row["192.0.2.0/24"]["addresses"] == ov["addresses_seen"] and row["192.0.2.0/24"]["riskiest"]
+    assert {r["ip"]: r for r in ov["addresses"]}["192.0.2.140"]["cidrs"] == ["192.0.2.0/24", "192.0.2.140/32"]
 
 
 def _recs(path):

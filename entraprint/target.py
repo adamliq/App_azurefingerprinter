@@ -221,6 +221,15 @@ class Target:
                 return c
         return None
 
+    def all_which(self, ip: str) -> list[str]:
+        """Every range (normalised text) that holds the address: targets can overlap (a range
+        and an address inside it), and each target's breakdown counts what it holds."""
+        try:
+            a = ipaddress.ip_address(str(ip).strip().split("%", 1)[0])
+        except ValueError:
+            return []
+        return [c for c, n in zip(self.cidrs, self._nets) if a.version == n.version and a in n]
+
     def payload(self) -> dict:
         return {"version": TARGET_VERSION, "cidrs": list(self.cidrs), "query": list(self.query),
                 "single": self.single, "label": self.label}

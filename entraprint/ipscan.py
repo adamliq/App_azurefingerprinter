@@ -73,6 +73,8 @@ def _same(a: str, ip: str) -> bool:
 
 
 def sessions_from(aggs: list[SessionAgg], ip: str) -> list[SessionAgg]:
+    """The sessions with an edge from one address. scan() no longer calls it (it selects with a
+    Target); kept as a public helper for callers outside this module."""
     return [a for a in aggs if any(_same(e.ip, ip) for e in a.edges)]
 
 
@@ -294,7 +296,8 @@ def _multi(out: dict, target: Target, addr_signins: dict, sel: list[SessionAgg],
                      is_internal(ip))
         f = findings(p, cfg)
         sc = max(0, min(10, sum(x["severity"] for x in f)))
-        rows.append({"ip": ip, "cidr": target.which(ip), "sign_ins": p["sign_ins"], "successes": p["successes"],
+        cidrs = target.all_which(ip)
+        rows.append({"ip": ip, "cidr": cidrs[0] if cidrs else None, "cidrs": cidrs, "sign_ins": p["sign_ins"], "successes": p["successes"],
                      "failures": p["failures"], "identities": p["identities"],
                      "identities_succeeded": p["identities_succeeded"], "account_names_tried": p["account_names_tried"],
                      "sessions": len(sessions_of.get(ip, ())), "asns": p["asns"][:4], "locations": p["locations"][:2],
@@ -303,7 +306,7 @@ def _multi(out: dict, target: Target, addr_signins: dict, sel: list[SessionAgg],
     rows.sort(key=lambda r: (-r["risk_score"], -r["sign_ins"], r["ip"]))
     by_target = []
     for c in target.cidrs:
-        mine = [r for r in rows if r["cidr"] == c]
+        mine = [r for r in rows if c in r["cidrs"]]  # overlapping targets each count the address
         ids = {x.entity for ip in (r["ip"] for r in mine) for x in addr_signins[ip] if x.kind != "probe"}
         top = max(mine, key=lambda r: r["risk_score"], default=None)
         by_target.append({"cidr": c, "addresses": len(mine), "sign_ins": sum(r["sign_ins"] for r in mine),

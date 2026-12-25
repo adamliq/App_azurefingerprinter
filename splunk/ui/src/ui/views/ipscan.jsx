@@ -5,7 +5,8 @@ import { fmtNum, fmtScore, fmtTime } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { TimeRange, whenText } from "./data.jsx";
 import { TargetBanner } from "../searchbox.jsx";
-import { errorText, normIp, parseTargets, splitItems } from "../../app/target.js";
+import { errorText, inCidr, normIp, parseCidr, parseTargets, splitItems } from "../../app/target.js";
+import { targetText } from "../../app/engine.js";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe" };
 const kindsText = (k) => Object.entries(k || {}).map(([x, n]) => `${fmtNum(n)} ${KIND[x] || x}`).join(", ") || "–";
@@ -47,7 +48,8 @@ export function IpScanView() {
   };
 
   let spl = "";
-  try { spl = engine.spl && !ipError ? engine.spl().ipscan?.(ip.trim() || "<ip>", compare) : ""; } catch { spl = ""; }
+  // the SPL that m_ipScan runs: the same normalisation (targetText) as the scan itself
+  try { spl = engine.spl && !ipError && ip.trim() ? engine.spl().ipscan?.(targetText(ip), compare) : ""; } catch { spl = ""; }
   const demoScans = engine.demo ? engine.demoScans?.() || [] : [];
   return (
     <div class="fp-steps">
@@ -60,7 +62,9 @@ export function IpScanView() {
             {parsed && !ipError && parsed.cidrs.length > 1 && <span class="fp-small fp-muted">{fmtNum(parsed.cidrs.length)} targets</span>}
           </div>
           {ipError && <div class="fp-small fp-err" role="alert" data-testid="ipscan-error">{ipError}</div>}
-          {engine.demo && <p class="fp-small fp-muted">The demo holds the answers of these scans, computed ahead of time on the synthetic tenant: {demoScans.map((d, i) => <span key={d.query}>{i ? ", " : ""}<button class="fp-link fp-mono" type="button" onClick={() => { setIp(d.query); setCompare(d.compare); }}>{d.query}</button>{d.compare ? "" : " (without a baseline)"}</span>)}. In Splunk, scan any address or range.</p>}
+          {engine.demo && <p class="fp-small fp-muted">The demo holds the answers of these scans, computed ahead of time on the synthetic tenant:</p>}
+          {engine.demo && demoScans.length > 0 && <ul class="fp-small fp-demo-scans" data-testid="demo-scans">{demoScans.map((d) => <li key={d.query + d.compare}><button class="fp-link fp-mono" type="button" onClick={() => { setIp(d.query); setCompare(d.compare); }}>{d.query}</button> <span class="fp-muted">{d.compare ? "with the baseline" : "without a baseline"}</span></li>)}</ul>}
+          {engine.demo && <p class="fp-small fp-muted">In Splunk, scan any address or range.</p>}
           <TimeRange purpose="ip" earliest={range.e} latest={range.l} onChange={({ earliest: a, latest: z }) => setRange((r) => ({ ...r, ...(a !== undefined && { e: a }), ...(z !== undefined && { l: z }) }))} />
           <div class="fp-row">
             <label class="fp-check" title={b.sessions ? "" : "No baseline built yet"}>
@@ -136,7 +140,7 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
           <DataTable rows={scan.sessions} columns={columns} selectedKey={sel} maxHeight={560} onRowClick={(r) => setSel(r.session_id)} />
         </Card>
         <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
-          {cur ? <IpSession s={cur} ip={scan.ip} compare={scan.compare} /> : <p class="fp-muted">Select a session.</p>}
+          {cur ? <IpSession s={cur} ip={scan.ip} compare={scan.compare} cidrs={scan.target?.cidrs} /> : <p class="fp-muted">Select a session.</p>}
         </Card>
       </div>
     </>
@@ -170,12 +174,15 @@ function TargetBreakdown({ scan }) {
   );
 }
 
-function IpSession({ s, ip, compare }) {
+function IpSession({ s, ip, compare, cidrs }) {
   const a = s.analysis;
   // a multi-target scan lists the session's target addresses (normalised); one IP is the scan's
+  // with several targets, the edges are filtered by the target ranges themselves (s.ips is capped)
+  const nets = s.ips ? (cidrs || []).map((c) => parseCidr(c, { 4: 0, 6: 0 }).net).filter(Boolean) : [];
   const targets = new Set(s.ips || [ip]);
-  const mine = (s.edges || []).filter((e) => e.ip && (targets.has(e.ip) || targets.has(normIp(e.ip))));
-  ip = s.ips ? (s.ips.length === 1 ? s.ips[0] : "these addresses") : ip;
+  const mine = (s.edges || []).filter((e) => e.ip && (nets.length ? nets.some((n) => inCidr(n, e.ip)) : targets.has(e.ip) || targets.has(normIp(e.ip))));
+  const more = s.ips_more || 0;
+  ip = s.ips ? (s.ips.length === 1 && !more ? s.ips[0] : "these addresses") : ip;
   return (
     <div class="fp-ipsession">
       <h2 style={{ margin: "0 0 4px" }}>{s.display || s.entity}</h2>

@@ -115,7 +115,7 @@ test("graph filters: type, kind, risk, signal, text, failures, time, shared node
 // ---- search box and IP scan over ranges (src/app/target.js, src/app/lookup.js, ipScanSpl)
 import { inCidr, normIp, parseTargets, prefilterTerms, splitItems, SEARCH_MIN_PREFIX } from "../src/app/target.js";
 import { checkSearch, lookup, rawSearch } from "../src/app/lookup.js";
-import { ipScanSpl } from "../src/app/engine.js";
+import { ipScanSpl, targetText } from "../src/app/engine.js";
 
 test("target grammar: normalised CIDRs, strict errors, at most 16", () => {
   const t = parseTargets(splitItems("192.0.2.160/30, 192.0.2.140 2001:DB8:0:0:1::1/64,192.0.2.140/32"));
@@ -195,4 +195,32 @@ test("lookup: the open run by address, range, identity, id and application", () 
   assert.deepEqual([rawSearch(ip, "x").earliest, rawSearch(ip, "x").latest], [-200, 500]);
   assert.match(rawSearch(range, "`entraprint_base`").spl, /^`entraprint_base` TERM\(192\.0\.2\.\*\) \| spath .* \| where cidrmatch\("192\.0\.2\.128\/25", ip\)$/);
   assert.equal(rawSearch(lookup(run, "9f8e"), "search `b`").spl, '`b` ("9f8e-7d6c")');
+});
+
+test("targetText: the Copy SPL text is the SPL the scan runs (a /32, an uncompressed IPv6 address)", () => {
+  assert.equal(targetText("192.0.2.140/32"), "192.0.2.140");
+  assert.equal(targetText(" 2001:0DB8:0::1 "), "2001:db8::1");
+  assert.equal(targetText("192.0.2.160/30,192.0.2.140"), "192.0.2.140, 192.0.2.160/30");
+  assert.throws(() => targetText("10.0.0.0/8"), /too broad/);
+  const run = (t) => ipScanSpl("`entraprint_base`", targetText(t), true, '"default"');
+  assert.equal(run("192.0.2.140/32"), ipScanSpl("`entraprint_base`", "192.0.2.140", true, '"default"'));
+  assert.match(run("2001:0DB8:0::1"), /"2001:db8::1"[\s\S]*entraprintipscan ip=2001:db8::1 /);
+  assert.doesNotMatch(run("2001:0DB8:0::1"), /0DB8/);
+});
+
+test("lookup: a session whose address index is capped still matches on its edges, and the result says it may be incomplete", () => {
+  const many = Array.from({ length: 1024 }, (_, i) => `198.18.${i >> 8}.${i & 255}`);
+  const s = (sid, ips, edgeIp, more) => ({ session_id: sid, entity: sid, display: sid, kind: "user", start: 1, end: 2, types: [],
+    analysis: { risk_score: 5, verdict: "suspicious" }, edges: [edge(edgeIp, "Teams")],
+    lookup: { ips, ips_more: more, apps: ["Teams"], apps_more: 0, app_ids: [], app_ids_more: 0, object_ids: [] } });
+  const run = { results: [
+    s("spray@1", many, "203.0.113.77", 300),      // 203.0.113.77 is not in the capped index, but is a top edge
+    s("other@1", many, "198.18.0.1", 5),          // capped, no match: it may hold the address among the omitted
+    s("plain@1", ["192.0.2.1"], "192.0.2.1", 0),
+  ] };
+  const f = lookup(run, "203.0.113.77");
+  assert.deepEqual(f.rows.map((x) => x.r.session_id), ["spray@1"]);
+  assert.equal(f.incomplete, 1);
+  assert.equal(lookup(run, "192.0.2.1").incomplete, 2);
+  assert.equal(lookup(run, "Teams").incomplete, 0);
 });
