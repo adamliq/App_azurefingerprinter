@@ -181,6 +181,7 @@ export class EngineClient {
       baselines: this.baselines,
       datasets: this.datasets,
       cfg: i?.cfg || null,
+      cisa: i?.cisa || null,  // the CISA ARTEX table and whether matching is on (entraprintstate action=info)
       settings: this.settings,
       tune: this.tuneResult,
       run: this.run ? this.run.summary : null,

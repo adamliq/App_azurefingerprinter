@@ -144,6 +144,24 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await page.waitForSelector(`text=baseline (search head)`, { timeout: 60000 });
   check("baseline neighbour opens (entraprintstate action=session)", (await page.textContent(".fp-grid.split > .fp-card:nth-child(2)")).includes(nbId), nbId);
   await page.locator(".fp-table tbody tr.clickable").first().click();
+  {
+    // CISA ARTEX indicators (rule 261455): the synthetic tenant's planted ARTEX sessions
+    await page.locator(".fp-seg button", { hasText: /^CISA$/ }).click();
+    const nc = await page.locator(".fp-table tbody tr.clickable").count();
+    check("CISA filter and badge (the planted ARTEX sessions)", nc === 2 && (await page.locator(".fp-table tbody .fp-badge.cisa-strong").count()) === 2, `${nc} rows`);
+    await page.locator(".fp-table tbody tr.clickable").first().click();
+    await page.waitForSelector(".fp-cisa", { timeout: 30000 });
+    const blk = await page.textContent(".fp-cisa");
+    check("CISA session block (strength, categories, ids, rule link)", /CISA strong/.test(blk) && /c261455:280@a/.test(blk)
+      && /^https:\/\/github\.com\/cisagov\//.test((await page.getAttribute(".fp-cisa a", "href")) || ""), blk.replace(/\s+/g, " ").slice(0, 120));
+    await shot("cisa");
+    await page.locator(".fp-seg button", { hasText: /^Any type$/ }).click();
+    await tab("Settings");
+    const card = page.locator(".fp-card", { has: page.locator("h2", { hasText: "CISA ARTEX indicators" }) });
+    const t = await card.textContent();
+    check("Settings: CISA table card from entraprintstate action=info (TLP, sha256, digest, matching on)", /TLP:CLEAR/.test(t) && /96969c4f/.test(t)
+      && /c261455@[0-9a-f]{12}/.test(t) && (await card.locator("[data-cisa-enabled]").getAttribute("data-cisa-enabled")) === "on", t.replace(/\s+/g, " ").slice(0, 120));
+  }
 
   // graph
   await tab("Identity graph");
@@ -264,6 +282,21 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await page.locator(".fp-table tbody tr.clickable").first().click();
   check("IP scan session detail", /Sign-ins from this IP/.test(await page.textContent(".fp-ipsession")));
   await shot("ipscan");
+  {
+    // an ARTEX-listed address: the profile's CISA entry, a CISA finding, the sessions' badges
+    await page.getByLabel("IP address").fill("45.87.53.3");
+    await page.getByLabel("without a baseline").check();
+    await page.getByRole("button", { name: "Scan IP" }).click();
+    await watch("ipscan-cisa");
+    const c = await page.getAttribute("[data-ipcisa]", "data-ipcisa").catch(() => null);
+    check("IP scan: CISA ARTEX hits of the address (entraprintipscan)", c === "strong" && /CISA ARTEX indicators/.test(await page.textContent(".fp-findings"))
+      && (await page.locator(".fp-table tbody .fp-badge.cisa-strong").count()) >= 1, String(c));
+    await shot("ipscan-cisa");
+    await page.getByLabel("IP address").fill("192.0.2.140");
+    await page.getByLabel(/with the baseline/).check();
+    await page.getByRole("button", { name: "Scan IP" }).click();
+    await watch("ipscan-baseline-again");
+  }
   await page.getByRole("button", { name: "Open in Overview & Anomalies" }).click();
   await idle();
   await page.waitForSelector(".fp-tiles", { timeout: 30000 });

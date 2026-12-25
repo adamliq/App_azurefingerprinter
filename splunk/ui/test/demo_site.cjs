@@ -24,7 +24,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.goto(URL);
   await page.waitForSelector(".fp-tiles", { timeout: 60000 });
   const tiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
-  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "70" && tiles["Sessions analysed"] === "127", JSON.stringify(tiles));
+  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "72" && tiles["Sessions analysed"] === "129", JSON.stringify(tiles));
   check("demo pill", /demo\s*synthetic tenant/.test(await page.textContent(".fp-pills")));
   await page.waitForTimeout(1000);
   check("overview charts", (await page.$$("main canvas")).length >= 4);
@@ -40,6 +40,26 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await nb.click();
   await page.waitForSelector("text=baseline (search head)");
   check("baseline neighbour", (await page.textContent("main")).includes(id), id);
+
+  {
+    // CISA ARTEX indicators: the type filter, the badge, the session block and its rule link
+    await page.locator(".fp-seg button", { hasText: /^CISA$/ }).click();
+    const n = await page.locator(".fp-table tbody tr.clickable").count();
+    const badges = await page.locator(".fp-table tbody .fp-badge.cisa-strong").count();
+    check("CISA filter: the planted ARTEX sessions, each with a strong CISA badge", n === 2 && badges === 2, `${n} rows, ${badges} badges`);
+    await page.locator(".fp-table tbody tr.clickable").first().click();
+    await page.waitForSelector(".fp-cisa");
+    const blk = await page.textContent(".fp-cisa");
+    const href = await page.getAttribute(".fp-cisa a", "href");
+    check("CISA session block: strength, categories, ids, rule source", /CISA strong/.test(blk) && /ua \d+/.test(blk) && /c261455:280@a/.test(blk)
+      && /c261455@[0-9a-f]{12}/.test(blk) && /^https:\/\/github\.com\/cisagov\//.test(href || ""), blk.replace(/\s+/g, " ").slice(0, 160));
+    check("CISA hits of the run", /CISA ARTEX: \d+ records in 2 sessions \(2 strong/.test(await page.textContent("[data-cisa-run]")));
+    await shot("cisa");
+    await page.locator(".fp-seg button", { hasText: /^Any type$/ }).click();
+    await page.selectOption("select[aria-label='CISA indicators']", "weak");
+    check("CISA strength filter (weak: none in the demo)", (await page.locator(".fp-table tbody tr.clickable").count()) === 0);
+    await page.selectOption("select[aria-label='CISA indicators']", "any");
+  }
 
   await tab("Identity graph");
   await idle();
@@ -65,7 +85,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
 
   await tab("Embedding map");
   await idle();
-  check("embedding map", /baseline 710 of 710 · live 127 of 127/.test(await page.textContent("main")));
+  check("embedding map", /baseline 710 of 710 · live 129 of 129/.test(await page.textContent("main")));
   await page.getByRole("button", { name: "UMAP" }).click();
   await idle();
   await page.waitForTimeout(800);
@@ -85,8 +105,26 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   check("demo explained", /About this demo/.test(await page.textContent("main")));
   await shot("data");
   await tab("Settings");
+  {
+    const card = page.locator(".fp-card", { has: page.locator("h2", { hasText: "CISA ARTEX indicators" }) });
+    const t = await card.textContent();
+    check("Settings: CISA table card (provenance, sha256, TLP, digest, counts, matching on)", /TLP:CLEAR/.test(t)
+      && /96969c4fa87c60628847d2c47c1352b588de9ca61674187b0eff39a9bf7a0767/.test(t) && /c261455@[0-9a-f]{12}/.test(t)
+      && /454 · 4 shared egress/.test(t) && /ip 209/.test(t) && (await card.locator("[data-cisa-enabled]").getAttribute("data-cisa-enabled")) === "on",
+      t.replace(/\s+/g, " ").slice(0, 160));
+    await card.scrollIntoViewIfNeeded();
+    await shot("settings-cisa");
+  }
   await shot("settings");
   await page.click("button[title='Toggle light/dark']");
+  await page.locator(".fp-card", { has: page.locator("h2", { hasText: "CISA ARTEX indicators" }) }).scrollIntoViewIfNeeded();
+  await shot("settings-cisa-dark");
+  await tab("Anomalies");
+  await page.locator(".fp-seg button", { hasText: /^CISA$/ }).click();
+  await page.locator(".fp-table tbody tr.clickable").first().click();
+  await page.waitForSelector(".fp-cisa");
+  await shot("cisa-dark");
+  await page.locator(".fp-seg button", { hasText: /^Any type$/ }).click();
   await tab("Overview");
   await page.waitForTimeout(1000);
   await shot("overview-dark");

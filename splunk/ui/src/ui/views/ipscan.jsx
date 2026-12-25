@@ -4,6 +4,7 @@ import { Card, CopyButton, DataTable, Risk, Tile, Timing, TypeBadges, Verdict } 
 import { fmtNum, fmtScore, fmtTime } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { TimeRange, whenText } from "./data.jsx";
+import { CisaBadge, CisaIp, catsText } from "../cisa.jsx";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe" };
 const kindsText = (k) => Object.entries(k || {}).map(([x, n]) => `${fmtNum(n)} ${KIND[x] || x}`).join(", ") || "–";
@@ -80,6 +81,7 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
       { key: "types", label: "Type", render: (r) => <TypeBadges types={r.types} />, sort: (r) => r.types.length },
       { key: "nn_score", label: "NN sim", num: true, render: (r) => fmtScore(r.nn_score) },
     ] : []),
+    { key: "cisa", label: "CISA", render: (r) => (r.cisa ? <CisaBadge cisa={r.cisa} /> : <span class="fp-muted">–</span>), sort: (r) => ({ strong: 3, medium: 2, weak: 1 })[r.cisa?.strength] || 0 },
     { key: "risk", label: "Risk", render: (r) => <Risk score={r.analysis.risk_score} />, sort: (r) => r.analysis.risk_score },
     { key: "verdict", label: "Verdict", render: (r) => <Verdict verdict={r.analysis.verdict} />, sort: (r) => r.analysis.risk_score },
   ];
@@ -112,6 +114,7 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
           <dt>Resources</dt><dd>{listText(p.resources, 6)}</dd>
           <dt>Clients</dt><dd>{listText(p.clients, 6)}</dd>
           <dt>Error codes</dt><dd>{Object.entries(p.error_codes).map(([c, n]) => `${c} (${fmtNum(n)})`).join(", ") || "none"}</dd>
+          <CisaIp cisa={p.cisa} />
           <dt>Signals</dt><dd>{Object.entries(scan.signal_sessions || {}).slice(0, 12).map(([k, n]) => `${sigLabel(k)} (${fmtNum(n)})`).join(", ") || "none"}</dd>
         </dl>
       </Card>
@@ -139,6 +142,7 @@ function IpSession({ s, ip, compare }) {
       <dl class="fp-kv">
         <dt>Session</dt><dd>{fmtTime(s.start)} → {fmtTime(s.end)} · {fmtNum(s.session_sign_ins)} sign-ins</dd>
         <dt>From {ip}</dt><dd>{fmtNum(s.from_ip.sign_ins)} sign-ins, {fmtNum(s.from_ip.succeeded)} ok, {fmtNum(s.from_ip.failed)} failed{Object.keys(s.from_ip.errors).length ? ` · errors ${Object.entries(s.from_ip.errors).map(([c, n]) => `${c}×${n}`).join(", ")}` : ""}</dd>
+        {s.cisa && <><dt>CISA ARTEX</dt><dd><CisaBadge cisa={s.cisa} /> {catsText(s.cisa.categories)} <div class="fp-mono fp-small">{s.cisa.ids.join(" ")}{s.cisa.ids_more ? ` +${fmtNum(s.cisa.ids_more)}` : ""}</div></dd></>}
         {compare && <><dt>Nearest baseline</dt><dd>{fmtScore(s.nn_score)}{s.own_history_score != null ? ` · own history ${fmtScore(s.own_history_score)}` : ""}{s.cluster ? ` · cluster ${s.cluster.id} (${s.cluster.identities.length} identities)` : ""}</dd></>}
       </dl>
       <h3>Signals</h3>

@@ -412,7 +412,7 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 71
+    assert len(report["anomalies"]) == 73  # 71, plus the CISA ARTEX scenario's two sessions
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too
@@ -1099,8 +1099,9 @@ def test_demo_site_in_the_repo_is_current(tmp_path):
         assert (tmp_path / rel).read_bytes() == (repo / rel).read_bytes(), f"docs/{rel} is stale: run entraprint demo-site"
     data = json.loads((tmp_path / "demo" / "data.json").read_text())
     run = data["run"][0]
-    assert "session_id" not in run and run["sessions"] == len(data["run"]) - 1 == 127
-    assert run["anomalies"] == sum(1 for r in data["run"][1:] if r["types"]) == 70
+    sess = [r for r in data["run"][1:] if not r["session_id"].startswith("_x:")]  # "_x:" rows: report blocks
+    assert "session_id" not in run and run["sessions"] == len(sess) == 129
+    assert run["anomalies"] == sum(1 for r in sess if r["types"]) == 72
     assert data["info"]["sessions"] == len(data["sessions"]) == 710 and all(s["text"] for s in data["sessions"])
     assert data["tune"]["suggested_outlier_threshold"] == run["thresholds"]["outlier"]
 
@@ -1278,7 +1279,10 @@ def test_splunk_commands_match_cli(tmp_path):
     # output=ui: one _run row, then every session; anomalies carry analysis, prompt and neighbours
     ui = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ui"], lraw, env)
     run = json.loads(ui[0]["json"])
+    blocks = [r for r in ui if r["session_id"].startswith("_x:")]   # report blocks of the enrich steps
+    ui = [r for r in ui if r not in blocks]
     assert ui[0]["session_id"] == "_run" and run["anomalies"] == len(cli) and run["sessions"] == len(ui) - 1
+    assert "_x:cisa" in {r["session_id"] for r in blocks}
     sess = [json.loads(r["json"]) for r in ui[1:]]
     anom = [x for x in sess if x.get("analysis")]
     assert sorted(x["session_id"] for x in anom) == sorted(a["session_id"] for a in cli)
@@ -1436,7 +1440,7 @@ def test_ipscan_with_and_without_baseline(tmp_path):
     assert head["compare"] and head["baseline"] == "default" and head["anomalies"] >= 1
     run = json.loads(rows[1]["json"])
     assert rows[1]["session_id"] == "_run" and run["ip"] == "192.0.2.140"
-    assert {r["session_id"] for r in rows[2:]} == {s["session_id"] for s in head["sessions"]}
+    assert {r["session_id"] for r in rows[2:] if not r["session_id"].startswith("_x:")} == {s["session_id"] for s in head["sessions"]}
     assert all(isinstance(s["nn_score"], float) for s in head["sessions"])
     assert "select" in {p["step"] for p in _progress(log[-1])}
 

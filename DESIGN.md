@@ -767,3 +767,99 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
 * **Not ported.** fortiprint's in-browser engine and IndexedDB vector database. The entraprint
   page uses fortiprint's UI, but the engine runs as search commands on the search head (section 10).
   The aggregate format (`entraprint export`) is the intended interface for a Sentinel/KQL front end.
+
+## 14. CISA ARTEX indicators
+
+CISA's Sigma rule 261455 r1v1, *Detects ARTEX Framework IOCs and TTPs* (TLP:CLEAR, level high),
+lists the ARTEX framework's infrastructure (addresses, domains), its user agents, probe account
+names, tool names, hashes and runtime strings. Entraprint matches it as webprint does (webprint
+DESIGN.md, section 26), restricted to what Entra logs carry.
+
+**Vendoring.** `rules/sigma/cisa/261455/` holds the rule byte for byte (`.gitattributes`:
+`rules/sigma/** -text`), `provenance.json` (source and raw URLs, retrieval date, sha256, TLP,
+licence note) and `overrides.yaml` (the reviewed per-indicator overrides), all copied from
+webprint. `NOTICE` carries the attribution; the Splunk app's `THIRD-PARTY-NOTICES.txt` gets
+the same text (`splunk_app.CISA_NOTICE`, appended to the page bundle's notices), because the
+app ships the compiled table in `bin/lib/entraprint/`.
+
+**Compiler.** `entraprint/cisa_compile.py` is webprint's `rules/compile.py`, ported, with
+`entraprint/cisa_sigma.py` (its Sigma reader). It needs PyYAML, so it is a development tool and
+not shipped in the app (`ENGINE_MODULES` has `cisa`, `cisa_c261455`, `cisa_report`). Differences:
+
+* `FIELDS` has only `aad_signin` (UPN, display name, user agent, app, service principal,
+  resource, device details and the record's identity as text; `ipAddress` as the sign-in
+  address `@a`, the envelope's `callerIpAddress` as `@c`) and `aad_audit` (initiator, targets,
+  additional details as text; the initiator's user or app `ipAddress` as `@a`). No headers,
+  opaque fields, host sources, browser table or SPL macros.
+* `COVERAGE` and `NOT_OBSERVABLE` describe Entra fields. The indicator list, the IP set, the
+  clause lists and the shared egress ranges are webprint's, so the ids are the same (`c261455:N`)
+  and a record gets the same ids from either matcher (`tests/test_cisa.py` keeps two vectors).
+* The table digest therefore differs from webprint's (`c261455@923f45cee025` here): the
+  digest covers the field map. `entraprint cisa check` checks the rule's sha256, the overrides
+  and that a recompile writes `entraprint/cisa_c261455.py` byte for byte; the test suite runs it.
+
+**Matching.** `cisa.Matcher` is webprint's matcher: ASCII folding plus Kelvin sign and long s,
+first-character trie gates, `token` / `substring` / `ipv4` / `ipv6` / `hash` / `domain` boundaries
+(ports and IPv4-mapped IPv6 stripped from address fields), the k1+k2 and k3..k7 clauses, a cap
+of 64 ids per record by priority. `parser.record_to_signin` and `record_to_audit` run it on the
+**raw** record before any field is dropped and keep only `SignIn.cisa` / `AuditEvent.cisa`, a
+`;`-joined id list (`c261455:280@a;c261455:320`); the matched text is never kept. Matching is on
+by default (`Config.cisa`); `--no-cisa`, `Records(cisa=False)` or `entraprintstate action=set
+cisa=f` turns it off. A collected Splunk dataset is parsed with matching on; a baseline whose
+`cisa` is off ignores the ids downstream. The datasets format is unchanged: old pickles have no
+`cisa` field and read as no hits.
+
+**Session summary.** `SessionAgg.cisa` (`cisa.add`): `{"ids": {id[@role]: records}, "cats":
+{category: records}, "signins", "audits", "ips": {ip: records} (<= 16, then "ips_more")}`.
+`attach_audits` merges an audit event's ids into the session it joins. `cisa.view` turns it
+into the per-session block: `{"table", "ids" (<= 32 by priority, "ids_more"), "categories",
+"confidence", "strength", "ip": "attributed|shared|claimed|", "clause", "signins", "audits",
+"ips"}`. Strength as webprint: **strong** with a high-confidence indicator, a strong clause or
+medium hits in two categories; **medium** with a medium indicator or clause; **weak** otherwise.
+
+**Engine effects.**
+
+* Signal `cisa_ioc`, pillar structure, severity 3 / 2 / 1 by strength; the text names the
+  categories and the address's role, never an indicator value; details are the ids.
+* A weak `cisa_ioc` does not enter the fingerprint text (`fingerprint.py` skips it), so a listed
+  address alone cannot move a session's embedding: **a weak hit never makes an anomaly on its own**
+  (`test_weak_hit_never_makes_an_anomaly_alone`). A strong or medium hit adds the **CISA**
+  anomaly type in `engine.detect`, after the OUTLIER and CLUSTER hunts; the session is then an
+  anomaly whatever its nearest-neighbour score, and the analyst's atype stays OUTLIER/CLUSTER
+  when either applies.
+* Analyst (`cisa.factors`): strong +4; medium +2 when corroborated (another signal of severity
+  2 or more, or two categories), +1 when not; weak with an attributed, non-shared address +2;
+  other weak 0. Uncorroborated weak or medium caps the score at 6. ATT&CK: T1078.004 plus the
+  categories' techniques. Actions: rule out an authorized ARTEX test (CISA's false-positive
+  note), revoke, block the address with a named location, hunt the same ids; "do not block on
+  this match alone" for weak and medium; a warning for shared egress. The LLM prompt gets
+  `evidence.cisa` (ids, category, confidence; never values) and a fixed context paragraph.
+* Report (enrich PRE step `cisa`, `entraprint/cisa_report.py`): `r["cisa"]` on every result and
+  anomaly with hits, and `report["blocks"]["cisa"]`: `enabled`, `table` (tag, digest, rule,
+  provenance, source URL, counts by category and match mode, shared egress, coverage, what Entra
+  cannot show), `hits` (records, sign-ins, audits, sessions, anomalies, by strength, by category,
+  IPs, listed IPs, identities), and capped lists of indicators (<= 200), sessions, IPs and
+  identities (<= 50 each, with `*_more` counts). Records are counted from the parsed records when
+  the command has them (every Splunk command, the demo); the CLI's `detect` counts from the
+  sessions, where a sign-in in both a probe source session and its account's session counts twice.
+* IP scan: `profile.cisa` (the address's own sign-ins and audit events: ids, categories,
+  strength, listed, identities), a `cisa_ioc` finding (severity 4 strong, 2 medium or an
+  attributed weak address), and `cisa` on each session.
+* `entraprintdetect` alert rows gain `cisa_strength` and `cisa_ids`; `entraprintstate action=info`
+  gains `cisa` (the table and whether matching is on), which the page's Settings card shows.
+
+**Not ported from webprint**, on purpose: the browser table and its r18 encoding (the page
+never matches; the engine does), the SPL macros (the alerts stay the catalogue's; the brief:
+no extra SPL), `cisa_authorized` and `cisa_suppress`, the `cisa_artex_ioc` pattern and the
+CISA-001..013 catalogue entries (entraprint has no pattern layer; the 120-id catalogue is
+unchanged), campaign and episode unions, redaction keys and IR slots (entraprint has neither).
+Strong and medium sessions are flagged, so `learn` never adds them; weak ones are learned.
+
+**Synthetic tenant.** `synth.artex_indicators` plants one scenario in the live day, written with
+its own random stream after every other scenario so their records do not change: an agent on a
+listed address (45.87.53.3, `c261455:280`) with ARTEX's user agent tries the rule's three probe
+account names and then xavier.mitchell's password by ROPC. Two sessions (the probe source and
+his account) are flagged OUTLIER+CISA, strong. The baseline has no hits.
+
+**AppInspect.** The compiled table holds addresses, so `check_hostnames_and_ips` warns about
+`bin/lib/entraprint/cisa_c261455.py`. They are detection data and never contacted.

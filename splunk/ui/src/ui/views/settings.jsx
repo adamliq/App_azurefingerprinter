@@ -2,6 +2,7 @@ import { useContext, useState, useEffect, useRef } from "preact/hooks";
 import { Fragment } from "preact";
 import { Ctx } from "../app.jsx";
 import { Card } from "../components.jsx";
+import { CisaRulesCard } from "../cisa.jsx";
 
 // [key, label, help] - the baseline's configuration (entraprint/config.py), shown read-only:
 // the baseline is built with it, and a change means rebuilding with the CLI or a new release.
@@ -42,7 +43,7 @@ const GROUPS = [
 const show = (v) => (Array.isArray(v) ? (v.length ? v.join(", ") : "–") : typeof v === "boolean" ? (v ? "yes" : "no") : v ?? "–");
 
 export function SettingsView() {
-  const { engine, env, status, refresh, runOp, toast } = useContext(Ctx);
+  const { engine, env, status, run, refresh, runOp, toast } = useContext(Ctx);
   const s = status.settings;
   const [baseline, setBaseline] = useState(s.baseline);
   const [baseSearch, setBaseSearch] = useState(s.baseSearch);
@@ -105,6 +106,8 @@ export function SettingsView() {
         </Card>
       ))}
       {cfg && <details class="fp-details"><summary>Every setting of the baseline (JSON)</summary><pre class="fp-pre">{JSON.stringify(cfg, null, 2)}</pre></details>}
+
+      <CisaRulesCard Card={Card} info={status.cisa || (run?.x?.cisa ? { enabled: run.x.cisa.enabled, table: run.x.cisa.table } : null)} />
 
       <Card title="About this page" sub="The page is fortiprint's UI on entraprint's Python engine: every analysis runs in Splunk.">
         <dl class="fp-kv">

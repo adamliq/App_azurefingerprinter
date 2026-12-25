@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 
 from .aggregate import SessionAgg, aggregate, fastest_hop
 from .baseline import ProfileStore, start_hour
+from .cisa import signal_args as cisa_signal_args, view as cisa_view
 from .catalogue import BULK_ACTIVITIES, CREDENTIAL_LINKS, audit_rule, role_ids
 from .config import (CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, ERROR_NAMES, SELF_SERVICE_AUDIT, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
                      Config, is_scripted)
@@ -570,6 +571,10 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         if bad:
             signals.append(Signal("novelty", "threat_intel_ip", 3,
                                   f"Sign-ins from IPs on the threat-intelligence list: {_short_list(bad, 3)}", bad))
+    if agg.cisa and getattr(cfg, "cisa", True):
+        cv = cisa_view(agg.cisa)
+        if cv:
+            signals.append(Signal(*cisa_signal_args(cv)))
     if prof is not None and prof.last_seen and agg.start - prof.last_seen > cfg.dormant_days * 86400:
         days = (agg.start - prof.last_seen) / 86400
         signals.append(Signal("novelty", "dormant_identity", 2,
@@ -631,6 +636,8 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     # token-space equivalent of PLoB's "front-loading".
     tokens: dict[str, float] = defaultdict(float)
     for sig in signals:
+        if sig.kind == "cisa_ioc" and sig.severity < 2:
+            continue  # a weak CISA match (a listed address alone) never moves a session on its own
         w = SEVERITY_WEIGHT[sig.severity]
         tokens[f"sig:{sig.kind}"] += w
         tokens[f"pillar:{sig.pillar}"] += w / 2

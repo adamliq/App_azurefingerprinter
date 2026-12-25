@@ -18,6 +18,7 @@ from __future__ import annotations
 import ipaddress
 from collections import Counter, defaultdict
 
+from . import cisa
 from .aggregate import SessionAgg
 from .analyst import heuristic_analysis
 from .baseline import ProfileStore
@@ -66,7 +67,7 @@ def sessions_from(aggs: list[SessionAgg], ip: str) -> list[SessionAgg]:
     return [a for a in aggs if any(_same(e.ip, ip) for e in a.edges)]
 
 
-def profile(signins, ip: str, cfg: Config) -> dict:
+def profile(signins, ip: str, cfg: Config, audits=()) -> dict:
     """What the IP itself did, from its own sign-ins, each counted once (attempts for account
     names that do not exist have no identity: they are counted as names tried)."""
     mine = [x for x in signins if _same(x.ip, ip)]
@@ -108,6 +109,8 @@ def profile(signins, ip: str, cfg: Config) -> dict:
         "asns": [x for x, _ in asns.most_common() if x], "locations": top(places, 5),
         "hosting": sorted({hosting[x] for x in asns if x in hosting}),
         "threat_list": bool(cfg.threat_ips and _threat_hits({ip}, cfg.threat_ips)), "private": is_internal(ip),
+        # CISA rule indicators of the IP's own sign-ins and audit events (cisa.ip_profile), or None
+        "cisa": cisa.ip_profile(mine, audits, ip, _same) if getattr(cfg, "cisa", True) else None,
     }
 
 
@@ -117,6 +120,9 @@ def findings(p: dict, cfg: Config) -> list[dict]:
     add = lambda sev, text: f.append({"severity": sev, "text": text})  # noqa: E731
     if p["threat_list"]:
         add(3, "On the threat-intelligence list (Config.threat_ips)")
+    cf = cisa.ip_finding(p.get("cisa"))
+    if cf:
+        f.append(cf)
     if p["account_names_tried"]:
         n = p["account_names_tried"]
         # people mistype their names: from an address many of them use, a few unknown names are typos
@@ -159,7 +165,7 @@ def _ip_part(a: SessionAgg, ip: str) -> dict:
 
 
 def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = None, cfg: Config | None = None,
-         prog: Progress | None = None) -> dict:
+         prog: Progress | None = None, audits=()) -> dict:
     """The IP's profile and its sessions, each triaged; with ``state`` also scored against that
     baseline, and ``report`` is detect's report on them (for the page's run view)."""
     prog = silent(prog)
@@ -169,7 +175,7 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
     sel = sessions_from(aggs, ip)
     prog.note(ip_sessions=len(sel))
     out = {"ip": ip, "compare": state is not None, "sessions_scanned": len(aggs),
-           "profile": profile(signins, ip, cfg), "sessions": []}
+           "profile": profile(signins, ip, cfg, audits), "sessions": []}
     report = None
     if state is not None:
         report = detect(sel, state, detail=True, prog=prog)
@@ -182,13 +188,16 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
             # the analyst triages every session from the IP, not only the anomalous ones
             item = {**r, "features": (full or {}).get("features"), "cluster": (full or {}).get("cluster"),
                     "privileged": (full or {}).get("privileged")}
+            cv = cisa.view(a.cisa) if getattr(cfg, "cisa", True) else None
+            if cv:
+                item["cisa"] = cv
             atype = "CLUSTER" if "CLUSTER" in r["types"] else "OUTLIER" if r["types"] else "IP"
             item.pop("vector", None)
             item.pop("neighbours", None)
             out["sessions"].append({**_row(a, ip), "types": r["types"], "nn_score": r["nn_score"],
                                     "own_history_score": r["own_history_score"], "cluster": item.get("cluster"),
                                     "signals": r["signals"], "fingerprint": r["fingerprint"],
-                                    "analysis": heuristic_analysis(item, atype)})
+                                    "cisa": item.get("cisa"), "analysis": heuristic_analysis(item, atype)})
             prog.tick(i + 1)
     else:
         empty = ProfileStore()
@@ -199,9 +208,12 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
             item = {"session_id": fp.session_id, "entity": fp.entity, "display": fp.display, "kind": fp.kind,
                     "types": [], "nn_score": None, "signals": _signals(fp), "features": fp.features,
                     "privileged": fp.entity in {x.lower() for x in cfg.privileged} or fp.display in cfg.privileged}
+            cv = cisa.view(a.cisa) if getattr(cfg, "cisa", True) else None
+            if cv:
+                item["cisa"] = cv
             out["sessions"].append({**_row(a, ip), "types": [], "nn_score": None, "own_history_score": None,
                                     "cluster": None, "signals": item["signals"], "fingerprint": fp.text,
-                                    "analysis": heuristic_analysis(item, "IP")})
+                                    "cisa": item.get("cisa"), "analysis": heuristic_analysis(item, "IP")})
             prog.tick(i + 1)
     out["sessions"].sort(key=lambda s: (-s["analysis"]["risk_score"], s["start"]))
     worst = max((s["analysis"] for s in out["sessions"]), default=None,

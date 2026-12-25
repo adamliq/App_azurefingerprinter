@@ -16,6 +16,10 @@ with the key signals first. It then embeds the fingerprints and hunts for two th
   service principal used with a new secret from a new network.
 * **Clusters:** near-identical sessions across several identities, such as a password spray or a
   phishing kit working through a user list.
+* **CISA ARTEX indicators:** sign-ins and audit events that match CISA's Sigma rule 261455
+  (ARTEX framework IOCs, TLP:CLEAR): listed addresses, ARTEX user agents, probe account names.
+  A strong or medium hit makes a **CISA** anomaly; a weak one (a listed address alone) is context.
+  See [CISA ARTEX indicators](#cisa-artex-indicators).
 
 It also follows attacks from **outside the tenant**: account-name enumeration, applications
 registered in another tenant (consent phishing), and B2B guests. It also follows attacks on
@@ -43,7 +47,7 @@ the vector store. Building baselines and running detection need Splunk.
 
 ```bash
 pip install -e .                    # numpy only; add [eventhub] for the consumer, [claude] for the Claude analyst
-entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 23 planted scenarios
+entraprint synth --out sample_data  # demo tenant: 10 normal days + 1 live day with 24 planted scenarios
 
 entraprint baseline sample_data/baseline.jsonl --state state
 entraprint tune --state state --apply           # optional: threshold from the baseline's own distribution
@@ -54,7 +58,7 @@ The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly t
 sign-in samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
 The demo's AuditLogs records use the same envelope as the AuditLogs sample there, but simpler
 targets (a real record often has `displayName: null` and names things in `modifiedProperties`).
-Expected result after `tune --apply` (127 live sessions, 70 flagged, no ordinary session
+Expected result after `tune --apply` (129 live sessions, 72 flagged, no ordinary session
 flagged; one line per finding kind, signals trimmed):
 
 ```
@@ -80,6 +84,9 @@ flagged; one line per finding kind, signals trimmed):
     - [structure] Changes this identity never made before: Update application – Certificates and secrets management (svc-payroll-sync)
 [OUTLIER] isla.johnson@contoso.com.au @2026-12-14 21:50:00Z  nn=0.5091  risk=10/10 LIKELY_MALICIOUS
     - [pace] Sign-in method cycling from 198.51.100.231: 3 methods tried (...), then one succeeded
+[OUTLIER+CISA] Sign-in attempts from AS212238 [probe:AS212238] @2026-12-14 18:10:00Z  nn=0.2799  risk=10/10 LIKELY_MALICIOUS
+    - [structure] CISA ARTEX indicators (strong, rule 261455): account x3, ip x4, string x4, ua x4; the sign-in address is listed
+[OUTLIER+CISA] xavier.mitchell@contoso.com.au @2026-12-14 18:10:13Z  nn=0.4677  risk=10/10 LIKELY_MALICIOUS
 [OUTLIER] Acme Meeting Rooms [sp:4e3d2c1b-...] @2026-12-14 16:05:23Z  nn=0.585  risk=10/10 LIKELY_MALICIOUS
     - [novelty] First sign-in from countries: DE
 [OUTLIER] svc-hr-connector [sp:5a4b3c2d-...] @2026-12-14 17:15:00Z  nn=0.4921  risk=10/10 LIKELY_MALICIOUS
@@ -272,6 +279,41 @@ None of them is flagged.
   Identity → Session → Resource, and Session → IP.
 * `entraprint export LOGS --out aggs.json` writes the session aggregates. `detect` and
   `baseline` accept that file in place of raw logs.
+* `--no-cisa` (for `baseline` and `detect`) turns off CISA ARTEX indicator matching;
+  `entraprint cisa check|list|show ID|test FILE...` checks the vendored rule and the compiled table.
+
+### CISA ARTEX indicators
+
+Entraprint vendors CISA's Sigma rule 261455, *Detects ARTEX Framework IOCs and TTPs* (TLP:CLEAR),
+byte for byte in [`rules/sigma/cisa/261455/`](rules/sigma/cisa/261455/), with its provenance
+(source, retrieval date, sha256) and the reviewed overrides. `entraprint/cisa_compile.py`
+(ported from webprint) compiles it into a table, `entraprint/cisa_c261455.py`, restricted to what
+Entra sign-in and audit logs can show: 454 indicators (209 addresses, 48 account names, 7 user
+agents, tool names, strings, domains, hashes, ...). `entraprint cisa check` (needs PyYAML) checks
+the rule's sha256 and that a recompile gives the same table, byte for byte.
+
+* The matcher reads each **raw** record before the parser drops fields: the sign-in's UPN,
+  display names, user agent, app, resource, device details and IP addresses; the audit event's
+  initiator, targets and details. A sign-in or audit event keeps only the ids of the indicators
+  it matched (`c261455:280@a`: indicator 280, the sign-in address), never the matched text.
+* Each session sums its ids into a strength: **strong** (a high-confidence indicator, or the
+  rule's strong clause), **medium**, or **weak** (low-confidence indicators only, such as a listed
+  address that is not shared egress). Strong and medium sessions get the `cisa_ioc` signal at
+  severity 3 or 2 and the **CISA** anomaly type; a weak hit is a severity-1 signal that never
+  makes an anomaly on its own and does not move the session's fingerprint.
+* The analyst cites it: a risk factor (+4 strong, +2 medium), ATT&CK techniques, and actions
+  (rule out an authorized ARTEX test, revoke the sessions, block the address, hunt the same ids
+  across the tenant). The report has a
+  `cisa` block (the table's tag and digest; hits by strength, category and indicator; the
+  sessions, IPs and identities) and each session a `cisa` block; the IP scan's profile and findings
+  include the address's hits.
+* The page shows a CISA badge and filter on Anomalies, the CISA block in the session panel
+  (strength, categories, ids, a link to the rule's source), the hits in an IP scan, and a Settings
+  card with the table's provenance, sha256, TLP, digest, counts by kind and whether matching is on.
+* It is on by default. `--no-cisa`, or `| entraprintstate action=set cisa=f` on a baseline, turns
+  it off. The synthetic tenant plants one ARTEX scenario in the live day: an agent on a listed
+  address, with ARTEX's user agent, trying the rule's probe account names and then one real account.
+  See [NOTICE](NOTICE) for the rule's attribution.
 
 ## Tests
 

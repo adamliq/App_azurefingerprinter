@@ -111,3 +111,19 @@ test("graph filters: type, kind, risk, signal, text, failures, time, shared node
   assert.ok(g.edges.every((e) => g.nodes.some((n) => n.key === e.target)));
   assert.equal(buildGraph(run, { scope: "all", filter: { type: "OUTLIER" } }).matched, 3);
 });
+
+test("CISA: filter by strength, categories text, ids and the run line", async () => {
+  const { baseId, cisaMatch, catsText, cisaRunText } = await import("../src/app/cisa.js");
+  const strong = { cisa: { strength: "strong" } }, weak = { cisa: { strength: "weak" } }, none = { cisa: null };
+  assert.deepEqual([strong, weak, none].filter((r) => cisaMatch(r, "any")).length, 3);
+  assert.deepEqual([strong, weak, none].filter((r) => cisaMatch(r, "hit")), [strong, weak]);
+  assert.deepEqual([strong, weak, none].filter((r) => cisaMatch(r, "weak")), [weak]);
+  assert.equal(cisaMatch({}, "strong"), false);
+  assert.equal(catsText({ ip: 4, account: 1, ua: 4 }), "ip 4 · ua 4 · account 1");
+  assert.equal(catsText(null), "");
+  assert.equal(baseId("c261455:280@a"), "c261455:280");
+  assert.equal(cisaRunText({ enabled: false, hits: null }), "CISA matching is off");
+  assert.equal(cisaRunText({ enabled: true, hits: { records: 0 } }), "no CISA ARTEX indicator hits");
+  assert.match(cisaRunText({ enabled: true, hits: { records: 4, sessions: 2, by_strength: { strong: 2, medium: 0, weak: 0 }, ips: 1, identities: 2 } }),
+    /^CISA ARTEX: 4 records in 2 sessions \(2 strong, 0 medium, 0 weak\), 1 IP, 2 identities$/);
+});

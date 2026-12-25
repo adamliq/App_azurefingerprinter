@@ -233,7 +233,11 @@ main("{command}")
 # The engine modules the commands need (not the CLI, the generators or the Event Hub consumer).
 ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "datasets", "embed",
                   "engine", "enrich", "fingerprint", "graph", "ipscan", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
-                  "vectors")
+                  "vectors",
+                  "cisa",
+                  "cisa_c261455",
+                  "cisa_report",
+                  )
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 
@@ -364,6 +368,29 @@ CLASSIC_BOOT = r"""// Loads the entraprint page bundle into the classic dashboar
 """
 
 
+CISA_NOTICE = """\
+------------------------------------------------------------------------------
+Third-party data: cisa-261455
+------------------------------------------------------------------------------
+CISA Sigma rule 261455 r1v1 "Detects ARTEX Framework IOCs and TTPs" (TLP:CLEAR)
+Author:    CISA (Cybersecurity and Infrastructure Security Agency)
+Source:    https://github.com/cisagov/Detection_Rules/blob/develop/Sigma_Rules/2026/ARTEX/CISA_SIGMA_261455_r1v1_ARTEX_TLP_CLEAR
+sha256:    96969c4fa87c60628847d2c47c1352b588de9ca61674187b0eff39a9bf7a0767 (the rule file)
+Retrieved: 2026-12-18
+
+This app carries data derived from the rule: the compiled indicator table
+bin/lib/entraprint/cisa_c261455.py (table c261455; its digest is shown in the page's
+Settings > CISA ARTEX indicators card). The indicator values (addresses, domains, hashes, tool
+names, user agents) are detection data: the engine matches them against sign-in and audit log
+fields and never contacts them. The rule itself is not shipped and not executed.
+
+Licence: the cisagov/Detection_Rules repository has no LICENSE file. The rule is likely in the
+public domain as a work of the United States Government (17 U.S.C. 105), and TLP:CLEAR permits
+unrestricted disclosure. It is used unmodified, with this attribution to CISA. This notice does
+not imply endorsement by CISA.
+"""
+
+
 def ui_files() -> dict[str, str]:
     """The built page and its third-party notices."""
     js, notices = UI_DIST / f"{APP}.js", UI_DIST / "THIRD-PARTY-NOTICES.txt"
@@ -374,7 +401,7 @@ def ui_files() -> dict[str, str]:
         f"default/data/ui/views/{APP}_classic.xml": CLASSIC_VIEW,
         "appserver/static/classic_boot.js": CLASSIC_BOOT,
         f"appserver/static/pages/{APP}.js": js.read_text(encoding="ascii"),
-        "THIRD-PARTY-NOTICES.txt": notices.read_text(encoding="utf-8"),
+        "THIRD-PARTY-NOTICES.txt": notices.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + CISA_NOTICE,
     }
 
 
@@ -542,7 +569,19 @@ JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have 
 A fourth command reads a saved baseline and runs those steps:
     | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
-THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.
+THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js, and the CISA
+data in bin/lib/entraprint/cisa_c261455.py (rule 261455, TLP:CLEAR).
+
+CISA ARTEX indicators: the engine matches every raw sign-in and audit record against CISA's
+Sigma rule 261455 (ARTEX framework IOCs, TLP:CLEAR), compiled into a table shipped in
+bin/lib/entraprint/. Only the matched indicator ids are kept, never the log text. A strong or
+medium hit adds the CISA anomaly type and a risk factor; a weak one (a listed address alone)
+is context and never an anomaly on its own. The page shows a CISA filter and badge on
+Anomalies, each session's CISA block, the hits of an IP scan, and the table's provenance,
+sha256 and digest in Settings. entraprintdetect rows have cisa_strength and cisa_ids.
+`| entraprintstate action=set cisa=f` turns matching off for a baseline (on by default).
+The table holds addresses, so AppInspect's check_hostnames_and_ips warns about it: they are
+detection data and never contacted.
 
 By hand:
     `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline

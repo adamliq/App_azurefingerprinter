@@ -227,6 +227,7 @@ class Config:
     audit_after: float = 7200.0    # AuditLogs changes up to this long after a session belong to it
     warmup_days: float = 3.0       # identities/apps first seen this early in the baseline already existed
     hosting_asns: list[int] = field(default_factory=list)  # extra hosting/VPS ASNs for your region
+    cisa: bool = True              # match CISA rule 261455 (ARTEX) indicators (cisa.py); False turns it off
 
     # --- detection ------------------------------------------------------------
     # NN cosine similarity below this => OUTLIER. On the demo tenant (seeds 1-5, 7) every planted

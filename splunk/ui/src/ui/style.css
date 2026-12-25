@@ -103,6 +103,15 @@
 .fp-badge .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .fp-badge.type-OUTLIER .dot { background: var(--series-2); border-radius: 1px; transform: rotate(45deg) scale(.85); }
 .fp-badge.type-CLUSTER .dot { background: var(--series-3); }
+.fp-badge.type-CISA .dot { background: var(--critical); border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.fp-badge.cisa-strong .dot { background: var(--critical); border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.fp-badge.cisa-medium .dot { background: var(--serious); border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.fp-badge.cisa-weak .dot { background: transparent; border: 1.5px solid var(--text-tertiary); }
+.fp-cisa { border-left: 3px solid var(--border-strong); padding: 2px 0 2px 10px; margin: 8px 0; }
+.fp-cisa[data-cisa="strong"] { border-left-color: var(--critical); }
+.fp-cisa[data-cisa="medium"] { border-left-color: var(--serious); }
+.fp-cisa h3 { margin-top: 2px; }
+.fp-cisa-ids { word-break: break-word; }
 .fp-verdict { display: inline-flex; gap: 5px; align-items: center; font-weight: 600; font-size: 12px; }
 .fp-verdict svg { flex: none; }
 .fp-risk { display: inline-flex; align-items: center; gap: 6px; min-width: 80px; }
