@@ -22,6 +22,7 @@ def _matrix(st: State):
 
 # anomaly fields (beyond the fixed ones below) that ui_rows copies onto the session's row
 ANOMALY_UI_KEYS: list[str] = []
+ANOMALY_UI_KEYS.append("patterns")      # patternrun.py: the session's known-pattern matches
 
 
 def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: dict | None = None):

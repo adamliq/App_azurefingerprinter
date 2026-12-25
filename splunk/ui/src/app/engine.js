@@ -14,6 +14,7 @@
 //   sessionDetail       the last run (in memory), or | entraprintstate action=session
 //   query / tune        | entraprintstate action=query / action=tune
 //   setConfig (cfg)     | entraprintstate action=set (admin_all_objects)
+//   patterns            the run's block run.x.patterns, or | entraprintstate action=patterns
 //
 // The last run is kept in page memory only. Page preferences (base search,
 // baseline name, time ranges, theme) are kept in localStorage.
@@ -338,6 +339,16 @@ export class EngineClient {
   }
 
   m_clear({ what }) { if (what === "run" || what === "all") this.run = null; return {}; }
+
+  // ---- known-pattern library (entraprint/patternrun.py): the run's block "patterns", or, with no
+  // run, the library the baseline uses (| entraprintstate action=patterns), without counts
+  async m_patterns() {
+    if (this.run?.x?.patterns) return this.run.x.patterns;
+    const rows = await this.state("action=patterns", { phase: "Reading the pattern library" });
+    const r0 = rows[0] || {};
+    return { version: r0.version, library: rows.length, scope: null, source: r0.source || null,
+             ...(r0.error ? { error: r0.error } : {}), patterns: rows.map((r) => JSON.parse(r.json)) };
+  }
 
   // ---- sessions
   async m_sessionDetail({ sessionId }) {

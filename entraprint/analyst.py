@@ -128,6 +128,9 @@ def build_prompt(anomaly: dict, anomaly_type: str) -> str:
     evidence = {k: anomaly[k] for k in (
         "session_id", "entity", "display", "kind", "types", "nn_score", "own_history_score", "cluster",
         "related", "signals", "fingerprint", "features", "edges") if k in anomaly}
+    if anomaly.get("patterns"):   # known-pattern matches (patterns.py): names and evidence, a hint to weigh
+        evidence["known_patterns"] = [{k: p.get(k) for k in ("name", "family", "score", "confidence", "because", "against")}
+                                      for p in anomaly["patterns"]]
     return (f"{CONTEXT[anomaly_type]}\n\nSESSION EVIDENCE (JSON):\n"
             f"{json.dumps(evidence, indent=1, default=str)}\n\n"
             "Return your assessment in the required JSON format.")
@@ -169,6 +172,7 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
     verdict = "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
     kinds = {s["kind"] for s in anomaly["signals"]}
     techniques = {_TECHNIQUES[k] for k in kinds if k in _TECHNIQUES}
+    pattern = _pattern_factor(anomaly, factors, techniques)
     feats = anomaly.get("features") or {}
     if "CLUSTER" in anomaly["types"] and feats.get("failures"):
         techniques.add("T1110.003 Brute Force: Password Spraying")
@@ -182,7 +186,30 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
         "attack_techniques": sorted(techniques),
         "catalogue": sorted({i for s in anomaly["signals"] for i in s.get("catalogue", ())}),
         "recommended_actions": _actions(kinds, anomaly),
+        **({"pattern": pattern} if pattern else {}),
     }
+
+
+def _pattern_factor(anomaly: dict, factors: list, techniques: set) -> dict | None:
+    """The known-pattern library (patternrun.py, a PRE step) names the session: the top attack
+    match at medium or high confidence adds its ATT&CK techniques and a reason (modifier 0: the
+    signals already carry the score); a benign match that beats every attack match is noted too."""
+    ms = anomaly.get("patterns") or []
+    att = next((m for m in ms if m.get("family") in ("attack", "abuse")), None)
+    if att and att.get("confidence") in ("medium", "high"):
+        have = {t.split(" ", 1)[0] for t in techniques}
+        techniques.update(m for m in att.get("mitre") or () if m.split(" ", 1)[0] not in have)
+        factors.append({"score_modifier": 0, "explanation":
+                        f"Known pattern: {att['name']} (score {att['score']:.2f}, {att['confidence']} confidence): "
+                        + "; ".join((att.get("because") or [])[:3])})
+        return {k: att.get(k) for k in ("id", "name", "family", "score", "confidence")}
+    ben = ms[0] if ms and ms[0].get("family") == "benign" else None
+    if ben and ben.get("confidence") in ("medium", "high"):
+        factors.append({"score_modifier": 0, "explanation":
+                        f"Looks like a benign pattern: {ben['name']} (score {ben['score']:.2f}): "
+                        + "; ".join((ben.get("because") or [])[:3])})
+        return {k: ben.get(k) for k in ("id", "name", "family", "score", "confidence")}
+    return None
 
 
 def _actions(kinds: set[str], a: dict) -> list[str]:

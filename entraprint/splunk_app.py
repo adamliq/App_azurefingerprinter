@@ -184,7 +184,7 @@ related = entraprintdetect
 [entraprintdetect-command]
 syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)?
 shortdesc = Scores Entra ID sessions against an entraprint baseline and returns the anomalous ones.
-description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals and catalogue ids. recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range.
+description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals, catalogue ids and known patterns (top_pattern, patterns). recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range.
 usage = public
 example1 = `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
 comment1 = The anomalous sessions that ended in the last hour.
@@ -200,9 +200,9 @@ comment1 = Collect 30 days for a baseline; | entraprintstate action=build then b
 related = entraprintstate
 
 [entraprintstate-command]
-syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect))?
+syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect|patterns))?
 shortdesc = Reads a saved entraprint baseline: statistics, sessions, tuning, query by example, thresholds.
-description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>) work on what entraprintcollect kept.
+description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>) work on what entraprintcollect kept. action=patterns lists the known-pattern library the baseline uses.
 usage = public
 example1 = | entraprintstate action=info
 comment1 = Statistics of the baseline "default", as JSON.
@@ -234,6 +234,7 @@ main("{command}")
 ENGINE_MODULES = ("__init__", "aggregate", "analyst", "baseline", "catalogue", "config", "datasets", "embed",
                   "engine", "enrich", "fingerprint", "graph", "ipscan", "parser", "progress", "sessionize", "splunk_commands", "store", "uidata",
                   "vectors")
+ENGINE_MODULES += ("patterns", "patternrun")    # known-pattern library
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 
@@ -540,8 +541,15 @@ with a sign-in from one IP, with or without the baseline. The graph has filters 
 identity kind, risk, signal, IP / app / identity text, time) and exports a high-definition PNG or
 JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have a date and time picker.
 A fourth command reads a saved baseline and runs those steps:
-    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
+    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect|patterns
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
+Known patterns: every session is also scored against a library of 28 named Entra behaviours
+(password spray, MFA fatigue, adversary-in-the-middle replay, device-code and consent phishing,
+legacy-protocol abuse, workload credential abuse, privileged role changes, and benign ones such as
+a scheduled workload or an ordinary user), each with evidence lines, ATT&CK ids and catalogue ids.
+The page's Patterns tab lists them with their counts; entraprintdetect rows carry top_pattern and
+patterns; `| entraprintstate action=patterns` lists the library (a baseline built with
+`entraprint baseline --patterns FILE` carries the operator's own patterns).
 THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.
 
 By hand:

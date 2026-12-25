@@ -10,11 +10,12 @@ import { VectorDbView } from "./views/vdb.jsx";
 import { DataView } from "./views/data.jsx";
 import { SettingsView } from "./views/settings.jsx";
 import { IpScanView } from "./views/ipscan.jsx";
+import { PatternsView } from "./views/patterns.jsx";
 
 export const Ctx = createContext(null);
 
 const TABS = [
-  ["overview", "Overview"], ["anomalies", "Anomalies"], ["graph", "Identity graph"], ["map", "Embedding map"],
+  ["overview", "Overview"], ["anomalies", "Anomalies"], ["patterns", "Patterns"], ["graph", "Identity graph"], ["map", "Embedding map"],
   ["vdb", "Vector DB"], ["data", "Data & baseline"], ["ipscan", "IP scan"], ["settings", "Settings"],
 ];
 
@@ -86,7 +87,7 @@ export function App({ engine, env }) {
   });
   // charts read CSS custom properties while rendering, so flip the attribute first
   const setTheme = useCallback((t) => { document.querySelector(".fp-root")?.setAttribute("data-theme", t); setThemeState(t); }, []);
-  const [focus, setFocus] = useState({ session: null, graphEntity: null });
+  const [focus, setFocus] = useState({ session: null, graphEntity: null, pattern: null });
   const logs = useRef([]);
 
   const toast = useCallback((message, level = "info") => {
@@ -145,8 +146,9 @@ export function App({ engine, env }) {
 
   const openSession = useCallback((sid) => { setFocus((f) => ({ ...f, session: sid })); setTab("anomalies"); }, []);
   const showGraph = useCallback((entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }, []);
+  const openPattern = useCallback((id) => { setFocus((f) => ({ ...f, pattern: id })); setTab("patterns"); }, []);
 
-  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, focus, setFocus, setTab, logs, theme };
+  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, focus, setFocus, setTab, logs, theme };
   const anomalies = run?.anomalies?.length || 0;
 
   return (
@@ -181,6 +183,7 @@ export function App({ engine, env }) {
           <>
             {tab === "overview" && <OverviewView />}
             {tab === "anomalies" && <AnomaliesView />}
+            {tab === "patterns" && <PatternsView />}
             {tab === "graph" && <GraphView />}
             {tab === "map" && <MapView />}
             {tab === "vdb" && <VectorDbView />}

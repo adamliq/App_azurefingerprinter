@@ -144,6 +144,33 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await page.waitForSelector(`text=baseline (search head)`, { timeout: 60000 });
   check("baseline neighbour opens (entraprintstate action=session)", (await page.textContent(".fp-grid.split > .fp-card:nth-child(2)")).includes(nbId), nbId);
   await page.locator(".fp-table tbody tr.clickable").first().click();
+  await page.waitForSelector("[data-testid=session-patterns]", { timeout: 30000 });
+  check("anomaly panel shows its known patterns (patternrun.py)", (await page.locator("[data-testid=session-patterns] .fp-pattern").count()) >= 1);
+  // the best pattern is a second line under the top signal, and the table still fits its card
+  const atab = await page.evaluate(() => {
+    const w = document.querySelector(".fp-table-wrap");
+    return { lines: document.querySelectorAll("[data-testid=anomaly-pattern]").length, fits: w.scrollWidth <= w.clientWidth + 1,
+             missing: [...document.querySelectorAll("[data-testid=session-patterns] .fp-evidence li.missing")].map((li) => li.textContent) };
+  });
+  check("anomalies table names the best pattern and fits", atab.lines >= 10 && atab.fits, `${atab.lines} lines, fits ${atab.fits}`);
+  check("missing evidence states the threshold, not a contradiction", atab.missing.every((t) => !/^not: /.test(t)), atab.missing.slice(0, 2).join(" | "));
+
+  // known-pattern library: the run's block "patterns" (run.x.patterns), every session scored
+  await tab("Patterns");
+  await page.waitForSelector("[data-testid=pattern-library] tbody tr", { timeout: 30000 });
+  const lib = await page.$$eval("[data-testid=pattern-library] tbody tr", (rs) => rs.map((r) => [...r.querySelectorAll("td")].map((td) => td.textContent.trim())));
+  const prow = (name) => lib.find((r) => r[0].startsWith(name)) || [];
+  check("Patterns tab: the library with this run's counts", lib.length >= 18 && Number(prow("Password spray")[2]) > 0 && Number(prow("Spray over residential proxies")[2]) > 0,
+    `${lib.length} patterns; spray ${prow("Password spray").slice(2, 6).join("/")}`);
+  await page.locator("[data-testid=pattern-library] tbody tr", { hasText: "Device-code phishing" }).click();
+  await page.waitForSelector("[data-testid=pattern-definition]");
+  const pss = page.locator("[data-testid=pattern-sessions] tbody tr.clickable");
+  check("a pattern lists its sessions", (await pss.count()) >= 1 && /Ruby Kelly/.test(await page.textContent("[data-testid=pattern-sessions]")));
+  await pss.filter({ hasText: "Ruby Kelly" }).first().click();
+  await page.waitForSelector("main [data-testid=session-patterns] [data-pattern=device_code_phishing]", { timeout: 30000 });
+  check("a matched session opens with the pattern's evidence and the analyst names it",
+    /redeemed from a new IP/.test(await page.textContent("[data-pattern=device_code_phishing]")) && /Known pattern: Device-code phishing/.test(await page.textContent("main")));
+  await shot("patterns");
 
   // graph
   await tab("Identity graph");

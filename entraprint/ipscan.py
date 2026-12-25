@@ -158,6 +158,24 @@ def _ip_part(a: SessionAgg, ip: str) -> dict:
             "first": min((e.first for e in mine), default=a.start), "last": max((e.last for e in mine), default=a.end)}
 
 
+def _pattern_matcher(cfg: Config):
+    """The known-pattern library for the scan's own sessions (as patternrun.score_report: a broken
+    override file falls back to the built-in library)."""
+    from .patterns import Matcher, load_library
+    try:
+        defs = load_library(cfg)
+    except (OSError, ValueError):
+        defs = load_library(None)
+    return Matcher(defs, getattr(cfg, "pattern_min_score", 0.5), getattr(cfg, "pattern_top_k", 3))
+
+
+def _pattern_matches(matcher, a: SessionAgg, cfg: Config, profile, signals, audit: bool, cluster=None) -> list:
+    from .patterns import build_view
+    view = build_view(a, cfg, profile, signals or (), audit,
+                      {"cluster_identities": len((cluster or {}).get("identities") or ())})
+    return [m.to_dict() for m in matcher.match(view)]
+
+
 def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = None, cfg: Config | None = None,
          prog: Progress | None = None) -> dict:
     """The IP's profile and its sessions, each triaged; with ``state`` also scored against that
@@ -171,6 +189,10 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
     out = {"ip": ip, "compare": state is not None, "sessions_scanned": len(aggs),
            "profile": profile(signins, ip, cfg), "sessions": []}
     report = None
+    # every session from the IP is scored against the known-pattern library before the analyst
+    # triages it, so its verdict and reasons can name the pattern (as enrich's PRE step does for runs)
+    matcher = _pattern_matcher(cfg)
+    audit = any(a.audits or a.changed_before for a in sel)
     if state is not None:
         report = detect(sel, state, detail=True, prog=prog)
         by_id = {r["session_id"]: r for r in report.get("results", [])}
@@ -185,10 +207,12 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
             atype = "CLUSTER" if "CLUSTER" in r["types"] else "OUTLIER" if r["types"] else "IP"
             item.pop("vector", None)
             item.pop("neighbours", None)
+            item["patterns"] = _pattern_matches(matcher, a, cfg, state.profiles.get(a.entity), r["signals"], audit,
+                                                item.get("cluster"))
             out["sessions"].append({**_row(a, ip), "types": r["types"], "nn_score": r["nn_score"],
                                     "own_history_score": r["own_history_score"], "cluster": item.get("cluster"),
                                     "signals": r["signals"], "fingerprint": r["fingerprint"],
-                                    "analysis": heuristic_analysis(item, atype)})
+                                    "patterns": item["patterns"], "analysis": heuristic_analysis(item, atype)})
             prog.tick(i + 1)
     else:
         empty = ProfileStore()
@@ -199,9 +223,10 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
             item = {"session_id": fp.session_id, "entity": fp.entity, "display": fp.display, "kind": fp.kind,
                     "types": [], "nn_score": None, "signals": _signals(fp), "features": fp.features,
                     "privileged": fp.entity in {x.lower() for x in cfg.privileged} or fp.display in cfg.privileged}
+            item["patterns"] = _pattern_matches(matcher, a, cfg, None, item["signals"], audit)
             out["sessions"].append({**_row(a, ip), "types": [], "nn_score": None, "own_history_score": None,
                                     "cluster": None, "signals": item["signals"], "fingerprint": fp.text,
-                                    "analysis": heuristic_analysis(item, "IP")})
+                                    "patterns": item["patterns"], "analysis": heuristic_analysis(item, "IP")})
             prog.tick(i + 1)
     out["sessions"].sort(key=lambda s: (-s["analysis"]["risk_score"], s["start"]))
     worst = max((s["analysis"] for s in out["sessions"]), default=None,

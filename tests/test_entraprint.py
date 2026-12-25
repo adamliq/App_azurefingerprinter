@@ -1265,6 +1265,9 @@ def test_splunk_commands_match_cli(tmp_path):
     assert sorted(key(r["session_id"], r["types"].split("\n"), r["nn_score"], r["risk_score"], r["verdict"])
                   for r in rows) == sorted(key(a["session_id"], a["types"], a["nn_score"],
                                                a["analysis"]["risk_score"], a["analysis"]["verdict"]) for a in cli)
+    # the known-pattern library gives the alert rows the same top pattern as the CLI's report
+    top = {a["session_id"]: (a.get("patterns") or [{}])[0].get("id") or "" for a in cli}
+    assert all(r.get("top_pattern", "") == top[r["session_id"]] for r in rows) and any(top.values())
     assert len(rows) > 20 and out[0]["outlier_threshold"] == str(
         json.loads((tmp_path / "cli" / "config.json").read_text())["config"]["outlier_threshold"])
 
@@ -1277,6 +1280,9 @@ def test_splunk_commands_match_cli(tmp_path):
 
     # output=ui: one _run row, then every session; anomalies carry analysis, prompt and neighbours
     ui = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ui"], lraw, env)
+    blocks = {r["session_id"][3:]: json.loads(r["json"])["block"] for r in ui if r["session_id"].startswith("_x:")}
+    ui = [r for r in ui if not r["session_id"].startswith("_x:")]
+    assert blocks["patterns"]["scope"] == "sessions" and blocks["patterns"]["scored"] == len(ui) - 1
     run = json.loads(ui[0]["json"])
     assert ui[0]["session_id"] == "_run" and run["anomalies"] == len(cli) and run["sessions"] == len(ui) - 1
     sess = [json.loads(r["json"]) for r in ui[1:]]
@@ -1436,7 +1442,8 @@ def test_ipscan_with_and_without_baseline(tmp_path):
     assert head["compare"] and head["baseline"] == "default" and head["anomalies"] >= 1
     run = json.loads(rows[1]["json"])
     assert rows[1]["session_id"] == "_run" and run["ip"] == "192.0.2.140"
-    assert {r["session_id"] for r in rows[2:]} == {s["session_id"] for s in head["sessions"]}
+    assert {r["session_id"] for r in rows[2:] if not r["session_id"].startswith("_x:")} == \
+        {s["session_id"] for s in head["sessions"]}
     assert all(isinstance(s["nn_score"], float) for s in head["sessions"])
     assert "select" in {p["step"] for p in _progress(log[-1])}
 
@@ -1496,3 +1503,270 @@ def test_enrich_steps_blocks_and_state_ext(tmp_path):
     state.ext["demo"] = {"a": [1, 2]}
     state.save(tmp_path / "st")
     assert State.load(tmp_path / "st").ext == {"demo": {"a": [1, 2]}}
+
+
+# ---------------------------------------------------------------- known-pattern library (patterns.py)
+
+from entraprint import patterns as pt  # noqa: E402
+from entraprint.enrich import Context, finish  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def pattern_report(demo_data):
+    state, live_aggs, _, _ = demo_data
+    report = finish(detect(live_aggs, state, detail=True), Context(state.cfg, state, live_aggs))
+    return report, {r["session_id"]: r for r in report["results"]}
+
+
+def test_pattern_library_is_valid_data_and_round_trips():
+    from entraprint.catalogue import COVERAGE
+    lib = pt.LIBRARY
+    assert 18 <= len(lib) <= 28 and len({d.id for d in lib}) == len(lib)
+    assert {d.family for d in lib} == {"attack", "abuse", "benign"}
+    for d in lib:
+        assert pt.PatternDef.from_dict(json.loads(json.dumps(d.to_dict()))) == d
+        assert all(re.match(r"^T\d{4}(\.\d{3})? \S", m) for m in d.mitre), d.id
+        assert set(d.catalogue) <= set(COVERAGE), (d.id, set(d.catalogue) - set(COVERAGE))
+        assert d.family == "benign" or d.mitre, d.id
+    assert pt.library_version(lib) == pt.LIBRARY_VERSION and re.fullmatch(r"[0-9a-f]{12}", pt.LIBRARY_VERSION)
+    # every signal kind the fingerprint can emit is known to the library's validator
+    src = (Path(pt.__file__).parent / "fingerprint.py").read_text()
+    assert set(re.findall(r'Signal\("\w+", "(\w+)"', src)) == set(pt.SIGNAL_KINDS)
+    good = lib[0].to_dict()
+    for bad, msg in (({**good, "colour": "red"}, "unknown keys"), ({**good, "family": "evil"}, "family"),
+                     ({**good, "id": "Bad Id"}, "lower-case"), ({**good, "kinds": ["host"]}, "kinds"),
+                     ({**good, "require": [{"what": "f", "arg": "nope"}]}, "unknown pattern feature"),
+                     ({**good, "any_of": [{"what": "sig", "arg": "nope"}]}, "unknown signal kind"),
+                     ({**good, "support": [{"what": "f", "arg": "failures", "op": "~"}]}, "op"),
+                     ({**good, "require": [], "any_of": []}, "at least one")):
+        with pytest.raises(ValueError, match=msg):
+            pt.PatternDef.from_dict(bad)
+
+
+def test_pattern_file_overrides_and_extends(tmp_path, capsys):
+    own = {"id": "night_owl", "name": "Night owl", "family": "abuse", "kinds": ["user"],
+           "require": [{"what": "sig", "arg": "unusual_hour", "weight": 2}], "mitre": ["T1078.004 Valid Accounts"]}
+    spray = {**pt.LIBRARY[0].to_dict(), "note": "our own wording"}
+    f = tmp_path / "p.json"
+    f.write_text(json.dumps({"patterns": [spray, own]}))
+    defs = pt.load_library(Config(pattern_file=str(f)))
+    assert [d.id for d in defs][:1] == ["password_spray"] and defs[0].note == "our own wording"
+    assert defs[-1].id == "night_owl" and len(defs) == len(pt.LIBRARY) + 1
+    assert pt.library_version(defs) != pt.LIBRARY_VERSION
+    # the CLI lists the merged library; --json is the file format
+    assert main(["patterns", "list", "--json", "--patterns", str(f)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["version"] == pt.library_version(defs) and out["patterns"][-1]["id"] == "night_owl"
+    (tmp_path / "rt.json").write_text(json.dumps(out))
+    assert pt.read_pattern_file(tmp_path / "rt.json") == list(defs)
+    f.write_text(json.dumps([{**own, "family": "nope"}]))
+    with pytest.raises(ValueError, match="family"):
+        pt.load_library(Config(pattern_file=str(f)))
+
+
+def _agg(kind="user", **kw):
+    a = SessionAgg(session_id="x@1", entity="x", display="x", kind=kind, start=0.0, end=600.0, events=kw.pop("events", 10),
+                   truncated=0)
+    for k, v in kw.items():
+        setattr(a, k, v)
+    return a
+
+
+def test_patterns_match_hand_built_sessions():
+    cfg = Config()
+    m = pt.Matcher(pt.LIBRARY)
+
+    def top(agg, sigs, **extra):
+        v = pt.build_view(agg, cfg, None, [{"kind": k, "severity": s} for k, s in sigs.items()], extra=extra)
+        return [x.id for x in m.match(v)]
+    # MFA fatigue: push after push, then an approval from a new network
+    assert top(_agg(mfa_failures=7, edges=[]), {"mfa_fatigue": 3, "novel_network": 2})[0] == "mfa_fatigue"
+    # a privileged role assigned in an unusual session
+    roles = [{"activity": "Add member to role", "targets": ["Global Administrator"]}]
+    assert top(_agg(audits=roles), {"risky_change": 3, "novel_network": 2, "hosting_network": 2})[0] == "privileged_role_change"
+    # ... but not a harmless role, nor a PIM setting change (a configuration change, not an assignment)
+    for acts in ([{"activity": "Add member to role", "targets": ["Message Center Reader"]}],
+                 [{"activity": "Update role setting in PIM", "targets": ["Global Administrator"]}]):
+        assert "privileged_role_change" not in top(_agg(audits=acts), {"risky_change": 3, "novel_network": 2})
+        assert pt.build_view(_agg(audits=acts), cfg).feats["privileged_role_changes"] == 0
+    # assigning a user to an enterprise app is not a consent; an app permission grant to an SP is
+    f = pt.build_view(_agg(audits=[{"activity": "Add app role assignment grant to user", "targets": ["Payroll"]}]), cfg).feats
+    assert f["consents"] == 0
+    f = pt.build_view(_agg(audits=[{"activity": "Add app role assignment to service principal", "targets": ["x"]}]), cfg).feats
+    assert f["consents"] == 1
+    # brute force on one account, not a spray
+    assert top(_agg(events=40), {"failure_burst": 3, "machine_tempo": 2})[0] == "brute_force"
+    # a workload doing what it always does is benign, and a new credential takes it out of that pattern
+    assert "scheduled_workload" not in top(_agg("sp"), {})  # no history: no claim
+    v = pt.build_view(_agg("sp"), cfg, type("P", (), {"sessions": 20, "devices": set()})(), [])
+    assert [x.id for x in m.match(v)] == ["scheduled_workload"]
+    v = pt.build_view(_agg("sp"), cfg, type("P", (), {"sessions": 20, "devices": set()})(),
+                      [{"kind": "novel_credential", "severity": 3}])
+    assert "scheduled_workload" not in [x.id for x in m.match(v)]
+    # explanations fill in observed values; a match is bounded
+    pv = pt.build_view(_agg("probe", outcomes={f"u{i}": "wrong" for i in range(12)} | {"u0": "correct"}), cfg, None,
+                       [{"kind": "credential_validation", "severity": 3}])
+    x = m.match(pv)[0]
+    assert x.id == "password_spray" and "12 accounts tested" in x.because and "the password was right for 1 account(s)" in x.because
+    assert len(x.because) <= pt.MAX_BECAUSE and len(m.match(pv, keep_all=True)) >= len(m.match(pv)) >= 1
+    # what was missing reads as the threshold against the observed value, not as a contradiction
+    pv = pt.build_view(_agg("probe", outcomes={f"u{i}": "wrong" for i in range(8)}), cfg, None,
+                       [{"kind": "credential_validation", "severity": 3}])
+    sp = next(x for x in m.match(pv, keep_all=True) if x.id == "password_spray")
+    assert not any(t.startswith("not: ") for t in sp.missing)
+    assert all(re.search(r"needed|^no \w+ signal|present|not a ", t) for t in sp.missing), sp.missing
+
+
+def test_patterns_name_the_planted_scenarios(pattern_report):
+    report, res = pattern_report
+    by_entity: dict[str, list] = {}
+    for r in report["results"]:
+        by_entity.setdefault(r["entity"], []).append([p["id"] for p in r["patterns"]])
+
+    def has(entity, pid, first=False):
+        return any((ids[:1] if first else ids) == [pid] or (not first and pid in ids) for ids in by_entity[entity])
+    assert has(RUBY, "device_code_phishing", first=True)
+    assert has("mia.martin@contoso.com.au", "consent_phishing", first=True) and has(NOTETAKER, "consent_phishing")
+    assert has(GUEST, "guest_compromise", first=True)
+    assert has("probe:AS24940", "account_enumeration", first=True)
+    assert has("james.king@contoso.com.au", "ca_policy_gap", first=True)
+    assert has("sophie.davis@contoso.com.au", "ca_policy_gap", first=True)
+    assert has("isla.johnson@contoso.com.au", "adaptive_agent", first=True)
+    assert has("jane.citizen@contoso.com.au", "aitm_token_replay") and has(GRACE, "mass_destruction", first=True)
+    assert has(EMILY, "changed_then_used", first=True) and has(PAYROLL, "sp_credential_abuse", first=True)
+    assert all(has(u, "password_spray") for u in CLIENT_ID_SPRAYED)
+    assert sum(1 for r in report["results"] if r["patterns"] and r["patterns"][0]["id"] == "distributed_spray") == 12
+    # benign look-alikes and ordinary sessions: a benign pattern says why, no confident attack match
+    for u in ("sienna.baker@contoso.com.au", "max.murphy@contoso.com.au"):
+        assert has(u, "new_device_or_tool", first=True)
+    assert has("ben.nguyen@contoso.com.au", "traveller", first=True)
+    flagged = {a["session_id"] for a in report["anomalies"]}
+    quiet = [r for r in report["results"] if r["session_id"] not in flagged]
+    assert quiet and all(not any(p["family"] != "benign" and p["confidence"] == "high" for p in r["patterns"]) for r in quiet)
+    assert sum(1 for r in quiet if r["patterns"] and r["patterns"][0]["family"] == "benign") >= 0.8 * len(quiet)
+
+
+def test_pattern_block_and_page_rows(pattern_report, demo_data):
+    from entraprint import patternrun, uidata
+    report, res = pattern_report
+    b = report["blocks"]["patterns"]
+    assert b["version"] == pt.LIBRARY_VERSION and b["scope"] == "sessions" and b["scored"] == len(report["results"])
+    assert [p["id"] for p in b["patterns"]] == [d.id for d in pt.LIBRARY]
+    spray = next(p for p in b["patterns"] if p["id"] == "password_spray")
+    assert spray["sessions"] == len(spray["matches"]) + spray["matches_more"] >= spray["identities"] >= 14
+    assert all(len(r["patterns"]) <= 3 for r in report["results"])
+    # anomalies carry the same matches, and the page rows get them (ANOMALY_UI_KEYS) and the block
+    assert all(a["patterns"] == res[a["session_id"]]["patterns"] for a in report["anomalies"])
+    assert "patterns" in uidata.ANOMALY_UI_KEYS
+    json.dumps(b)  # JSON-ready
+    # bounded: a cap of 2 sessions per pattern is counted, never silent
+    state, live_aggs, _, _ = demo_data
+    old = patternrun.MAX_MATCHES
+    patternrun.MAX_MATCHES = 2
+    try:
+        b2 = patternrun.score_report({"anomalies": [], "results": [dict(r) for r in report["results"]]},
+                                     Context(state.cfg, state, live_aggs))
+    finally:
+        patternrun.MAX_MATCHES = old
+    s2 = next(p for p in b2["patterns"] if p["id"] == "password_spray")
+    assert len(s2["matches"]) == 2 and s2["matches_more"] == s2["sessions"] - 2
+    # an anomalies-only report (CLI detect without detail) scores the anomalies
+    lite = finish(detect(live_aggs, state), Context(state.cfg, state, live_aggs))
+    assert lite["blocks"]["patterns"]["scope"] == "anomalies" and all("patterns" in a for a in lite["anomalies"])
+    # a broken pattern file is reported in the block and the built-in library is used
+    cfg = replace(state.cfg, pattern_file="/nonexistent/patterns.json")
+    b3 = patternrun.score_report({"anomalies": [], "results": [dict(r) for r in report["results"][:5]]},
+                                 Context(cfg, state, live_aggs))
+    assert "not used" in b3["error"] and b3["version"] == pt.LIBRARY_VERSION
+
+
+def test_analyst_names_the_pattern_without_changing_verdicts(pattern_report):
+    from entraprint.analyst import heuristic_analysis
+    report, _ = pattern_report
+    named = 0
+    for a in report["anomalies"]:
+        atype = "CLUSTER" if "CLUSTER" in a["types"] else "OUTLIER"
+        plain = heuristic_analysis({**a, "patterns": []}, atype)
+        withp = a["analysis"]
+        assert (withp["risk_score"], withp["verdict"]) == (plain["risk_score"], plain["verdict"])
+        assert withp["risk_score"] == max(0, min(10, sum(f["score_modifier"] for f in withp["risk_factors"])))
+        if withp.get("pattern") and withp["pattern"]["family"] == "attack":
+            named += 1
+            top = next(p for p in a["patterns"] if p["family"] in ("attack", "abuse"))
+            assert top["id"] == withp["pattern"]["id"]
+            assert any(f["explanation"].startswith("Known pattern: ") for f in withp["risk_factors"])
+            assert {m.split(" ")[0] for m in top["mitre"]} <= {t.split(" ")[0] for t in withp["attack_techniques"]}
+    assert named >= 30
+
+
+def test_cli_detect_with_a_pattern_file(demo_data, tmp_path, capsys):
+    state, _, _, d = demo_data
+    state.save(tmp_path / "st")
+    own = {"id": "night_owl", "name": "Night owl", "family": "abuse", "kinds": ["user", "sp"],
+           "require": [{"what": "sig", "arg": "unusual_hour", "weight": 4}], "mitre": ["T1078.004 Valid Accounts"]}
+    f = tmp_path / "p.json"
+    f.write_text(json.dumps([own]))
+    assert main(["detect", str(d / "live.jsonl"), "--state", str(tmp_path / "st"), "--report", str(tmp_path / "r.json"),
+                 "--patterns", str(f)]) in (0, 2)
+    rep = json.loads((tmp_path / "r.json").read_text())
+    b = rep["blocks"]["patterns"]
+    assert b["custom"] == 1 and b["source"] == str(f.resolve()) and b["version"] != pt.LIBRARY_VERSION
+    assert any(p["id"] == "night_owl" for a in rep["anomalies"] for p in a["patterns"])
+    assert "pattern: " in capsys.readouterr().out
+    f.write_text("[{\"id\": 1}]")
+    with pytest.raises(ValueError):
+        main(["detect", str(d / "live.jsonl"), "--state", str(tmp_path / "st"), "--patterns", str(f)])
+
+
+def test_state_patterns_action_survives_a_missing_pattern_file(demo_data, tmp_path):
+    """entraprintstate action=patterns (the packaged command): a baseline whose pattern_file is gone
+    lists the built-in library with the error on every row, as the report step does."""
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    state, _, _, _ = demo_data
+    replace(state, cfg=replace(state.cfg, pattern_file="/nonexistent/p.json")).save(tmp_path / "state" / "b")
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state")}
+    rows = _chunked(root / "bin" / "entraprintstate.py", ["baseline=b", "action=patterns"], [], env)
+    assert len(rows) == len(pt.LIBRARY) and rows[0]["version"] == pt.LIBRARY_VERSION
+    assert all("/nonexistent/p.json" in r["error"] and not r.get("source") for r in rows)
+    assert pt.PatternDef.from_dict(json.loads(rows[0]["json"])) == pt.LIBRARY[0]
+
+
+def test_ipscan_sessions_are_pattern_scored(demo_data):
+    """The IP scan's own session list is scored before its analyst runs, with and without a baseline."""
+    from entraprint.engine import Records
+    from entraprint.ipscan import scan
+    from entraprint.parser import iter_records
+    state, _, _, d = demo_data
+    recs = Records()
+    recs.add(iter_records([d / "live.jsonl"]))
+    aggs = recs.aggs(state.cfg)
+    ip = next(e.ip for a in aggs if a.entity == RUBY for e in a.edges if e.successes)
+    for st in (state, None):
+        out = scan(aggs, recs.signins, ip, st, state.cfg)["scan"]
+        assert out["sessions"] and all("patterns" in s for s in out["sessions"])
+    out = scan(aggs, recs.signins, ip, state, state.cfg)["scan"]
+    ruby = [s for s in out["sessions"] if s["entity"] == RUBY]
+    assert any(s["patterns"] and s["analysis"].get("pattern") for s in ruby)
+
+
+def test_cli_detect_knows_auditlogs_were_in_the_run(tmp_path, demo_data):
+    """Audit events that join no session still mark the run as having AuditLogs (block.audit)."""
+    from entraprint.parser import iter_records
+    state, _, _, d = demo_data
+    state.save(tmp_path / "st")
+    recs = list(iter_records([d / "live.jsonl"]))
+    audit = next(r for r in recs if r.get("category") == "AuditLogs")
+    orphan = json.loads(json.dumps(audit))
+    orphan["properties"]["id"] = "orphan-1"
+    orphan["properties"]["initiatedBy"] = {"user": {"userPrincipalName": "nobody@elsewhere.example", "id": "0"}}
+    p = tmp_path / "logs.jsonl"
+    p.write_text("\n".join(json.dumps({"records": [r]}) for r in recs if r.get("category") != "AuditLogs")
+                 + "\n" + json.dumps({"records": [orphan]}) + "\n")
+    assert main(["detect", str(p), "--state", str(tmp_path / "st"), "--report", str(tmp_path / "r.json")]) in (0, 2)
+    b = json.loads((tmp_path / "r.json").read_text())["blocks"]["patterns"]
+    assert b["audit"] is True
+    # without the orphan, no AuditLogs at all
+    p.write_text("\n".join(json.dumps({"records": [r]}) for r in recs if r.get("category") != "AuditLogs") + "\n")
+    assert main(["detect", str(p), "--state", str(tmp_path / "st"), "--report", str(tmp_path / "r.json")]) in (0, 2)
+    assert json.loads((tmp_path / "r.json").read_text())["blocks"]["patterns"]["audit"] is False
