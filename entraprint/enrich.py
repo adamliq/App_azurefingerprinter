@@ -36,6 +36,7 @@ STEP_MODULES: tuple[str, ...] = (
     "cisa_report",
     "ipstats",
     "lookup",
+    "escontext",
 )
 
 

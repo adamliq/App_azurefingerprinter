@@ -1,0 +1,3 @@
+{"rule_name": "Access - Brute Force Access Behavior Detected", "urgency": "high", "event_id": "stub-0001@@notable@@0001", "src": "192.0.2.140", "dest": "login.microsoftonline.com", "status_label": "New", "status_end": "false", "owner": "unassigned"}
+{"rule_name": "Threat - Threat List Activity", "urgency": "medium", "event_id": "stub-0002@@notable@@0002", "src": "192.0.2.140", "status_label": "Closed", "status_end": "true", "owner": "someone_else"}
+{"rule_name": "Identity - Suspicious sign-in for a user", "urgency": "medium", "event_id": "stub-0003@@notable@@0003", "user": "jane.citizen@contoso.com.au", "status_label": "In Progress", "status_end": "false", "owner": "admin"}

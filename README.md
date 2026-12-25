@@ -261,7 +261,10 @@ None of them is flagged.
   * a search box in the page's header and an IP scan of up to 16 addresses and ranges (see
     [Search box and IP scan over ranges](#search-box-and-ip-scan-over-ranges));
   * an `entraprint_base` macro for your index and sourcetype;
-  * an overview dashboard.
+  * an overview dashboard;
+  * **Splunk ES context** (off by default): what Enterprise Security knows about the run's IPs
+    and users (notables, the risk index, threat matches, the `ip_intel` lookup), in the page;
+    only `ip_intel` can change a verdict, for one run ([below](#splunk-es-context)).
 
   It passes AppInspect, including the Splunk Cloud checks. `splunk/docker/test_app.sh` installs it in
   a fresh Splunk and tests it end to end ([results](splunk/docker/APP_RESULTS.md)).
@@ -436,6 +439,38 @@ entraprint ipscan sample_data/live.jsonl --ip 192.0.2.140 --ip 192.0.2.160/30 --
 In the demo, the Search tab works on any query; the IP scan tab answers the three scans the
 demo holds (`192.0.2.140, 192.0.2.160/30` and `192.0.2.140` with the baseline,
 `192.0.2.160/30` without), and Splunk runs any other.
+
+### Splunk ES context
+
+Inside Splunk the page can show, for the IPs and user identities of a run, what Enterprise
+Security already knows about them. It is off by default: turn it on in **Settings → Splunk ES
+context** and press **Check now** to see what your role can read. The app installs nothing and
+declares no dependency on ES.
+
+1. **Only threat intel is scored.** In feed mode (the default once it is on), **Analyse** first
+   lists the collected window's IPs (`| entraprintstate action=ips`), looks them up in the ES
+   `ip_intel` lookup, and passes the entries that pass the guard to `| entraprintstate
+   action=detect threat_ips="…"`. They join the baseline's threat-intelligence list for that run
+   only (the `threat_intel_ip` signal, SIN-010) and are never saved; a run that learns gets no
+   feed. Notables, the risk index and threat matches are display only.
+2. **The guard.** An entry must be global, enabled and weigh at least the minimum (1); an exact
+   listing must equal an address of the window, a range must be at least /16 (IPv6 /32) and may
+   cover at most max(16, 5 %) of the window's addresses; if the ranges together would cover more
+   than max(64, 10 %), or the range list was cut, no range is fed. At most 1000 entries a run.
+3. **What is shown.** An *ES context* column in Anomalies, and a *Splunk ES context* panel in the
+   session detail and the IP scan: notables (rule, urgency, open, closed or unknown, owner as
+   *unassigned*, *you* or *assigned*, never a name, an Incident Review link), ES risk, threat
+   matches and `ip_intel` entries. A source your role cannot read shows "not available" with the
+   reason, never 0. The static demo shows that state for every source.
+4. **What is searched.** The run's IPs and users, the anomalous ones first (at most 500 IPs and
+   250 users in the run's scope, `report.blocks.escontext`; the page's limits default to 250 and
+   100), over the look-back (90 days), in chunks, as you: the values appear in your search history
+   and `_audit`. The notable search uses the `notable` macro when it resolves to `index=notable`
+   (so the review status and owner are known), else `index=notable` directly. Only validated
+   addresses and user principal names are written into SPL. No other host is contacted.
+
+`entraprintdetect threat_ips="a,b,c/24"` takes the same run-scoped list in a search. The
+section "Splunk ES context" of DESIGN.md has the design.
 
 ## Tests
 

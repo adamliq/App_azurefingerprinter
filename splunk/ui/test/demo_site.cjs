@@ -34,6 +34,19 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.locator(".fp-table tbody tr.clickable").first().click();
   await page.waitForSelector("text=Triage (heuristic)");
   check("anomaly detail", /Same identity/.test(await page.textContent("main")));
+  {
+    // Splunk ES context: the demo has no Splunk, so the session panel says so for every source
+    const es = page.locator("[data-testid=es-ctx-demo]");
+    await es.waitFor({ timeout: 10000 });
+    const states = await es.locator("[data-es-source]").evaluateAll((ls) => ls.map((l) => `${l.dataset.esSource}:${l.dataset.status}`));
+    const txt = await es.textContent();
+    check("ES context in the session panel: not available in the demo", states.length === 4 && states.every((x) => x.endsWith(":not_available"))
+      && /not available in the demo/.test(txt) && !/\b0 notables\b/.test(txt), states.join(", "));
+    check("no ES context column in the demo", !(await page.locator(".fp-table th", { hasText: "ES context" }).count()));
+    await es.scrollIntoViewIfNeeded();
+    await page.locator(".fp-tile, .fp-sig").first().count();
+    await page.screenshot({ path: path.join(OUT, "es-context-panel.png"), clip: await es.boundingBox().then((b) => ({ x: Math.max(0, b.x - 12), y: Math.max(0, b.y - 12), width: b.width + 24, height: b.height + 24 })) });
+  }
   await shot("anomalies");
   const nb = page.locator(".fp-nb .fp-link").first();
   const id = await nb.textContent();
@@ -358,6 +371,20 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       t.replace(/\s+/g, " ").slice(0, 160));
     await card.scrollIntoViewIfNeeded();
     await shot("settings-cisa");
+  }
+  {
+    const card = page.locator("[data-testid=es-settings]");
+    await card.waitFor({ timeout: 10000 });
+    const t = await card.textContent();
+    check("ES context settings card: not available in the demo, everything off", /not available in the demo/.test(t)
+      && !(await page.isChecked("[data-testid=es-enabled]")) && await page.isDisabled("[data-testid=es-enabled]") && !(await card.locator("[data-testid=es-save]").count()), t.slice(0, 80));
+    await card.scrollIntoViewIfNeeded();
+    await shot("es-settings");
+    await page.click("button[title='Toggle light/dark']");
+    await page.waitForTimeout(300);
+    await shot("es-settings-dark");
+    await page.click("button[title='Toggle light/dark']");
+    await page.evaluate(() => window.scrollTo(0, 0));
   }
   await shot("settings");
   await page.click("button[title='Toggle light/dark']");

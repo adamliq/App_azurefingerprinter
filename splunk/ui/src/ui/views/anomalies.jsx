@@ -4,6 +4,7 @@ import { Card, Empty, DataTable, Seg, TypeBadges, Verdict, Risk, SessionPanel, F
 import { fmtScore, fmtTime, fmtNum, download } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { CisaBadge, cisaMatch, cisaRunText } from "../cisa.jsx";
+import { ContextPanel, EsCell, FeedLine, esSortKey, sessionValues } from "../escontext.jsx";
 
 export function AnomaliesView() {
   const { engine, env, run, status, focus, setFocus, toast, showGraph, openPattern, setTab } = useContext(Ctx);
@@ -15,6 +16,14 @@ export function AnomaliesView() {
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
   const selected = focus.session;
+  // Splunk ES context of the run's scope (off by default): the "ES context" column
+  const [esCtx, setEsCtx] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    setEsCtx(null);
+    if (run) engine.call("runContext").then((c) => alive && setEsCtx(c), (e) => { if (alive) { setEsCtx(null); toast(`ES context: ${e.message}`, "warn"); } });
+    return () => { alive = false; };
+  }, [run?.at]);
 
   useEffect(() => {
     if (!selected) { setDetail(null); return; }
@@ -69,6 +78,7 @@ export function AnomaliesView() {
         </>
       );
     } },
+    ...(esCtx?.enabled ? [{ key: "es", label: "ES context", sort: (r) => esSortKey(esCtx, r), render: (r) => <EsCell ctx={esCtx} row={r} /> }] : []),
   ];
 
   return (
@@ -94,12 +104,16 @@ export function AnomaliesView() {
           {run.x?.cisa && <span data-cisa-run>{cisaRunText(run.x.cisa)}. </span>}
           Thresholds for this run: OUTLIER &lt; {run.thresholds.outlier}, CLUSTER ≥ {run.thresholds.cluster}
           {status.cfg && (run.thresholds.outlier !== status.cfg.outlier_threshold || run.thresholds.cluster !== status.cfg.cluster_threshold) && ` - the baseline's thresholds are ${status.cfg.outlier_threshold} / ${status.cfg.cluster_threshold}; run detection again on Data & baseline to use them.`}
+          <FeedLine feed={run.esFeed} block={run.x?.escontext} />
+          {esCtx?.cut?.invalid_users ? <span class="fp-small fp-muted" data-testid="es-invalid-users"> ES context: {esCtx.cut.invalid_users} user{esCtx.cut.invalid_users === 1 ? "" : "s"} not looked up (not a user principal name the page can search for).</span> : null}
         </p>
       </Card>
       <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
         {loading && !detail ? <div class="fp-muted">Loading…</div> : (
           <SessionPanel detail={detail} cisaTable={run.x?.cisa?.table} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
-                        onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))} onPattern={openPattern} />
+                        onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))} onPattern={openPattern}>
+            {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}
+          </SessionPanel>
         )}
       </Card>
     </div>

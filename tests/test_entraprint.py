@@ -2210,3 +2210,119 @@ def test_lookup_step_indexes_each_session(tmp_path):
     rows = list(ui_rows(report, recs, 0, "default"))
     assert any(r["session_id"] == "_x:lookup" for r in rows)
     assert all("lookup" in json.loads(r["json"]) for r in rows if not r["session_id"].startswith("_"))
+
+
+# ---- Splunk ES context (escontext.py): the lookup scope and the run-scoped ip_intel feed
+
+def test_escontext_feed_validation():
+    """threat_ips= entries are canonical, global, IPv4 at least /16, IPv6 at least /32, and at
+    most FEED_MAX: anything else is refused with its reason, never cut or fixed silently."""
+    from entraprint import escontext as E
+    assert E.parse_feed(" 198.51.100.7, 203.0.113.0/24;2001:DB8::1 198.51.100.7 ") == [
+        "198.51.100.7", "203.0.113.0/24", "2001:db8::1"]
+    assert E.parse_feed("192.0.2.9/32") == ["192.0.2.9"] and E.parse_feed(None) == [] and E.parse_feed("") == []
+    for bad, why in [("10.1.2.3", "not a global"), ("192.168.0.0/16", "not a global"), ("8.0.0.0/8", "wider than /16"),
+                     ("2001::/16", "wider than /32"), ("198.51.100.1/24", "not an IP"), ("1.2.3", "not an IP"),
+                     ('1.2.3.4" OR index=*', "not an IP"), ("fe80::1", "not a global"), ("100.64.0.0/16", "not a global")]:
+        with pytest.raises(ValueError, match=why):
+            E.parse_feed(bad)
+    with pytest.raises(ValueError, match="at most 1000"):
+        E.parse_feed(",".join(f"198.51.{i // 250}.{i % 250 + 1}" for i in range(1001)))
+    assert E.run_threat_ips(["203.0.113.0/24"], ["198.51.100.7", "203.0.113.0/24"]) == ["203.0.113.0/24", "198.51.100.7"]
+
+
+def test_escontext_scope_is_ordered_and_bounded():
+    from entraprint import escontext as E
+    rows = [{"session_id": "a", "entity": "a@x.com", "kind": "user", "types": [], "risk": 0},
+            {"session_id": "b", "entity": "b@x.com", "kind": "user", "types": ["OUTLIER"], "risk": 7},
+            {"session_id": "c", "entity": "probe:AS1", "kind": "probe", "types": ["OUTLIER"], "risk": 9},
+            {"session_id": "d", "entity": "sp:1", "kind": "sp", "types": [], "risk": 0}]
+    ips = {"a": ["198.51.100.1", "10.0.0.1"], "b": ["198.51.100.2", "198.51.100.1"], "c": ["203.0.113.5"],
+           "d": ["2001:db8::1"]}
+    s = E.scope(rows, ips, max_ips=3, max_users=1)
+    assert s["ips"] == ["203.0.113.5", "198.51.100.1", "198.51.100.2"]  # anomalous, then risk, sessions, value
+    assert (s["ips_total"], s["ips_cut"], s["anomalous_ips"]) == (4, 1, 3)  # 10.0.0.1 is never looked up
+    assert s["users"] == ["b@x.com"] and (s["users_total"], s["users_cut"]) == (2, 1)  # probes and apps are not users
+
+
+def test_escontext_block_and_run_scoped_feed(tmp_path):
+    """The POST step puts the scope in report.blocks.escontext; a feed entry gives the sessions
+    that used it the threat_intel_ip signal and es_ti, and is recorded with its sha256."""
+    from entraprint import enrich
+    from entraprint import escontext as E
+    from entraprint.engine import Records, build_baseline, detect
+    from entraprint.parser import iter_records
+    bfile, lfile = generate(tmp_path / "s", seed=7)
+    base, live = Records(), Records()
+    base.add(iter_records([bfile]))
+    live.add(iter_records([lfile]))
+    cfg = Config()
+    state = build_baseline(base.aggs(cfg), cfg)
+    aggs = live.aggs(cfg)
+    r = enrich.finish(detect(aggs, state, detail=True), enrich.Context(cfg, state, aggs, live.signins))
+    blk = r["blocks"]["escontext"]
+    assert blk["version"] == 1 and blk["feed"] == {"entries": 0, "sha256": None, "static_entries": 0,
+                                                   "hit_ips": [], "hit_ips_cut": 0, "hit_sessions": 0}
+    sc = blk["scope"]
+    assert sc["ips"] and sc["users"] and sc["ips_cut"] == 0 and sc["anomalous_ips"] <= len(sc["ips"])
+    assert all(E.is_global(__import__("ipaddress").ip_address(x)) for x in sc["ips"])
+    anomalous = {a["entity"] for a in r["anomalies"]}
+    assert set(sc["users"][:sc["anomalous_users"]]) <= anomalous
+    json.dumps(blk)  # JSON-ready
+
+    clean = next(x for x in r["results"] if not x["types"] and x["kind"] == "user")
+    ip = sorted({e["ip"] for e in clean["edges"]})[0]
+    cfg2 = Config()
+    feed = E.parse_feed(ip)
+    cfg2.threat_ips = E.run_threat_ips([], feed)
+    state.cfg = cfg2
+    aggs = live.aggs(cfg2)
+    r2 = enrich.finish(detect(aggs, state, detail=True),
+                       enrich.Context(cfg2, state, aggs, live.signins, data={"ti_feed": feed, "ti_static": 0}))
+    f = r2["blocks"]["escontext"]["feed"]
+    assert f["entries"] == 1 and f["sha256"] == E.feed_sha256(feed) and f["hit_ips"] == [ip] and f["hit_sessions"] >= 1
+    x = next(y for y in r2["results"] if y["session_id"] == clean["session_id"])
+    assert x["es_ti"] == [ip] and "threat_intel_ip" in [s["kind"] for s in x["signals"]]
+    assert sum(1 for y in r2["results"] if y.get("es_ti")) == f["hit_sessions"]
+
+
+def test_escontext_commands_threat_ips_and_ips(tmp_path):
+    """entraprintstate action=ips lists the collected IPs; action=detect threat_ips= feeds one run
+    only (the baseline's config is unchanged); learn=t with a feed and a bad entry are refused;
+    entraprintdetect threat_ips= gives the same anomalies as action=detect."""
+    from entraprint.parser import iter_records
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    base, live = generate(tmp_path, seed=7)
+    nonp = tmp_path / "nonp"
+    nonp.mkdir()
+    (nonp / "numpy.py").write_text("raise ImportError('no numpy, as in Splunk')\n")
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state"), "PYTHONPATH": str(nonp)}
+    bin_ = root / "bin"
+    braw = [json.dumps(r) for r in iter_records([base])][::-1]
+    lraw = [json.dumps(r) for r in iter_records([live])][::-1]
+    st = lambda *a: _chunked(bin_ / "entraprintstate.py", ["baseline=es", *a], [], env)  # noqa: E731
+    _chunked(bin_ / "entraprintcollect.py", ["purpose=baseline", "baseline=es"], braw, env, chunk=4000)
+    st("action=build")
+    _chunked(bin_ / "entraprintcollect.py", ["purpose=live", "baseline=es"], lraw, env, chunk=4000)
+    ips = json.loads(st("action=ips")[0]["json"])
+    assert ips["total"] == len(ips["ips"]) and ips["cut"] == 0 and ips["ips"][0][1] >= ips["ips"][-1][1]
+    plain = st("action=detect")
+    blk = lambda rows: json.loads(next(r for r in rows if r["session_id"] == "_x:escontext")["json"])["block"]  # noqa: E731
+    sess = lambda rows: {j["session_id"]: j for j in (json.loads(r["json"]) for r in rows[1:]  # noqa: E731
+                                                       if not r["session_id"].startswith("_x:"))}
+    clean = next(j for j in sess(plain).values() if not j["types"] and j["kind"] == "user")
+    ip = sorted({e["ip"] for e in clean["edges"]})[0]
+    fed = st("action=detect", f"threat_ips={ip},203.0.113.0/24")
+    f = blk(fed)["feed"]
+    assert f["entries"] == 2 and ip in f["hit_ips"] and ip in sess(fed)[clean["session_id"]]["es_ti"]
+    assert "threat_intel_ip" in [s["kind"] for s in sess(fed)[clean["session_id"]]["signals"]]
+    assert json.loads(st("action=info")[0]["json"])["cfg"]["threat_ips"] == []  # never saved
+    assert "es_ti" not in sess(st("action=detect"))[clean["session_id"]]       # the next run has no feed
+    with pytest.raises(AssertionError, match="cannot be combined with learn"):
+        st("action=detect", "learn=t", f"threat_ips={ip}")
+    with pytest.raises(AssertionError, match="not a global address"):
+        st("action=detect", "threat_ips=10.0.0.1")
+    one = _chunked(bin_ / "entraprintdetect.py", ["baseline=es", "output=ui", f"threat_ips={ip},203.0.113.0/24"], lraw, env)
+    key = lambda rows: sorted((k, j["types"] and j["analysis"]["risk_score"]) for k, j in sess(rows).items())  # noqa: E731
+    assert key(one) == key(fed) and blk(one)["feed"] == f

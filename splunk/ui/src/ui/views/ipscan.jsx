@@ -9,6 +9,7 @@ import { IpTimelapse } from "../iptl.jsx";
 import { TargetBanner } from "../searchbox.jsx";
 import { errorText, inCidr, normIp, parseCidr, parseTargets, splitItems } from "../../app/target.js";
 import { targetText } from "../../app/engine.js";
+import { ContextPanel } from "../escontext.jsx";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe" };
 const kindsText = (k) => Object.entries(k || {}).map(([x, n]) => `${fmtNum(n)} ${KIND[x] || x}`).join(", ") || "–";
@@ -140,6 +141,8 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
           <CisaIp cisa={p.cisa} />
           <dt>Signals</dt><dd>{Object.entries(scan.signal_sessions || {}).slice(0, 12).map(([k, n]) => `${sigLabel(k)} (${fmtNum(n)})`).join(", ") || "none"}</dd>
         </dl>
+        {/* several targets: the addresses seen (the riskiest listed), not the typed label */}
+        <ContextPanel ips={many ? (scan.addresses || []).map((x) => x.ip) : [scan.ip]} title={`Splunk ES context of ${many ? "these addresses" : scan.ip}`} />
       </Card>
       {many && <TargetBreakdown scan={scan} />}
       <Card title={<>Time lapse of <span class="fp-mono">{scan.ip}</span></>} sub="The IP's sign-ins by outcome, bucket by bucket, with its sessions: the same time lapse as its Threat IPs row.">

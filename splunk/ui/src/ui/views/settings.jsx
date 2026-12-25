@@ -3,6 +3,7 @@ import { Fragment } from "preact";
 import { Ctx } from "../app.jsx";
 import { Card } from "../components.jsx";
 import { CisaRulesCard } from "../cisa.jsx";
+import { EsContextSettings } from "../escontext.jsx";
 
 // [key, label, help] - the baseline's configuration (entraprint/config.py), shown read-only:
 // the baseline is built with it, and a change means rebuilding with the CLI or a new release.
@@ -97,6 +98,8 @@ export function SettingsView() {
           }}>Save to the baseline</button>
         </div> : <p class="fp-muted fp-small">No baseline yet.</p>}
       </Card>
+
+      <EsContextSettings />
 
       {cfg && GROUPS.map(([title, sub, fields]) => (
         <Card key={title} title={title} sub={sub}>

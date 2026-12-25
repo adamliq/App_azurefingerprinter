@@ -1,0 +1,5 @@
+# ES exports these objects globally. Read is limited to admin, power and user, so a role with no
+# imported roles sees no ES object at all (every source "not available").
+[]
+access = read : [ admin, power, user ], write : [ admin ]
+export = system
