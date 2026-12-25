@@ -256,8 +256,9 @@ None of them is flagged.
     vector store, light and dark) on those commands, so the baseline stays on the search head.
     It is used the same way: Search Splunk, then Build baseline (or Append); Search Splunk,
     then Analyse (or Re-score, or fold the clean sessions into the baseline). An IP scan tab
-    looks at one IP address, with or without the baseline (`entraprintipscan`; on files,
-    `entraprint ipscan LOG... --ip X [--state DIR]`), and the identity graph has filters and
+    looks at one address, or up to 16 addresses and CIDR ranges, with or without the baseline
+    (`entraprintipscan`; on files, `entraprint ipscan LOG... --ip X [--ip Y/24 ...] [--state DIR]`),
+    and the identity graph has filters and
     exports as a high-definition PNG or JPEG. A Threat IPs tab ranks every client IP of the
     run, with its metrics and a time lapse (see [Threat IPs](#threat-ips) below), and a Campaigns
     tab groups the run's suspicious sessions into campaigns with their kill chain from sign-ins
@@ -273,7 +274,8 @@ None of them is flagged.
     only `ip_intel` can change a verdict, for one run ([below](#splunk-es-context)).
   * identity graph **Dim mode, presets, a filters panel and a Table view**: filtered-out nodes are
     hidden or greyed in place, one-click presets (Likely malicious, Suspicious or worse, Anomalous,
-    CLUSTER members, Failed sign-ins, Workload identities), per-option counts, and a table of the
+    CLUSTER members, Failed sign-ins, Workload identities, Campaign members, Intent: attack, Known
+    pattern matched), per-option counts, and a table of the
     shown nodes or links with CSV download ([below](#identity-graph-dim-presets-and-table-view)).
 
   It passes AppInspect, including the Splunk Cloud checks. `splunk/docker/test_app.sh` installs it in
@@ -303,6 +305,10 @@ None of them is flagged.
   `baseline` accept that file in place of raw logs. It holds no sign-in records, so a `detect`
   on it has no Threat IPs (it says so) and links only the audit events joined to sessions into
   campaigns: run `detect` on the raw logs for those.
+* A run's enrich steps (CISA, known patterns, classes, Threat IPs, campaigns, archetypes, ES
+  context) are isolated: one that fails loses only its own report block, and
+  `blocks.step_errors` names the step and the error, so the rest of the run still arrives.
+  `ENTRAPRINT_STRICT_STEPS=1` raises the error instead (the test suite sets it).
 * `--no-cisa` (for `baseline` and `detect`) turns off CISA ARTEX indicator matching;
   `entraprint cisa check|list|show ID|test FILE...` checks the vendored rule and the compiled table.
 * **Export and import** on the page's Data tab: the open run as Report JSON, Results JSONL or
@@ -338,9 +344,12 @@ the rule's sha256 and that a recompile gives the same table, byte for byte.
   address that is not shared egress). Strong and medium sessions get the `cisa_ioc` signal at
   severity 3 or 2 and the **CISA** anomaly type; a weak hit is a severity-1 signal that never
   makes an anomaly on its own and does not move the session's fingerprint.
-* The analyst cites it: a risk factor (+4 strong, +2 medium), ATT&CK techniques, and actions
+* The analyst cites it: a risk factor (+4 strong; a medium hit +2 when another signal of the
+  session corroborates it, else +1; a listed sign-in address +2), ATT&CK techniques, and actions
   (rule out an authorized ARTEX test, revoke the sessions, block the address, hunt the same ids
-  across the tenant). The report has a
+  across the tenant). A weak or medium match with no behavioural signal to corroborate it (an
+  address-only or low-confidence hit) caps the session at suspicious (6/10), so a listed address
+  alone never makes a session likely malicious. The report has a
   `cisa` block (the table's tag and digest; hits by strength, category and indicator; the
   sessions, IPs and identities) and each session a `cisa` block; the IP scan's profile and findings
   include the address's hits.
@@ -355,7 +364,8 @@ the rule's sha256 and that a recompile gives the same table, byte for byte.
 ### Known patterns
 
 PLoB says a session is *different*; the known-pattern library says *what it is*. Every session of
-a run, flagged or not, is matched against 28 patterns written as data
+a page run (the page's Analyse, `entraprintdetect output=ui`, `entraprint detect --ui-report`),
+flagged or not, is matched against 28 patterns written as data
 ([`entraprint/patterns.py`](entraprint/patterns.py)): 23 attack and abuse patterns (password spray,
 spray over residential proxies, brute force, account enumeration, leaked workload secrets, MFA
 fatigue, AiTM / token replay, impossible travel, device-code phishing, consent phishing,
@@ -373,7 +383,7 @@ with a confidence (low, medium, high) and the evidence lines (`because`, `agains
 The heuristic analyst names the top attack pattern and adds its ATT&CK techniques; it does not
 change the risk score. On the demo tenant the planted scenarios get their own pattern (Ruby:
 device-code phishing; Mia and the MeetingMind app: consent phishing; the 12 residential sources:
-spray over residential proxies). 65 of the 70 anomalies match an attack or abuse pattern, and 54
+spray over residential proxies). 66 of the 72 anomalies match an attack or abuse pattern, and 54
 of the 57 sessions nobody flagged match a benign one.
 
 ```bash
@@ -385,9 +395,13 @@ entraprint baseline logs/ --state state --patterns patterns.json      # saved wi
 
 A pattern file is a JSON list of patterns (or `{"patterns": [...]}`, as `--json` writes it). A
 pattern with an id already in the library replaces it; a new id is added. Every field is
-validated, and the report records the library version (a hash of its definitions). The report's
+validated (a bad or missing file stops `detect`, `baseline` or `patterns list` with a message,
+not a traceback), and the report records the library version (a hash of its definitions). The report's
 `blocks.patterns` counts, per pattern, the sessions, identities and anomalies it matched and lists
-the best 100 sessions. In Splunk, `entraprintdetect` rows carry `top_pattern` and `patterns`,
+the best 100 sessions. Its `scope` says which sessions were scored: `sessions` (every session:
+`--ui-report`, `output=ui`, the page) or `anomalies` (only the anomalies: the JSON report of a
+plain `entraprint detect --report`, and `entraprintdetect output=alert`), so a CLI report's
+counts are anomaly-only unless `--ui-report` is given in the same run. In Splunk, `entraprintdetect` rows carry `top_pattern` and `patterns`,
 `| entraprintstate action=patterns` lists the library a baseline uses, and the page has a
 **Patterns** tab.
 
@@ -399,8 +413,8 @@ it got*, on two separate axes:
 | intent | | outcome | |
 |---|---|---|---|
 | `attack` | someone else using or trying the identity | `attempted` | sign-ins failed (bad password, unknown account), none succeeded |
-| `abuse` | the identity's own holder misusing it (bulk deletes, weakened settings, a dormant or break-glass account) | `blocked` | stopped by a control: lockout (50053), disabled account (50057), Conditional Access (53000-53004), MFA denied (500121) |
-| `automation` | a workload or a script doing its job | `partial` | the password was right but no token: MFA prompted (50072, 50074, 50076, 50079) or another interrupt that only follows a right password (50055, 50125, 50140, 50158, 50199), or a password the engine saw confirmed |
+| `abuse` | the identity's own holder misusing it (bulk deletes, weakened settings, a dormant or break-glass account) | `blocked` | stopped by a control: lockout (50053), disabled account (50057), Conditional Access (53000-53004), MFA denied (500121), with no password confirmed |
+| `automation` | a workload or a script doing its job | `partial` | the password was right but no token: MFA prompted (50072, 50074, 50076, 50079) or another interrupt that only follows a right password (50055, 50125, 50140, 50158, 50199), or a password the engine saw confirmed, even when a control then blocked it (rule `o_blocked_confirmed`: reset that password) |
 | `benign_unusual` | new or odd, flagged or not, with nothing pointing to an attacker (travel, a new device) | `succeeded` | a token was issued |
 | `benign` | ordinary | `acted` | succeeded, then made changes in AuditLogs that succeeded (only denied changes: `succeeded`) |
 
@@ -410,12 +424,16 @@ holds. A rule tests the session's signals, features, error codes, known patterns
 anomaly types, its CISA strength and the triage verdict; it carries a confidence and a sentence
 that names the evidence. Each session keeps `class`: `{intent, outcome, rule, why, confidence}`
 (the rule ids of both axes, one sentence per axis, the lower of the two confidences). The report's
-`blocks.classes` holds the intent × outcome matrix for all sessions and for the anomalies, and per
-cell the counts and up to 200 session ids, anomalies first. An IP scan classifies its sessions too.
+`blocks.classes` holds the intent × outcome matrix for the sessions classified and for the
+anomalies, and per cell the counts and up to 200 session ids, anomalies first. As for patterns,
+its `scope` is `sessions` for a page run (`--ui-report`, `output=ui`, the page) and `anomalies`
+for a plain `detect --report` or `output=alert`, whose "all sessions" matrix then holds only the
+anomalies. An IP scan classifies its sessions too.
 The class never changes a verdict, a risk score or an anomaly type.
 
-On the demo tenant the spray probes are attack / attempted or blocked, the user whose password the
-spray guessed is attack / partial (stopped by MFA), the device-code, consent-phishing and AiTM
+On the demo tenant the spray probes are attack / attempted, or attack / partial when they found a
+right password (the probe whose correct password Conditional Access then blocked included), the
+user whose password the spray guessed is attack / partial (stopped by MFA), the device-code, consent-phishing and AiTM
 victims are attack / acted, the leaked workload secret refused first is attack / succeeded, the
 scheduled workload identities (managed identities and service principals) are automation / succeeded, and the travelling and new-device users
 are benign_unusual.
@@ -458,21 +476,29 @@ its block is `{"available": false}`.
   blocked it (50053 lockout, 50057 disabled, 53003 and the other Conditional Access blocks; time
   to block), and the successful sign-ins after a block by an identity that was itself blocked
   (an Entra block refuses one identity's sign-in, not the IP; the IP-wide count is kept too).
+  The totals also count the blocks that came after a right password (`blocked_after_password`,
+  and `malicious_blocked_after_password` for likely-malicious IPs): Conditional Access stopped
+  those sign-ins, but the password is known and should be reset. An MFA denial stays an `mfa`
+  failure, and the `blocked` counts keep the same codes as before, so they compare over time.
 * **Time lapse:** each listed IP's sign-ins by outcome and error class, per bucket of 1 minute
   to 1 day (at most 400 buckets), with the sessions active and the anomalous ones starting.
 
 The window has totals, per-hour or per-day series, and the change between its halves (or, for
-a window over a day and a half, the last 24 hours and the 24 before them). The rows are every anomalous IP plus the `Config.ips_top` (200)
-busiest others; the rest are summed as *other*.
+a window over a day and a half, the last 24 hours and the 24 before them). The rows are every
+anomalous IP (up to 2,000) plus the `Config.ips_top` (200) busiest others; the rest are summed as
+*other*. An IPv4-mapped IPv6 address (`::ffff:192.0.2.7`) is the IPv4 address, here and in the
+IP scan, the search box and ES context.
 
 * CLI: `entraprint detect` prints the top threat IPs; the block is in the JSON report.
-* Splunk: `entraprintdetect output=ips [min_risk=N]` returns one row per IP (flat fields plus
-  the whole row in `json`).
+* Splunk: `entraprintdetect output=ips [min_risk=N] [recent=SECONDS]` returns one row per IP (flat
+  fields plus the whole row in `json`); `recent=` keeps the IPs whose last sign-in is that recent,
+  as it keeps recent sessions for `output=alert` and recent campaigns for `output=campaigns`.
 * Page: the **Threat IPs** tab, after Anomalies. Tiles, series charts and a sortable,
   filterable table of the IPs; a row opens a drawer with the IP's metrics and its time lapse
   (chart with a cursor, Play, Step, a scrubber, bucket size, a table view and a CSV download),
-  and buttons **Scan this IP** (the IP scan tab, pre-filled) and **Show in graph** (the graph's
-  text filter). The IP scan result shows the same time lapse.
+  and buttons **Scan this IP** (the IP scan tab, pre-filled) and **Show in graph** (the graph on
+  all identities, filtered to that address: a whole address in the graph's text filter matches
+  that address only). The IP scan result shows the same time lapse.
 
 ### Campaigns
 
@@ -496,7 +522,9 @@ by shared evidence, and builds each campaign's **kill chain** from its sign-ins 
   accounts, a successful sign-in from the campaign's IPs), Credential access (MFA fatigue,
   token replay, a confirmed password), Persistence (AuditLogs: app credentials and owners, MFA
   methods, devices, consents, federation, created accounts, password resets), Privilege escalation (AuditLogs:
-  a role assignment, only for a privileged role: `catalogue.privileged_role`), Defense
+  a role assignment, only for a privileged role: `catalogue.privileged_role`, which knows the
+  built-in roles Microsoft labels privileged by name or role template id; a PIM activation, an
+  eligible admin using a role, is no assignment and counts as valid-account use, T1078.004), Defense
   evasion (Conditional Access and authentication-method changes, CA gap hunting, disabling an
   account the campaign created), Lateral movement / collection (sensitive resources reached,
   an app used after its credentials changed) and Impact (deletions, disabled accounts, bulk
@@ -545,15 +573,22 @@ There are two ways to ask "what do we know about this address?":
   in a range and, for an address, the sessions of the same /24 (/64). From there a session
   opens in the session panel, **Show in graph** opens the identity graph filtered on the
   address, **Raw events in Search** opens the raw events in Splunk Search, and **Scan this
-  IP** opens the IP scan tab with the address filled in. The last query is kept in the URL
-  (`#search?q=…`).
+  IP** opens the IP scan tab with the address filled in. Each session row shows its type, CISA
+  strength and two-axis class, and its best known pattern under the verdict, as on Anomalies; the
+  *Identities* tile counts real identities and the probes (sign-in attempts for names that do
+  not exist) apart, as Campaigns and Threat IPs do. The last query is kept in the URL
+  (`#search?q=…`, and `#anomalies?class=…&scope=…` for the Anomalies class filter); such a link
+  applies when the page opens and when it is pasted or edited in an open page.
 * **IP scan** (`entraprintipscan`) searches Splunk for one address, or up to 16 addresses and
   CIDR ranges separated by commas (IPv4 /16 or narrower, IPv6 /48 or narrower), over any
   range, with or without the baseline. Several targets add a combined verdict and a breakdown
   per range and per address seen (sign-ins, identities, sessions, verdict). A banner says what
   was targeted and what a targeted scan does not evaluate: it reads only the records of the
   target's addresses and identities, so clusters and sprays across the rest of the tenant are
-  partial, and it never learns.
+  partial, and it never learns. The Splunk search is narrowed with raw-term prefixes before
+  `cidrmatch`: one `TERM(a.b.c.*)` per /24 for a /17 to /23 (up to 256 terms a scan), the /16 for
+  a wider range. A long result arrives as numbered parts of one `_ipscan` row; `output=summary`
+  returns only the scan's summary row, without the per-session list.
 
 On files:
 
@@ -586,7 +621,8 @@ declares no dependency on ES.
    session detail and the IP scan: notables (rule, urgency, open, closed or unknown, owner as
    *unassigned*, *you* or *assigned*, never a name, an Incident Review link), ES risk, threat
    matches and `ip_intel` entries. A source your role cannot read shows "not available" with the
-   reason, never 0. The static demo shows that state for every source.
+   reason, never 0, and a notable search cut at its row limit reads "N+ notables" or "notables:
+   incomplete", never "no notables". The static demo shows "not available" for every source.
 4. **What is searched.** The run's IPs and users, the anomalous ones first (at most 500 IPs and
    250 users in the run's scope, `report.blocks.escontext`; the page's limits default to 250 and
    100), over the look-back (90 days), in chunks, as you: the values appear in your search history
@@ -601,13 +637,18 @@ section "Splunk ES context" of DESIGN.md has the design.
 
 The identity graph's filters work in two modes. **Hide** (the default) draws and lays out only
 the matching sessions. **Dim** draws the whole scope and greys what the filter does not match, so
-nothing moves; the status line above the graph says "Highlighting 156 of 282 nodes and 354 of 696
-links · 51 of 119 sessions match" (on the demo with *Likely malicious*). A session matches the
+nothing moves; the status line above the graph says "Highlighting 160 of 286 nodes and 360 of 702
+links · 53 of 121 sessions match" (on the demo with *Likely malicious*). A session matches the
 filter; its identity and the IPs and apps it used light up with it.
 
 Presets set one part of the filter and leave the rest: **Likely malicious** and **Suspicious or
 worse** (the heuristic verdict), **Anomalous**, **CLUSTER members**, **Failed sign-ins**, **Workload
-identities** (service principals and managed identities) and **Clear**. Press one again to undo it.
+identities** (service principals and managed identities), **Campaign members** (sessions in any
+campaign), **Intent: attack** (the two-axis class) and **Known pattern matched** (a session whose
+known-pattern matches include an attack or abuse pattern), and **Clear**. Press one again to undo it.
+The text filter (*Contains*) matches part of an IP, app, resource, location, network (`AS…`),
+identity or session id; a whole IP address matches that address only, so `192.0.2.1` is not
+`192.0.2.10`.
 **Filters (n active)** opens the full panel, with the number of sessions in scope for each session
 type, identity kind, verdict and signal.
 
@@ -641,7 +682,9 @@ Drop a file on the card (or choose it):
   checked (format, version, at most 64 MB, the fields the page reads) and opens as the run on every
   tab, **read-only**. A banner on each tab reads *Imported report (read-only): <file>, analysed
   <date>, baseline <name>* with a button to leave it; Search Splunk, Build, Analyse, Re-score,
-  Auto-tune, IP scan and saving thresholds are off until then, and the run open before comes back;
+  Auto-tune, IP scan and saving thresholds are off until then, and the run open before comes back.
+  A report made before a feature opens too: that tab says the run has none (the Patterns tab still
+  lists the library, without counts);
 * a **config JSON** shows a diff against what is in use. Only the two thresholds (written with
   `entraprintstate action=set`, admin only) and the page's time ranges are applied; every other
   key is listed with the reason it is not (built into the baseline, a watch list set with the CLI,
@@ -690,7 +733,8 @@ every cap; every session has `archetype` (id, label, status, emerging). In Splun
 the same columns. The CLI prints a summary;
 the page's Patterns tab has the sections Emerging, Vanished and Drift: select an archetype to see
 its features and sessions (each opens the session panel, which shows its archetype) and *Show in
-graph* (the graph's Archetype filter). A baseline saved before archetypes still works: the run says
+graph* (the graph's Archetype filter). On every tab the session panel's archetype is a link that
+opens it in its section of the Patterns tab. A baseline saved before archetypes still works: the run says
 so, and a learning run or an append fits them from the stored vectors. Those know only each old
 session's kind and signals, so the labels stay coarse ("user (like Jane Citizen)") until the
 baseline is rebuilt from the logs.

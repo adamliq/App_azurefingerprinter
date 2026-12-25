@@ -1635,6 +1635,14 @@ def test_patterns_match_hand_built_sessions():
         return [x.id for x in m.match(v)]
     # MFA fatigue: push after push, then an approval from a new network
     assert top(_agg(mfa_failures=7, edges=[]), {"mfa_fatigue": 3, "novel_network": 2})[0] == "mfa_fatigue"
+    # min_score is a floor: a pattern that scores just under it is no match, at it a match
+    v = pt.build_view(_agg(mfa_failures=7, edges=[]), cfg, None,
+                      [{"kind": k, "severity": s} for k, s in {"mfa_fatigue": 3, "novel_network": 2}.items()])
+    every = m.match(v, keep_all=True)
+    assert m.min_score == 0.5 and all(x.score >= 0.5 for x in m.match(v))
+    s0 = every[0].score
+    assert every[0].id not in [y.id for y in pt.Matcher(pt.LIBRARY, min_score=s0 + 0.001).match(v)]
+    assert every[0].id in [y.id for y in pt.Matcher(pt.LIBRARY, min_score=s0).match(v)]
     # a privileged role assigned in an unusual session
     roles = [{"activity": "Add member to role", "targets": ["Global Administrator"]}]
     assert top(_agg(audits=roles), {"risky_change": 3, "novel_network": 2, "hosting_network": 2})[0] == "privileged_role_change"
@@ -1728,6 +1736,9 @@ def test_pattern_block_and_page_rows(pattern_report, demo_data):
     spray = next(p for p in b["patterns"] if p["id"] == "password_spray")
     assert spray["sessions"] == len(spray["matches"]) + spray["matches_more"] >= spray["identities"] >= 14
     assert all(len(r["patterns"]) <= 3 for r in report["results"])
+    # every match a session carries scores at least the block's min_score
+    assert b["min_score"] == 0.5
+    assert all(x["score"] >= b["min_score"] for r in report["results"] for x in r["patterns"])
     # anomalies carry the same matches, and the page rows get them (ANOMALY_UI_KEYS) and the block
     assert all(a["patterns"] == res[a["session_id"]]["patterns"] for a in report["anomalies"])
     assert "patterns" in uidata.ANOMALY_UI_KEYS
@@ -2051,6 +2062,20 @@ def _ips_block(signins, state=None):
     from entraprint import ipstats
     ctx = SimpleNamespace(cfg=Config(), mode="full", target=None, signins=signins, state=state, aggs=[], prog=None)
     return ipstats.build({"anomalies": []}, ctx)
+
+
+def test_threat_ips_spray_needs_five_failed_targets():
+    """An IP is a spray from SPRAY_MIN_TARGETS (5) identities or names with only failures: 4 is
+    focused, 5 is a spray (README, Threat IPs)."""
+    from entraprint import ipstats
+    t = 1_800_000_000.0
+    assert ipstats.SPRAY_MIN_TARGETS == 5
+
+    def aggr(n):
+        xs = [_si(t + 60 * i, f"u{i}@x", "198.51.100.9", 50126) for i in range(n)]
+        return _ips_block(xs)["rows"][0]["aggressiveness"]
+    assert aggr(4) == "focused"
+    assert aggr(5) == "spray"
 
 
 def test_threat_ips_success_after_block_is_per_identity():
@@ -2813,6 +2838,23 @@ def test_archetypes_emerging_groups_are_the_planted_campaigns(arch_run):
     assert set(blk["caps"]) >= {"emerging_more", "members_cap", "candidates_cap"}
 
 
+def test_archetypes_emerging_group_needs_enough_identities(arch_run):
+    """An emerging group needs emerging_min_identities identities, whatever its sessions: raised
+    one past the largest group's identities, no group is new any more; at the smallest group's
+    identities, every group stays."""
+    import copy
+    state, live, aggs, report, blk = arch_run
+    new = [g for g in blk["emerging"] if g["status"] == "new"]
+    assert new and all(g["sessions"] >= state.cfg.emerging_min_sessions for g in new)
+
+    def groups(k):
+        st = copy.copy(state)
+        st.cfg = replace(state.cfg, emerging_min_identities=k)
+        return sorted(g["identities"] for g in _arch_run(st, live, aggs)[1]["emerging"] if g["status"] == "new")
+    assert groups(min(g["identities"] for g in new)) == sorted(g["identities"] for g in new)
+    assert groups(max(g["identities"] for g in new) + 1) == []
+
+
 def test_archetypes_per_session_key_and_ui_rows(arch_run):
     from entraprint.uidata import ANOMALY_UI_KEYS, ui_rows
     state, live, aggs, report, blk = arch_run
@@ -3111,3 +3153,24 @@ def test_malformed_ids_do_not_fail_the_ui_report(tmp_path, monkeypatch):
     blocks = load_report(ui)["run"]["blocks"]
     assert "lookup" not in blocks and {"campaigns", "classes", "archetypes"} <= set(blocks)
     assert blocks["step_errors"] == [{"step": "lookup", "error": "TypeError: '<' not supported between instances of 'str' and 'int'"}]
+
+
+def test_readme_demo_numbers_are_current(tmp_path):
+    """README's Quick start and Known patterns quote the demo (seed 7, baseline, tune --apply,
+    detect --ui-report): 129 sessions, 72 flagged; N of the anomalies match an attack or abuse
+    pattern and M of the unflagged sessions a benign one. Keep the text in step with the engine."""
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    base, live = generate(tmp_path, seed=7)
+    st = str(tmp_path / "state")
+    assert main(["baseline", str(base), "--state", st]) == 0
+    assert main(["tune", "--state", st, "--apply"]) == 0
+    assert main(["detect", str(live), "--state", st, "--ui-report", str(tmp_path / "ui.json")]) in (0, 2)
+    res = json.loads((tmp_path / "ui.json").read_text())["run"]["results"]
+    an = [r for r in res if r["types"]]
+    quiet = [r for r in res if not r["types"]]
+    fams = lambda r: {p["family"] for p in r.get("patterns") or []}  # noqa: E731
+    hit = sum(1 for r in an if fams(r) & {"attack", "abuse"})
+    benign = sum(1 for r in quiet if "benign" in fams(r))
+    assert f"({len(res)} live sessions, {len(an)} flagged" in readme
+    m = re.search(r"(\d+) of the (\d+) anomalies match an attack or abuse pattern, and (\d+)\s+of the (\d+) sessions nobody flagged", readme)
+    assert m and tuple(map(int, m.groups())) == (hit, len(an), benign, len(quiet)), (m and m.groups(), hit, len(an), benign, len(quiet))

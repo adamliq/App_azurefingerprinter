@@ -245,7 +245,7 @@ class Config:
     pattern_min_score: float = 0.5    # a session's match is kept from this score
     pattern_top_k: int = 3            # matches kept per session
     # --- Threat IPs (ipstats.py) ----------------------------------------------
-    ips_top: int = 200                # non-anomalous IPs listed by sign-ins (every anomalous IP is listed)
+    ips_top: int = 200                # non-anomalous IPs listed by sign-ins (every anomalous IP is listed, up to ipstats.IPS_ANOMALOUS_MAX, 2,000)
     # --- archetypes (archetypes.py): unsupervised behaviour kinds, emerging / vanished / drift ----
     archetype_sim: float = 0.6        # a session belongs to an archetype whose centre it is this similar to (cosine)
     archetype_max: int = 64           # archetypes kept (when full, a baseline session that fits none joins its

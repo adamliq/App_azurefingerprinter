@@ -595,7 +595,7 @@ identity kind, risk, signal, IP / app / identity text, time) and exports a high-
 JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have a date and time picker.
 The Threat IPs tab ranks every client IP of the last run: sign-ins, failures, Entra blocks,
 new or returning against the baseline, anomalous sessions, ATT&CK, time to detect and to block,
-and a time lapse per IP. The same rows come from `entraprintdetect output=ips [min_risk=N]`.
+and a time lapse per IP. The same rows come from `entraprintdetect output=ips [min_risk=N] [recent=N]`.
 The Campaigns tab groups the run's suspicious sessions into campaigns by shared evidence (the same
 IP, a CLUSTER, one spray, an AuditLogs change one member made to another) and shows each one's kill
 chain, from Reconnaissance to Impact, from the sign-ins and the AuditLogs (persistence, privileged
@@ -609,7 +609,8 @@ ip_intel can change a verdict: before Analyse the window's IPs are looked up and
 are passed as threat_ips= for that run only. The app declares no ES dependency.
 The graph's filters hide or dim (Dim keeps the layout and greys what does not match), with
 presets (Likely malicious, Suspicious or worse, Anomalous, CLUSTER members, Failed sign-ins,
-Workload identities), per-option counts, and a Table view of the shown nodes or links with CSV.
+Workload identities, Campaign members, Intent: attack, Known pattern matched), per-option counts,
+and a Table view of the shown nodes or links with CSV.
 The Data tab exports the open run (Report JSON, Results JSONL, CSV), the baseline and the
 configuration, and reopens an exported Report JSON read-only (also one written by
 `entraprint detect --ui-report FILE`); a config JSON dropped there is compared, and only its

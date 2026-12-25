@@ -70,6 +70,12 @@ def test_matcher_vectors_and_strength():
     assert s.cisa == SIGNIN_IDS
     assert record_to_audit(AUDIT).cisa == AUDIT_IDS
     assert record_to_signin(SIGNIN, False).cisa == ""
+    # strength boundaries: medium hits in two or more categories make strong, in one medium
+    assert cisa.strength_of((("a", 1), ("b", 1)), "") == "strong"
+    assert cisa.strength_of((("a", 1),), "") == "medium"
+    assert cisa.strength_of((("a", 2), ("b", 2)), "") == "weak"
+    assert cisa.strength_of((("a", 2),), "medium") == "medium"
+    assert cisa.strength_of((("a", 0),), "") == "strong" and cisa.strength_of((), "strong") == ""
     r2 = Records(cisa=False)
     r2.add([SIGNIN, AUDIT])
     assert r2.signins[0].cisa == "" and r2.audits[0].cisa == ""

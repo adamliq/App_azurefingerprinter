@@ -1376,9 +1376,17 @@ carries the verdict, risk, start, identity kind, types and edges the filter need
 * **Presets** are filter patches (`PRESETS`): `verdicts` (a new filter key: the heuristic verdict),
   `type`, `failedOnly` and `kinds: [sp, mi]`. Pressing one sets its keys and leaves the rest of the
   filter; pressing it again resets only those keys. Arrays compare as sets, so a filter built with
-  the Verdict or Identity checkboxes in another order still shows its preset as pressed. webprint's presets (CISA, confirmed outcome,
-  campaign, resource) have no counterpart in sign-in data; workload identities and failed
-  sign-ins are the Entra cuts analysts reach for first.
+  the Verdict or Identity checkboxes in another order still shows its preset as pressed. Of
+  webprint's presets, CISA, confirmed outcome and resource have no counterpart here; its campaign
+  preset came with wave 2 (*Campaign members*, with *Intent: attack* and *Known pattern matched*:
+  see "Where campaigns, classes and archetypes meet"). Workload identities and failed sign-ins are
+  the Entra cuts analysts reach for first.
+* **A whole address is exact.** The text filter matches by substring, so `192.0.2.1` used to
+  match `192.0.2.10` to `.199`, and `1.2.3.4` matched `11.2.3.4`. When the text is a whole IPv4 or
+  IPv6 address (`target.normIp` parses it), only edges with that address match (both sides
+  normalised); a prefix such as `192.0.2.` still matches by substring. Search's and the Threat IPs
+  drawer's *Show in graph* send a whole address, so neither warns; a CIDR still goes as its
+  octet-aligned prefix, with Search's warning when that is wider than the range.
 * **Filters panel.** Collapsed by default behind "Filters (n active)" (a start/end window counts
   once). `filterCounts` gives the number of sessions in scope, before filtering, per session type,
   identity kind, verdict and signal, and with failed sign-ins.
@@ -1507,8 +1515,11 @@ the graph filters and export were built on separate branches; where they touch:
 - **Graph**: a filter sent from another tab (Search, Threat IPs) opens the filters panel, so what
   narrows the graph is in view. The anomalies table shows the CISA strength in the Type cell
   rather than a column of its own, which pushed "Top signal · pattern" out of the card.
-- Not done: a graph preset for "a known pattern matched" (it needs a new filter key across the
-  panel, counts and presets).
+- ~~Not done: a graph preset for "a known pattern matched".~~ Done in wave 2 (*Known pattern
+  matched*, `patternMatched`).
+- **Show in graph from the Threat IPs drawer** opens the graph on scope *all* (as Search and the
+  archetypes do): an IP used only by identities with no anomaly was an empty graph in the default
+  *Anomalous identities* scope.
 
 
 ## Campaigns and the kill chain
@@ -1734,7 +1745,8 @@ Decisions:
   "Top signal · pattern" out of the card. The Overview matrix (Anomalies / All sessions) filters
   Anomalies by cell, row or column; the filter is kept in the hash
   (`#anomalies?class=attack/acted&scope=all`, `*` for any). The graph's filter panel has an
-  intent select; no preset was added, as the presets' labels are fixed by tests.
+  intent select, and wave 2 added the *Intent: attack* preset (see "Where campaigns, classes and
+  archetypes meet").
 
 Differences from webprint (DESIGN.md 13.14) and why:
 
@@ -1915,4 +1927,35 @@ campaigns, classify, archetypes; none reads another's output) and meet on the pa
   filters panel). This closes the wave-1 note above about a known-pattern preset.
 * **Export**: the Report JSON already carries every `run.x` block, so `campaigns`, `classes` and
   `archetypes` round-trip; the demo check asserts it.
+* **The session panel's archetype is a link.** On every tab that has a session panel (Anomalies,
+  Search, Patterns, the archetype sections, the embedding map) the archetype opens in its section
+  of the Patterns tab (`app.jsx openArchetype`, `crosslinks.archetypeSection`), selected and
+  scrolled into view; an archetype in no section (too few sessions to compare) says so in a toast,
+  as Search's archetype rows do (they use the same function).
+* **Search counts identities as Campaigns and Threat IPs do**: probe pseudo-identities
+  (`probe:<AS>`, attempts for names that do not exist) are counted apart (`lookup().probes`), and
+  its session rows show the type, CISA strength, class and best known pattern as Anomalies does.
 
+### The page shell after the waves
+
+* **Sticky header.** The header search box made the header wrap below about 1,200 px, while the
+  tab bar's sticky `top` was a fixed 49 px, so a scrolled page hid the tab bar under the header.
+  The header now stays on one line down to 900 px (the subtitle, the baseline's counts, kept in
+  its tooltip, and the last run's time give way; the search box shrinks to 140 px), and a
+  `ResizeObserver` writes the header's and the tab bar's heights to `--fp-header-h` and
+  `--fp-tabs-h`, which the tab bar and every sticky side panel use. A tab bar wider than the
+  window fades at the side with more tabs, and the selected tab is scrolled into view.
+* **Deep links in an open page.** `#search?q=…` and `#anomalies?class=…&scope=…` were read only
+  when the page loaded; a `hashchange` listener now applies a link pasted or edited in an open
+  page. The page still writes its own hash with `replaceState`, so Back and Forward do not step
+  through tabs (not done: it would put every tab change in the history).
+* **Dialogs keep the focus.** The header's `/` shortcut does nothing while an `aria-modal` dialog
+  (the Threat IPs drawer) is open, so the focus never leaves the dialog for a box behind its
+  backdrop.
+* **The time lapse never reads past its buckets.** Its cursor is clamped to the current buckets in
+  render (a coarser bucket, or a scan with fewer buckets, used to throw before the effect that
+  clamps it ran); a new bucket size moves the cursor to the bucket that holds the same time, and a
+  new timeline resets it in the same render.
+* **Old reports on the Patterns tab.** A report with no pattern scores (made before the library, or
+  written without it) lists the library without counts (the baseline's library in Splunk, the
+  demo's own in the static demo) under a note saying the run has none, instead of an empty table.

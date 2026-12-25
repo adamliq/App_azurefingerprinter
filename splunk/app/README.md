@@ -57,8 +57,12 @@ without a baseline, `entraprintdetect` stops with an error that says so. By hand
 `entraprint_base` earliest=-24h | fields _raw | entraprintdetect | table start entity types risk_score verdict summary
 ```
 
-`entraprintdetect` takes `baseline=`, `recent=<seconds>` (0, the default, keeps every session),
-`min_risk=`, `outlier_threshold=` and `cluster_threshold=`. Each row has `session_id`,
+`entraprintdetect` takes `baseline=`, `recent=<seconds>` (0, the default, keeps every session;
+with `output=ips` it keeps the IPs that signed in then, with `output=campaigns` the campaigns last
+seen then), `min_risk=`, `outlier_threshold=`, `cluster_threshold=`, `output=alert|ui|ips|campaigns`
+(the default `alert` gives the rows below; the others are described after the page's tabs) and
+`threat_ips="a,b,c/24"` (threat-intelligence IPs or CIDRs for this run only, as Splunk ES context
+passes them). Each row has `session_id`,
 `entity`, `display`, `kind`, `types`, `nn_score`, `own_history_score`, `cluster`,
 `cluster_identities`, `risk_score`, `verdict`, `summary`, `signals`, `catalogue`,
 `attack_techniques`, `recommended_actions`, `privileged`, `cisa_strength` (strong, medium or weak
@@ -103,23 +107,36 @@ runs it through Splunk searches as the logged-in user:
 | Overview | sessions, anomalies, OUTLIER and CLUSTER counts; sessions over time against the threshold; the similarity histogram; the identities to look at; key signals per identity; the CLUSTER groups | (the last run) |
 | Anomalies | every anomaly (or every session) by risk, with filters and CSV/JSON export; for one session: the triage, ATT&CK and catalogue ids, recommended actions, key signals, the fingerprint, the nearest baseline sessions (any identity, own history, other identities), the sign-ins, the LLM prompt and a link to the raw events | `entraprintstate action=session` for a baseline neighbour |
 | Patterns | the known-pattern library (28 named Entra behaviours: attack, abuse, benign) with, for the last run, the sessions, identities and anomalies each matched, its family, ATT&CK and catalogue ids; family, matched-only and text filters. Selecting a pattern shows its definition and its sessions by score; opening one shows the session panel, whose Known patterns list (also on Anomalies) gives each match's score, confidence and evidence. Built from sections, so archetypes can join it | the run's `_x:patterns` row (`entraprintdetect output=ui`, `entraprintstate action=detect`); without a run `entraprintstate action=patterns` |
-| Identity graph | identity → session → IP address and application, with failed sign-ins in red and CLUSTER members linked (sigma.js, ForceAtlas2 or columns). Filters: session type (anomalous, OUTLIER, CLUSTER, normal), identity kind, minimum risk, a signal, text in an IP, app, identity, location or network (an IP prefix such as `192.0.2.` works), failed sign-ins only, a session start window; hide the IP or app nodes, or keep only those shared by at least N identities. **Export image**: a high-definition PNG or JPEG of the graph, 1× to 8× the pixels on screen (as far as the GPU allows), of the current view or the whole graph, with the labels as on screen or every label, on the page colour or a transparent background, with a caption (scope, filters, counts, baseline, run) and the legend below | (the last run) |
-| IP scan | one IP address over a range: every session with a sign-in from it, kept whole, and what the IP itself did (sign-ins, identities, unknown account names tried, outcomes, error codes, apps, clients, networks, locations), with findings and a verdict for the IP. **With the baseline** the sessions are scored as Analyse scores them (OUTLIER, CLUSTER, nearest baseline) and open as a run in Overview and Anomalies; **without** it only the signals that need no history count, so it works before any baseline exists | `entraprintipscan ip= compare=t\|f` |
+| Identity graph | identity → session → IP address and application, with failed sign-ins in red and CLUSTER members linked (sigma.js, ForceAtlas2 or columns). Filters: session type (anomalous, OUTLIER, CLUSTER, normal), identity kind, verdict, minimum risk, intent, a signal, an archetype, a campaign, text in an IP, app, identity, location or network (an IP prefix such as `192.0.2.` works; a whole address matches that address only), failed sign-ins only, a session start window; hide the IP or app nodes, or keep only those shared by at least N identities. **Hide** draws only what matches, **Dim** keeps the whole scope and greys the rest. Presets: Likely malicious, Suspicious or worse, Anomalous, CLUSTER members, Failed sign-ins, Workload identities, Campaign members, Intent: attack, Known pattern matched, Clear. **Table view**: the shown nodes or links as a table, with CSV (it opens first without WebGL2 or with forced colours). **Export image**: a high-definition PNG or JPEG of the graph, 1× to 8× the pixels on screen (as far as the GPU allows), of the current view or the whole graph, with the labels as on screen or every label, on the page colour or a transparent background, with a caption (scope, filters, counts, baseline, run) and the legend below | (the last run) |
+| IP scan | one IP address, or up to 16 addresses and CIDR ranges (`192.0.2.140, 192.0.2.160/30`; IPv4 /16 or narrower, IPv6 /48 or narrower), over a time range: every session with a sign-in from them, kept whole, a combined verdict and a row per range and per address seen when there are several, a banner saying what a targeted scan does not evaluate, the IP's time lapse, and what the IP itself did (sign-ins, identities, unknown account names tried, outcomes, error codes, apps, clients, networks, locations), with findings and a verdict for the IP. **With the baseline** the sessions are scored as Analyse scores them (OUTLIER, CLUSTER, nearest baseline) and open as a run in Overview and Anomalies; **without** it only the signals that need no history count, so it works before any baseline exists | `entraprintipscan ip= compare=t\|f` |
 | Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
 | Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
-| Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |
+| Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration; the CISA table's card; the **Splunk ES context** card | `entraprintstate action=set` |
+| Threat IPs | every client IP of the last run (every anomalous IP, up to 2,000, and the 200 busiest others): tiles (client IPs, likely malicious, blocked sign-ins and those after a right password, malicious blocked, success after block, time to detect and to block) with the change between the window's halves, per-hour series, a sortable, filterable table (verdict, baseline class new / new in a known network / returning, spray / shared / focused, sign-ins, identities, anomalous sessions, CISA, known patterns). A row opens a drawer: the IP's metrics, its Splunk ES context, its time lapse (chart with a cursor, Play, Step, a scrubber, bucket size, table, CSV), its anomalous sessions, **Scan this IP** and **Show in graph** (the graph on all identities, filtered to the address) | the run's `_x:ips` row; `entraprintdetect output=ips` |
+| Search (the header's search box) | `/` focuses the box; an IPv4 or IPv6 address, a CIDR range, a UPN or display name, an object or app id, a session id or an application, looked up in the open run (nothing is computed): the matching sessions (type, CISA, class, verdict, best known pattern), for an address the rest of its /24 (/64), the addresses of a range, the Threat IPs, campaigns and archetypes it names, a session panel, **Show in graph**, **Raw events in Search** and **Scan this IP**. The query is kept in the URL (`#search?q=…`) | the run's `_x:lookup` row (each session's capped index of IPs, apps and ids) |
+| Splunk ES context (off by default; Settings) | for the run's IPs and users what Enterprise Security knows, as the logged-in user: notables (rule, urgency, status, owner as unassigned / you / assigned, a link to Incident Review), ES risk, threat matches, `ip_intel` entries. An *ES context* column on Anomalies, a panel in the session detail, the IP scan and the Threat IPs drawer. A source the role cannot read shows "not available", never 0; a cut notable search reads "N+ notables" or "notables: incomplete". Only `ip_intel` changes a verdict: before Analyse the window's IPs are looked up and the guarded entries passed as `threat_ips=` for that run only | `entraprintstate action=ips`, searches of `notable`, `risk`, `threat_activity` and `inputlookup ip_intel`; `entraprintstate action=detect threat_ips=` |
+| Data & baseline: Export and import | the open run as Report JSON, Results JSONL or CSV; the baseline (`action=info` and the session list) and the configuration as JSON. A Report JSON (from this page, another Splunk, or `entraprint detect --ui-report FILE`) reopens read-only on every tab, with a banner; a config JSON shows a diff and applies only the thresholds (admin only) and the page's time ranges. A report made before a feature says so on that tab | `entraprintstate action=info`, `action=sessions`; `action=set` |
 | Overview, Anomalies, IP scan: two-axis classification | the Overview's intent × outcome matrix (Anomalies or All sessions; a cell, row or column opens Anomalies filtered to it, kept in the URL); on Anomalies an intent and an outcome filter and the class chip under the types; in the session panel the class, the rule that decided each axis, why and its confidence; the class of each IP scan session; an intent filter in the graph's panel; a `class` column in the CSV export | the run's `_x:classes` row and each session's `class` (`entraprintstate action=detect`, `entraprintdetect output=ui`); the IP scan's sessions (`entraprintipscan`) |
 | Anomalies, IP scan, Settings: CISA ARTEX indicators | a **CISA** type filter, a CISA strength filter and badge column; in the session panel the session's CISA block (strength, categories with records per category, indicator ids, the table, a link to CISA rule 261455's source); in an IP scan the address's CISA hits and a CISA finding; in Settings the compiled table's provenance, rule sha256, TLP, digest, counts by kind and match mode, and whether matching is on | `entraprintstate action=info` (`cisa`), the `_x:cisa` row of `action=detect` |
 | Campaigns | the run's suspicious and likely-malicious sessions grouped into campaigns by shared evidence (the same IP, a CLUSTER, one spray, an AuditLogs change one member made to another, or two weaker traits together), each with its kill chain: eight stages from Reconnaissance to Impact, from the sign-ins and the AuditLogs (persistence, privileged roles, defense evasion, impact), with times, evidence and ATT&CK. Tiles, filters (new or continuing, verdict, reached stage, text), CSV; a campaign shows its kill chain, member sessions (open the session panel), IPs (Threat IPs drawer, IP scan), identities, link reasons and **Show in graph** (the graph filtered to its members); the session panel names a session's campaign. **Remembered by the baseline** lists the campaigns learning runs saved | the run's `_x:campaigns` row (`entraprintdetect output=ui`, `entraprintstate action=detect`); `entraprintstate action=campaigns` |
-| Patterns: Emerging, Vanished, Drift (archetypes) | the run's archetypes: behaviour kinds found in the baseline without labels, each named from its features. **Emerging**: new groups of similar sessions from several identities (and archetypes far above their baseline rate); **Vanished**: archetypes with enough expected sessions and none or few; **Drift**: archetypes whose centre moved, with the features that moved. Tables of label, status, sessions, expected, share baseline → run, nearest known pattern and anomaly share; selecting one shows its top features baseline vs run and its sessions (each opens the session panel, which shows its archetype), and **Show in graph** (the graph's Archetype filter). A baseline saved before archetypes shows a note | the run's `_x:archetypes` row (`entraprintstate action=detect`, `entraprintdetect output=ui`); the archetypes are fitted by `entraprintbaseline` / `action=build` |
+| Patterns: Emerging, Vanished, Drift (archetypes) | the run's archetypes: behaviour kinds found in the baseline without labels, each named from its features. **Emerging**: new groups of similar sessions from several identities (and archetypes far above their baseline rate); **Vanished**: archetypes with enough expected sessions and none or few; **Drift**: archetypes whose centre moved, with the features that moved. Tables of label, status, sessions, expected, share baseline → run, nearest known pattern and anomaly share; selecting one shows its top features baseline vs run and its sessions (each opens the session panel, which shows its archetype; in any tab's session panel the archetype is a link to it here), and **Show in graph** (the graph's Archetype filter). A baseline saved before archetypes shows a note | the run's `_x:archetypes` row (`entraprintstate action=detect`, `entraprintdetect output=ui`); the archetypes are fitted by `entraprintbaseline` / `action=build` |
 
 `entraprintdetect output=ui` returns a `_run` summary row and then one row per session, anomalous
 or not, as JSON (fingerprint, signals, top 25 sign-in edges, neighbours, sparse vector; anomalies add
 the triage and the LLM prompt), then one `_x:<name>` row per report block (`_x:patterns`: the
 known-pattern library with this run's counts; `_x:cisa`: the CISA ARTEX hits; `_x:classes`: the
-intent × outcome matrix; `_x:campaigns`: the campaigns and their kill chains). `output=campaigns` returns one row per campaign instead (id,
+intent × outcome matrix; `_x:campaigns`: the campaigns and their kill chains; `_x:archetypes`:
+the emerging, vanished and drifting archetypes; `_x:ips`: the Threat IPs; `_x:escontext`: the
+IPs and users in the run's ES context scope; `_x:lookup`: what the search box needs; and
+`_x:step_errors` when an enrich step failed: it names the step and the error, and only that
+step's block is missing). A long block comes as several rows of `{"part", "parts", "text"}`.
+`output=campaigns` returns one row per campaign instead (id,
 status, worst verdict, risk, sessions, stages, IPs, ASNs, patterns, ATT&CK, link reasons, the
-campaign as `json`; `min_risk=` filters them), and the alert rows carry `campaign`. For the demo's 129 sessions that is about 1.2 MB, in under a second.
+campaign as `json`; `min_risk=` filters them), and the alert rows carry `campaign`.
+`output=ips` returns one row per client IP (flat fields such as `ip`, `threat_verdict`,
+`threat_risk`, `sign_ins`, `failures`, `blocked`, `baseline`, `aggressiveness`,
+`anomalous_sessions`, plus the whole row as `json`; `min_risk=` filters them by threat risk). For
+the demo's 129 sessions `output=ui` is about 2.2 MB, in under a second.
 `| entraprintstate` is a generating command that reads a saved baseline:
 
 | `action=` | Returns |
@@ -136,6 +153,7 @@ campaign as `json`; `min_risk=` filters them), and the alert rows carry `campaig
 | `build` | builds the baseline from the user's collected `baseline` set: `mode=replace` (tuned, unless `autotune=f`) or `mode=append` |
 | `detect` | analyses the user's collected `live` set, as `entraprintdetect output=ui`; `outlier_threshold=` and `cluster_threshold=` for this run only; `learn=t` adds the clean sessions to the baseline |
 | `patterns` | one row per pattern of the library the baseline uses (its `pattern_file` merged over the built-in one): id, name, family, kinds, ATT&CK, catalogue ids, `version`, `builtin`, `source`, the definition as `json`; `error` on every row when the baseline's pattern file cannot be read (the built-in library is listed then) |
+| `ips` | one row whose `json` lists the distinct client IPs of the user's collected `live` set with their sign-ins, busiest first (at most 5,000; `total` and `cut` count the rest): what Splunk ES context looks up in `ip_intel` before Analyse |
 | `campaigns` | one row per campaign the baseline remembers (saved by `action=detect learn=t`, newest first): id, first and last seen, runs, sessions, label, stages, the record as `json` |
 | `build`, `detect` (archetypes) | `build` fits the baseline's archetypes (a progress phase "archetypes"; `archetypes`: how many) and saves them in `ext/archetypes.json`; `mode=append` and `detect learn=t` fold the new clean sessions in after the run is compared. `detect` returns the `_x:archetypes` block and each session's `archetype` (id, label, status, emerging) |
 
@@ -152,19 +170,23 @@ a threshold override decides what is clean for that run but is not saved. Event 
 through the CLI instead (`entraprint baseline LOG... --state DIR`); copy the state directory to
 `$SPLUNK_HOME/var/lib/entraprint/<baseline>/` to use it here.
 
-**IP scan.** `entraprintipscan ip=<address> [compare=t|f] [baseline=<name>]` cuts the search's
+**IP scan.** `entraprintipscan ip="<address>[, <address or CIDR range> ...]" [compare=t|f]
+[baseline=<name>] [output=summary]` (up to 16 targets; IPv4 /16 or narrower, IPv6 /48 or
+narrower; an IPv4-mapped IPv6 address is the IPv4 address) cuts the search's
 records into sessions as detection does and keeps those with a sign-in from the IP, whole: the
 rest of a session is the context of what came from the IP. The page searches in two steps
 inside one search: a subsearch finds the identities that signed in from the IP (their user or
 service principal ids), then their records in the range and the IP's own records are read, so a
-scan reads a small part of the index. The IP gets its own verdict from its own sign-ins: on the
+scan reads a small part of the index. A range is prefiltered by raw-term prefix before
+`cidrmatch`: one `TERM(a.b.c.*)` per /24 for a /17 to /23 (at most 256 terms a scan), the /16 for
+a wider range. The IP gets its own verdict from its own sign-ins: on the
 threat list, enumeration (unknown account names; a few from an address many people use are
 typos), a password-spraying pattern (identities that only failed), a hosting network (expected for
 workload identities), mostly failures, legacy clients; an address many identities sign in from
 successfully is noted as an office, VPN or proxy. Each session also has its own triage, which
 can come from its other IPs. Without a baseline, signals that compare with the tenant's history
 (new identity, rare network, rare app, dormant identity) are left out. The CLI does the same on
-files: `entraprint ipscan LOG... --ip <address> [--state DIR]`.
+files: `entraprint ipscan LOG... --ip <address> [--ip <range> ...] [--state DIR]`.
 
 The scan returns a row `session_id=_ipscan` whose `json` is the whole scan. Past 60,000
 characters (a /24 of a busy tenant) it comes as several `_ipscan` rows, each with
@@ -263,7 +285,7 @@ Splunk, under the chunked search command protocol, in a Python where NumPy canno
 It checks them against the CLI.
 
 AppInspect (`splunk-appinspect inspect entraprint-<version>.spl --mode precert`, with and without
-`--included-tags cloud`) reports no errors or failures, with the page's 1.3 MB bundle included. It gives three warnings, all about the
+`--included-tags cloud`) reports no errors or failures, with the page's bundle (now about 1.7 MB) included. It gives three warnings, all about the
 vendored SDK and all informational: Python files are present, the SDK version is 3.0.2, and the
 SDK's `external_search_command.py` uses `subprocess`. The app does not use that module.
 A fourth is expected since the CISA ARTEX indicators: `check_hostnames_and_ips` finds the
