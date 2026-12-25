@@ -133,8 +133,35 @@ def cmd_consume(a):  # pragma: no cover - needs Azure
     print("done:", dict(stats))
 
 
+def _pattern_file(cfg: Config, a: argparse.Namespace) -> Config:
+    """--patterns FILE: validated now, so a typo fails before any work is done."""
+    if getattr(a, "patterns", None):
+        from .patterns import load_library
+        cfg.pattern_file = str(Path(a.patterns).resolve())
+        load_library(cfg)
+    return cfg
+
+
+def cmd_patterns(a):
+    from .patterns import LIBRARY_VERSION, library_version, load_library
+    cfg = _pattern_file(Config(), a)
+    defs = load_library(cfg)
+    ver = library_version(defs)
+    if a.json:
+        print(json.dumps({"version": ver, "builtin_version": LIBRARY_VERSION, "source": cfg.pattern_file or None,
+                          "patterns": [d.to_dict() for d in defs]}, indent=1, ensure_ascii=False))
+        return 0
+    for d in defs:
+        mitre = ", ".join(m.split(" ", 1)[0] for m in d.mitre) or "-"
+        print(f"{d.id:<26} {d.family:<7} {','.join(d.kinds):<16} {d.name}")
+        print(f"{'':<26} ATT&CK {mitre}; catalogue {', '.join(d.catalogue) or '-'}")
+    print(f"\n{len(defs)} patterns, library version {ver}"
+          + (f" (built-in {LIBRARY_VERSION}, with {cfg.pattern_file})" if cfg.pattern_file else ""))
+    return 0
+
+
 def cmd_baseline(a):
-    cfg = _apply_cfg(Config(), a)
+    cfg = _pattern_file(_apply_cfg(Config(), a), a)
     aggs = _load_aggs(a.logs, cfg)
     print(f"Sessionized baseline: {len(aggs)} sessions from {len({s.entity for s in aggs})} identities")
     state = build_baseline(aggs, cfg, a.embedder)
@@ -230,6 +257,8 @@ def cmd_detect(a):
     if a.cluster_threshold is not None:
         cfg.cluster_threshold = a.cluster_threshold
     _apply_watch(cfg, a)
+    saved_patterns = cfg.pattern_file
+    _pattern_file(cfg, a)   # this run only: not saved with the baseline by --learn
     aggs = _load_aggs(a.logs, cfg)
     print("--- Running Anomaly Detection and Classification ---")
     print(f"Searching for nearest neighbours for {len(aggs)} new sessions "
@@ -249,6 +278,9 @@ def cmd_detect(a):
               f"risk={an['risk_score']}/10 {an['verdict'].upper()}")
         for s in x["signals"][:5]:
             print(f"    - [{s['pillar']}] {s['text']}")
+        if an.get("pattern"):
+            pt = an["pattern"]
+            print(f"    pattern: {pt['name']} ({pt['score']:.2f}, {pt['confidence']})")
         print(f"    > {an['summary'][:300]}")
         if an.get("catalogue"):
             print(f"    catalogue: {', '.join(an['catalogue'])}")
@@ -256,6 +288,7 @@ def cmd_detect(a):
         Path(a.report).write_text(json.dumps(report, indent=2, default=str))
         print(f"\nFull report: {a.report}")
     if a.learn:
+        cfg.pattern_file = saved_patterns
         state.save(Path(a.state))
         print("Non-anomalous sessions added to the baseline.")
     return 0 if not report["anomalies"] else 2
@@ -333,6 +366,8 @@ def main(argv=None) -> int:
     s.add_argument("logs", nargs="+")
     s.add_argument("--state", required=True)
     s.add_argument("--embedder", default="hashing", choices=["hashing", "sentence-transformers", "openai"])
+    s.add_argument("--patterns", help="JSON pattern file that overrides/extends the known-pattern library "
+                                      "(saved with the baseline: Config.pattern_file)")
     _cfg_args(s)
     s.set_defaults(func=cmd_baseline)
 
@@ -378,8 +413,16 @@ def main(argv=None) -> int:
     s.add_argument("--learn", action="store_true", help="add non-anomalous sessions to the baseline")
     s.add_argument("--outlier-threshold", type=float)
     s.add_argument("--cluster-threshold", type=float)
+    s.add_argument("--patterns", help="JSON pattern file that overrides/extends the known-pattern library (this run)")
     _watch_args(s)
     s.set_defaults(func=cmd_detect)
+
+    s = sub.add_parser("patterns", help="the known-pattern library")
+    ps = s.add_subparsers(dest="action", required=True)
+    s = ps.add_parser("list", help="list the patterns (with --patterns FILE: the merged library)")
+    s.add_argument("--json", action="store_true", help="the definitions as JSON (the --patterns file format)")
+    s.add_argument("--patterns", help="JSON pattern file to merge and validate")
+    s.set_defaults(func=cmd_patterns)
 
     s = sub.add_parser("ipscan", help="every session with a sign-in from one IP, with or without a baseline")
     s.add_argument("logs", nargs="+")

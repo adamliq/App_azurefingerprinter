@@ -767,3 +767,119 @@ The analyst is the same as fortiprint's, with an identity-specific system prompt
 * **Not ported.** fortiprint's in-browser engine and IndexedDB vector database. The entraprint
   page uses fortiprint's UI, but the engine runs as search commands on the search head (section 10).
   The aggregate format (`entraprint export`) is the intended interface for a Sentinel/KQL front end.
+
+## Known-pattern library
+
+PLoB says a session is *different*. The known-pattern library says *what it is*: a password
+spray, MFA fatigue, a replayed session, device-code or consent phishing, a leaked workload
+secret, or (just as useful at triage) a scheduled workload or a person at their usual desk. It is
+ported from webprint's library (its DESIGN.md, 13.1, 13.4 and 13.12) and adapted to sign-in and
+audit evidence. Code: `patterns.py` (definitions, view, matcher), `patternrun.py` (the report
+step), `src/app/patterns.js` and `views/patterns.jsx` (the page).
+
+**Patterns are data.** A `PatternDef` has an id, a name, a family (`attack`, `abuse`, `benign`), the
+identity kinds it can describe (`user`, `sp`, `mi`, `probe`), and four lists of predicates:
+`require` (all must hold), `any_of` (one must hold), `support` and `against`. A predicate (`Pred`)
+tests a signal's highest severity (`sig`; absent is 0, so `<= 0` means "no such signal"), a session
+feature (`f`) or the identity kind (`kind`), with a weight and an explanation (`{v}` is the
+observed value). Each pattern also lists ATT&CK techniques, detection-catalogue ids, a
+`max_confidence` and a one-line note. `to_dict` / `from_dict` round-trip through JSON;
+`from_dict` rejects unknown keys, features, signal kinds, families and kinds. The library version
+is the sha1 of the canonical JSON (12 hex digits), recorded in every report. `entraprint patterns
+list --json` writes the library in the format `--patterns FILE` reads (an id in the file
+replaces the built-in pattern, a new id is appended); `Config.pattern_file` carries it, so
+`baseline --patterns` saves it with the baseline for the Splunk commands, while `detect --patterns`
+applies to that run only. A file that does not load is reported in the block (`error`) and the
+built-in library is used, so a typo never loses a run; the CLI checks the file before it starts.
+
+**Evidence: only what entraprint computes.** The view of a session is its signals (kind → highest
+severity, from the report) and `PATTERN_FEATURES`, computed from the `SessionAgg`: sign-in,
+success, failure and interactive counts and ratios; networks, countries, apps, sensitive
+resources; the share of sign-ins from hosting networks, from scripted clients and from browsers;
+ROPC, device-code and legacy-protocol sign-ins; MFA, MFA failures, Conditional Access refusals and
+evasions, trusted-location IPs; the probe features (account names tried, unknown, tested,
+passwords confirmed, app secrets tried, spoofed client ids, tempo); devices, known devices, guest
+and external owner; AuditLogs counts by kind of change (roles, consents, app credentials, MFA
+methods, Conditional Access, accounts created, deletions, devices); the identity's baseline
+sessions; and one feature from the report, `cluster_identities` (the identities of the session's
+CLUSTER), so the sprayed accounts' own sessions match the spray. No new parsing and no new
+signal: a pattern only combines what the fingerprint already says.
+
+**Scoring.** For a pattern whose kind, `require` and `any_of` hold:
+
+```
+S     = 1 + Σ weight(require) + weight(strongest any_of that holds) + Σ weight(support that holds)
+T     = 1 + Σ weight(require) + max weight(any_of)                 + Σ weight(all support)
+score = max(0, S - Σ weight(against that holds)) / T
+```
+
+Matches at `pattern_min_score` (0.5) or more are kept, the best `pattern_top_k` (3) per session by
+(score, family attack < abuse < benign, id). Confidence is `high` at score ≥ 0.75 with a margin
+of 0.1 over the best match of another family and coverage ≥ 0.8, `medium` at ≥ 0.6 with coverage
+≥ 0.5, else `low`,
+never above the pattern's `max_confidence` (`medium` for AiTM replay, impossible travel,
+hosting-network sign-ins and the traveller: sign-in logs cannot prove them). Coverage is the share
+of the pattern's predicate weight whose inputs the run could observe: AuditLogs features and
+signals count as unobservable in a run with no AuditLogs. Each match carries `because` (the
+predicates that held, strongest first, at most 6), `against` (at most 4) and `missing` (the
+heaviest supporting predicates that did not hold, at most 3).
+
+**Where it runs.** `patternrun` is a PRE step of `enrich.finish`, so every path that makes a
+report (CLI detect, `entraprintdetect`, `entraprintstate action=detect`, the IP scan, the demo)
+scores its sessions before the analyst runs. A report with `results` (detail) has every session
+scored; one without (CLI `detect`, the hourly alert) has its anomalies scored, and the block says
+which (`scope`). Per session the matches go on `results[i].patterns` and `anomalies[i].patterns`
+(`uidata.ANOMALY_UI_KEYS`); the report block `blocks.patterns` (shape in `patternrun.py`'s
+docstring) lists every pattern in library order with its sessions, identities, anomalies, how
+often it was the best match, and at most 100 matched sessions (`matches_more` counts the rest).
+`entraprintdetect` rows add `top_pattern` and `patterns`; `| entraprintstate action=patterns`
+lists the library a baseline uses. Matching is pure Python, about 30 patterns times a few dozen
+predicate tests per session; nothing is kept between runs (no `state.ext`).
+
+**The analyst.** The heuristic analyst reads `patterns`: the top attack or abuse match at medium or
+high confidence adds a reason ("Known pattern: … (score, confidence): evidence") with a score
+modifier of 0, its ATT&CK techniques (those whose id the signals have not already given), and
+`analysis.pattern`. A benign top match at medium or high confidence is noted the same way. The
+risk score and the verdict still come from the signals alone, so the library cannot turn a
+session malicious or clear it; it explains. The Claude analyst's prompt (`build_prompt`) gets the
+matches as `known_patterns` (name, family, score, confidence, evidence lines), as a hint to weigh
+with the rest of the evidence.
+
+**The page.** A Patterns tab after Anomalies, built from sections (`SECTIONS` in
+`views/patterns.jsx`); the library is the first, and archetypes (emerging, vanished, drift) are
+meant to be the next. The library table shows each pattern's family (shape and label), counts,
+ATT&CK ids and catalogue ids, with family, matched-only and text filters. Selecting a pattern
+shows its definition and its sessions by score; opening a session shows the session panel, whose
+"Known patterns" list (also on the Anomalies tab) has each match's score, confidence and evidence
+(+ for, − against, · missing), and links back to the pattern. The Anomalies table gains a Pattern
+column. The static demo shows the same, from `data.json`.
+
+**What differs from webprint, and why.**
+
+* **No prototypes.** webprint mixes a prototype similarity into the score (0.75 rule + 0.25
+  cosine to a declared or learned prototype vector). Entraprint's sessions are a few dozen
+  sign-ins with ~50 tokens, and its signals already carry the meaning a prototype adds; the
+  score is the rule alone, so it needs no vectors, no baseline learning and no state, and works on
+  an anomalies-only report.
+* **No motifs, timing shapes or stages.** Those are request-sequence features of web logs. The
+  Entra equivalents are already signals (`auth_cycling`, `machine_tempo`, `client_switch`,
+  `ca_evasion`) or features (tempo, ROPC, device code), so predicates are `sig`, `f` and `kind`
+  only, and no gate compilation is needed at this size.
+* **Weights on `require` and `any_of`.** In webprint they count 1 each, so a pattern with many
+  supporting predicates scores low on its core evidence alone. Here the core predicate's weight
+  sets how much the defining evidence counts (a replayed session is an AiTM match before any
+  supporting detail), which keeps a quiet replay (Cooper) above the threshold.
+* **Signal predicates by severity, including absence.** Signals carry no tags in the report, so a
+  predicate tests a kind and its severity; "no `novel_network`" is how the benign patterns say
+  "from a network this identity uses".
+* **Report-level evidence.** `cluster_identities` comes from detection (the CLUSTER), not from the
+  aggregate, so a sprayed account's session names the spray rather than just "scripted sign-in".
+* **Benign patterns are first-class.** Web logs have crawlers and health probes; Entra has
+  scheduled workloads, people at their desk, office egress, travellers and new laptops. They are
+  there so the analyst sees *why* a session is normal (54 of the demo's 57 unflagged sessions
+  match one), and they are written with strong `against` predicates (a hosting network, a
+  replayed session, a high-severity change) so they do not describe an attack.
+* **No PATTERN anomaly type.** webprint adds a PATTERN type for library matches the vector store
+  misses. Entraprint keeps OUTLIER and CLUSTER as the only detection types: a pattern names a
+  session, it does not flag one. A later campaign / kill-chain layer can read `patterns` and the
+  block (both documented above) as its input.

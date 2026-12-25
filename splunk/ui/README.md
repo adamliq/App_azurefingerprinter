@@ -21,6 +21,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `sessionDetail` | the last run, or `\| entraprintstate action=session` for a baseline session |
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
 | `ipScan`, `openIpScanRun` | `` search `entraprint_base` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
+| `patterns` | the last run's block `run.x.patterns` (the `_x:patterns` row of `entraprintdetect output=ui` / `entraprintstate action=detect`); without a run, `\| entraprintstate action=patterns` (the library, no counts). `src/app/patterns.js` derives the library rows, a pattern's sessions (`run.results[].patterns`) and its definition's lines; `views/patterns.jsx` is the tab, `PatternMatches` in `components.jsx` the session panel's list |
 | `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions`; the graph's filters are `filterSessions` and `buildGraph`'s `filter` (`src/app/graph.js`); its image export is `src/ui/graphExport.js` (`@sigma/export-image`, drawn with `devicePixelRatio` raised to the chosen scale) |
 
 | Path | What |
@@ -29,6 +30,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `src/app/engine.js` | the engine calls, as Splunk searches |
 | `src/app/demo.js` | the engine of the static demo (`window.ENTRAPRINT_DEMO`): the same calls, answered from the `data.json` that `entraprint demo-site` writes |
 | `src/app/graph.js` | identity → session → IP / application graph, ForceAtlas2 and column layouts |
+| `src/app/patterns.js` | the known-pattern library's rows, sessions and definitions for the Patterns tab |
 | `src/app/project.js` | PCA, exact cosine kNN and UMAP for the embedding map; store statistics |
 | `src/splunk/rest.js` | Splunk REST search client (fortiprint's, unchanged) |
 | `build.mjs` | esbuild: `dist/entraprint.js` (one ASCII IIFE) and `dist/THIRD-PARTY-NOTICES.txt` |

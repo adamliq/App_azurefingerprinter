@@ -111,3 +111,35 @@ test("graph filters: type, kind, risk, signal, text, failures, time, shared node
   assert.ok(g.edges.every((e) => g.nodes.some((n) => n.key === e.target)));
   assert.equal(buildGraph(run, { scope: "all", filter: { type: "OUTLIER" } }).matched, 3);
 });
+
+// ---- known-pattern library (src/app/patterns.js)
+import { describe as describePattern, libraryRows, sessionsOf } from "../src/app/patterns.js";
+
+test("patterns: library rows carry counts; sessions of a pattern come from the run, best first", () => {
+  const def = { id: "password_spray", name: "Password spray", family: "attack", kinds: ["probe", "user"],
+    require: [], any_of: [{ what: "sig", arg: "credential_validation", weight: 4, text: "tested from one network" }],
+    support: [{ what: "f", arg: "accounts_tested", value: 10, text: "{v:.0f} accounts tested" }],
+    against: [{ what: "sig", arg: "hosting_network", op: "<=", value: 0 }], mitre: ["T1110.003 Brute Force: Password Spraying"], catalogue: ["SIN-001"] };
+  const block = { version: "abc", scope: "sessions", patterns: [{ ...def, sessions: 2, identities: 2, anomalies: 1, matches: [] }, { ...def, id: "benign_x", family: "benign" }] };
+  const rows = libraryRows(block);
+  assert.deepEqual(rows.map((r) => [r.id, r.sessions, r.mitreIds[0]]), [["password_spray", 2, "T1110.003"], ["benign_x", 0, "T1110.003"]]);
+  assert.deepEqual(libraryRows(null), []);
+  const m = (id, score) => ({ id, name: id, family: "attack", score, confidence: "high" });
+  const run = { x: { patterns: block }, results: [
+    { session_id: "s1", start: 1, patterns: [m("password_spray", 0.6)], analysis: { risk_score: 9 } },
+    { session_id: "s2", start: 2, patterns: [m("other", 0.9), m("password_spray", 0.8)] },
+    { session_id: "s3", start: 3, patterns: [] },
+  ] };
+  const got = sessionsOf(run, "password_spray");
+  assert.deepEqual(got.rows.map((r) => [r.session_id, r.match.score, r.rank]), [["s2", 0.8, 1], ["s1", 0.6, 0]]);
+  assert.equal(got.more, 0);
+  // a run with only the block's match list (no per-session patterns)
+  const thin = { results: [{ session_id: "s9", start: 1 }], x: { patterns: { patterns: [{ id: "p", matches: [{ session_id: "s9", score: 0.7, confidence: "medium", anomaly: true }], matches_more: 4 }] } } };
+  const t = sessionsOf(thin, "p");
+  assert.deepEqual([t.rows.length, t.rows[0].types, t.more], [1, ["OUTLIER"], 4]);
+  const d = describePattern(def);
+  assert.deepEqual(d.map((g) => g.label), ["Any of", "Supported by", "Against"]);
+  assert.equal(d[1].items[0].text, "n accounts tested");
+  assert.equal(d[2].items[0].rule, "no hosting_network signal");
+  assert.equal(d[0].items[0].rule, "signal credential_validation ×4");
+});

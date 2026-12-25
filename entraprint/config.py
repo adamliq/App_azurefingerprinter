@@ -239,6 +239,11 @@ class Config:
     cluster_require_signals: bool = True  # identical *benign* sessions are not interesting
     cluster_max_nn: float = 0.98      # a member's best baseline match must be below this
 
+    # --- known-pattern library (patterns.py, patternrun.py) ---------------------
+    pattern_file: str = ""            # JSON patterns that override / extend the built-in library
+    pattern_min_score: float = 0.5    # a session's match is kept from this score
+    pattern_top_k: int = 3            # matches kept per session
+
     def to_dict(self) -> dict:
         return asdict(self)
 

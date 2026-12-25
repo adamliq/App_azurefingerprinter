@@ -41,6 +41,34 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForSelector("text=baseline (search head)");
   check("baseline neighbour", (await page.textContent("main")).includes(id), id);
 
+  // known-pattern library (entraprint/patternrun.py): the anomaly's panel lists its matches
+  await tab("Anomalies");
+  await page.locator(".fp-table tbody tr.clickable").first().click();
+  await page.waitForSelector("[data-testid=session-patterns]");
+  check("anomaly panel shows its known patterns", (await page.locator("[data-testid=session-patterns] .fp-pattern").count()) >= 1
+    && /\+|−/.test(await page.evaluate(() => getComputedStyle(document.querySelector(".fp-evidence li"), "::before").content)));
+  await tab("Patterns");
+  await page.waitForSelector("[data-testid=pattern-library] tbody tr");
+  const lib = await page.$$eval("[data-testid=pattern-library] tbody tr", (rs) => rs.map((r) => [...r.querySelectorAll("td")].map((td) => td.textContent.trim())));
+  const row = (name) => lib.find((r) => r[0].startsWith(name)) || [];
+  check("patterns tab lists the library with counts", lib.length >= 18 && lib.length <= 28 && Number(row("Password spray")[2]) > 0
+    && Number(row("Spray over residential proxies")[2]) === 12 && Number(row("Device-code phishing")[2]) >= 1 && /T1528/.test(row("Device-code phishing")[6]),
+    `${lib.length} patterns; spray ${row("Password spray").slice(2, 6).join("/")}`);
+  check("library has attack and benign families", lib.some((r) => r[1] === "attack") && lib.some((r) => r[1] === "benign"));
+  await page.locator("[data-testid=pattern-library] tbody tr", { hasText: "Device-code phishing" }).click();
+  await page.waitForSelector("[data-testid=pattern-definition]");
+  const ps = page.locator("[data-testid=pattern-sessions] tbody tr.clickable");
+  check("a pattern lists its sessions", (await ps.count()) >= 1 && /Ruby Kelly/.test(await page.textContent("[data-testid=pattern-sessions]")));
+  await ps.filter({ hasText: "Ruby Kelly" }).first().click();
+  await page.waitForSelector("main [data-testid=session-patterns] [data-pattern=device_code_phishing]");
+  check("opening one shows the session panel with the pattern's evidence",
+    /redeemed from a new IP/.test(await page.textContent("[data-pattern=device_code_phishing]")) && /Triage \(heuristic\)/.test(await page.textContent("main")));
+  check("the analyst names the pattern", /Known pattern: Device-code phishing/.test(await page.textContent("main")));
+  await page.locator("main .fp-seg button", { hasText: "Benign" }).click();
+  check("family filter", (await page.$$eval("[data-testid=pattern-library] tbody tr", (rs) => rs.every((r) => /benign/.test(r.textContent)))));
+  await page.locator("main .fp-seg button", { hasText: "All" }).click();
+  await shot("patterns");
+
   await tab("Identity graph");
   await idle();
   await page.waitForSelector(".fp-graph canvas");
@@ -90,6 +118,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await tab("Overview");
   await page.waitForTimeout(1000);
   await shot("overview-dark");
+  await tab("Patterns");
+  await page.waitForSelector("[data-testid=pattern-sessions] tbody tr");
+  await shot("patterns-dark");
 
   check("no page errors", !errors.length, errors.join(" | "));
   await browser.close();

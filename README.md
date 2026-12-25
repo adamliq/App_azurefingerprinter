@@ -267,11 +267,56 @@ None of them is flagged.
 * `--analyst claude` runs the triage on Claude (`pip install -e .[claude]`, then `ant auth login`
   or set `ANTHROPIC_API_KEY`). This sends the fingerprints, which include UPNs, IPs and
   locations, to the API.
+* **Known patterns:** every session is also scored against a library of 28 named Entra ID
+  behaviours (password spray, MFA fatigue, AiTM token replay, device-code and consent phishing,
+  workload credential abuse, privileged role changes, and benign ones such as a scheduled
+  workload), with evidence lines, ATT&CK ids and catalogue ids. `entraprint patterns list
+  [--json]` prints the library; `--patterns FILE` on `detect` (or `baseline`) adds or overrides
+  patterns. See [Known patterns](#known-patterns) below.
 * `entraprint show LOGS --state state --entity jane.citizen@contoso.com.au` prints fingerprints.
 * `entraprint graph LOGS --out g.cypher` exports a Neo4j graph:
   Identity → Session → Resource, and Session → IP.
 * `entraprint export LOGS --out aggs.json` writes the session aggregates. `detect` and
   `baseline` accept that file in place of raw logs.
+
+### Known patterns
+
+PLoB says a session is *different*; the known-pattern library says *what it is*. Every session of
+a run, flagged or not, is matched against 28 patterns written as data
+([`entraprint/patterns.py`](entraprint/patterns.py)): 23 attack and abuse patterns (password spray,
+spray over residential proxies, brute force, account enumeration, leaked workload secrets, MFA
+fatigue, AiTM / token replay, impossible travel, device-code phishing, consent phishing,
+legacy-protocol abuse, ROPC / scripted sign-in, sign-in from hosting networks, workload credential
+abuse, Conditional Access gap hunting, adaptive agents, privileged role change, persistence after
+an unusual sign-in, account changed then used, dormant or disabled accounts, mass deletion,
+security settings weakened, compromised B2B guest) and 5 benign ones (scheduled workload,
+ordinary interactive user, corporate VPN / office egress, travelling user on a known device, new
+device or tool from a usual network), so an analyst also sees why something is normal.
+
+A pattern names the signals and session features it requires, those that support it and those
+that argue against it, each with a weight; the score (0 to 1) is the weight of the evidence found
+over the weight it could have found. Each session keeps its best three matches at score ≥ 0.5,
+with a confidence (low, medium, high) and the evidence lines (`because`, `against`, `missing`).
+The heuristic analyst names the top attack pattern and adds its ATT&CK techniques; it does not
+change the risk score. On the demo tenant the planted scenarios get their own pattern (Ruby:
+device-code phishing; Mia and the MeetingMind app: consent phishing; the 12 residential sources:
+spray over residential proxies). 65 of the 70 anomalies match an attack or abuse pattern, and 54
+of the 57 sessions nobody flagged match a benign one.
+
+```bash
+entraprint patterns list                         # the library, with ATT&CK and catalogue ids
+entraprint patterns list --json > patterns.json  # the definitions: edit, keep the ones you change
+entraprint detect live.jsonl --state state --patterns patterns.json   # this run with your patterns
+entraprint baseline logs/ --state state --patterns patterns.json      # saved with the baseline
+```
+
+A pattern file is a JSON list of patterns (or `{"patterns": [...]}`, as `--json` writes it). A
+pattern with an id already in the library replaces it; a new id is added. Every field is
+validated, and the report records the library version (a hash of its definitions). The report's
+`blocks.patterns` counts, per pattern, the sessions, identities and anomalies it matched and lists
+the best 100 sessions. In Splunk, `entraprintdetect` rows carry `top_pattern` and `patterns`,
+`| entraprintstate action=patterns` lists the library a baseline uses, and the page has a
+**Patterns** tab.
 
 ## Tests
 

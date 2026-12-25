@@ -126,6 +126,9 @@ def anomaly_row(a: dict) -> dict:
         "attack_techniques": an.get("attack_techniques") or [],
         "recommended_actions": an.get("recommended_actions") or [],
         "privileged": int(bool(a.get("privileged"))),
+        # the known-pattern library (patternrun.py): best match first, "name (score, confidence)"
+        "top_pattern": (a.get("patterns") or [{}])[0].get("id"),
+        "patterns": [f"{p['name']} ({p['score']:.2f}, {p['confidence']})" for p in a.get("patterns") or ()],
         "start": _iso(a["start"]),
         "end": _iso(a["end"]),
     }
@@ -421,11 +424,14 @@ class EntraprintStateCommand(GeneratingCommand):
     unless autotune=f) or mode=append (new sessions only; the thresholds stay). detect: purpose=live
     against the baseline, as entraprintdetect output=ui, with outlier_threshold= and
     cluster_threshold= for this run only, and learn=t to add the clean sessions to the baseline.
+
+    patterns: one row per pattern of the known-pattern library the baseline uses (the built-in
+    library, merged with the baseline's pattern_file when it has one), with its definition as JSON.
     """
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
     action = Option(require=False, default="info",
                     validate=validators.Set("list", "info", "sessions", "session", "tune", "query", "set",
-                                            "dataset", "build", "detect"))
+                                            "dataset", "build", "detect", "patterns"))
     text = Option(require=False, default=False, validate=validators.Boolean())
     outlier_pct = Option(require=False, default=0.5, validate=validators.Float(0.0, 50.0))
     margin = Option(require=False, default=0.02, validate=validators.Float(0.0, 0.5))
@@ -460,6 +466,18 @@ class EntraprintStateCommand(GeneratingCommand):
             meta = json.loads((d / "vectors_meta.json").read_text())
             yield {"_time": (d / "config.json").stat().st_mtime, "baseline": d.name, "sessions": len(meta),
                    "identities": len({m["entity"] for m in meta}), "path": str(d)}
+
+    def _patterns(self):
+        from .patterns import LIBRARY_VERSION, library_version, load_library
+        d = state_dir(self.baseline)
+        cfg = State.load(d).cfg if (d / "config.json").exists() else Config()
+        defs = load_library(cfg)
+        ver = library_version(defs)
+        for d_ in defs:
+            yield {"_time": time.time(), "pattern": d_.id, "name": d_.name, "family": d_.family,
+                   "kinds": list(d_.kinds), "mitre": list(d_.mitre), "catalogue": list(d_.catalogue),
+                   "max_confidence": d_.max_confidence, "note": d_.note, "version": ver,
+                   "builtin": int(ver == LIBRARY_VERSION), "json": json.dumps(d_.to_dict(), separators=(",", ":"))}
 
     def _info(self):
         d, st = self._load()

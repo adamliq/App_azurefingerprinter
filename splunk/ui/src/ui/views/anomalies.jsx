@@ -5,7 +5,7 @@ import { fmtScore, fmtTime, fmtNum, download } from "../format.js";
 import { sigLabel } from "../signals.js";
 
 export function AnomaliesView() {
-  const { engine, env, run, status, focus, setFocus, toast, showGraph, setTab } = useContext(Ctx);
+  const { engine, env, run, status, focus, setFocus, toast, showGraph, openPattern, setTab } = useContext(Ctx);
   const [scope, setScope] = useState("anomalies");
   const [type, setType] = useState("all");
   const [q, setQ] = useState("");
@@ -54,6 +54,11 @@ export function AnomaliesView() {
         .sort((a, b) => (b.severity || 0) - (a.severity || 0));
       return sg.length ? <span title={sg.map((x) => x.text || sigLabel(x.kind)).join("\n")}>{sigLabel(sg[0].kind)}{sg.length > 1 ? <span class="fp-muted"> +{sg.length - 1}</span> : ""}</span> : <span class="fp-muted">–</span>;
     } },
+    // known-pattern library (patternrun.py): the session's best match
+    { key: "pattern", label: "Pattern", sort: (r) => r.patterns?.[0]?.name || "", render: (r) => {
+      const m = r.patterns?.[0];
+      return m ? <span title={(r.patterns || []).map((x) => `${x.name} (${Number(x.score).toFixed(2)}, ${x.confidence})`).join("\n")}>{m.name}</span> : <span class="fp-muted">–</span>;
+    } },
   ];
 
   return (
@@ -80,7 +85,7 @@ export function AnomaliesView() {
       <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
         {loading && !detail ? <div class="fp-muted">Loading…</div> : (
           <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
-                        onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))} />
+                        onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))} onPattern={openPattern} />
         )}
       </Card>
     </div>
