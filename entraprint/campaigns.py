@@ -25,14 +25,17 @@ one starts within ``LINK_WINDOW`` of the earlier one's end. Strong evidence link
 
 Weak evidence links only in pairs, so one generic trait never merges two operations: the /24
 (IPv4) or /48 (IPv6) network with its ASN, a hosting ASN, a scripted client family, the top attack
-pattern, a targeted identity and a CISA ARTEX indicator. A pair of two different weak kinds is one
+pattern, a targeted identity and a CISA ARTEX indicator (``WEAK_VALUES_MAX`` values of each kind,
+``WEAK_KEYS_MAX`` pair keys per session, shallowest values first, both counted). A pair of two different weak kinds is one
 key, except network + hosting ASN (one fact twice) and pattern + client (every Python spray
 shares them).
 
 **Campaigns.** A group of 2 or more sessions with a likely-malicious member, a group of 3 or more
 suspicious ones, or one likely-malicious session whose kill chain has 2 or more stages. Its id is
 ``K-`` and 8 hex digits of a hash of its keys, so the same window gives the same ids; a campaign the
-baseline already holds keeps its id.
+baseline already holds keeps its id. An id is never handed out twice in a run: when two groups have
+the same keys (one IP in two bursts more than ``LINK_WINDOW`` apart), the later one hashes its keys
+with its first session.
 
 **The kill chain** maps evidence to eight stages (``STAGES``): signals and known patterns of the
 member sessions, passwords a probe confirmed, successful sign-ins from the campaign's IPs
@@ -40,18 +43,22 @@ member sessions, passwords a probe confirmed, successful sign-ins from the campa
 the campaign when its actor is an identity the campaign compromised (a successful sign-in from a
 campaign IP) and it came within ``KILLCHAIN_WINDOW`` after that, when it came from a campaign IP,
 or when the engine already joined it to a member session (aggregate.attach_audits). A role
-assignment is privilege escalation only for the privileged roles of catalogue.PRIVILEGED_ROLES.
+assignment, role definition or PIM role setting is privilege escalation only when its targets name a
+privileged role of catalogue.PRIVILEGED_ROLES (catalogue.role_ids).
 
 **State.** ``state.ext["campaigns"]`` keeps the campaigns of earlier runs (``STATE_MAX``, ``STATE_TTL``,
 ``STATE_KEYS_MAX`` keys each) so a campaign seen again keeps its id and first_seen and reads as
 *continuing*. It is written only when the run learns (``ctx.learn``) in a full run; a campaign
-first seen in this same window (a re-score after a learning run) still reads as *new*.
+first seen in this same window (a re-score after a learning run) still reads as *new*. A record
+remembers the windows it was counted in, so re-learning a window adds no run and no session, and
+the block's ``state.saved`` (``ctx.data["campaigns_changed"]``) is true only when a record changed.
 
 Everything is pure Python, bounded and JSON-ready: every cap has a counter.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import Counter, defaultdict
 
 from .analyst import _TECHNIQUES as SIGNAL_TECHNIQUES
@@ -69,10 +76,12 @@ MEMBERS_MAX = 50             # member sessions listed per campaign
 LIST_MAX = 20                # IPs, identities, link reasons ... per campaign
 EVIDENCE_MAX = 8             # evidence lines per kill-chain stage
 WEAK_VALUES_MAX = 8          # values per weak kind and session used for linking
+WEAK_KEYS_MAX = 64           # weak pair keys per session (shallowest values first)
 UNLINKED_MAX = 20            # staged audit events that joined no campaign, listed
 STATE_MAX = 5000             # campaigns remembered by the baseline (oldest last_seen dropped first)
 STATE_TTL = 90 * 86400       # campaigns not seen for this long are dropped
 STATE_KEYS_MAX = 32          # keys remembered per campaign
+WINDOWS_MAX = 8              # run windows remembered per campaign (a re-scored window is not counted twice)
 
 STAGES = (
     ("recon", "Reconnaissance", "TA0043"),
@@ -192,6 +201,7 @@ COLLECTION_RESOURCES = {
 _COLLECT_TECH = {"Exchange Online": "T1114.002 Email Collection: Remote Email Collection",
                  "SharePoint Online": "T1213.002 Data from Information Repositories: SharePoint",
                  "Azure Key Vault": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores"}
+_COLLECT_RANK = {"Exchange Online": 0, "Azure Key Vault": 1, "SharePoint Online": 2}
 
 WEAK_KINDS = ("net", "hasn", "ua", "pattern", "ident", "cisa")
 _WEAK_PAIRS = tuple((a, b) for i, a in enumerate(WEAK_KINDS) for b in WEAK_KINDS[i + 1:]
@@ -205,13 +215,14 @@ _VRANK = {"benign": 0, "suspicious": 1, "likely_malicious": 2}
 
 
 def audit_stage(activity: str, targets=()) -> tuple[str, str] | None:
-    """(stage, technique) of an AuditLogs activity, or None. Role assignments count only for the
-    privileged roles (catalogue.PRIVILEGED_ROLES)."""
+    """(stage, technique) of an AuditLogs activity, or None. Every privilege-escalation activity (a
+    role assignment, a role definition, a PIM role setting) counts only when its targets name a
+    privileged role (catalogue.role_ids, catalogue.PRIVILEGED_ROLES): a custom help-desk role or a
+    Reports Reader setting is no escalation."""
     act = (activity or "").lower()
     for prefix, stage, tech in AUDIT_STAGES:
         if act.startswith(prefix):
-            if stage == "privilege_escalation" and "role" in prefix and prefix.endswith("to role") \
-                    and not role_ids(targets):
+            if stage == "privilege_escalation" and not role_ids(targets):
                 return None
             return stage, tech
     return None
@@ -241,6 +252,15 @@ class _UF:
             self.why[ra].update(self.why[rb])
             self.why[rb] = Counter()
         self.why[ra][reason] += 1
+
+
+def _net(ip: str) -> str:
+    """ipstats.net_of, with a fast path for a normalised dotted IPv4 address (ipaddress is slow
+    at 40,000 addresses)."""
+    p = ip.split(".")
+    if len(p) == 4 and all(x.isdigit() and len(x) <= 3 and (x == "0" or x[0] != "0") and int(x) < 256 for x in p):
+        return "" if ip == "0.0.0.0" or p[0] == "127" else f"{p[0]}.{p[1]}.{p[2]}.0/24"
+    return net_of(ip)
 
 
 def _hosting(cfg) -> dict:
@@ -284,7 +304,7 @@ class _Cand:
                  "weak", "pattern", "targets", "confirmed", "t0")
 
 
-def _candidates(report: dict, ctx, hosting: dict) -> tuple[list[_Cand], int, int]:
+def _candidates(report: dict, ctx, hosting: dict) -> tuple[list[_Cand], int, int, int]:
     aggs = {g.session_id: g for g in ctx.aggs}
     profiles = getattr(ctx.state, "profiles", None) if ctx.state is not None else None
     known_entities = {g.entity for g in ctx.aggs if g.kind != "probe"}
@@ -292,7 +312,7 @@ def _candidates(report: dict, ctx, hosting: dict) -> tuple[list[_Cand], int, int
            if (a.get("analysis") or {}).get("verdict") in ("suspicious", "likely_malicious")]
     sus.sort(key=lambda a: (-(a["analysis"].get("risk_score") or 0), a["start"], a["session_id"]))
     cut = max(0, len(sus) - CAND_MAX)
-    out, no_agg = [], 0
+    out, no_agg, weak_cut = [], 0, 0
     for a in sus[:CAND_MAX]:
         g = aggs.get(a["session_id"])
         if g is None:
@@ -323,30 +343,51 @@ def _candidates(report: dict, ctx, hosting: dict) -> tuple[list[_Cand], int, int
         uas = sorted({p.split("/", 1)[-1] for p in g.platforms} - {"none", "other"})
         cisa = a.get("cisa") or {}
         weak = {
-            "net": sorted({f"{net_of(ip)}|AS{asn}" for ip, asn in c.ips.items() if net_of(ip)}),
+            "net": sorted({f"{n}|AS{asn}" for ip, asn in c.ips.items() if (n := _net(ip))}),
             "hasn": sorted({f"AS{asn}" for asn in c.ips.values() if asn in hosting}),
             "ua": [u for u in uas if is_scripted(u)],
             "pattern": [c.pattern["id"]] if c.pattern else [],
             "ident": sorted(tg),
             "cisa": sorted(cisa.get("ids") or ()) if cisa.get("strength") in ("strong", "medium") else [],
         }
+        weak_cut += sum(len(v) - WEAK_VALUES_MAX for v in weak.values() if len(v) > WEAK_VALUES_MAX)
         c.weak = {k: v[:WEAK_VALUES_MAX] for k, v in weak.items()}
         out.append(c)
     out.sort(key=lambda c: (c.start, c.sid))
     for i, c in enumerate(out):
         c.i = i
-    return out, cut, no_agg
+    return out, cut, no_agg, weak_cut
+
+
+def _weak_keys(w: dict[str, list[str]]):
+    """The weak pair keys of one candidate, shallowest values first (the first value of each kind
+    in every pair before any second value), at most WEAK_KEYS_MAX; returns (keys, cut)."""
+    total = sum(len(w[a]) * len(w[b]) for a, b in _WEAK_PAIRS)
+    out = []
+    pairs = [(k1, w[k1], k2, w[k2]) for k1, k2 in _WEAK_PAIRS if w[k1] and w[k2]]
+    d = 0
+    while pairs and len(out) < WEAK_KEYS_MAX:
+        for k1, x1, k2, x2 in pairs:
+            ij = [(d, j) for j in range(min(d + 1, len(x2)))] if d < len(x1) else []
+            ij += [(i, d) for i in range(min(d, len(x1)))] if d < len(x2) else []
+            for i, j in ij:
+                if len(out) >= WEAK_KEYS_MAX:
+                    break
+                out.append((k1, x1[i], k2, x2[j]))
+        d += 1
+        pairs = [p for p in pairs if d < len(p[1]) or d < len(p[3])]
+    return out, total - len(out)
 
 
 def _link(cands: list[_Cand], audits: list[dict], hosting: dict) -> tuple[_UF, int]:
     uf = _UF(len(cands))
     last: dict[str, tuple[int, float]] = {}
-    weak_cut = 0
+    keys_cut = 0
 
-    def key(c: _Cand, k: str, reason: tuple[str, str]) -> None:
+    def key(c: _Cand, k: str, reason) -> None:
         prev = last.get(k)
         if prev is not None and c.start - prev[1] <= LINK_WINDOW:
-            uf.union(prev[0], c.i, reason)
+            uf.union(prev[0], c.i, reason() if callable(reason) else reason)
             last[k] = (c.i, max(c.end, prev[1]))
         else:
             last[k] = (c.i, c.end)
@@ -361,12 +402,11 @@ def _link(cands: list[_Cand], audits: list[dict], hosting: dict) -> tuple[_UF, i
             for net in c.g.spray.get("networks") or ():
                 key(c, f"spray:{net}", ("spray", f"{c.g.spray.get('sources')} networks, "
                                                  f"{c.g.spray.get('accounts')} accounts"))
-        w = c.weak
-        weak_cut += sum(1 for k in WEAK_KINDS if len(w[k]) >= WEAK_VALUES_MAX)
-        for k1, k2 in _WEAK_PAIRS:
-            for v1 in w[k1]:
-                for v2 in w[k2]:
-                    key(c, f"{k1}={v1}&{k2}={v2}", (f"{k1}+{k2}", f"{_weak_text(k1, v1)} + {_weak_text(k2, v2)}"))
+        wk, wcut = _weak_keys(c.weak)
+        keys_cut += wcut
+        for k1, v1, k2, v2 in wk:
+            key(c, f"{k1}={v1}&{k2}={v2}",
+                lambda k1=k1, v1=v1, k2=k2, v2=v2: (f"{k1}+{k2}", f"{_weak_text(k1, v1)} + {_weak_text(k2, v2)}"))
 
     by_sid = {c.sid: c for c in cands}
     # consent: the user who signed in to the app first, and the app signing in on its own
@@ -391,7 +431,7 @@ def _link(cands: list[_Cand], audits: list[dict], hosting: dict) -> tuple[_UF, i
             for t in by_entity.get(tk, ()):
                 if t.entity != ev["actor"] and t.end >= ev["ts"] and t.start <= ev["ts"] + KILLCHAIN_WINDOW:
                     uf.union(actors[-1].i, t.i, ("change", f"{ev['activity']}: {', '.join(ev['targets'][:2])}"))
-    return uf, weak_cut
+    return uf, keys_cut
 
 
 def _weak_text(kind: str, v: str) -> str:
@@ -448,11 +488,13 @@ def _evidence_of(c: _Cand, ips: set) -> list[tuple[str, dict]]:
                 reached.setdefault(name, e.first)
         if reached:
             first = min(reached.values())
-            names = sorted(reached)
+            # the most specific technique first: mail, then secrets, then SharePoint, then cloud storage
+            names = sorted(reached, key=lambda n: (_COLLECT_RANK.get(n, len(_COLLECT_RANK)), n))
+            techs = list(dict.fromkeys(_COLLECT_TECH.get(n, "T1530 Data from Cloud Storage") for n in names))
             out.append(("lateral_movement", {
                 "ts": first, "source": "sign-in", "session_id": c.sid, "entity": c.entity,
-                "text": f"{who} reached {', '.join(names[:4])} from the campaign's IPs",
-                "technique": _COLLECT_TECH.get(names[0], "T1530 Data from Cloud Storage")}))
+                "text": f"{who} reached {', '.join(names[:4])}{' ...' if len(names) > 4 else ''} from the campaign's IPs",
+                "technique": techs[0], "techniques": techs}))
         if c.kind in ("sp", "mi") and any(s["kind"] == "changed_then_used" for s in a.get("signals") or ()):
             out.append(("lateral_movement", {
                 "ts": c.t0, "source": "sign-in", "session_id": c.sid, "entity": c.entity,
@@ -478,7 +520,7 @@ def _chain(evs: dict[str, list[dict]]) -> dict:
             if k not in seen:
                 seen.add(k)
                 uniq.append(e)
-        techs = list(dict.fromkeys(e["technique"] for e in uniq if e.get("technique")))
+        techs = list(dict.fromkeys(t for e in uniq for t in (e.get("techniques") or [e.get("technique")]) if t))
         stages.append({"stage": st, "label": STAGE_LABEL[st], "tactic": tactic, "ts": uniq[0]["ts"],
                        "last": uniq[-1]["ts"], "evidence": uniq[:EVIDENCE_MAX],
                        "evidence_more": max(0, len(uniq) - EVIDENCE_MAX),
@@ -502,8 +544,8 @@ def build(report: dict, ctx) -> dict:
     cfg = ctx.cfg
     hosting = _hosting(cfg)
     audits, audit_source = _audits(ctx)
-    cands, cut, no_agg = _candidates(report, ctx, hosting)
-    uf, weak_cut = _link(cands, audits, hosting)
+    cands, cut, no_agg, weak_cut = _candidates(report, ctx, hosting)
+    uf, weak_keys_cut = _link(cands, audits, hosting)
     groups: dict[int, list[_Cand]] = defaultdict(list)
     for c in cands:
         groups[uf.find(c.i)].append(c)
@@ -535,21 +577,22 @@ def build(report: dict, ctx) -> dict:
         member_audits = set().union(*(joined.get(c.sid, set()) for c in ms))
         created = set()
         n_tied = 0
+        name = {c.entity: c.a.get("display") or c.entity for c in ms}.get   # entity keys read as names
         for j, (ev, (st, tech)) in enumerate(staged):
             why = None
             comp = compromised.get(ev["actor"])
             if comp and comp[0] <= ev["ts"] <= comp[0] + KILLCHAIN_WINDOW:
-                why = f"by {ev['actor']}, compromised from {comp[1]}"
+                why = f"by {name(ev['actor'], ev['actor'])}, compromised from {comp[1]}"
             elif ev["ip"] and ev["ip"] in ips and lo <= ev["ts"] <= hi + KILLCHAIN_WINDOW:
                 why = f"from campaign IP {ev['ip']}"
             elif (ev["ts"], ev["activity"], ev["actor"]) in member_audits:
-                why = f"in a member session of {ev['actor']}"
+                why = f"in a member session of {name(ev['actor'], ev['actor'])}"
             else:
                 # a reset, a new credential or a new MFA method for an identity the campaign then took over
                 for tk in ev["target_keys"]:
                     tc = compromised.get(tk)
                     if tc and tc[0] - KILLCHAIN_WINDOW <= ev["ts"] <= tc[0] and tk != ev["actor"]:
-                        why = f"changed {tk} before it was taken over from {tc[1]}"
+                        why = f"changed {name(tk, tk)} before it was taken over from {tc[1]}"
                         st, tech = "initial_access", "T1078.004 Valid Accounts: Cloud Accounts (a credential issued, then used by the attacker)"
                         break
             if why is None:
@@ -564,7 +607,7 @@ def build(report: dict, ctx) -> dict:
             findings = [f for f in ev["findings"] if f][:2]
             text = f"{ev['activity']}: {', '.join(ev['targets'][:3]) or '?'}" + (f" ({'; '.join(findings)})" if findings else "")
             _kc_add(evs, st, {"ts": ev["ts"], "source": "audit", "entity": ev["actor"], "ip": ev["ip"],
-                              "text": f"{ev['actor']}: {text}"[:240], "technique": tech, "activity": ev["activity"],
+                              "text": f"{name(ev['actor'], ev['actor'])}: {text}"[:240], "technique": tech, "activity": ev["activity"],
                               "join": why})
             hi = max(hi, ev["ts"])
         kc = _chain(evs)
@@ -592,11 +635,21 @@ def build(report: dict, ctx) -> dict:
             cp["first_seen_ever"] = min(old["first_seen"], cp["first_seen"])
         else:
             cp["status"], cp["prior"], cp["first_seen_ever"] = "new", None, cp["first_seen"]
+            if cp["id"] in used or cp["id"] in stored:
+                # the same keys in two bursts more than LINK_WINDOW apart (one IP used twice), or a
+                # remembered campaign that an earlier group of this run already continues: never
+                # hand out an id twice, rehash with the group's first session
+                cp["id"] = _cid(cp["_keys"] + [f"sess:{cp['_sids'][0]}"])
+            used.add(cp["id"])
     saved, evicted = False, 0
+    window_hi = max((g.end for g in ctx.aggs), default=0.0)
     if ctx.learn and ctx.mode == "full" and ctx.state is not None:
-        evicted = _remember(ctx.state, camps, stored)
-        saved = True
-        ctx.data["campaigns_changed"] = True
+        before = json.dumps(ctx.state.ext.get("campaigns"), sort_keys=True)
+        evicted = _remember(ctx.state, camps, stored, (window_lo, window_hi))
+        # saved: the remembered campaigns changed (a re-scored window that was already folded in
+        # changes nothing, and the Splunk path then does not rewrite the baseline)
+        saved = json.dumps(ctx.state.ext.get("campaigns"), sort_keys=True) != before
+        ctx.data["campaigns_changed"] = saved
 
     # the per-session key, and a reason the analyst cites (no score change)
     by_sid = {}
@@ -627,7 +680,7 @@ def build(report: dict, ctx) -> dict:
     in_camp = sum(c["sessions"] for c in camps)
     return {
         "version": CAMPAIGNS_VERSION, "available": True, "mode": ctx.mode,
-        "window": [window_lo, max((g.end for g in ctx.aggs), default=0.0)],
+        "window": [window_lo, window_hi],
         "candidates": len(cands), "candidates_cut": cut, "candidates_without_session": no_agg,
         "groups": len(groups), "campaigns_total": len(camps), "campaigns": camps[:CAMPAIGNS_MAX],
         "campaigns_more": max(0, len(camps) - CAMPAIGNS_MAX),
@@ -645,26 +698,33 @@ def build(report: dict, ctx) -> dict:
         "params": {"link_window": LINK_WINDOW, "killchain_window": KILLCHAIN_WINDOW},
         "caps": {"candidates": CAND_MAX, "campaigns": CAMPAIGNS_MAX, "members": MEMBERS_MAX, "list": LIST_MAX,
                  "evidence": EVIDENCE_MAX, "weak_values": WEAK_VALUES_MAX, "weak_values_cut": weak_cut,
+                 "weak_keys": WEAK_KEYS_MAX, "weak_keys_cut": weak_keys_cut,
                  "state": STATE_MAX, "state_ttl_days": STATE_TTL // 86400, "state_keys": STATE_KEYS_MAX},
     }
 
 
+def _cid(keys) -> str:
+    return "K-" + hashlib.sha1("\n".join(keys).encode()).hexdigest()[:8].upper()
+
+
 def _campaign(ms: list[_Cand], kc: dict, why: Counter, compromised: dict, hosting: dict, lo: float, hi: float,
               n_tied: int, ctx) -> dict:
+    disp = {c.entity: c.a.get("display") or c.entity for c in ms}
     ip_n: Counter = Counter()
     asn_of = {}
     for c in ms:
         for ip, asn in c.ips.items():
             ip_n[ip] += 1
             asn_of[ip] = asn
-    ips = [{"ip": ip, "asn": asn_of[ip], "network": net_of(ip), "asn_name": hosting.get(asn_of[ip], ""),
+    ips = [{"ip": ip, "asn": asn_of[ip], "network": _net(ip), "asn_name": hosting.get(asn_of[ip], ""),
             "hosting": asn_of[ip] in hosting, "sessions": n,
-            "compromised": sorted(e for e, (_, cip) in compromised.items() if cip == ip)[:5]}
+            "compromised": [{"entity": e, "display": disp.get(e, e)}
+                            for e in sorted(e for e, (_, cip) in compromised.items() if cip == ip)[:5]]}
            for ip, n in sorted(ip_n.items(), key=lambda kv: (-kv[1], kv[0]))]
     asns = Counter(asn_of.values())
     targeted = sorted({t for c in ms for t in c.targets})
     confirmed = sorted({t for c in ms for t in c.confirmed})
-    comp = sorted(({"entity": e, "at": ts, "ip": ip} for e, (ts, ip) in compromised.items()), key=lambda d: d["at"])
+    comp = sorted(({"entity": e, "display": disp.get(e, e), "at": ts, "ip": ip} for e, (ts, ip) in compromised.items()), key=lambda d: d["at"])
     pats = Counter((c.pattern["id"], c.pattern["name"]) for c in ms if c.pattern)
     uas = Counter(u for c in ms for u in c.weak["ua"])
     cisa = max((c.a.get("cisa") for c in ms if isinstance(c.a.get("cisa"), dict)),
@@ -692,7 +752,7 @@ def _campaign(ms: list[_Cand], kc: dict, why: Counter, compromised: dict, hostin
                                    top_net or (ms[0].a.get("display") if len(ms) == 1 else None)) if x) or "campaign"
     keys = sorted({f"ip:{ip}|{asn_of[ip]}" for ip in ip_n} | {f"comp:{e}" for e in compromised}
                   | ({f"sess:{ms[0].sid}"} if not ip_n and not compromised else set()))
-    cid = "K-" + hashlib.sha1("\n".join(keys).encode()).hexdigest()[:8].upper()
+    cid = _cid(keys)
     ent_cut = _capped(targeted, 30)
     return {
         "id": cid, "label": label, "first_seen": lo, "last_seen": hi,
@@ -727,12 +787,29 @@ def _stored(ctx) -> dict[str, dict]:
     return {c["id"]: c for c in ext.get("campaigns") or () if isinstance(c, dict) and c.get("id")}
 
 
-def _remember(state, camps: list[dict], stored: dict[str, dict]) -> int:
-    """Fold this run's campaigns into state.ext["campaigns"]; returns how many were evicted."""
+def _remember(state, camps: list[dict], stored: dict[str, dict], window: tuple[float, float]) -> int:
+    """Fold this run's campaigns into state.ext["campaigns"]; returns how many were evicted.
+
+    Each record keeps the windows it was counted in (``WINDOWS_MAX``, ``windows_more``): a run whose
+    window overlaps one already counted (a re-scored or overlapping range) adds no run and only
+    the sessions that window did not have yet, so re-learning a window changes nothing."""
     recs = {k: dict(v) for k, v in stored.items()}
+    wlo, whi = window
     for cp in camps:
         r = recs.get(cp["id"]) or {"id": cp["id"], "first_seen": cp["first_seen"], "last_seen": cp["last_seen"],
                                    "keys": [], "runs": 0, "sessions": 0}
+        wins = [list(w) for w in r.get("windows") or ()]
+        hit = next((w for w in wins if wlo <= w[1] and whi >= w[0]), None)
+        if hit is not None:
+            add_runs, add_sessions = 0, max(0, cp["sessions"] - hit[2])
+            hit[0], hit[1], hit[2] = min(hit[0], wlo), max(hit[1], whi), max(hit[2], cp["sessions"])
+        else:
+            add_runs, add_sessions = 1, cp["sessions"]
+            wins.append([wlo, whi, cp["sessions"]])
+            if len(wins) > WINDOWS_MAX:
+                wins.sort(key=lambda w: (w[1], w[0]))
+                r["windows_more"] = r.get("windows_more", 0) + len(wins) - WINDOWS_MAX
+                wins = wins[-WINDOWS_MAX:]
         r["first_seen"] = min(r["first_seen"], cp["first_seen"])
         r["last_seen"] = max(r["last_seen"], cp["last_seen"])
         keys = list(r.get("keys") or ())
@@ -741,9 +818,10 @@ def _remember(state, camps: list[dict], stored: dict[str, dict]) -> int:
             if k not in have and len(keys) < STATE_KEYS_MAX:
                 keys.append(k)
                 have.add(k)
-            elif k not in have:
+            elif k not in have and hit is None:   # counted once per window
                 r["keys_more"] = r.get("keys_more", 0) + 1
-        r.update({"keys": keys, "runs": r.get("runs", 0) + 1, "sessions": r.get("sessions", 0) + cp["sessions"],
+        r.update({"keys": keys, "runs": r.get("runs", 0) + add_runs, "sessions": r.get("sessions", 0) + add_sessions,
+                  "windows": wins,
                   "label": cp["label"], "worst_verdict": cp["worst_verdict"],
                   "max_risk": max(r.get("max_risk", 0), cp["max_risk"]),
                   "stages": sorted(set(r.get("stages") or ()) | set(cp["kill_chain"]["progression"]), key=STAGE_ORDER.get)})
@@ -762,7 +840,8 @@ def _remember(state, camps: list[dict], stored: dict[str, dict]) -> int:
     state.ext["campaigns"] = {"version": CAMPAIGNS_VERSION,
                               "campaigns": sorted(recs.values(), key=lambda r: (r["first_seen"], r["id"])),
                               "evicted": (old.get("evicted", 0) if old.get("version") == CAMPAIGNS_VERSION else 0) + evicted,
-                              "caps": {"campaigns": STATE_MAX, "ttl_days": STATE_TTL // 86400, "keys": STATE_KEYS_MAX}}
+                              "caps": {"campaigns": STATE_MAX, "ttl_days": STATE_TTL // 86400, "keys": STATE_KEYS_MAX,
+                                       "windows": WINDOWS_MAX}}
     return evicted
 
 

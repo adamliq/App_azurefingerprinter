@@ -183,7 +183,7 @@ function CampaignDetail({ c, block, onClose, innerRef }) {
                 <td class="fp-mono">{x.ip}</td>
                 <td>{`AS${x.asn}`}{x.asn_name ? ` ${x.asn_name}` : ""}{x.hosting ? <span class="fp-tag" style={{ marginLeft: "4px" }}>hosting</span> : ""}</td>
                 <td class="num">{fmtNum(x.sessions)}</td>
-                <td>{x.compromised.join(", ") || <span class="fp-muted">–</span>}</td>
+                <td>{(x.compromised || []).length ? x.compromised.map((e, i) => <span key={i} title={typeof e === "string" ? e : e.entity}>{i ? ", " : ""}{typeof e === "string" ? e : (e.display || e.entity)}</span>) : <span class="fp-muted">–</span>}</td>
                 <td class="fp-nowrap">{ipRow(run, x.ip) ? <button class="fp-btn sm" type="button" onClick={() => openIp(x.ip)}>Threat IPs</button> : null}{" "}
                   <button class="fp-btn sm" type="button" onClick={() => scanIp(x.ip)}>Scan</button></td>
               </tr>))}
@@ -192,7 +192,7 @@ function CampaignDetail({ c, block, onClose, innerRef }) {
           {c.ips_more > 0 && <p class="fp-small fp-muted">+{fmtNum(c.ips_more)} more IPs</p>}
           <h3>Identities</h3>
           <dl class="fp-kv">
-            <dt>Compromised</dt><dd data-testid="campaign-compromised">{id.compromised.length ? id.compromised.map((x) => <div key={x.entity}><b>{x.entity}</b> <span class="fp-muted fp-small">signed in from {x.ip} at {fmtTime(x.at).slice(11, 19)}</span></div>)
+            <dt>Compromised</dt><dd data-testid="campaign-compromised">{id.compromised.length ? id.compromised.map((x) => <div key={x.entity}><b title={x.entity}>{x.display || x.entity}</b> <span class="fp-muted fp-small">signed in from {x.ip} at {fmtTime(x.at).slice(11, 19)}</span></div>)
               : <span class="fp-muted">none: no successful sign-in from the campaign's IPs</span>}{id.compromised_more ? <div class="fp-muted">+{id.compromised_more} more</div> : null}</dd>
             {id.credentials_confirmed.length > 0 && <><dt>Password confirmed</dt><dd>{id.credentials_confirmed.join(", ")}{id.credentials_confirmed_more ? ` +${id.credentials_confirmed_more}` : ""}
               <div class="fp-small fp-muted">the password was right; MFA, Conditional Access or the client id stopped the sign-in</div></dd></>}

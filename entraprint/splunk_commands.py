@@ -739,7 +739,8 @@ class EntraprintStateCommand(GeneratingCommand):
         prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
         ctx = Context(state.cfg, state, aggs, records.signins, records.audits, prog, learn=bool(self.learn), data=feed)
         report = finish(report, ctx)
-        # a learning run also saves the campaigns it remembered (campaigns.py), with or without new sessions
+        # a learning run also saves when the remembered campaigns changed (campaigns.py), with or without new
+        # sessions; a re-scored window that was already folded in changes nothing and saves nothing
         if report.get("learned") or (self.learn and ctx.data.get("campaigns_changed")):
             # this run's threshold overrides decide what is clean, but are not saved with it
             prog.step("save", f"Saving the baseline with {report['learned']:,} clean sessions added")

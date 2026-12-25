@@ -46,7 +46,7 @@ export function filterCampaigns(rows, { status = "all", verdict = "any", stage =
     if (stage && !stagesOf(c).has(stage)) return false;
     if (!needle) return true;
     const hay = [c.id, c.label, ...(c.ips || []).flatMap((x) => [x.ip, x.network, `AS${x.asn}`, x.asn_name]),
-      ...(c.identities?.targeted || []), ...(c.identities?.compromised || []).map((x) => x.entity),
+      ...(c.identities?.targeted || []), ...(c.identities?.compromised || []).flatMap((x) => [x.entity, x.display]),
       ...(c.members || []).flatMap((m) => [m.entity, m.display, m.session_id]), ...(c.patterns || []).map((p) => p[1]),
       ...(c.attack || []), ...(c.links || []).map((l) => `${l.label} ${l.value}`), ...(c.user_agents || [])];
     return hay.some((x) => x && String(x).toLowerCase().includes(needle));

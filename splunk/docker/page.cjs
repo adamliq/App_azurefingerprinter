@@ -252,6 +252,10 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   const kcText = await kc.locator("[data-testid=killchain]").textContent();
   check("Campaigns: the AiTM kill chain has AuditLogs persistence and evasion", (await kc.locator(".fp-kc-step.on").count()) >= 4
     && /Certificates and secrets/.test(kcText) && /AuditLogs/.test(kcText), kcText.slice(0, 160));
+  check("Campaigns: collection names the most specific technique (mail first)", /T1114\.002/.test(kcText));
+  const kcIps = await kc.locator("[data-testid=campaign-ips]").textContent();
+  check("Campaigns: the IPs and identities name compromised identities by display name", !/sp:[0-9a-f]{8}-/.test(kcIps)
+    && /Jane Citizen/.test(await kc.locator("[data-testid=campaign-compromised]").textContent()), kcIps.slice(0, 160));
   const campId = await kc.getAttribute("data-campaign");
   await kc.locator(".fp-table tbody tr").first().click();
   await page.waitForSelector("[data-testid=session-campaign]");

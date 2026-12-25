@@ -113,6 +113,13 @@ def test_audit_stage_privileged_roles_only():
     assert cp.audit_stage("User registered security info", [])[0] == "persistence"
     assert cp.audit_stage("Hard delete user", [])[0] == "impact"
     assert cp.audit_stage("Update user", []) is None
+    # role definitions and PIM role settings: only for privileged roles too
+    assert cp.audit_stage("Add role definition", ["Custom helpdesk"]) is None
+    assert cp.audit_stage("Update role definition", ["role Reports Reader"]) is None
+    assert cp.audit_stage("Update role setting in PIM", ["role Reports Reader"]) is None
+    assert cp.audit_stage("Update role setting in PIM", ["role Global Administrator"])[0] == "privilege_escalation"
+    assert cp.audit_stage("Add eligible member to role", ["user x", "role Privileged Role Administrator"])[0] \
+        == "privilege_escalation"
 
 
 def test_session_keys_and_analyst_reason(run):
@@ -235,3 +242,84 @@ def test_splunk_output_campaigns_and_state_action(tmp_path):
     mem = st("action=campaigns")
     assert {r["campaign"] for r in mem} == {r["campaign"] for r in rows}
     assert json.loads(mem[0]["json"])["runs"] == 1
+
+
+def _probe_ctx(spec, state=None, learn=False):
+    """A hand-made run: spec = [(session_id, entity, start, ip, verdict)], one edge each."""
+    from types import SimpleNamespace as N
+    aggs, anoms = [], []
+    for sid, ent, start, ip, v in spec:
+        e = N(ip=ip, asn=20473, first=start, successes=0, resource_id="", resource="")
+        aggs.append(N(session_id=sid, entity=ent, kind="user", start=start, end=start + 600, edges=[e], outcomes={},
+                      platforms=set(), spray=None, audits=[]))
+        anoms.append({"session_id": sid, "entity": ent, "start": start, "display": ent,
+                      "analysis": {"verdict": v, "risk_score": 8, "risk_factors": [], "attack_techniques": []},
+                      "signals": [{"kind": "failure_burst", "text": "x"}, {"kind": "mfa_fatigue", "text": "y"}]})
+    rep = {"anomalies": anoms, "results": [{"session_id": a["session_id"]} for a in anoms], "blocks": {}}
+    ctx = N(cfg=Config(), state=state, aggs=aggs, audits=[], learn=learn, mode="full", data={}, prog=None)
+    return rep, ctx
+
+
+def test_campaign_ids_unique_when_one_ip_returns_later():
+    """One attacker IP in two bursts 12 h apart: two campaigns, two ids, each member tagged with its own."""
+    T = 1_700_000_000
+    spec = [("s1", "a@x", T, "45.32.1.1", "likely_malicious"), ("s2", "b@x", T + 100, "45.32.1.1", "likely_malicious"),
+            ("s3", "c@x", T + 12 * 3600, "45.32.1.1", "likely_malicious"),
+            ("s4", "d@x", T + 12 * 3600 + 100, "45.32.1.1", "likely_malicious")]
+    rep, ctx = _probe_ctx(spec)
+    b = cp.build(rep, ctx)
+    ids = [c["id"] for c in b["campaigns"]]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    tag = {r["session_id"]: r["campaign"] for r in rep["results"]}
+    assert tag["s1"] == tag["s2"] != tag["s3"] == tag["s4"]
+    assert cp.build(*_probe_ctx(spec))["campaigns"][0]["id"] in ids   # stable on a re-run
+
+
+def test_relearning_a_window_changes_nothing(tenant):
+    d, lv = tenant
+    st = State.load(d / "state")
+    first = None
+    for i in range(3):
+        aggs = lv.aggs(st.cfg)
+        ctx = Context(st.cfg, st, aggs, lv.signins, lv.audits, learn=True)
+        rep = finish(detect(aggs, st, learn=True, detail=True), ctx)
+        if i == 0:
+            assert rep["blocks"]["campaigns"]["state"]["saved"] and ctx.data["campaigns_changed"]
+            first = json.loads(json.dumps(st.ext["campaigns"]))
+            continue
+        assert rep.get("learned") == 0
+        recs = st.ext["campaigns"]["campaigns"]
+        # no run and no session counted twice (a stage the re-scored window now shows may be added)
+        assert [(r["id"], r["runs"], r["sessions"], r["windows"]) for r in recs] \
+            == [(r["id"], r["runs"], r["sessions"], r["windows"]) for r in first["campaigns"]]
+        if i == 2:   # nothing left to change: so entraprintstate action=detect saves nothing
+            assert not rep["blocks"]["campaigns"]["state"]["saved"] and not ctx.data.get("campaigns_changed")
+    assert all(r["runs"] == 1 and len(r["windows"]) == 1 for r in first["campaigns"])
+
+
+def test_state_cap_drops_the_oldest(tenant, monkeypatch):
+    d, lv = tenant
+    st = State.load(d / "state")
+    rep0, _ = _run(d, lv)
+    n = rep0["blocks"]["campaigns"]["campaigns_total"]
+    t0 = rep0["blocks"]["campaigns"]["window"][0]
+    # recent records (inside the TTL), oldest last_seen first
+    old = [{"id": f"K-{i:08X}", "first_seen": t0 - 10 * 86400 + i, "last_seen": t0 - 10 * 86400 + i,
+            "keys": [f"ip:10.0.{i // 256}.{i % 256}|1"], "runs": 1, "sessions": 1} for i in range(10)]
+    st.ext["campaigns"] = {"version": cp.CAMPAIGNS_VERSION, "campaigns": old}
+    monkeypatch.setattr(cp, "STATE_MAX", n + 4)
+    rep, st = _run(d, lv, learn=True, state=st)
+    recs = {r["id"] for r in st.ext["campaigns"]["campaigns"]}
+    assert len(recs) == n + 4
+    assert recs >= {o["id"] for o in old[6:]} and not recs & {o["id"] for o in old[:6]}
+    assert rep["blocks"]["campaigns"]["state"]["evicted"] == 6 == st.ext["campaigns"]["evicted"]
+
+
+def test_weak_keys_are_bounded_and_counted():
+    w = {k: [f"{k}{i}" for i in range(8)] for k in cp.WEAK_KINDS}
+    keys, cut = cp._weak_keys(w)
+    assert len(keys) == cp.WEAK_KEYS_MAX and cut == len(cp._WEAK_PAIRS) * 64 - cp.WEAK_KEYS_MAX
+    assert all(i == "0" for k in keys[:len(cp._WEAK_PAIRS)] for i in (k[1][-1], k[3][-1]))  # first values first
+    small = {"net": ["n1", "n2"], "hasn": ["h"], "ua": [], "pattern": ["p"], "ident": ["a", "b", "c"], "cisa": []}
+    keys, cut = cp._weak_keys(small)
+    assert len(keys) == 15 and cut == 0 and len(set(keys)) == 15

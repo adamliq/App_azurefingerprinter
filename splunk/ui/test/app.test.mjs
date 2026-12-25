@@ -592,8 +592,9 @@ test("campaigns: the eight stages in order; filters by status, verdict, stage an
     "defense_evasion", "lateral_movement", "impact"]);
   const deep = camp("K-2", { status: "continuing", worst_verdict: "likely_malicious", max_risk: 9,
     kill_chain: { stages: [{ stage: "initial_access", ts: 1 }, { stage: "persistence", ts: 5 }], progression: ["initial_access", "persistence"] },
-    identities: { targeted: ["jane@x"], targeted_total: 1, compromised: [{ entity: "jane@x", at: 2, ip: "198.51.100.7" }] } });
+    identities: { targeted: ["jane@x"], targeted_total: 1, compromised: [{ entity: "jane@x", display: "Jane Citizen", at: 2, ip: "198.51.100.7" }] } });
   const rows = [camp("K-1"), deep];
+  assert.deepEqual(filterCampaigns(rows, { q: "jane citizen" }).map((c) => c.id), ["K-2"]);
   assert.deepEqual(filterCampaigns(rows, { status: "continuing" }).map((c) => c.id), ["K-2"]);
   assert.deepEqual(filterCampaigns(rows, { verdict: "suspicious" }).map((c) => c.id), ["K-1"]);
   assert.deepEqual(filterCampaigns(rows, { stage: "persistence" }).map((c) => c.id), ["K-2"]);

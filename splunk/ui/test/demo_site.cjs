@@ -293,7 +293,10 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
 
   await tab("Embedding map");
   await idle();
-  check("embedding map", /baseline 710 of 710 · live 129 of 129/.test(await page.textContent("main")));
+  // wait for the rendered counts (the layout can start after the first idle), not a fixed sleep
+  const mapReady = await page.waitForFunction(() => /baseline 710 of 710 · live 129 of 129/.test(document.querySelector("main")?.textContent || ""),
+    null, { timeout: 60000 }).then(() => true, () => false);
+  check("embedding map", mapReady);
   await page.getByRole("button", { name: "UMAP" }).click();
   await idle();
   await page.waitForTimeout(800);
@@ -443,6 +446,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       return t.findIndex((x) => x.startsWith("Campaigns")) === t.findIndex((x) => x.startsWith("Threat IPs")) + 1;
     }));
     check("Campaigns: every campaign of the block listed", rowsShown === camps.campaigns.length && camps.campaigns.length >= 2, `${rowsShown}`);
+    check("Campaigns: every id is unique in the run (one session, one campaign)", new Set(camps.campaigns.map((c) => c.id)).size === camps.campaigns.length);
     check("Campaigns: the tile counts the campaigns", (await page.textContent(".fp-camps .fp-tile .value")) === String(camps.campaigns_total));
     check("Campaigns: rows carry stage chips and new/continuing", (await page.locator(".fp-camps .fp-table tbody tr").first().locator(".fp-stagechip.on").count()) >= 2
       && (await page.locator(".fp-camps .fp-table tbody .fp-tag.camp-new").count()) === camps.state.new);
@@ -464,8 +468,12 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("Kill chain: evidence in the order the stages were reached",
       JSON.stringify(await det.locator(".fp-kc-stage").evaluateAll((ls) => ls.map((l) => l.dataset.stage))) === JSON.stringify(deep.kill_chain.progression));
     check("Campaign detail: link reasons", /change/i.test(await det.locator("[data-testid=campaign-links]").textContent()));
-    check("Campaign detail: compromised identities", /jane\.citizen/.test(await det.locator("[data-testid=campaign-compromised]").textContent()));
+    check("Campaign detail: compromised identities, by display name", /Jane Citizen/.test(await det.locator("[data-testid=campaign-compromised]").textContent())
+      && (await det.locator("[data-testid=campaign-compromised] b").first().getAttribute("title")) === "jane.citizen@contoso.com.au");
     check("Campaign detail: the campaign's IPs", (await det.locator("[data-testid=campaign-ips] tbody tr").count()) === deep.ips.length);
+    const ipsText = await det.locator("[data-testid=campaign-ips]").textContent();
+    check("Campaign detail: the IPs name compromised identities, not entity keys", !/sp:[0-9a-f]{8}-/.test(ipsText) && /Jane Citizen/.test(ipsText), ipsText.slice(0, 200));
+    check("Kill chain: collection names the most specific technique (mail first)", /T1114\.002/.test(ktext));
     await det.scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(OUT, "campaign-killchain.png"), clip: await det.boundingBox().then((b) => ({ x: b.x - 8, y: Math.max(0, b.y - 8), width: b.width + 16, height: Math.min(b.height + 16, 1400) })) }).catch(() => shot("campaign-killchain"));
     // a member session opens in the session panel, which names its campaign
