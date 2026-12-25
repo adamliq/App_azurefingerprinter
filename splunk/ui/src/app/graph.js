@@ -12,7 +12,8 @@ const appKey = (a) => `a:${a}`;
 export const sessionLabel = (sid) => sid.slice(sid.lastIndexOf("@") + 1);
 
 export const NO_FILTER = { type: "any", kinds: [], verdicts: [], minRisk: 0, signal: "", text: "", failedOnly: false, from: null, to: null,
-  showIps: true, showApps: true, minShared: 1 };
+  showIps: true, showApps: true, minShared: 1,
+  campaign: "" }; // campaign: "Show in graph" on a campaign keeps its member sessions (entraprint/campaigns.py)
 
 /** true when f narrows nothing */
 export const filterIsEmpty = (f) => !f || Object.entries(NO_FILTER).every(([k, v]) => JSON.stringify(f[k] ?? v) === JSON.stringify(v));
@@ -36,6 +37,7 @@ export function filterSessions(results, f = NO_FILTER) {
     if (f.failedOnly && !(r.edges || []).some((e) => e.failed > 0)) return false;
     if (f.from != null && r.start < f.from) return false;
     if (f.to != null && r.start > f.to) return false;
+    if (f.campaign && r.campaign !== f.campaign) return false; // campaigns.py: the members of one campaign
     if (text) {
       const hay = [r.entity, r.display, r.session_id, ...(r.edges || []).flatMap((e) => [e.ip, e.app, e.resource, e.location, e.client, e.asn ? `as${e.asn}` : ""])];
       if (!hay.some((x) => x && String(x).toLowerCase().includes(text))) return false;

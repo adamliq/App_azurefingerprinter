@@ -12,6 +12,7 @@ import { SettingsView } from "./views/settings.jsx";
 import { IpScanView } from "./views/ipscan.jsx";
 import { PatternsView } from "./views/patterns.jsx";
 import { ThreatIpsView } from "./views/ips.jsx";
+import { CampaignsView } from "./views/campaigns.jsx";
 import { SearchView } from "./views/search.jsx";
 import { SearchBox, TargetBanner } from "./searchbox.jsx";
 import { ImportBanner } from "./views/transfer.jsx";
@@ -19,7 +20,7 @@ import { ImportBanner } from "./views/transfer.jsx";
 export const Ctx = createContext(null);
 
 const TABS = [
-  ["overview", "Overview"], ["anomalies", "Anomalies"], ["patterns", "Patterns"], ["ips", "Threat IPs"], ["graph", "Identity graph"], ["map", "Embedding map"],
+  ["overview", "Overview"], ["anomalies", "Anomalies"], ["patterns", "Patterns"], ["ips", "Threat IPs"], ["campaigns", "Campaigns"], ["graph", "Identity graph"], ["map", "Embedding map"],
   ["vdb", "Vector DB"], ["data", "Data & baseline"], ["ipscan", "IP scan"],
   ["search", "Search"],
   ["settings", "Settings"],
@@ -207,6 +208,7 @@ export function App({ engine, env }) {
             {tab === "anomalies" && <AnomaliesView />}
             {tab === "patterns" && <PatternsView />}
             {tab === "ips" && <ThreatIpsView />}
+            {tab === "campaigns" && <CampaignsView />}
             {tab === "graph" && <GraphView />}
             {tab === "map" && <MapView />}
             {tab === "vdb" && <VectorDbView />}

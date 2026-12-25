@@ -574,3 +574,63 @@ test("integration: the results CSV carries the top known pattern and the CISA st
   const lines = resultsCsv([r]).trim().split("\r\n");
   assert.ok(lines[1].endsWith(",s1,\"Password spray (0.81, high)\",weak"));
 });
+
+// ---- campaigns and the kill chain (src/app/campaigns.js; entraprint/campaigns.py)
+import { STAGES as CAMP_STAGES, campaignOf, campaignsCsv, filterCampaigns, fmtElapsed, membersOf, progressionText, stagesOf } from "../src/app/campaigns.js";
+import { filterSessions as filterCampaignSessions, filterIsEmpty as campFilterEmpty } from "../src/app/graph.js";
+
+const camp = (id, over = {}) => ({
+  id, label: `${id} label`, status: "new", worst_verdict: "suspicious", max_risk: 5, sessions: 2, first_seen: 100, last_seen: 200,
+  members: [{ session_id: `${id}-a`, entity: "a@x" }], identities: { targeted: ["a@x"], targeted_total: 1, compromised: [] },
+  ips: [{ ip: "192.0.2.1", network: "192.0.2.0/24", asn: 64500, asn_name: "Example Host" }], patterns: [["p", "Password spray", 2]],
+  attack: ["T1110.003 Password Spraying"], links: [{ kind: "ip", label: "same IP", value: "192.0.2.1", links: 1 }], user_agents: [],
+  kill_chain: { stages: [{ stage: "initial_access", ts: 100 }], progression: ["initial_access"] }, ...over,
+});
+
+test("campaigns: the eight stages in order; filters by status, verdict, stage and text", () => {
+  assert.deepEqual(CAMP_STAGES.map((s) => s[0]), ["recon", "initial_access", "credential_access", "persistence", "privilege_escalation",
+    "defense_evasion", "lateral_movement", "impact"]);
+  const deep = camp("K-2", { status: "continuing", worst_verdict: "likely_malicious", max_risk: 9,
+    kill_chain: { stages: [{ stage: "initial_access", ts: 1 }, { stage: "persistence", ts: 5 }], progression: ["initial_access", "persistence"] },
+    identities: { targeted: ["jane@x"], targeted_total: 1, compromised: [{ entity: "jane@x", display: "Jane Citizen", at: 2, ip: "198.51.100.7" }] } });
+  const rows = [camp("K-1"), deep];
+  assert.deepEqual(filterCampaigns(rows, { q: "jane citizen" }).map((c) => c.id), ["K-2"]);
+  assert.deepEqual(filterCampaigns(rows, { status: "continuing" }).map((c) => c.id), ["K-2"]);
+  assert.deepEqual(filterCampaigns(rows, { verdict: "suspicious" }).map((c) => c.id), ["K-1"]);
+  assert.deepEqual(filterCampaigns(rows, { stage: "persistence" }).map((c) => c.id), ["K-2"]);
+  assert.deepEqual(filterCampaigns(rows, { q: "JANE" }).map((c) => c.id), ["K-2"]);
+  assert.deepEqual(filterCampaigns(rows, { q: "as64500" }).map((c) => c.id), ["K-1", "K-2"]);
+  assert.deepEqual(filterCampaigns(rows, { q: "t1110" }).length, 2);
+  assert.deepEqual([...stagesOf(deep)], ["initial_access", "persistence"]);
+  assert.equal(progressionText(deep), "Initial access → Persistence");
+  assert.equal(progressionText(deep, true), "Access → Persist");
+  assert.equal(fmtElapsed(45), "45 s");
+  assert.equal(fmtElapsed(3 * 3600 + 20 * 60), "3 h 20 min");
+  assert.equal(fmtElapsed(3 * 86400), "3.0 d");
+});
+
+test("campaigns: a session's campaign, the members from the run, and the CSV", () => {
+  const block = { campaigns: [camp("K-1")] };
+  const run = { x: { campaigns: block }, results: [{ session_id: "s1", campaign: "K-1" }, { session_id: "s2", campaign: "K-1" }, { session_id: "s3" }] };
+  assert.equal(campaignOf(run, "s2").id, "K-1");
+  assert.equal(campaignOf(run, "s3"), null);
+  assert.equal(campaignOf({ results: run.results }, "s1"), null); // a run from before the feature
+  assert.deepEqual(membersOf(run, block.campaigns[0]).map((r) => r.session_id), ["s1", "s2"]);
+  // the block's member list when the run's rows carry no campaign
+  assert.deepEqual(membersOf({ results: [] }, block.campaigns[0]).map((r) => r.session_id), ["K-1-a"]);
+  const csv = campaignsCsv([camp("K-1", { label: '=cmd "x", y' })]).trim().split("\n");
+  assert.equal(csv.length, 2);
+  assert.ok(csv[0].startsWith("id,status,label,worst_verdict"));
+  assert.ok(csv[1].includes(`"'=cmd ""x"", y"`)); // formula-safe and quoted
+  assert.ok(csv[1].includes("initial_access") && csv[1].includes("T1110.003"));
+});
+
+test("graph filter: Show in graph keeps the members of one campaign", () => {
+  const rows = [{ session_id: "a", campaign: "K-1", types: ["OUTLIER"], start: 1 }, { session_id: "b", types: ["OUTLIER"], start: 2 },
+    { session_id: "c", campaign: "K-2", types: [], start: 3 }];
+  assert.ok(campFilterEmpty({ ...NO_FILTER }));
+  const f = { ...NO_FILTER, campaign: "K-1" };
+  assert.ok(!campFilterEmpty(f) && activeCount(f) === 1);
+  assert.deepEqual(filterCampaignSessions(rows, f).map((r) => r.session_id), ["a"]);
+  assert.deepEqual(structFilter(f), structFilter(NO_FILTER));
+});

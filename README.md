@@ -255,7 +255,9 @@ None of them is flagged.
     looks at one IP address, with or without the baseline (`entraprintipscan`; on files,
     `entraprint ipscan LOG... --ip X [--state DIR]`), and the identity graph has filters and
     exports as a high-definition PNG or JPEG. A Threat IPs tab ranks every client IP of the
-    run, with its metrics and a time lapse (see [Threat IPs](#threat-ips) below). While each runs,
+    run, with its metrics and a time lapse (see [Threat IPs](#threat-ips) below), and a Campaigns
+    tab groups the run's suspicious sessions into campaigns with their kill chain from sign-ins
+    and AuditLogs (see [Campaigns](#campaigns) below). While each runs,
     the page shows the engine's step, count, rate and time left, and how long each step took.
     Its source is [`splunk/ui/`](splunk/ui/README.md);
   * a search box in the page's header and an IP scan of up to 16 addresses and ranges (see
@@ -416,6 +418,64 @@ busiest others; the rest are summed as *other*.
   (chart with a cursor, Play, Step, a scrubber, bucket size, a table view and a CSV download),
   and buttons **Scan this IP** (the IP scan tab, pre-filled) and **Show in graph** (the graph's
   text filter). The IP scan result shows the same time lapse.
+
+### Campaigns
+
+Every detection run also writes a report block `campaigns` (`entraprint/campaigns.py`, a POST
+enrich step). It groups the run's **suspicious and likely-malicious** sessions into campaigns
+by shared evidence, and builds each campaign's **kill chain** from its sign-ins and AuditLogs.
+
+* **Linking** (a bounded union-find; every link names its reason). Two sessions are linked when
+  the later one starts within 6 hours of the end of the earlier and they share a *strong* key:
+  the same IP on the same ASN, the same CLUSTER, the same spray (`distributed_spray` network),
+  a consent (the app session of a user's consent), or a **change**: one member's AuditLogs
+  change of another identity (a new secret on an app, a reset, a created account) followed by
+  that identity's sign-in within 24 hours. Weaker traits (the /24 or /48 with its ASN, a
+  hosting ASN, a targeted identity, the client family, the known pattern, a CISA hit) link only
+  two at a time (the same network *and* the same pattern, say), so one cloud provider or one
+  browser never joins unrelated attackers.
+* **Which groups are campaigns:** two or more sessions with a likely-malicious one, three or
+  more sessions, or a single likely-malicious session whose kill chain has two stages or more.
+  The other suspicious sessions are counted as *not in a campaign*.
+* **Kill chain:** eight stages: Reconnaissance (enumeration), Initial access (sprays, valid
+  accounts, a successful sign-in from the campaign's IPs), Credential access (MFA fatigue,
+  token replay, a confirmed password), Persistence (AuditLogs: app credentials and owners, MFA
+  methods, devices, consents, federation, created accounts), Privilege escalation (AuditLogs:
+  a role assignment, only for the privileged roles of `catalogue.PRIVILEGED_ROLES`), Defense
+  evasion (Conditional Access and authentication-method changes, CA gap hunting, disabling an
+  account the campaign created), Lateral movement / collection (sensitive resources reached,
+  an app used after its credentials changed) and Impact (deletions, password resets). An
+  AuditLogs change is tied to a campaign when its actor is an identity the campaign
+  compromised (within 24 hours after), it came from one of the campaign's IPs, it was joined
+  to a member session, or it targeted a compromised identity just before the compromise (a
+  help-desk reset, a Temporary Access Pass). Each stage has its first time, its evidence
+  (source: sign-in, known pattern or AuditLogs) and its ATT&CK techniques; the progression
+  is the order the stages were first reached.
+* **Per campaign:** a stable id (`K-` and a hash of its IPs and compromised identities), first
+  and last seen, the member sessions (at most 50 listed), the identities targeted, compromised
+  and with a confirmed password, the IPs, networks, ASNs and clients, the known patterns, CISA
+  strength, the worst verdict, the highest risk, ATT&CK and the link reasons. Each member
+  session carries `campaign` (its id), and its triage cites the campaign with a factor of +0:
+  the campaign never changes a verdict.
+* **New or continuing:** a learning run (`--learn`, `learn=t`) saves the campaigns with the
+  baseline (`ext/campaigns.json`, at most 5,000, each kept 90 days after it was last seen). A
+  later run whose campaign shares a key with one saved before its window reads as
+  **continuing**, keeps the saved id and shows when it was first seen; the others are **new**.
+  A run without learning saves nothing. Unlinked AuditLogs changes of a kill-chain stage are
+  listed apart (often routine administration).
+
+* CLI: `entraprint detect` prints the campaigns; the block is in the JSON report.
+* Splunk: `entraprintdetect output=campaigns [min_risk=N]` returns one row per campaign (flat
+  fields plus the campaign in `json`); `entraprintstate action=campaigns` lists the campaigns
+  the baseline remembers. The alert rows carry `campaign`.
+* Page: the **Campaigns** tab, after Threat IPs. Tiles, filters (new or continuing, verdict,
+  reached stage, text) and a table with each campaign's stage chips, members, worst verdict,
+  risk and first and last seen. A campaign opens its kill chain (the eight stages left to right
+  with their times, then each stage's evidence), its member sessions (a row opens the session
+  panel), its IPs (to the Threat IPs drawer or the IP scan), identities and link reasons, and
+  **Show in graph** filters the identity graph to its members. The session panel names a
+  session's campaign. The static demo shows 17 campaigns; the AiTM replay has five stages, two
+  of them from AuditLogs.
 
 ### Search box and IP scan over ranges
 

@@ -5,6 +5,7 @@ import { Fragment } from "preact";
 import { useContext, useEffect, useMemo, useState } from "preact/hooks";
 import { Ctx } from "../app.jsx";
 import { Card, DataTable, Empty, FamilyTag, Risk, Seg, SessionPanel, TypeBadges, Verdict } from "../components.jsx";
+import { SessionCampaign } from "./campaigns.jsx";
 import { fmtNum, fmtTime } from "../format.js";
 import { describe, libraryRows, sessionsOf } from "../../app/patterns.js";
 
@@ -117,7 +118,9 @@ function LibrarySection() {
           <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
             {sid && !detail ? <div class="fp-muted">Loading…</div>
               : detail ? <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
-                                       onOpen={(s) => setSid(s)} onPattern={(id) => setSel(id)} />
+                                       onOpen={(s) => setSid(s)} onPattern={(id) => setSel(id)}>
+                  {detail.collection === "live" && <SessionCampaign sessionId={detail.doc.session_id} />}
+                </SessionPanel>
                 : <Empty title="Select a session">Pick a session to see its patterns' evidence, triage and key signals.</Empty>}
           </Card>
         </div>

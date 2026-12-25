@@ -1485,3 +1485,170 @@ the graph filters and export were built on separate branches; where they touch:
   rather than a column of its own, which pushed "Top signal · pattern" out of the card.
 - Not done: a graph preset for "a known pattern matched" (it needs a new filter key across the
   panel, counts and presets).
+
+
+## Campaigns and the kill chain
+
+`entraprint/campaigns.py` is a POST enrich step (after the analyst: it reads the verdicts). It
+groups a run's suspicious and likely-malicious sessions into campaigns and builds each one's
+kill chain from the sign-in evidence and the AuditLogs. The block is `report["blocks"]["campaigns"]`
+(the page's `run.x.campaigns`); each member session carries `campaign` on its result and its
+anomaly (`uidata.ANOMALY_UI_KEYS`). It is ported from webprint's campaigns (13.7) and kill chain
+(13.9), and adapted to identity data.
+
+### Candidates and links
+
+- **Candidates** are the anomalies whose verdict is suspicious or likely malicious (at most
+  `CAND_MAX` 5,000, the riskiest first; the rest are counted in `candidates_cut`). For each, the
+  step takes its *implicated* IPs (the session's IPs the identity's profile has never used), the
+  IPs it succeeded from, the time of its first implicated sign-in (`t0`, the time its evidence
+  carries), its top attack or abuse pattern (medium or high confidence), the identities it
+  targeted (the outcomes of a probe or spray, the identity itself otherwise) and the ones whose
+  password it confirmed (the outcome *correct*).
+- **Union-find** over the candidates in start order. A key remembers the last candidate that had
+  it and the end of their chain; a candidate links when it starts within `LINK_WINDOW` (6 h) of
+  that end. Each union adds its reason (kind, value) to the group's counter, so every campaign
+  says why its members are together.
+- **Strong keys** link on their own: `ip:<ip>|<asn>` (the ASN is part of the key: the synthetic
+  tenant, like real documentation ranges, has unrelated attackers on one /24); `cluster:<id>`;
+  `spray:<network>` (each network of a `distributed_spray`); **consent** (the user session and
+  the app session `anomaly.related.app_sessions` names, within `KILLCHAIN_WINDOW`, 24 h); and
+  **change**: an AuditLogs event whose actor is a candidate's identity, and whose target (a user,
+  or an app by display name) has a candidate session that starts within 24 hours after it. That
+  is how the AiTM replay of Jane's session joins the service principal it gave a new secret.
+- **Weak keys** link only in pairs: the /24 or /48 *with* its ASN, a hosting ASN, a targeted
+  identity, the client family (`os/family`), the known pattern, the CISA entry. Two candidates
+  link on a weak pair when both values match (network and pattern, say), except network with
+  hosting ASN and client with pattern, which say the same thing twice. Each candidate has at most
+  `WEAK_VALUES_MAX` (8) values per kind (the values dropped are counted in `caps.weak_values_cut`)
+  and at most `WEAK_KEYS_MAX` (64) pair keys, the shallowest first: the first value of every kind
+  in every pair before any second value (the keys skipped are counted in `caps.weak_keys_cut`).
+- **Campaign gate:** a group is a campaign when it has two members and one is likely malicious,
+  three members, or one likely-malicious member whose kill chain has two stages or more. The
+  others are counted in `not_in_campaign`.
+
+### The kill chain
+
+Eight stages, each with an ATT&CK tactic: Reconnaissance (TA0043), Initial access (TA0001),
+Credential access (TA0006), Persistence (TA0003), Privilege escalation (TA0004), Defense evasion
+(TA0005), Lateral movement / collection (TA0008 / TA0009) and Impact (TA0040).
+
+- **From the sessions:** each signal maps to a stage (`SIGNAL_STAGE`: `user_enumeration` to
+  recon; sprays, legacy auth, client-id spoofing, device code, CISA to initial access; MFA
+  fatigue, impossible travel, a second network, a new PRT to credential access; device
+  registration and a new credential to persistence; CA evasion and client switching to defense
+  evasion; resource bursts to lateral movement; bulk changes to impact), and so does each known
+  pattern (`PATTERN_STAGE`). A successful sign-in from the campaign's IPs is initial access
+  ("compromised"), a confirmed password is credential access (T1110.003), sensitive resources
+  reached (`SENSITIVE_RESOURCES`, Exchange Online, SharePoint Online) are collection, listed most
+  specific first with one technique each: Exchange (T1114.002), Key Vault (T1555.006), SharePoint
+  (T1213.002), then any other (T1530),
+  and an app or user that signs in after its credentials changed is lateral movement (T1550.001)
+  or initial access.
+- **From AuditLogs:** `audit_stage(activity, targets)` maps the activity by its longest matching
+  prefix (`AUDIT_STAGES`): app credentials, owners and service principals, MFA methods, TAP and
+  passkeys, device registration, consents and app role assignments, federation and domain
+  settings (T1484.002), created and invited users (T1136.003) to persistence; role assignments,
+  role definitions and PIM role settings to privilege escalation, **only** when
+  `catalogue.role_ids(targets)` finds a privileged role (a custom help-desk role or a PIM setting
+  on Reports Reader is no stage at all); Conditional Access policies, named locations, authentication methods and
+  SSPR, password and authorization policies, security defaults and diagnostic settings to
+  defense evasion; deleting users, disabling accounts and resetting passwords to impact.
+- **Audit tie rules** (in order; the first that holds names the join): (a) the actor is an
+  identity the campaign compromised, within 24 hours after the compromise; (b) the event's IP
+  is one of the campaign's, between its first sign-in and 24 hours after its last; (c) the
+  event was joined to a member session (`agg.audits`); (d) the event targets an identity the
+  campaign compromised, within 24 hours before the compromise (a help-desk reset or TAP before
+  the takeover), as initial access. Disabling an account the campaign itself created is defense
+  evasion (T1070, cleaning up), not impact.
+- Each stage keeps its first time, last time, at most `EVIDENCE_MAX` (8) evidence items with
+  source (sign-in, pattern, AuditLogs), session or join, and its techniques. The progression
+  sorts the stages by first time (ties in canonical order); `in_order` says whether it is the
+  canonical order; `audit_stages` lists the stages AuditLogs gave.
+- AuditLogs come from `ctx.audits` (the raw events); a run on aggregates has only the events
+  joined to sessions (`audits.source` "sessions"). Kill-chain events tied to no campaign are
+  listed in `unlinked` (at most 20), since they are often routine administration.
+
+### Ids, state and new vs continuing
+
+- The id is `K-` and the first 8 hex digits of a SHA-1 over the campaign's sorted keys (its
+  `ip|asn` keys and compromised identities; a campaign with neither uses its first session id), so
+  the same window gives the same ids. An id is never handed out twice in one run: when two groups
+  have the same keys (one attacker IP in two bursts more than `LINK_WINDOW` apart), or a group's
+  hash is a saved id that an earlier group of the run already continues, the later group hashes
+  its keys plus its first session id.
+- `state.ext["campaigns"]` (`ext/campaigns.json`) holds at most `STATE_MAX` 5,000 campaigns, each
+  with at most `STATE_KEYS_MAX` 32 keys, first and last seen, runs, sessions and stages. A record
+  last seen more than 90 days before the run is dropped; past the cap the oldest `last_seen` go.
+  Both are counted in `evicted`. Each record also keeps the run windows it was counted in
+  (`WINDOWS_MAX` 8, `windows_more`): a learning run whose window overlaps one already counted (a
+  re-scored or overlapping range) adds no run and only the sessions that window lacked, so
+  learning the same window twice does not inflate `runs` or `sessions`.
+- A campaign whose key matches a saved record first seen before the window **continues** it: it
+  takes the saved id and `first_seen_ever`, and `prior` says how many runs saw it. The others are
+  **new**.
+- Only a learning run (`learn` on, a full run, a baseline) writes the state. A learning run with
+  no clean session to add still saves when the remembered campaigns changed
+  (`ctx.data["campaigns_changed"]`, also the block's `state.saved`, is true only when a record was
+  created, evicted or changed): `entraprintstate action=detect learn=t` saves when it is set, so
+  re-scoring a window it already learned rewrites nothing; the CLI's `--learn` always saves;
+  `entraprintdetect` never learns). An IP
+  scan never does.
+
+### Verdicts
+
+The step never changes a score or a verdict. A member's triage gets one factor with
+`score_modifier` 0 ("Part of campaign K-…: n sessions, m identities; kill chain A -> B"), so the
+LLM prompt and the analyst see the context, and `risk_score` is still the sum of the factors.
+
+### Bounds
+
+Every cap has a counter in the block (`caps`, and a `*_more` field next to each cut list):
+candidates 5,000, campaigns listed 200, members 50, targeted identities 30, IPs, compromised
+identities and link reasons 20,
+ATT&CK 16, evidence per stage 8, unlinked events 20, state 5,000, weak values 8 per kind, weak
+pair keys 64 per candidate, windows 8 per saved record. On the synthetic tenant the step takes
+about 15 ms for 71 candidates. Worst case: the linking costs O(candidates x (IPs + 64 weak keys)),
+and a stress run with 5,000 candidates that each carry 8 hosting IPs, 8 targets and 8 CISA ids
+(40,000 IPs, all in one campaign) takes about 7 s and a 52 MB peak for this step in pure Python
+(the /24 of an IPv4 address is cut from the text, not parsed by `ipaddress`). Before the key cap it
+took 26 s and 153 MB.
+
+### Splunk and the page
+
+- `entraprintdetect output=campaigns [min_risk=N]`: one row per campaign (id, status, label,
+  verdict, risk, sessions, stages, IPs, ASNs, patterns, ATT&CK, link reasons, `json`); the
+  alert rows carry `campaign`. `entraprintstate action=campaigns`: the saved records.
+- The page's Campaigns tab (`views/campaigns.jsx`, `killchain.jsx`, `app/campaigns.js`) reads
+  `run.x.campaigns`; the Remembered card calls `| entraprintstate action=campaigns`. "Show in
+  graph" sets the graph filter key `campaign` (`graph.js NO_FILTER`), which keeps the member
+  sessions. The session panel (Anomalies, Search, Patterns) shows the session's campaign.
+
+### What differs from webprint, and why
+
+- **Sources.** webprint joins web logs with extra sources (Defender, firewall, KV store
+  episodes) to build its kill chain. Entraprint has sign-ins and AuditLogs only, so its chain
+  stages come from session signals, known patterns and directory changes; there is no
+  "extras" module and no episode store.
+- **Linking.** webprint links on shared client traits with HLL-sized sets. Identity data has
+  stronger joins (the same IP on the same ASN, a CLUSTER, an AuditLogs change of one member that
+  another member then uses), so those link alone and the weak traits need a pair. No HLLs: the
+  candidate set is small and capped.
+- **Ids.** webprint numbers campaigns (K0001, ...) per run; entraprint hashes their keys, so an
+  id is stable across runs on the same window, and a continuing campaign keeps its saved id.
+- **No CAMPAIGN anomaly type.** A campaign groups anomalies the detectors already found; it adds
+  context, not a new detection, and never changes a verdict.
+- **State only with learning**, like the baseline itself; webprint updates its campaign store on
+  every scheduled run.
+
+### Tests
+
+`tests/test_campaigns.py`: the planted attacks of seed 7 group as expected (sprays apart, the
+residential-proxy spray as one, the benign look-alikes in none); the AiTM replay's chain has
+AuditLogs persistence and evasion and joins its service principal by a change link; the
+disposable account's create and disable; the deletion's impact; privileged roles only; the
+session keys and the +0 factor; stable ids and unchanged verdicts; state only with learning,
+continuing on a later run, bounded; the CLI; `output=campaigns` and `action=campaigns` from the
+packaged app. `splunk/ui/test/app.test.mjs` covers the filters, members, CSV and graph filter;
+`demo_site.cjs` and `splunk/docker/page.cjs` check the tab, the kill chain, the session panel,
+the Threat IPs drawer and Show in graph.

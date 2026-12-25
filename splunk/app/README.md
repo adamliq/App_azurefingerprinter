@@ -102,11 +102,15 @@ runs it through Splunk searches as the logged-in user:
 | Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
 | Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |
 | Anomalies, IP scan, Settings: CISA ARTEX indicators | a **CISA** type filter, a CISA strength filter and badge column; in the session panel the session's CISA block (strength, categories with records per category, indicator ids, the table, a link to CISA rule 261455's source); in an IP scan the address's CISA hits and a CISA finding; in Settings the compiled table's provenance, rule sha256, TLP, digest, counts by kind and match mode, and whether matching is on | `entraprintstate action=info` (`cisa`), the `_x:cisa` row of `action=detect` |
+| Campaigns | the run's suspicious and likely-malicious sessions grouped into campaigns by shared evidence (the same IP, a CLUSTER, one spray, an AuditLogs change one member made to another, or two weaker traits together), each with its kill chain: eight stages from Reconnaissance to Impact, from the sign-ins and the AuditLogs (persistence, privileged roles, defense evasion, impact), with times, evidence and ATT&CK. Tiles, filters (new or continuing, verdict, reached stage, text), CSV; a campaign shows its kill chain, member sessions (open the session panel), IPs (Threat IPs drawer, IP scan), identities, link reasons and **Show in graph** (the graph filtered to its members); the session panel names a session's campaign. **Remembered by the baseline** lists the campaigns learning runs saved | the run's `_x:campaigns` row (`entraprintdetect output=ui`, `entraprintstate action=detect`); `entraprintstate action=campaigns` |
 
 `entraprintdetect output=ui` returns a `_run` summary row and then one row per session, anomalous
 or not, as JSON (fingerprint, signals, top 25 sign-in edges, neighbours, sparse vector; anomalies add
 the triage and the LLM prompt), then one `_x:<name>` row per report block (`_x:patterns`: the
-known-pattern library with this run's counts; `_x:cisa`: the CISA ARTEX hits). For the demo's 129 sessions that is about 1.2 MB, in under a second.
+known-pattern library with this run's counts; `_x:cisa`: the CISA ARTEX hits; `_x:campaigns`: the
+campaigns and their kill chains). `output=campaigns` returns one row per campaign instead (id,
+status, worst verdict, risk, sessions, stages, IPs, ASNs, patterns, ATT&CK, link reasons, the
+campaign as `json`; `min_risk=` filters them), and the alert rows carry `campaign`. For the demo's 129 sessions that is about 1.2 MB, in under a second.
 `| entraprintstate` is a generating command that reads a saved baseline:
 
 | `action=` | Returns |
@@ -123,6 +127,7 @@ known-pattern library with this run's counts; `_x:cisa`: the CISA ARTEX hits). F
 | `build` | builds the baseline from the user's collected `baseline` set: `mode=replace` (tuned, unless `autotune=f`) or `mode=append` |
 | `detect` | analyses the user's collected `live` set, as `entraprintdetect output=ui`; `outlier_threshold=` and `cluster_threshold=` for this run only; `learn=t` adds the clean sessions to the baseline |
 | `patterns` | one row per pattern of the library the baseline uses (its `pattern_file` merged over the built-in one): id, name, family, kinds, ATT&CK, catalogue ids, `version`, `builtin`, `source`, the definition as `json`; `error` on every row when the baseline's pattern file cannot be read (the built-in library is listed then) |
+| `campaigns` | one row per campaign the baseline remembers (saved by `action=detect learn=t`, newest first): id, first and last seen, runs, sessions, label, stages, the record as `json` |
 
 **Collected data.** Search Splunk runs `` `entraprint_base` | fields _raw | entraprintcollect
 purpose=baseline|live ``. The command parses the records and keeps the parsed sign-ins and audit

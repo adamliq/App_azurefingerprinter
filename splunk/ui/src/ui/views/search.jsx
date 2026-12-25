@@ -1,6 +1,7 @@
 import { useContext, useEffect, useMemo, useState } from "preact/hooks";
 import { Ctx } from "../app.jsx";
 import { Card, DataTable, Empty, Risk, SessionPanel, Tile, TypeBadges, Verdict } from "../components.jsx";
+import { SessionCampaign } from "./campaigns.jsx";
 import { fmtNum, fmtTime } from "../format.js";
 import { lookup, rawSearch, scannable } from "../../app/lookup.js";
 import { CisaBadge } from "../cisa.jsx";
@@ -138,6 +139,7 @@ export function SearchView() {
         <Card style={{ position: "sticky", top: "100px", maxHeight: "calc(100vh - 116px)", overflow: "auto" }}>
           <SessionPanel detail={detail} env={env} toast={toast} engine={engine} onOpen={setSel} onPattern={openPattern} cisaTable={run.x?.cisa?.table}
             onShowGraph={(entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }}>
+            {detail?.collection === "live" && <SessionCampaign sessionId={detail.doc.session_id} />}
             {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}
           </SessionPanel>
         </Card>

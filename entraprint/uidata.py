@@ -27,6 +27,7 @@ ANOMALY_UI_KEYS: list[str] = [
     "cisa",
 ]
 ANOMALY_UI_KEYS.append("patterns")      # patternrun.py: the session's known-pattern matches
+ANOMALY_UI_KEYS.append("campaign")      # campaigns.py: the id of the session's campaign
 
 
 def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: dict | None = None):
