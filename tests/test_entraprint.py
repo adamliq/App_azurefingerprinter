@@ -412,7 +412,7 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 71
+    assert len(report["anomalies"]) == 73  # 71, plus the CISA ARTEX scenario's two sessions
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too
@@ -1099,8 +1099,9 @@ def test_demo_site_in_the_repo_is_current(tmp_path):
         assert (tmp_path / rel).read_bytes() == (repo / rel).read_bytes(), f"docs/{rel} is stale: run entraprint demo-site"
     data = json.loads((tmp_path / "demo" / "data.json").read_text())
     run = data["run"][0]
-    assert "session_id" not in run and run["sessions"] == len(data["run"]) - 1 == 127
-    assert run["anomalies"] == sum(1 for r in data["run"][1:] if r["types"]) == 70
+    sess = [r for r in data["run"][1:] if not r["session_id"].startswith("_x:")]  # "_x:" rows: report blocks
+    assert "session_id" not in run and run["sessions"] == len(sess) == 129
+    assert run["anomalies"] == sum(1 for r in sess if r["types"]) == 72
     assert data["info"]["sessions"] == len(data["sessions"]) == 710 and all(s["text"] for s in data["sessions"])
     assert data["tune"]["suggested_outlier_threshold"] == run["thresholds"]["outlier"]
 
@@ -1281,10 +1282,11 @@ def test_splunk_commands_match_cli(tmp_path):
     # output=ui: one _run row, then every session; anomalies carry analysis, prompt and neighbours
     ui = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ui"], lraw, env)
     blocks = {r["session_id"][3:]: json.loads(r["json"])["block"] for r in ui if r["session_id"].startswith("_x:")}
-    ui = [r for r in ui if not r["session_id"].startswith("_x:")]
+    ui = [r for r in ui if not r["session_id"].startswith("_x:")]   # report blocks of the enrich steps
     assert blocks["patterns"]["scope"] == "sessions" and blocks["patterns"]["scored"] == len(ui) - 1
     run = json.loads(ui[0]["json"])
     assert ui[0]["session_id"] == "_run" and run["anomalies"] == len(cli) and run["sessions"] == len(ui) - 1
+    assert "cisa" in blocks
     sess = [json.loads(r["json"]) for r in ui[1:]]
     anom = [x for x in sess if x.get("analysis")]
     assert sorted(x["session_id"] for x in anom) == sorted(a["session_id"] for a in cli)

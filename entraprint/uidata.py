@@ -10,7 +10,8 @@ import math
 import time
 from pathlib import Path
 
-from .analyst import build_prompt
+from .analyst import atype_of, build_prompt
+from .cisa_report import table_info
 from .engine import Records, State, tune_from_scores, tune_scores
 from .progress import silent
 from .vectors import row_items
@@ -21,7 +22,9 @@ def _matrix(st: State):
 
 
 # anomaly fields (beyond the fixed ones below) that ui_rows copies onto the session's row
-ANOMALY_UI_KEYS: list[str] = []
+ANOMALY_UI_KEYS: list[str] = [
+    "cisa",
+]
 ANOMALY_UI_KEYS.append("patterns")      # patternrun.py: the session's known-pattern matches
 
 
@@ -40,7 +43,7 @@ def ui_rows(report: dict, records: Records, skipped: int, baseline: str, extra: 
     for r in report.get("results", []):
         a = by_id.get(r["session_id"])
         if a:
-            atype = "CLUSTER" if "CLUSTER" in a["types"] else "OUTLIER"
+            atype = atype_of(a["types"])
             r = {**r, "cluster": a.get("cluster"), "analysis": a["analysis"], "related": a.get("related"),
                  "privileged": a.get("privileged"), "features": a.get("features"),
                  "prompt": build_prompt(a, atype), **{k: a[k] for k in ANOMALY_UI_KEYS if k in a}}
@@ -83,6 +86,7 @@ def state_info(name: str, d: Path, st: State) -> dict:
         "from": min(starts) if starts else None, "to": max(starts) if starts else None,
         "profiles": len(st.profiles.identities),
         "embedder": st.embedder_name, "fingerprints": st.fingerprints, "cfg": st.cfg.to_dict(),
+        "cisa": table_info(st.cfg),
         "store": {
             "dim": dim, "rows": len(meta), "dims_used": len(posting),
             "avg_nnz": sum(nnz) / len(nnz) if nnz else 0, "min_nnz": min(nnz, default=0),

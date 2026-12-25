@@ -47,6 +47,8 @@ def _watch_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--privileged", action="append", metavar="UPN|sp:ID",
                    help="privileged identity: its signals weigh more (repeatable)")
     g.add_argument("--threat-ips", metavar="FILE", help="file of threat-intelligence IPs or CIDRs, one per line")
+    p.add_argument("--no-cisa", action="store_true",
+                   help="do not match CISA rule 261455 (ARTEX) indicators (Config.cisa; on by default)")
 
 
 def _apply_watch(cfg: Config, a: argparse.Namespace) -> Config:
@@ -57,6 +59,8 @@ def _apply_watch(cfg: Config, a: argparse.Namespace) -> Config:
     if getattr(a, "threat_ips", None):
         lines = Path(a.threat_ips).read_text(encoding="utf-8").splitlines()
         cfg.threat_ips = sorted({x.split("#", 1)[0].strip() for x in lines} - {""})
+    if getattr(a, "no_cisa", False):
+        cfg.cisa = False
     return cfg
 
 
@@ -105,8 +109,8 @@ def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None) -> li
             raw.append(p)
     if raw:
         # AuditLogs streamed to the same Event Hub join the sessions of the identities that made them.
-        audits = read_audits(raw)
-        signins = read_signins(raw)
+        audits = read_audits(raw, cfg.cisa)
+        signins = read_signins(raw, cfg.cisa)
         if records is not None:
             signins = list(signins)
             records.setdefault("signins", []).extend(signins)
@@ -231,9 +235,9 @@ def cmd_ipscan(a):
     from .parser import iter_records
     state = State.load(Path(a.state)) if a.state else None
     cfg = state.cfg if state is not None else Config()
-    recs = Records()
+    recs = Records(cfg.cisa)
     recs.add(iter_records(_expand(a.logs)))
-    out = scan(recs.aggs(cfg), recs.signins, a.ip, state, cfg)["scan"]
+    out = scan(recs.aggs(cfg), recs.signins, a.ip, state, cfg, audits=recs.audits)["scan"]
     p = out["profile"]
     mode = f"against the baseline in {a.state}" if state is not None else "without a baseline"
     print(f"--- IP {out['ip']} ({mode}) ---")
@@ -282,7 +286,11 @@ def cmd_detect(a):
     outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
     clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
     print(f"Found {len(outl)} potential Outlier anomalies (score < {cfg.outlier_threshold}).")
-    print(f"Found {len(clus)} potential Cluster anomalies (cross-identity score > {cfg.cluster_threshold}).\n")
+    print(f"Found {len(clus)} potential Cluster anomalies (cross-identity score > {cfg.cluster_threshold}).")
+    cisa_n = sum(1 for x in report["anomalies"] if "CISA" in x["types"])
+    if cfg.cisa:
+        print(f"Found {cisa_n} CISA indicator anomalies (strong or medium ARTEX hits).")
+    print()
     for x in report["anomalies"]:
         an = x["analysis"]
         tag = "+".join(x["types"])
@@ -350,6 +358,11 @@ def cmd_demo_site(args) -> int:
     index = write_demo_site(args.out, seed=args.seed)
     print(f"wrote {index} and {index.parent / 'demo'}/")
     return 0
+
+
+def cmd_cisa(a):
+    from .cisa_compile import main as cisa_main
+    return cisa_main(a.args or ["--help"])
 
 
 def main(argv=None) -> int:
@@ -465,6 +478,11 @@ def main(argv=None) -> int:
     s.add_argument("--entity")
     _cfg_args(s)
     s.set_defaults(func=cmd_graph)
+
+    s = sub.add_parser("cisa", help="CISA rule indicator tables: compile|check|list|show|test (DESIGN.md)",
+                       add_help=False)
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(func=cmd_cisa)
 
     a = p.parse_args(argv)
     return a.func(a) or 0

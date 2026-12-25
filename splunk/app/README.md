@@ -61,7 +61,9 @@ without a baseline, `entraprintdetect` stops with an error that says so. By hand
 `min_risk=`, `outlier_threshold=` and `cluster_threshold=`. Each row has `session_id`,
 `entity`, `display`, `kind`, `types`, `nn_score`, `own_history_score`, `cluster`,
 `cluster_identities`, `risk_score`, `verdict`, `summary`, `signals`, `catalogue`,
-`attack_techniques`, `recommended_actions`, `privileged`, `start`, `end`, `top_pattern` (the id of the
+`attack_techniques`, `recommended_actions`, `privileged`, `cisa_strength` (strong, medium or weak
+when the session matched CISA ARTEX indicators, rule 261455; a strong or medium one also has the
+type `CISA`), `cisa_ids`, `start`, `end`, `top_pattern` (the id of the
 session's best known-pattern match, empty if none) and `patterns` (its matches as `name (score,
 confidence)`). Lists are multivalue fields.
 
@@ -99,11 +101,12 @@ runs it through Splunk searches as the logged-in user:
 | Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
 | Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
 | Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |
+| Anomalies, IP scan, Settings: CISA ARTEX indicators | a **CISA** type filter, a CISA strength filter and badge column; in the session panel the session's CISA block (strength, categories with records per category, indicator ids, the table, a link to CISA rule 261455's source); in an IP scan the address's CISA hits and a CISA finding; in Settings the compiled table's provenance, rule sha256, TLP, digest, counts by kind and match mode, and whether matching is on | `entraprintstate action=info` (`cisa`), the `_x:cisa` row of `action=detect` |
 
 `entraprintdetect output=ui` returns a `_run` summary row and then one row per session, anomalous
 or not, as JSON (fingerprint, signals, top 25 sign-in edges, neighbours, sparse vector; anomalies add
 the triage and the LLM prompt), then one `_x:<name>` row per report block (`_x:patterns`: the
-known-pattern library with this run's counts). For the demo's 127 sessions that is about 1.2 MB, in under a second.
+known-pattern library with this run's counts; `_x:cisa`: the CISA ARTEX hits). For the demo's 129 sessions that is about 1.2 MB, in under a second.
 `| entraprintstate` is a generating command that reads a saved baseline:
 
 | `action=` | Returns |
@@ -115,6 +118,7 @@ known-pattern library with this run's counts). For the demo's 127 sessions that 
 | `tune` | the suggested outlier threshold (`outlier_pct=`, `margin=`) and the leave-one-out and cross-identity histograms |
 | `query` | the `k=` nearest baseline sessions to `session_id=` or `vector=<col:value,...>`; `entity=` with `scope=only\|exclude`, `min_score=`, `after=`, `before=` |
 | `set` | writes `outlier_threshold=` and/or `cluster_threshold=` into the baseline; needs `admin_all_objects`. The scheduled alert then uses them |
+| `set cisa=t\|f` | turns CISA ARTEX indicator matching (rule 261455) on or off for the baseline; `info` returns `cisa`: whether it is on and the compiled table (tag, digest, provenance, counts) |
 | `dataset` | one row per purpose (`baseline`, `live`) the user has collected with `entraprintcollect`: records, sessions, identities, span, warnings |
 | `build` | builds the baseline from the user's collected `baseline` set: `mode=replace` (tuned, unless `autotune=f`) or `mode=append` |
 | `detect` | analyses the user's collected `live` set, as `entraprintdetect output=ui`; `outlier_threshold=` and `cluster_threshold=` for this run only; `learn=t` adds the clean sessions to the baseline |
@@ -241,5 +245,8 @@ AppInspect (`splunk-appinspect inspect entraprint-<version>.spl --mode precert`,
 `--included-tags cloud`) reports no errors or failures, with the page's 1.3 MB bundle included. It gives three warnings, all about the
 vendored SDK and all informational: Python files are present, the SDK version is 3.0.2, and the
 SDK's `external_search_command.py` uses `subprocess`. The app does not use that module.
+A fourth is expected since the CISA ARTEX indicators: `check_hostnames_and_ips` finds the
+addresses of the compiled table `bin/lib/entraprint/cisa_c261455.py` (CISA rule 261455). They
+are detection data the engine matches against log fields and never contacts.
 
 Results of the last run are in [`../docker/APP_RESULTS.md`](../docker/APP_RESULTS.md).

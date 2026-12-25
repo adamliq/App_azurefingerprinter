@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 
+from . import cisa as _cisa
+
 SYSTEM_PROMPT = """You are a senior SOC analyst triaging behavioural anomalies detected in \
 Microsoft Entra ID sign-in logs (interactive and non-interactive user sign-ins, service \
 principal and managed identity sign-ins). You have sign-in metadata only: identity, \
@@ -50,6 +52,14 @@ CONTEXT = {
         "variation, the timing and order of attempts, and the error codes returned."
     ),
 }
+
+# an anomaly whose only type is CISA: a strong or medium indicator match (engine.detect)
+CONTEXT["CISA"] = (
+    "CONTEXT FOR THIS ANALYSIS: This session was flagged because its raw sign-in or audit records "
+    "matched indicators of CISA's ARTEX rule, not because it is unlike the baseline. Your primary "
+    "goal is to judge whether the match is an attack, an authorized test, or a coincidence. Focus "
+    "on what corroborates it: new networks, scripted clients, refusals and retries, and changes "
+    "made in the session.")
 
 RESPONSE_SCHEMA = {
     "type": "object",
@@ -128,10 +138,14 @@ def build_prompt(anomaly: dict, anomaly_type: str) -> str:
     evidence = {k: anomaly[k] for k in (
         "session_id", "entity", "display", "kind", "types", "nn_score", "own_history_score", "cluster",
         "related", "signals", "fingerprint", "features", "edges") if k in anomaly}
+    context = CONTEXT.get(anomaly_type, CONTEXT["OUTLIER"])
     if anomaly.get("patterns"):   # known-pattern matches (patterns.py): names and evidence, a hint to weigh
         evidence["known_patterns"] = [{k: p.get(k) for k in ("name", "family", "score", "confidence", "because", "against")}
                                       for p in anomaly["patterns"]]
-    return (f"{CONTEXT[anomaly_type]}\n\nSESSION EVIDENCE (JSON):\n"
+    if isinstance(anomaly.get("cisa"), dict):   # ids, categories and confidence only, never values
+        evidence["cisa"] = _cisa.evidence(anomaly["cisa"])
+        context += "\n\n" + _cisa.CONTEXT
+    return (f"{context}\n\nSESSION EVIDENCE (JSON):\n"
             f"{json.dumps(evidence, indent=1, default=str)}\n\n"
             "Return your assessment in the required JSON format.")
 
@@ -143,8 +157,13 @@ _CHURN = {"novel_app", "novel_resource", "rare_app", "novel_client", "novel_plat
 def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
     factors = []
     present = {s["kind"] for s in anomaly["signals"]}
+    cisa_cap = False
     for s in anomaly["signals"]:
         if s["kind"] == "new_identity":
+            continue
+        if s["kind"] == "cisa_ioc" and isinstance(anomaly.get("cisa"), dict):
+            cf, cisa_cap = _cisa.factors(anomaly, _CHURN)
+            factors.extend(cf)
             continue
         # A report-only location policy hitting a session from a new country restates novel_country.
         redundant = s["kind"] == "ca_report_only" and "novel_country" in present
@@ -169,9 +188,15 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
             factors.append({"score_modifier": 6 - score, "explanation":
                             "Only new apps, resources or self-service changes from known networks: capped at suspicious"})
             score = 6
+    if cisa_cap and score > 6:   # a weak or medium CISA match without corroboration
+        factors.append({"score_modifier": 6 - score, "explanation":
+                        "CISA: IP-only or low-confidence match without behavioural corroboration: capped at suspicious"})
+        score = 6
     verdict = "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
     kinds = {s["kind"] for s in anomaly["signals"]}
     techniques = {_TECHNIQUES[k] for k in kinds if k in _TECHNIQUES}
+    if "cisa_ioc" in kinds and isinstance(anomaly.get("cisa"), dict):
+        techniques |= _cisa.techniques(anomaly)
     pattern = _pattern_factor(anomaly, factors, techniques)
     feats = anomaly.get("features") or {}
     if "CLUSTER" in anomaly["types"] and feats.get("failures"):
@@ -324,6 +349,8 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
         acts.append("Confirm the emergency with whoever holds the break-glass credentials; if none, rotate them")
     if "threat_intel_ip" in kinds:
         acts.append("Block the listed IPs and review everything else signed in from them")
+    if "cisa_ioc" in kinds and isinstance(a.get("cisa"), dict):
+        acts.extend(_cisa.actions(a))
     return acts
 
 
@@ -350,6 +377,17 @@ class ClaudeAnalyst:
         return json.loads(text)
 
 
+def atype_of(types) -> str:
+    """The anomaly type the analyst reads a session as: CLUSTER, else OUTLIER, else the first
+    type (e.g. CISA), else "IP" (a session the IP scan triages that is not an anomaly)."""
+    types = list(types or ())
+    if "CLUSTER" in types:
+        return "CLUSTER"
+    if "OUTLIER" in types:
+        return "OUTLIER"
+    return types[0] if types else "IP"
+
+
 def analyse_all(report: dict, backend: str = "heuristic", model: str | None = None) -> dict:
     llm = None
     if backend == "claude":
@@ -359,7 +397,7 @@ def analyse_all(report: dict, backend: str = "heuristic", model: str | None = No
             report["analyst_error"] = f"Claude analyst unavailable ({e!r}); used heuristic analyst"
             print(f"warning: {report['analyst_error']}")
     for a in report["anomalies"]:
-        atype = "CLUSTER" if "CLUSTER" in a["types"] else "OUTLIER"
+        atype = atype_of(a["types"])
         if llm:
             try:
                 a["analysis"] = {"backend": "claude", **llm.analyse(a, atype)}

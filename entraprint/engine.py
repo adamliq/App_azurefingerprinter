@@ -35,22 +35,25 @@ class Records:
     """Diagnostic records (sign-ins and AuditLogs, any order, in any number of batches) parsed as
     they arrive, so only the parsed sign-ins and audit events are kept, not the JSON."""
 
-    def __init__(self) -> None:
+    def __init__(self, cisa=True) -> None:
         self.signins: list = []
         self.audits: list = []
         self.records = 0
         self._seen: set = set()
+        self.cisa = cisa              # match the CISA indicator table (cisa.py) while parsing
 
     def add(self, records) -> None:
+        from .cisa import matcher
         from .parser import record_to_audit, record_to_signin
+        m = matcher(getattr(self, "cisa", True))
         for rec in records:
             self.records += 1
-            s = record_to_signin(rec)
+            s = record_to_signin(rec, m)
             if s is not None:
                 if not s.id or ("s", s.category, s.id) not in self._seen:
                     self._seen.add(("s", s.category, s.id))
                     self.signins.append(s)
-            a = record_to_audit(rec)
+            a = record_to_audit(rec, m)
             if a is not None and (not a.id or ("a", a.id) not in self._seen):
                 self._seen.add(("a", a.id))
                 self.audits.append(a)
@@ -230,6 +233,11 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
     for r in results:
         if r["nn_score"] < cfg.outlier_threshold:
             r["types"].append("OUTLIER")
+    # ---- CISA: a strong or medium CISA rule indicator match is an anomaly wherever it scores
+    # (a weak one, e.g. a listed address alone, only ever adds to a session flagged otherwise).
+    for fp, r in zip(fps, results):
+        if any(s.kind == "cisa_ioc" and s.severity >= 2 for s in fp.signals):
+            r["types"].append("CISA")
 
     # ---- CLUSTER hunt: near-identical sessions from *different* identities.
     # One identity repeating itself is normal (a service principal's nightly

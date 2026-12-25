@@ -61,6 +61,10 @@ Round 3 (attacks the report describes, and benign look-alikes of the new signals
                        a different Australian ISP each: a KNOWN GAP, expected to be missed
   * benign: sienna.baker joins a new laptop at the office; max.murphy (admin) uses Azure
     CLI for the first time; liam.jones (admin) moves from the office to a cafe mid-session.
+CISA ARTEX indicators (rule 261455, TLP:CLEAR):
+  * xavier.mitchell  - an ARTEX agent on a listed address (45.87.53.3), with ARTEX's user agent,
+                       tries the rule's probe account names, then his account by ROPC with a
+                       wrong password: matched on the rule's indicators (OUTLIER+CISA x2)
 
 Every user sign-in carries a sessionId (one per device per day); stolen sessions and
 tokens are replayed under the victim's sessionId. AuditLogs records are written too:
@@ -1057,6 +1061,33 @@ def compromised_guest(w: Writer, day: datetime) -> None:
                guest_home=FABRIKAM, cross="b2bCollaboration", **req)
 
 
+# ------------------------------------------------------------------ CISA ARTEX indicators
+# An address and user agent from CISA's Sigma rule 261455 (TLP:CLEAR), as public indicators; the
+# rule's probe account names (keywords_other) are its tell-tale test accounts.
+ARTEX_NET = ("45.87.53.3", 212238, "Amsterdam", "North Holland", "NL", 52.3676, 4.9041)
+ARTEX_UA = "artex-agent/1.2 (python-httpx/0.27.0)"
+ARTEX_PROBES = ("pentest-probe-readonly", "zzq-random-nonexist-9182", "idor-probe-812")
+
+
+def artex_indicators(w: Writer, u: User, day: datetime) -> None:
+    """An ARTEX agent on a listed address, with ARTEX's own user agent, at night: it tries the
+    framework's probe account names (not accounts here, 50034), then one real account by ROPC
+    with a wrong password (50126). Matched on CISA rule 261455's indicators (address, user agent,
+    probe names); written with its own random stream, after every other scenario, so they keep
+    their records."""
+    rng = w.rng
+    t = (day + timedelta(hours=5, minutes=10)).timestamp()
+    agent = dict(ua=ARTEX_UA, os_="", browser="", managed=False)
+    for name in ARTEX_PROBES:
+        w.user(t, Ghost(f"{name}@{DOMAIN}"), OFFICE, R_EXO, ARTEX_NET, interactive=True,
+               client="Mobile Apps and Desktop clients", protocol="ropc", requirement="singleFactorAuthentication",
+               error=50034, failure="The user account does not exist in the directory.", **agent)
+        t += rng.uniform(2, 6)
+    w.user(t, u, OFFICE, R_EXO, ARTEX_NET, interactive=True, client="Mobile Apps and Desktop clients",
+           protocol="ropc", requirement="singleFactorAuthentication", error=50126,
+           failure="Invalid username or password or Invalid on-premise username or password.", **agent)
+
+
 def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
     rng = random.Random(seed)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1113,6 +1144,10 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10) -> tuple[Path, Path]:
     work_session(wl, desk, (live + timedelta(hours=7, minutes=55)).timestamp(), 8.5, OFFICE_NET)
     helpdesk_vishing(wl, desk, emily, live)
     helpdesk_genuine(wl, desk, jacob, live)
+    # CISA ARTEX indicators: its own random stream, so the scenarios above keep their records
+    wa = Writer(random.Random(seed * 1_000_003 + 261455))
+    artex_indicators(wa, by_name["xavier.mitchell"], live)
+    wl.records.extend(wa.records)
     live_path = out_dir / "live.jsonl"
     wl.write(live_path, duplicate=3)
     return base_path, live_path

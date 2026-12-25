@@ -129,6 +129,8 @@ def anomaly_row(a: dict) -> dict:
         # the known-pattern library (patternrun.py): best match first, "name (score, confidence)"
         "top_pattern": (a.get("patterns") or [{}])[0].get("id"),
         "patterns": [f"{p['name']} ({p['score']:.2f}, {p['confidence']})" for p in a.get("patterns") or ()],
+        "cisa_strength": (a.get("cisa") or {}).get("strength") or None,
+        "cisa_ids": (a.get("cisa") or {}).get("ids") or [],
         "start": _iso(a["start"]),
         "end": _iso(a["end"]),
     }
@@ -176,7 +178,7 @@ class _Collecting(ReportingCommand):
 
     def reduce(self, events):
         if getattr(self, "_ep_records", None) is None:
-            self._ep_records, self._ep_skipped = Records(), 0
+            self._ep_records, self._ep_skipped = Records(self.match_cisa()), 0
             # progress lines on stderr: Splunk copies them into the job's search.log as they come
             self.prog = progress_to_log(self.progress_op)
             self.prog.step("read", "Reading and parsing the search's Entra ID records")
@@ -191,6 +193,11 @@ class _Collecting(ReportingCommand):
             return
         yield from self.work(self._ep_records, self._ep_skipped)
         self.prog.finish()
+
+    def match_cisa(self) -> bool:
+        """Match the CISA table while parsing (about 4x the parse time). On, except where the
+        command reads a saved baseline that turned matching off (entraprintstate cisa=f)."""
+        return True
 
     def work(self, records: Records, skipped: int):  # pragma: no cover - overridden
         raise NotImplementedError
@@ -261,6 +268,12 @@ class EntraprintDetectCommand(_Collecting):
     cluster_threshold = Option(require=False, validate=validators.Float(-1.0, 1.0))
     min_risk = Option(require=False, default=0, validate=validators.Integer(0, 10))
     output = Option(require=False, default="alert", validate=validators.Set("alert", "ui"))
+
+    def match_cisa(self) -> bool:
+        try:
+            return bool(getattr(_baseline_cfg(self.baseline), "cisa", True))
+        except Exception:  # a missing or unreadable baseline: work() reports it
+            return True
 
     def work(self, records, skipped):
         d = state_dir(self.baseline)
@@ -353,6 +366,8 @@ class EntraprintIpscanCommand(_Collecting):
     compare = Option(require=False, default=True, validate=validators.Boolean())
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
 
+    match_cisa = EntraprintDetectCommand.match_cisa
+
     def work(self, records, skipped):
         ip = _ip(self.ip)
         state = None
@@ -364,7 +379,7 @@ class EntraprintIpscanCommand(_Collecting):
             state = State.load(d)
         cfg = state.cfg if state is not None else _baseline_cfg(self.baseline)
         aggs = records.aggs(cfg, self.prog)
-        out = ip_scan(aggs, records.signins, ip, state, cfg, self.prog)
+        out = ip_scan(aggs, records.signins, ip, state, cfg, self.prog, audits=records.audits)
         si = self.metadata.searchinfo
         head = {**out["scan"], "baseline": self.baseline if state is not None else None, "records": records.records,
                 "skipped": skipped, "at": time.time(),
@@ -417,7 +432,8 @@ class EntraprintStateCommand(GeneratingCommand):
     margin). query: the k nearest baseline sessions to session_id=<baseline session> or
     vector=<col:value,...>, with entity=, scope=any|only|exclude, min_score=, after=,
     before= (epoch seconds). set: outlier_threshold= and/or cluster_threshold= are written
-    to the baseline (needs admin_all_objects); the scheduled alert then uses them.
+    to the baseline (needs admin_all_objects); the scheduled alert then uses them. cisa=f|t
+    turns CISA rule indicator matching off or on for that baseline.
 
     The page's second step works on what entraprintcollect kept for the user. dataset: one row
     per purpose collected. build: the baseline from purpose=baseline, mode=replace (tuned
@@ -448,6 +464,7 @@ class EntraprintStateCommand(GeneratingCommand):
     mode = Option(require=False, default="replace", validate=validators.Set("replace", "append"))
     autotune = Option(require=False, default=True, validate=validators.Boolean())
     learn = Option(require=False, default=False, validate=validators.Boolean())
+    cisa = Option(require=False, validate=validators.Boolean())
 
     def _load(self) -> tuple[Path, State]:
         d = state_dir(self.baseline)
@@ -615,8 +632,8 @@ class EntraprintStateCommand(GeneratingCommand):
         yield from rows
 
     def _set(self):
-        if self.outlier_threshold is None and self.cluster_threshold is None:
-            raise ValueError("set needs outlier_threshold= and/or cluster_threshold=")
+        if self.outlier_threshold is None and self.cluster_threshold is None and self.cisa is None:
+            raise ValueError("set needs outlier_threshold=, cluster_threshold= and/or cisa=")
         if not _admin(self.service):
             raise ValueError("changing a baseline's thresholds needs the admin_all_objects capability")
         d = state_dir(self.baseline)
@@ -627,11 +644,13 @@ class EntraprintStateCommand(GeneratingCommand):
             conf["config"]["outlier_threshold"] = self.outlier_threshold
         if self.cluster_threshold is not None:
             conf["config"]["cluster_threshold"] = self.cluster_threshold
+        if self.cisa is not None:   # CISA rule indicator matching (Config.cisa)
+            conf["config"]["cisa"] = bool(self.cisa)
         tmp = d / f".config.json.{os.getpid()}"
         tmp.write_text(json.dumps(conf, indent=2))
         tmp.replace(d / "config.json")
         yield {"_time": time.time(), "baseline": self.baseline, "outlier_threshold": conf["config"]["outlier_threshold"],
-               "cluster_threshold": conf["config"]["cluster_threshold"]}
+               "cluster_threshold": conf["config"]["cluster_threshold"], "cisa": conf["config"].get("cisa", True)}
 
 
 def main(command: str) -> None:  # pragma: no cover - run by Splunk
