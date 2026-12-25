@@ -246,7 +246,8 @@ None of them is flagged.
     It is used the same way: Search Splunk, then Build baseline (or Append); Search Splunk,
     then Analyse (or Re-score, or fold the clean sessions into the baseline). An IP scan tab
     looks at one IP address, with or without the baseline (`entraprintipscan`; on files,
-    `entraprint ipscan LOG... --ip X [--state DIR]`), and the identity graph has filters. While each runs,
+    `entraprint ipscan LOG... --ip X [--state DIR]`), and the identity graph has filters and
+    exports as a high-definition PNG or JPEG. While each runs,
     the page shows the engine's step, count, rate and time left, and how long each step took.
     Its source is [`splunk/ui/`](splunk/ui/README.md);
   * an `entraprint_base` macro for your index and sourcetype;

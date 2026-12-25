@@ -12,6 +12,7 @@
     "esbuild": "0.28.2"
   },
   "dependencies": {
+    "@sigma/export-image": "4.0.1",
     "echarts": "6.1.0",
     "graphology": "0.26.0",
     "graphology-layout-forceatlas2": "0.10.1",

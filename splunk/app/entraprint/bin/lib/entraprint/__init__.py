@@ -6,4 +6,4 @@ sign-ins -> identity sessions -> signal-amplified fingerprint -> embedding ->
 nearest-neighbour outlier / cluster hunting -> context-aware analyst.
 """
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"

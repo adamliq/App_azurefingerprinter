@@ -7,7 +7,8 @@ import { sdfCircle, sdfDiamond, sdfTriangle, sdfSquare } from "sigma/rendering";
 import { Ctx } from "../app.jsx";
 import { Card, Empty, Seg, TypeBadges } from "../components.jsx";
 import { themeVars, kindOf } from "../charts.jsx";
-import { fmtNum, fmtScore } from "../format.js";
+import { fmtNum, fmtScore, fmtWhen, download } from "../format.js";
+import { graphCanvas, canvasBlob, maxScale } from "../graphExport.js";
 import { sigLabel } from "../signals.js";
 import { NO_FILTER, filterIsEmpty } from "../../app/graph.js";
 import { toLocalInput, fromLocalInput } from "./data.jsx";
@@ -147,6 +148,81 @@ function NodeInfo({ graph, node, onOpen, onEntity, onClose }) {
   );
 }
 
+const SCOPE_TEXT = { anomalies: "anomalous identities", all: "all identities", entity: "one identity" };
+
+/** What the filters narrow, in words, for the image's caption. */
+function filterText(f) {
+  const out = [];
+  if (f.type !== "any") out.push(f.type === "anomalous" ? "anomalous sessions" : f.type === "normal" ? "normal sessions" : `${f.type} sessions`);
+  if (f.kinds.length) out.push(f.kinds.join("/"));
+  if (f.minRisk) out.push(`risk ≥ ${f.minRisk}`);
+  if (f.signal) out.push(`signal ${sigLabel(f.signal)}`);
+  if (f.text) out.push(`"${f.text}"`);
+  if (f.failedOnly) out.push("failed sign-ins");
+  if (f.from != null || f.to != null) out.push("start window");
+  if (!f.showIps) out.push("no IPs");
+  if (!f.showApps) out.push("no apps");
+  if (f.minShared > 1) out.push(`shared by ≥ ${f.minShared}`);
+  return out.join(", ");
+}
+
+/** Download the graph as a high-definition PNG or JPEG (graphExport.js). */
+function ExportImage({ sigma, run, scope, entity, filter, counts, onClose, toast }) {
+  const [o, setO] = useState({ scale: 4, format: "png", view: "current", labels: "screen", background: "theme", caption: true });
+  const [busy, setBusy] = useState(false);
+  const set = (patch) => setO((x) => ({ ...x, ...patch }));
+  const dim = sigma?.getDimensions() || { width: 0, height: 0 };
+  const cap = maxScale(dim.width, dim.height + 80);
+  const scale = Math.min(o.scale, cap);
+  const go = async () => {
+    if (!sigma) return;
+    setBusy(true);
+    try {
+      const t = themeVars();
+      const f = filterText(filter);
+      const caption = o.caption ? [
+        `entraprint identity graph · ${SCOPE_TEXT[scope]}${scope === "entity" && entity ? ` ${entity}` : ""}${f ? ` · ${f}` : ""}`,
+        `${fmtNum(counts.identity || 0)} identities · ${fmtNum(counts.session || 0)} sessions · ${fmtNum(counts.ip || 0)} IPs · ${fmtNum(counts.app || 0)} apps · baseline ${run.baseline} · run ${fmtWhen(run.at)}${run.summary?.ip ? ` · sessions from IP ${run.summary.ip}` : ""}`,
+      ] : [];
+      const legend = o.caption ? [
+        { label: "Identity", color: t.host, shape: "square" }, { label: "Normal session", color: t.s1 },
+        { label: "OUTLIER session", color: t.s2, shape: "diamond" }, { label: "CLUSTER session", color: t.s3, shape: "triangle" },
+        { label: "Application / resource", color: t.peerInt, shape: "square" }, { label: "IP address", color: t.peerExt },
+        { label: "Failed sign-ins", color: t.serious, shape: "line" }, { label: "Same cluster", color: t.s3, shape: "line" },
+      ] : [];
+      const bg = o.background === "transparent" && o.format === "png" ? "transparent" : t.surface;
+      const img = await graphCanvas(sigma, { scale, view: o.view, labels: o.labels, background: bg, caption, legend, text: t.text, muted: t.text2 });
+      const blob = await canvasBlob(img.canvas, o.format);
+      const stamp = new Date(run.at).toISOString().slice(0, 16).replace(/[-:]/g, "");
+      const name = `entraprint-graph-${run.baseline}-${stamp}${scope === "entity" && entity ? `-${entity.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 60)}` : ""}.${o.format === "jpeg" ? "jpg" : "png"}`;
+      download(name, blob, blob.type);
+      toast(`Saved ${name}: ${fmtNum(img.width)} × ${fmtNum(img.height)} px (${img.scale}×), ${(blob.size / 1048576).toFixed(1)} MB`);
+      onClose();
+    } catch (e) {
+      toast(`Could not export the graph: ${e.message || e}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div class="fp-graph-export" role="dialog" aria-label="Export image">
+      <div class="fp-card-head"><b>Export image</b><button class="fp-iconbtn" type="button" onClick={onClose} aria-label="Close">✕</button></div>
+      <div class="fp-field">Resolution
+        <Seg value={String(scale)} options={[...new Set([1, 2, 4, 8].filter((x) => x <= cap).concat(cap < 8 ? [cap] : []))].sort((a, b) => a - b).map((x) => [String(x), `${x}×`])} onChange={(v) => set({ scale: Number(v) })} />
+        <span class="fp-small fp-muted" data-export-size>about {fmtNum(dim.width * scale)} × {fmtNum(Math.round((dim.height + (o.caption ? 82 : 0)) * scale))} px{cap < 8 ? ` (this GPU draws up to ${cap}×)` : ""}</span>
+      </div>
+      <div class="fp-field">Format<Seg value={o.format} options={[["png", "PNG"], ["jpeg", "JPEG"]]} onChange={(v) => set({ format: v })} /></div>
+      <div class="fp-field">View<Seg value={o.view} options={[["current", "As on screen"], ["whole", "Whole graph"]]} onChange={(v) => set({ view: v })} /></div>
+      <div class="fp-field">Labels<Seg value={o.labels} options={[["screen", "As on screen"], ["all", "Every label"]]} onChange={(v) => set({ labels: v })} /></div>
+      {o.format === "png" && <div class="fp-field">Background<Seg value={o.background} options={[["theme", "Page colour"], ["transparent", "Transparent"]]} onChange={(v) => set({ background: v })} /></div>}
+      <label class="fp-check"><input type="checkbox" checked={o.caption} onChange={(e) => set({ caption: e.target.checked })} /> caption and legend below the graph</label>
+      <div class="fp-row" style={{ marginTop: "10px" }}>
+        <button class="fp-btn primary" type="button" disabled={busy || !sigma} onClick={go}>{busy ? "Rendering…" : "Download"}</button>
+      </div>
+    </div>
+  );
+}
+
 export function GraphView() {
   const { run, runOp, focus, setFocus, openSession, toast, setTab, theme } = useContext(Ctx);
   const [scope, setScope] = useState(focus.graphEntity ? "entity" : "anomalies");
@@ -157,6 +233,7 @@ export function GraphView() {
   const [selected, setSelected] = useState(null);
   const [search, setSearch] = useState("");
   const [glError, setGlError] = useState(null);
+  const [exporting, setExporting] = useState(false);
   const [filter, setFilter] = useState(() => ({ ...NO_FILTER, ...(focus.graphFilter || {}) }));
   const setF = (patch) => setFilter((f) => ({ ...f, ...patch }));
   const container = useRef(null);
@@ -299,12 +376,15 @@ export function GraphView() {
           <button class="fp-btn sm" type="submit">Find</button>
         </form>
         <button class="fp-btn sm" type="button" onClick={() => sigma.current?.getCamera().animatedReset()}>Fit</button>
+        <button class="fp-btn sm" type="button" disabled={!data || !!glError} onClick={() => setExporting((x) => !x)} aria-expanded={exporting ? "true" : "false"}>Export image</button>
       </div>
       <GraphFilters f={filter} set={setF} signals={signals} data={data} onClear={() => setFilter({ ...NO_FILTER })} />
       <div class="fp-graph" ref={container}>
         {glError && <div class="fp-empty"><h2>The graph needs WebGL2</h2>{glError}</div>}
         {!data && !glError && <div class="fp-empty">Laying out…</div>}
         {data && !data.sessions && !glError && <div class="fp-empty">No session matches the filters.</div>}
+        {exporting && sigma.current && <ExportImage sigma={sigma.current} run={run} scope={scope} entity={entity} filter={filter} counts={counts}
+          onClose={() => setExporting(false)} toast={toast} />}
         {graphRef.current && selected && <NodeInfo graph={graphRef.current} node={selected} onOpen={openSession}
           onClose={() => { selectedRef.current = null; setSelected(null); highlightRef.current?.(null); }}
           onEntity={(h) => { setScope("entity"); setEntity(h); draw({ scope: "entity", entity: h }); }} />}

@@ -12,7 +12,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
 
 (async () => {
   const browser = await chromium.launch();
-  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: Number(process.env.SCALE || 1) });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: Number(process.env.SCALE || 1), acceptDownloads: true });
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
@@ -47,6 +47,21 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForTimeout(1500);
   check("identity graph", /identities · .* sessions/.test(await page.textContent("main")));
   await shot("graph");
+  {
+    // export the graph as a high-definition PNG: 2x the graph's pixels in each direction
+    await page.getByRole("button", { name: "Export image" }).click();
+    const dlg = page.locator(".fp-graph-export");
+    await dlg.getByRole("button", { name: "2×" }).click();
+    const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 120000 }), dlg.getByRole("button", { name: "Download" }).click()]);
+    const file = path.join(OUT, "graph-export.png");
+    await dl.saveAs(file);
+    const png = fs.readFileSync(file);
+    const box = await page.locator(".fp-graph").boundingBox();
+    const [w, h] = [png.readUInt32BE(16), png.readUInt32BE(20)];
+    check("graph exports as a high-definition PNG (2×, caption and legend)", png.slice(1, 4).toString() === "PNG" && Math.abs(w - 2 * Math.round(box.width - 2)) <= 4 && h > 2 * (box.height - 2),
+      `${dl.suggestedFilename()} ${w} × ${h} px, ${(png.length / 1048576).toFixed(1)} MB`);
+  }
+
 
   await tab("Embedding map");
   await idle();

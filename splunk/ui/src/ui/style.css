@@ -131,6 +131,8 @@
 .fp-ipsession h3 { margin: 14px 0 6px; font-size: 13px; }
 .fp-graph-filters { display: grid; gap: 6px; padding: 8px 10px; margin-bottom: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2, transparent); }
 .fp-graph-filters .fp-row { align-items: flex-end; }
+.fp-graph-export { position: absolute; top: 10px; left: 10px; z-index: 6; width: 330px; display: grid; gap: 8px;
+  background: var(--surface-1); border: 1px solid var(--border-strong); border-radius: 10px; padding: 10px 12px; box-shadow: 0 6px 24px rgba(0,0,0,.18); }
 @keyframes fp-indet { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
 .fp-toasts { position: fixed; left: 20px; bottom: 20px; z-index: 60; display: flex; flex-direction: column; gap: 8px; max-width: min(520px, calc(100vw - 420px)); }
 .fp-toast { background: var(--surface-1); border: 1px solid var(--border-strong); border-left: 4px solid var(--accent); border-radius: 8px;

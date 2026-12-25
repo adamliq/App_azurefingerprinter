@@ -24,7 +24,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
 
 (async () => {
   const browser = await chromium.launch();
-  const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1 });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1, acceptDownloads: true });
   const page = await ctx.newPage();
   const errors = [];
   page.on("pageerror", (e) => errors.push(`page error: ${e.message}`));
@@ -153,6 +153,20 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   check("identity graph renders (sigma)", /identities · .* sessions · .* IPs · .* apps/.test(gstats), gstats);
   await page.waitForTimeout(1500);
   await shot("graph");
+  {
+    // export the graph as a high-definition PNG: 2x the graph's pixels in each direction
+    await page.getByRole("button", { name: "Export image" }).click();
+    const dlg = page.locator(".fp-graph-export");
+    await dlg.getByRole("button", { name: "2×" }).click();
+    const [dl] = await Promise.all([page.waitForEvent("download", { timeout: 120000 }), dlg.getByRole("button", { name: "Download" }).click()]);
+    const file = path.join(OUT, "graph-export.png");
+    await dl.saveAs(file);
+    const png = fs.readFileSync(file);
+    const box = await page.locator(".fp-graph").boundingBox();
+    const [w, h] = [png.readUInt32BE(16), png.readUInt32BE(20)];
+    check("graph exports as a high-definition PNG (2×, caption and legend)", png.slice(1, 4).toString() === "PNG" && Math.abs(w - 2 * Math.round(box.width - 2)) <= 4 && h > 2 * (box.height - 2),
+      `${dl.suggestedFilename()} ${w} × ${h} px, ${(png.length / 1048576).toFixed(1)} MB`);
+  }
   const matched = async () => Number(await page.getAttribute("[data-matched]", "data-matched"));
   const allIn = await matched();
   await page.getByLabel("Sessions", { exact: true }).selectOption("OUTLIER");
