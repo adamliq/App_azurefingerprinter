@@ -622,9 +622,10 @@ def ips_step(report: dict, ctx) -> None:
 
 
 def summary_lines(block: dict, n: int = 10) -> list[str]:
-    """A short text summary of the block for the CLI: the totals line and the riskiest rows."""
+    """A short text summary of the block for the CLI: the totals line and the riskiest rows, or
+    why the block is not available (a run on session aggregates has no sign-in records)."""
     if not block or not block.get("available"):
-        return []
+        return [f"Not available: {block['reason']}"] if block and block.get("reason") else []
     t = block["totals"]
     out = [f"{t['ips']} client IPs, {t['sign_ins']} sign-ins ({t['failures']} failed, {t['blocked']} blocked); "
            f"{t['likely_malicious']} likely malicious, {t['suspicious']} suspicious; {t['new']} new to the baseline"

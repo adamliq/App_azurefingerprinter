@@ -153,7 +153,10 @@ def _pattern_file(cfg: Config, a: argparse.Namespace) -> Config:
     if getattr(a, "patterns", None):
         from .patterns import load_library
         cfg.pattern_file = str(Path(a.patterns).resolve())
-        load_library(cfg)
+        try:
+            load_library(cfg)
+        except (OSError, ValueError) as e:  # a missing file, bad JSON or an invalid pattern
+            sys.exit(f"entraprint: --patterns {a.patterns}: {e}")
     return cfg
 
 
@@ -367,6 +370,9 @@ def cmd_detect(a):
     if ips:
         print("\n--- Top threat IPs ---")
         print("\n".join(ips))
+        if not recs.get("signins") and any(_is_aggregate_file(p) for p in _expand(a.logs)):
+            print("  (session aggregates, as `entraprint export` writes them, hold no sign-in records: "
+                  "run detect on the raw logs for Threat IPs)")
     from .campaigns import summary_lines as campaign_lines
     camps = campaign_lines(report.get("blocks", {}).get("campaigns"))
     if camps:

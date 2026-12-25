@@ -339,10 +339,10 @@ def matrix_lines(block: dict | None) -> list[str]:
         return []
     outs = [label for _, label in block["outcomes"]]
     w = max(len(label) for _, label in block["intents"])
-    lines = [" " * w + "  " + "  ".join(f"{o:>9.9}" for o in outs) + "  (anomalies in brackets)"]
-    for i, (_, label) in enumerate(block["intents"]):
-        row, arow = block["matrix"][i], block["anomaly_matrix"][i]
-        if not sum(row):
-            continue
-        lines.append(f"{label:<{w}}  " + "  ".join(f"{(f'{n} ({a})' if a else str(n)) if n else '.':>9}" for n, a in zip(row, arow)))
+    rows = [(label, [(f"{n} ({a})" if a else str(n)) if n else "." for n, a in zip(block["matrix"][i], block["anomaly_matrix"][i])])
+            for i, (_, label) in enumerate(block["intents"]) if sum(block["matrix"][i])]
+    cw = [max([len(o)] + [len(cells[j]) for _, cells in rows]) for j, o in enumerate(outs)]  # whole labels, aligned
+    lines = [" " * w + "  " + "  ".join(f"{o:>{cw[j]}}" for j, o in enumerate(outs)) + "  (anomalies in brackets)"]
+    for label, cells in rows:
+        lines.append(f"{label:<{w}}  " + "  ".join(f"{c:>{cw[j]}}" for j, c in enumerate(cells)))
     return lines

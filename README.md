@@ -300,7 +300,9 @@ None of them is flagged.
 * `entraprint graph LOGS --out g.cypher` exports a Neo4j graph:
   Identity → Session → Resource, and Session → IP.
 * `entraprint export LOGS --out aggs.json` writes the session aggregates. `detect` and
-  `baseline` accept that file in place of raw logs.
+  `baseline` accept that file in place of raw logs. It holds no sign-in records, so a `detect`
+  on it has no Threat IPs (it says so) and links only the audit events joined to sessions into
+  campaigns: run `detect` on the raw logs for those.
 * `--no-cisa` (for `baseline` and `detect`) turns off CISA ARTEX indicator matching;
   `entraprint cisa check|list|show ID|test FILE...` checks the vendored rule and the compiled table.
 * **Export and import** on the page's Data tab: the open run as Report JSON, Results JSONL or
@@ -688,7 +690,9 @@ the same columns. The CLI prints a summary;
 the page's Patterns tab has the sections Emerging, Vanished and Drift: select an archetype to see
 its features and sessions (each opens the session panel, which shows its archetype) and *Show in
 graph* (the graph's Archetype filter). A baseline saved before archetypes still works: the run says
-so, and a learning run or an append fits them from the stored vectors.
+so, and a learning run or an append fits them from the stored vectors. Those know only each old
+session's kind and signals, so the labels stay coarse ("user (like Jane Citizen)") until the
+baseline is rebuilt from the logs.
 
 ## Tests
 

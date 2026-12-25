@@ -415,7 +415,11 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     assert len(report["anomalies"]) == 73  # 71, plus the CISA ARTEX scenario's two sessions
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
+    capsys.readouterr()
     assert main(["detect", str(out), "--state", str(st)]) == 2  # aggregates are accepted too
+    text = capsys.readouterr().out  # ... and the run says what they cannot give
+    assert "--- Top threat IPs ---\nNot available: no sign-in records" in text and "run detect on the raw logs" in text
+    assert "only the audit events joined to sessions" in text
     assert main(["show", str(SP_FIX), "--state", str(st), "--entity", "svc-payroll-sync"]) == 0
     assert "Service principal svc-payroll-sync" in capsys.readouterr().out
 
@@ -1754,9 +1758,12 @@ def test_cli_detect_with_a_pattern_file(demo_data, tmp_path, capsys):
     assert b["custom"] == 1 and b["source"] == str(f.resolve()) and b["version"] != pt.LIBRARY_VERSION
     assert any(p["id"] == "night_owl" for a in rep["anomalies"] for p in a["patterns"])
     assert "pattern: " in capsys.readouterr().out
-    f.write_text("[{\"id\": 1}]")
-    with pytest.raises(ValueError):
+    f.write_text("[{\"id\": 1}]")  # an invalid or missing file: a clean message, not a traceback
+    with pytest.raises(SystemExit, match="--patterns"):
         main(["detect", str(d / "live.jsonl"), "--state", str(tmp_path / "st"), "--patterns", str(f)])
+    for cmd in (["patterns", "list"], ["baseline", str(d / "baseline.jsonl"), "--state", str(tmp_path / "st2")]):
+        with pytest.raises(SystemExit, match="No such file"):
+            main(cmd + ["--patterns", str(tmp_path / "missing.json")])
 
 
 def test_state_patterns_action_survives_a_missing_pattern_file(demo_data, tmp_path):
@@ -2814,17 +2821,22 @@ def test_archetypes_old_baseline_learning_and_round_trip(tmp_path):
     # a baseline saved before archetypes: the run says so and assigns nothing
     del st2.ext["archetypes"]
     report, blk = _arch_run(st2, live, aggs)
-    assert not blk["available"] and "before archetypes" in blk["note"]
+    assert not blk["available"] and "before archetypes" in blk["note"] and "rebuilt" in blk["note"]
     assert all("archetype" not in r for r in report["results"])
     # a learning run compares with the archetypes as they were, then fits them (old baseline) ...
     report, blk = _arch_run(st2, live, aggs, learn=True)
     assert not blk["available"] and report["learned"] > 0
     m = st2.ext["archetypes"]
     assert m["sessions"] == len(st2.store) and m["archetypes"]
+    # fitted from the store's meta (kind and signals): flagged, and every label still distinct
+    assert m["features_from"] == "meta" and state.ext["archetypes"]["features_from"] == "sessions"
+    labels = [a["label"] for a in m["archetypes"]]
+    assert len(set(labels)) == len(labels)
     # ... and a re-run on the same window adds nothing (its sessions are already in the baseline)
     before = m["sessions"]
     _, blk = _arch_run(st2, live, aggs, learn=True)
     assert blk["available"] and st2.ext["archetypes"]["sessions"] == before
+    assert blk["baseline"]["features_from"] == "meta" and "rebuild the baseline" in ar.summary_lines(blk)[1]
     # a learning run on a baseline with archetypes compares with them first, then folds its clean
     # sessions in, keeping the archetypes' ids
     state3, live3, aggs3 = _arch_build(tmp_path / "b")
@@ -2950,3 +2962,35 @@ def test_ipv4_mapped_addresses_scan_search_and_es_alike(tmp_path):
     sc = escontext.scope([{"session_id": "s", "entity": "a@x", "kind": "user", "types": ["X"], "risk": 9}],
                          {"s": ["::ffff:192.0.2.140", "::ffff:10.0.0.1"]})
     assert "192.0.2.140" in sc["ips"] and not any("ffff" in x for x in sc["ips"])
+
+
+def test_archetypes_linking_reports_progress(tmp_path):
+    """Linking the unfamiliar sessions into emerging groups is its own progress step, with a total,
+    so the page does not look stalled while it runs (pure Python in Splunk)."""
+    import io
+    from entraprint.progress import TAG, Progress
+    state, live, aggs = _arch_build(tmp_path)
+    out = io.StringIO()
+    prog = Progress("detect", out, every=0.0)
+    finish(detect(aggs, state, detail=True), Context(state.cfg, state, aggs, live.signins, live.audits, prog=prog))
+    msgs = [json.loads(x.split(" ", 1)[1]) for x in out.getvalue().splitlines() if x.startswith(TAG)]
+    link = [m for m in msgs if m["step"] == "archetypes_link"]
+    assert link and link[0]["total"] > 0 and link[-1]["done"] == link[0]["total"]
+
+
+def test_classes_matrix_lines_whole_labels_aligned():
+    """entraprint detect's matrix: every outcome label whole and distinct, columns as wide as their
+    widest cell."""
+    from entraprint import classify
+    from entraprint.classify_rules import INTENTS, OUTCOMES
+    m = [[0] * len(OUTCOMES) for _ in INTENTS]
+    a = [[0] * len(OUTCOMES) for _ in INTENTS]
+    m[0] = [1140, 4, 42, 283, 319]
+    a[0] = [1140, 4, 42, 283, 319]
+    m[4][3] = 7
+    lines = classify.matrix_lines({"classified": 1, "intents": INTENTS, "outcomes": OUTCOMES, "matrix": m, "anomaly_matrix": a})
+    assert "Succeeded and acted" in lines[0] and lines[0].count("Succeeded") == 2
+    assert len(lines) == 3 and lines[1].startswith("Attack") and lines[2].startswith("Benign ")
+    assert len({len(x) for x in lines[1:]}) == 1  # aligned
+    ends = [lines[0].index(lb) + len(lb) for _, lb in OUTCOMES]
+    assert all(lines[1][e - 1] == ")" for e in ends) and lines[2][ends[3] - 1] == "7"

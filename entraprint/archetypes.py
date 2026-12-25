@@ -419,6 +419,18 @@ def _gdf_tidy(model: dict) -> None:
 def _relabel(model: dict) -> None:
     for a in model["archetypes"]:
         a["label"], a["label_keys"] = make_label(a["features"], a["size"], a["kinds"], model["features"], model["sessions"])
+    # labels that say the same thing (a baseline fitted from the store's meta only knows the kind
+    # and the signals): name the top exemplar, then the id, so each archetype can be told apart
+    def top(a):
+        return next((x.get("display") or x.get("entity") for x in a["exemplars"] if x.get("display") or x.get("entity")), None)
+    for fmt in (lambda a: f" (like {top(a)})" if top(a) else "", lambda a: f" [{a['id']}]" if a["id"] else ""):
+        same: dict[str, list] = {}
+        for a in model["archetypes"]:
+            same.setdefault(a["label"], []).append(a)
+        for group in same.values():
+            if len(group) > 1:
+                for a in group:
+                    a["label"] += fmt(a)
 
 
 def _to_json(model: dict) -> dict:
@@ -502,6 +514,7 @@ def fit(state, fps: list | None = None, aggs: list | None = None, prog=None) -> 
     c = _Centres([_truncate(s) for s in sums])
     archs = [_new_arch("") for _ in sums]
     full = len(sums) >= max(1, cfg.archetype_max)  # the cap is reached: a row that fits none joins its nearest
+    from_meta = 0
     model = {"version": MODEL_VERSION, "sessions": n, "unassigned": 0, "overflow": 0, "features": {},
              "features_more": 0, "archetypes": [], "next_id": 1, "from": None, "to": None, "fitted": time.time(),
              "updated": 0, "sample": len(sample), "thresholds": thresholds(cfg), "profile": True}
@@ -510,6 +523,7 @@ def fit(state, fps: list | None = None, aggs: list | None = None, prog=None) -> 
         m = meta[i]
         fp = fps_by_id.get(m["session_id"])
         feats = session_features(fp, cfg) if fp is not None else meta_features(m)
+        from_meta += fp is None
         _gdf_add(model, feats)
         st = m.get("start")
         if st is not None:
@@ -532,6 +546,9 @@ def fit(state, fps: list | None = None, aggs: list | None = None, prog=None) -> 
         _tidy(a)
     model["archetypes"] = archs
     model["next_id"] = len(archs) + 1
+    # "meta": most sessions were described from the store's meta only (kind and signals: a baseline
+    # saved before archetypes, fitted by a learning run or an append), so the labels are coarse
+    model["features_from"] = "meta" if n and from_meta * 2 > n else "sessions"
     _gdf_tidy(model)
     _relabel(model)
     _patterns_for(model, aggs_by_id, fps_by_id, state)
@@ -706,7 +723,9 @@ def analyse(report: dict, ctx: Context, obs: dict) -> dict:
     if model is None:
         block.update(available=False, note=(
             "This baseline was saved before archetypes (or with an older archetype format): rebuild it, "
-            "or run detection with learning on (or append to it) once to fit them from its stored vectors."
+            "or run detection with learning on (or append to it) once to fit them from its stored vectors. "
+            "A fit from the stored vectors knows only each old session's kind and signals, so its labels "
+            "stay coarse until the baseline is rebuilt from the logs."
             if not obs.get("had_ext") else "The baseline's archetypes are in an older format: rebuild the baseline."))
         return block
     archs = model["archetypes"]
@@ -715,7 +734,7 @@ def analyse(report: dict, ctx: Context, obs: dict) -> dict:
                          "overflow": model["overflow"], "from": model["from"], "to": model["to"],
                          "hours": round(max(1.0, ((model["to"] or 0) - (model["from"] or 0)) / 3600), 2),
                          "updated": model.get("updated", 0), "sample": model.get("sample"),
-                         "profile": profile_kind(model)}
+                         "profile": profile_kind(model), "features_from": model.get("features_from", "sessions")}
     c = _Centres([a["sum"] for a in archs])
     rows = list(_rows(V))
     best = [c.best(r) for r in rows]
@@ -739,7 +758,12 @@ def analyse(report: dict, ctx: Context, obs: dict) -> dict:
                 parent[x] = parent[parent[x]]
                 x = parent[x]
             return x
-        for i, j in vectors.pairs_at_least(R, cfg.emerging_link):
+        tick = None
+        if ctx.prog is not None:  # pure Python and O(n^2) over up to MAX_CANDIDATES rows: show it moving
+            ctx.prog.step("archetypes_link", f"Archetypes: linking {len(cand):,} unfamiliar sessions into "
+                          "emerging groups", len(cand))
+            tick = ctx.prog.tick
+        for i, j in vectors.pairs_at_least(R, cfg.emerging_link, tick=tick):
             parent[find(i)] = find(j)
         g: dict[int, list[int]] = {}
         for k in range(len(cand)):
@@ -951,6 +975,9 @@ def summary_lines(block: dict, n: int = 5) -> list[str]:
     s = block["summary"]
     out = [f"Archetypes: {block['baseline']['archetypes']} in the baseline; {s['emerging']} emerging "
            f"({s['new']} new, {s['grown']} grown), {s['vanished']} vanished, {s['drift']} drifting"]
+    if block["baseline"].get("features_from") == "meta":
+        out.append("  (fitted from an older baseline's stored vectors: the labels know only each session's kind "
+                   "and signals; rebuild the baseline for readable labels)")
     for key in ("emerging", "vanished", "drift"):
         for r in block[key][:n]:
             out.append(f"  [{r['status']}] {r['id']} {r['label']}: {r['sessions']} live sessions "

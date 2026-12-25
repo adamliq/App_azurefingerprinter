@@ -1828,6 +1828,9 @@ Module `entraprint/archetypes.py`; Config `archetype_*`, `emerging_*`, `vanished
 * **Old baselines** (no `ext/archetypes.json`): the block is `available: false` with a note,
   sessions get no key, everything else runs; a learning run or an append fits the archetypes from
   the stored vectors (features from the store's meta: kind and signals only, for the old rows).
+  Such a model has `features_from: "meta"` (in the block's `baseline` too): the note and the CLI
+  say its labels stay coarse until a rebuild, and `_relabel` tells equal labels apart by their
+  top exemplar ("user (like Jane Citizen)"), then by id.
 * **Splunk**: `entraprintbaseline` and `entraprintstate action=build` fit them as a progress phase
   ("archetypes") of the build and return an `archetypes` count; the state is saved with the
   baseline. Detection saves it only with learning on, like the rest of the baseline.

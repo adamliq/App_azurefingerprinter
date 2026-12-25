@@ -865,6 +865,9 @@ def summary_lines(block: dict, n: int = 10) -> list[str]:
     st = block["state"]
     out = [f"{block['campaigns_total']} campaigns from {block['sessions_in_campaigns']} of {block['candidates']} "
            f"suspicious sessions ({st['new']} new, {st['continuing']} continuing)"]
+    if (block.get("audits") or {}).get("source") == "sessions":
+        out.append("  (session aggregates: only the audit events joined to sessions are linked; "
+                   "the raw logs link more of the kill chain)")
     for c in block["campaigns"][:n]:
         chain = " > ".join(STAGE_LABEL[s] for s in c["kill_chain"]["progression"])
         out.append(f"  {c['id']} {c['status']:<10} risk={c['max_risk']:>2} {c['worst_verdict'].upper():<16} "
