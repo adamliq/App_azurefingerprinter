@@ -48,20 +48,86 @@ Search Splunk runs `entraprintcollect purpose=baseline|live`, which keeps the pa
 for your Splunk user in $SPLUNK_HOME/var/lib/entraprint/.datasets/. The next step reads them,
 so building, analysing again with other thresholds ("Re-score") or appending does not search
 Splunk again. The IP scan tab runs `entraprintipscan ip=<address> compare=t|f`: every session
-with a sign-in from one IP, with or without the baseline. The graph has filters (session type,
+with a sign-in from one IP, with or without the baseline (one _ipscan row, or several whose json
+is {"part", "parts", "text"} when it is over 60,000 characters: join the texts in part order;
+output=summary gives one row without the per-session list, for | spath input=json); it also takes up to 16 addresses and
+CIDR ranges (IPv4 /16 or narrower, IPv6 /48 or narrower), separated by commas, and adds a
+combined verdict and a row per range and per address seen. The search box in the page's header
+("/" focuses it) looks an address, a range, an identity, an object or app id, a session id or an
+application up in the open run; it computes nothing new. The graph has filters (session type,
 identity kind, risk, signal, IP / app / identity text, time) and exports a high-definition PNG or
 JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have a date and time picker.
+The Threat IPs tab ranks every client IP of the last run: sign-ins, failures, Entra blocks,
+new or returning against the baseline, anomalous sessions, ATT&CK, time to detect and to block,
+and a time lapse per IP. The same rows come from `entraprintdetect output=ips [min_risk=N] [recent=N]`.
+The Campaigns tab groups the run's suspicious sessions into campaigns by shared evidence (the same
+IP, a CLUSTER, one spray, an AuditLogs change one member made to another) and shows each one's kill
+chain, from Reconnaissance to Impact, from the sign-ins and the AuditLogs (persistence, privileged
+roles, defense evasion), with its members, IPs, identities and link reasons, and Show in graph.
+The same campaigns come from `entraprintdetect output=campaigns [min_risk=N]`; a learning run saves
+them with the baseline (`entraprintstate action=campaigns`), so a campaign seen again is continuing.
+Splunk ES context (Settings > Splunk ES context, off by default): for the run's IPs and users the
+page shows what Enterprise Security knows (notables, the risk index, threat_activity, the ip_intel
+lookup), as your Splunk user, in the session panel, the IP scan and an "ES context" column. Only
+ip_intel can change a verdict: before Analyse the window's IPs are looked up and the guarded entries
+are passed as threat_ips= for that run only. The app declares no ES dependency.
+The graph's filters hide or dim (Dim keeps the layout and greys what does not match), with
+presets (Likely malicious, Suspicious or worse, Anomalous, CLUSTER members, Failed sign-ins,
+Workload identities, Campaign members, Intent: attack, Known pattern matched), per-option counts,
+and a Table view of the shown nodes or links with CSV.
+The Data tab exports the open run (Report JSON, Results JSONL, CSV), the baseline and the
+configuration, and reopens an exported Report JSON read-only (also one written by
+`entraprint detect --ui-report FILE`); a config JSON dropped there is compared, and only its
+thresholds (admin_all_objects) and the page's time ranges are applied.
 A fourth command reads a saved baseline and runs those steps:
-    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect
+    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips|campaigns
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
-THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js.
+Known patterns: every session is also scored against a library of 28 named Entra behaviours
+(password spray, MFA fatigue, adversary-in-the-middle replay, device-code and consent phishing,
+legacy-protocol abuse, workload credential abuse, privileged role changes, and benign ones such as
+a scheduled workload or an ordinary user), each with evidence lines, ATT&CK ids and catalogue ids.
+The page's Patterns tab lists them with their counts; entraprintdetect rows carry top_pattern and
+patterns; `| entraprintstate action=patterns` lists the library (a baseline built with
+`entraprint baseline --patterns FILE` carries the operator's own patterns).
+
+Two-axis classification: every session also gets an intent (attack, abuse, automation,
+benign_unusual, benign) and an outcome (attempted, blocked, partial, succeeded, acted), from
+versioned rules that name the rule that decided each axis and why. It never changes a verdict.
+The page's Overview shows the intent x outcome matrix (a cell filters Anomalies); entraprintdetect
+rows carry class_intent, class_outcome, class_rule, class_confidence and class_why.
+
+Archetypes: entraprintbaseline (and action=build) also groups the baseline's sessions into
+behaviour kinds without labels (leader clustering of the session vectors, at most 64, each named
+from its most distinctive features) and saves them with the baseline (ext/archetypes.json); a
+learning run or an append folds new sessions in. Each detection run compares the window with them:
+emerging (a new group of similar sessions from several identities, or an archetype far above its
+baseline rate), vanished (an archetype with enough expected sessions and none or few) and drift
+(an archetype whose centre moved, with the features that moved). The Patterns tab shows them in
+the sections Emerging, Vanished and Drift; every session carries its archetype (entraprintdetect
+rows: archetype, archetype_label, archetype_emerging). Expected volume follows each archetype's
+hour-of-week profile, so a night window does not report office-hour archetypes as vanished. A baseline saved
+before archetypes still works: the run then says so.
+THIRD-PARTY-NOTICES.txt lists the libraries in appserver/static/pages/entraprint.js, and the CISA
+data in bin/lib/entraprint/cisa_c261455.py (rule 261455, TLP:CLEAR).
+
+CISA ARTEX indicators: the engine matches every raw sign-in and audit record against CISA's
+Sigma rule 261455 (ARTEX framework IOCs, TLP:CLEAR), compiled into a table shipped in
+bin/lib/entraprint/. Only the matched indicator ids are kept, never the log text. A strong or
+medium hit adds the CISA anomaly type and a risk factor; a weak one (a listed address alone)
+is context and never an anomaly on its own. The page shows a CISA filter and badge on
+Anomalies, each session's CISA block, the hits of an IP scan, and the table's provenance,
+sha256 and digest in Settings. entraprintdetect rows have cisa_strength and cisa_ids.
+`| entraprintstate action=set cisa=f` turns matching off for a baseline (on by default).
+The table holds addresses, so AppInspect's check_hostnames_and_ips warns about it: they are
+detection data and never contacted. No other file of the app holds a literal address (the
+searchbnf examples use dashboard tokens).
 
 By hand:
     `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
     `entraprint_base` earliest=-24h | fields _raw | entraprintdetect
 
 entraprintdetect options: baseline=<name>, recent=<seconds>, min_risk=<0-10>,
-outlier_threshold=<n>, cluster_threshold=<n>. The commands keep every session of the search
+outlier_threshold=<n>, cluster_threshold=<n>, output=alert|ui|ips|campaigns, threat_ips="<IPs or CIDRs>" (this run only). The commands keep every session of the search
 in memory on the search head: about 9 KB per record in testing (130 MB at the peak for 9,185
 records), so a month of a million sign-ins needs about 9 GB. Shorten the baseline window if
 that is too much. The baseline directory has the same files as the CLI's

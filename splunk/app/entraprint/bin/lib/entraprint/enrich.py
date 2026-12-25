@@ -21,6 +21,8 @@ Register a step with ``@step("pre"|"post", "<name>")`` in its own module and add
 from __future__ import annotations
 
 import importlib
+import os
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -32,6 +34,14 @@ POST: list[tuple[str, Callable]] = []
 
 # Modules whose @step functions run, in this order. One module per line.
 STEP_MODULES: tuple[str, ...] = (
+    "patternrun",      # known-pattern library (PRE: the analyst reads the top attack pattern)
+    "cisa_report",
+    "ipstats",
+    "lookup",
+    "escontext",
+    "campaigns",       # campaigns and the audit-log kill chain (POST: reads the verdicts)
+    "classify",        # two-axis classification (POST: reads the verdicts)
+    "archetypes",      # emerging / vanished / drifting behaviour kinds (POST: reads anomalies and patterns)
 )
 
 
@@ -45,7 +55,7 @@ class Context:
     audits: list = field(default_factory=list)    # parser.AuditEvent of the analysed records
     prog: Any = None               # progress.Progress or None
     mode: str = "full"             # "full" (a whole window) | "ipscan" (sessions from one IP)
-    target: dict | None = None     # mode "ipscan": {"ip": ...}
+    target: dict | None = None     # mode "ipscan": {"ip": label, "cidrs": [...]} (target.Target)
     learn: bool = False            # the run folds clean sessions into the baseline
     data: dict = field(default_factory=dict)      # scratch space shared between steps
 
@@ -74,10 +84,29 @@ def _load() -> None:
 def finish(report: dict, ctx: Context, analyst: str = "heuristic", model: str | None = None) -> dict:
     _load()
     report.setdefault("blocks", {})
-    for _, fn in PRE:
-        fn(report, ctx)
+    for name, fn in PRE:
+        _run(name, fn, report, ctx)
     report = analyse_all(report, analyst, model)
     report.setdefault("blocks", {})
-    for _, fn in POST:
-        fn(report, ctx)
+    for name, fn in POST:
+        _run(name, fn, report, ctx)
     return report
+
+
+def _run(name: str, fn: Callable, report: dict, ctx: Context) -> None:
+    """One step, isolated: a step that fails (a malformed record it did not expect) loses its own
+    block, recorded in ``blocks["step_errors"]`` and on stderr (Splunk's search.log), and the run,
+    the alert or the page's Analyse goes on without it. ENTRAPRINT_STRICT_STEPS=1 re-raises (the
+    tests)."""
+    try:
+        fn(report, ctx)
+    except Exception as e:  # noqa: BLE001 - any step bug must not fail the whole run
+        if os.environ.get("ENTRAPRINT_STRICT_STEPS") == "1":
+            raise
+        report["blocks"].pop(name, None)
+        err = {"step": name, "error": f"{type(e).__name__}: {e}"[:500]}
+        report["blocks"].setdefault("step_errors", []).append(err)
+        try:
+            sys.stderr.write(f"entraprint: the {name} step failed and was skipped: {err['error']}\n")
+        except (OSError, ValueError):
+            pass

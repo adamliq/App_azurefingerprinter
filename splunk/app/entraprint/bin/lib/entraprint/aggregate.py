@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 
 from .config import (CA_BLOCK_CODES, CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, DEVICE_REGISTRATION_RESOURCES,
                      MFA_FAILURE_CODES, MICROSOFT_TENANTS, Config, haversine_km)
+from .cisa import add as cisa_add
 from .parser import SignIn
 from .sessionize import Session
 
@@ -117,6 +118,7 @@ class SessionAgg:
     spray: dict = field(default_factory=dict)  # probe: one of many networks spraying a few accounts each
     changed_before: list[dict] = field(default_factory=list)     # changes made *to* this identity before it
     disabled_attempts: int = 0                                    # sign-ins refused: account disabled (50057)
+    cisa: dict = field(default_factory=dict)  # CISA indicator ids of its sign-ins and audit events (cisa.add)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -173,6 +175,8 @@ def attach_audits(aggs: list[SessionAgg], audits, cfg: Config) -> None:
                 best = a
         if best is not None:
             best.audits.append(ev.to_dict())
+            if getattr(ev, "cisa", "") and getattr(cfg, "cisa", True):
+                cisa_add(best.cisa, ev.cisa, ev.ip, "audit")
 
 
 def link_targets(aggs: list[SessionAgg], audits, cfg: Config) -> None:
@@ -474,5 +478,17 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         outcomes=dict(sorted(outcomes.items())), app_targets=sorted(app_targets), spoofed_apps=spoofed, tempo=tempo,
         sids=dict(sorted(sids.items())), devcode_ips=devcode, prt_devices=prts, ok_devices=sorted(okdev),
         devreg=devreg, dev_tools={k: sorted(v) for k, v in sorted(dev_tools.items())},
-        agent_types=sorted(agents),
+        agent_types=sorted(agents), cisa=_cisa_raw(s.events, cfg),
     )
+
+
+def _cisa_raw(events, cfg: Config) -> dict:
+    """The session's CISA summary from its sign-ins' indicator ids (cisa.add); {} when matching
+    is off (Config.cisa) or nothing matched."""
+    raw: dict = {}
+    if getattr(cfg, "cisa", True):
+        for e in events:
+            c = getattr(e, "cisa", "")    # sign-ins parsed before the field existed have none
+            if c:
+                cisa_add(raw, c, e.ip, "signin")
+    return raw

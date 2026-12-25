@@ -1,4 +1,4 @@
-The entraprint 0.5.1 page (appserver/static/pages/entraprint.js) bundles the following
+The entraprint 0.6.0 page (appserver/static/pages/entraprint.js) bundles the following
 third-party packages (from npm). Each is redistributed under its own licence, reproduced below.
 
 ==============================================================================
@@ -899,3 +899,23 @@ zrender/lib/zrender.js:
 sigma/dist/edge-data-texture-ad3ff336.esm.js:
 @sigma/export-image/dist/sigma-export-image.esm.js:
   /*! regenerator-runtime -- Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE */
+
+------------------------------------------------------------------------------
+Third-party data: cisa-261455
+------------------------------------------------------------------------------
+CISA Sigma rule 261455 r1v1 "Detects ARTEX Framework IOCs and TTPs" (TLP:CLEAR)
+Author:    CISA (Cybersecurity and Infrastructure Security Agency)
+Source:    https://github.com/cisagov/Detection_Rules/blob/develop/Sigma_Rules/2026/ARTEX/CISA_SIGMA_261455_r1v1_ARTEX_TLP_CLEAR
+sha256:    96969c4fa87c60628847d2c47c1352b588de9ca61674187b0eff39a9bf7a0767 (the rule file)
+Retrieved: 2026-12-18
+
+This app carries data derived from the rule: the compiled indicator table
+bin/lib/entraprint/cisa_c261455.py (table c261455; its digest is shown in the page's
+Settings > CISA ARTEX indicators card). The indicator values (addresses, domains, hashes, tool
+names, user agents) are detection data: the engine matches them against sign-in and audit log
+fields and never contacts them. The rule itself is not shipped and not executed.
+
+Licence: the cisagov/Detection_Rules repository has no LICENSE file. The rule is likely in the
+public domain as a work of the United States Government (17 U.S.C. 105), and TLP:CLEAR permits
+unrestricted disclosure. It is used unmodified, with this attribution to CISA. This notice does
+not imply endorsement by CISA.

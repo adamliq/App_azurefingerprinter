@@ -39,7 +39,8 @@ from datetime import datetime, timezone
 
 from .aggregate import SessionAgg, aggregate, fastest_hop
 from .baseline import ProfileStore, start_hour
-from .catalogue import BULK_ACTIVITIES, CREDENTIAL_LINKS, audit_rule, role_ids
+from .cisa import signal_args as cisa_signal_args, view as cisa_view
+from .catalogue import BULK_ACTIVITIES, CREDENTIAL_LINKS, audit_rule, is_pim_activation, role_ids
 from .config import (CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, ERROR_NAMES, SELF_SERVICE_AUDIT, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
                      Config, is_scripted)
 from .sessionize import Session
@@ -122,6 +123,11 @@ def _hour_is_new(hour: str, known: set[str]) -> bool:
 
 def build_fingerprint(s: Session, profiles: ProfileStore, cfg: Config) -> Fingerprint:
     return fingerprint_agg(aggregate(s, cfg), profiles, cfg)
+
+
+def _weak_cisa(sig) -> bool:
+    """A weak cisa_ioc signal: shown to the analyst, kept out of the fingerprint (text and tokens)."""
+    return sig.kind == "cisa_ioc" and sig.severity < 2
 
 
 def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fingerprint:
@@ -493,7 +499,7 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
             routine = prof is not None and act in prof.audits
             rule = audit_rule(act)
             sev, ids = rule if rule else (0, ())
-            if act.startswith("add member to role"):
+            if act.startswith("add member to role") and not is_pim_activation(act):
                 ids = role_ids(a["targets"]) or ids
             if sev and act.startswith(SELF_SERVICE_AUDIT) and a.get("ip") in known_ips:
                 sev = 1  # a new device or authenticator, set up from where this person always works
@@ -570,6 +576,10 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         if bad:
             signals.append(Signal("novelty", "threat_intel_ip", 3,
                                   f"Sign-ins from IPs on the threat-intelligence list: {_short_list(bad, 3)}", bad))
+    if agg.cisa and getattr(cfg, "cisa", True):
+        cv = cisa_view(agg.cisa)
+        if cv:
+            signals.append(Signal(*cisa_signal_args(cv)))
     if prof is not None and prof.last_seen and agg.start - prof.last_seen > cfg.dormant_days * 86400:
         days = (agg.start - prof.last_seen) / 86400
         signals.append(Signal("novelty", "dormant_identity", 2,
@@ -599,7 +609,10 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
 
     # ------------------------------------------------------------ text
     when = datetime.fromtimestamp(agg.start, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    key = " | ".join(sig.text for sig in signals if sig.kind != "new_identity") or "None"
+    # a weak CISA match (a listed address alone) stays out of the text too: the text-based
+    # embedders (sentence-transformers, OpenAI) embed it, so it must not move a session either
+    key = " | ".join(sig.text for sig in signals
+                     if sig.kind != "new_identity" and not _weak_cisa(sig)) or "None"
     err_txt = ", ".join(f"{c} {ERROR_NAMES.get(int(c), '')} x{v}".replace("  ", " ")
                         for c, v in sorted(errors.items(), key=lambda kv: (-kv[1], kv[0]))[:4]) or "none"
     who = agg.display if agg.display == agg.entity else f"{agg.display} ({agg.entity})"
@@ -631,6 +644,8 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     # token-space equivalent of PLoB's "front-loading".
     tokens: dict[str, float] = defaultdict(float)
     for sig in signals:
+        if _weak_cisa(sig):
+            continue  # a weak CISA match (a listed address alone) never moves a session on its own
         w = SEVERITY_WEIGHT[sig.severity]
         tokens[f"sig:{sig.kind}"] += w
         tokens[f"pillar:{sig.pillar}"] += w / 2

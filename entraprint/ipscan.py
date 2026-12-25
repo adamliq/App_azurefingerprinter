@@ -325,7 +325,7 @@ def scan(aggs: list[SessionAgg], signins: list, ip, state: State | None = None, 
     out["worst_session"] = ({"verdict": worst["verdict"], "risk_score": worst["risk_score"]} if worst else None)
     out["session_verdicts"] = dict(Counter(s["analysis"]["verdict"] for s in out["sessions"]))
     out["session_kinds"] = dict(kinds)
-    out["signal_sessions"] = dict(sorted(signal_count.items(), key=lambda kv: -kv[1]))
+    out["signal_sessions"] = dict(sorted(signal_count.items(), key=lambda kv: (-kv[1], kv[0])))
     out["anomalies"] = sum(1 for s in out["sessions"] if s["types"])
     if state is not None:
         out["thresholds"] = {"outlier": cfg.outlier_threshold, "cluster": cfg.cluster_threshold}
