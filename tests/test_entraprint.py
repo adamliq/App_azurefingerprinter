@@ -3174,3 +3174,14 @@ def test_readme_demo_numbers_are_current(tmp_path):
     assert f"({len(res)} live sessions, {len(an)} flagged" in readme
     m = re.search(r"(\d+) of the (\d+) anomalies match an attack or abuse pattern, and (\d+)\s+of the (\d+) sessions nobody flagged", readme)
     assert m and tuple(map(int, m.groups())) == (hit, len(an), benign, len(quiet)), (m and m.groups(), hit, len(an), benign, len(quiet))
+
+
+def test_enrich_steps_run_in_step_modules_order():
+    """The documented order (STEP_MODULES) wins over import order: test_campaigns imports
+    campaigns first, which once made campaigns run before ipstats and changed the demo."""
+    from entraprint import enrich
+    enrich._load()
+    rank = {f"entraprint.{m}": i for i, m in enumerate(enrich.STEP_MODULES)}
+    for lst in (enrich.PRE, enrich.POST):
+        order = [rank[fn.__module__] for _, fn in lst]
+        assert order == sorted(order)

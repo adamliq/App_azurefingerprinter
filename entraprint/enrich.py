@@ -79,6 +79,11 @@ def _load() -> None:
         _loaded = True
         for m in STEP_MODULES:
             importlib.import_module(f"{__package__}.{m}")
+        # run in STEP_MODULES order, not import order: a module imported early (by a caller or a
+        # test) registers its step first, which must not change what the steps see
+        rank = {f"{__package__}.{m}": i for i, m in enumerate(STEP_MODULES)}
+        for lst in (PRE, POST):
+            lst.sort(key=lambda t: rank.get(t[1].__module__, len(rank)))
 
 
 def finish(report: dict, ctx: Context, analyst: str = "heuristic", model: str | None = None) -> dict:
