@@ -544,10 +544,12 @@ The known-pattern library names what someone thought of; archetypes find what th
 actually does. `entraprint baseline` (and `entraprintbaseline`, and the page's Build) groups every
 baseline session vector into at most `archetype_max` (64) archetypes by leader clustering with a
 cosine threshold (`archetype_sim`, 0.6), fitted on a hashed sample of at most `archetype_sample`
-(5,000) sessions and then applied to all. Each archetype keeps a centroid sketch (its top 160
+(5,000) sessions and then applied to all (a session like no centre is unassigned; once the 64 are
+taken it joins its nearest, counted in `overflow`). Each archetype keeps a centroid sketch (its top 160
 dimensions), its size and share, the share of its sessions with each readable feature (identity
 kind, signals, apps, resources, client or credential type, platform, network, protocol, errors),
-its identity kinds, five example sessions and the library pattern its examples match best, in the
+its identity kinds, an hour-of-week histogram of its start times, five example sessions and the
+library pattern its examples match best, in the
 baseline directory as `ext/archetypes.json`. Its label is the identity kind and its most
 distinctive features. A learning run (`--learn`, `learn=t`) or an append folds the new clean
 sessions in (new archetypes when they fit none), after the run has been compared with the
@@ -557,18 +559,26 @@ At detection each session goes to the archetype whose centre it is most similar 
 than `emerging_weak_sim` (0.7) like their archetype are linked at `emerging_link` (0.9) into
 groups; one with at least `emerging_min_sessions` (3) sessions from `emerging_min_identities` (3)
 identities is a **new** archetype (`N1`, `N2`, ...). A baseline archetype is **grown** with at least
-`emerging_growth` (3) times its expected live sessions (its baseline rate over the window) and z
->= `emerging_z` (3); **vanished** with at least `vanished_min_expected` (5) expected, at most
-`vanished_max_ratio` (20%) of them seen, in a window of at least `vanished_min_hours` (4); and
+`emerging_growth` (3) times its expected live sessions and z >= `emerging_z` (3); **vanished** with
+at least `vanished_min_expected` (5) expected, at most `vanished_max_ratio` (20%) of them seen, in a
+window of at least `vanished_min_hours` (4) covering at least `vanished_min_active_hours` (2) of the
+archetype's active hours; and
 **drift** when, with at least `drift_min_sessions` (5) live sessions, its live centre is less than
 `drift_max_cos` (0.9) similar to its baseline centre. Emerging archetypes are reported, not
-flagged. On the demo tenant the four new groups are the planted client-id spray (14 accounts), the
+flagged. Expected sessions follow the time of day: they add up, over the window's hours, the
+archetype's baseline sessions in that hour of the week (baseline of 14 days or more) or of the day
+(1 day or more), per baseline hour covered, so an overnight window expects night-time volume and
+does not report the office-hours archetypes as vanished (the block's `baseline.profile` says
+which). On the demo tenant the four new groups are the planted client-id spray (14 accounts), the
 residential-proxy spray (12 source networks), the ROPC spray (8) and the external recon hits (6).
 
 The report block `archetypes` holds the emerging, vanished and drift lists, every baseline
 archetype with its live numbers (sessions, identities, expected, share baseline and live, anomaly
 share, nearest pattern, top features baseline vs live, the features that moved) and counters for
-every cap; every session has `archetype` (id, label, status, emerging). The CLI prints a summary;
+every cap; every session has `archetype` (id, label, status, emerging). In Splunk,
+`entraprintdetect` rows carry `archetype`, `archetype_label` and `archetype_emerging` (1 / 0), so
+`| search archetype_emerging=1` lists the sessions of emerging archetypes; the page's CSV export has
+the same columns. The CLI prints a summary;
 the page's Patterns tab has the sections Emerging, Vanished and Drift: select an archetype to see
 its features and sessions (each opens the session panel, which shows its archetype) and *Show in
 graph* (the graph's Archetype filter). A baseline saved before archetypes still works: the run says

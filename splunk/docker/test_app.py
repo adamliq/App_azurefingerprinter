@@ -148,6 +148,12 @@ def engine_checks(sp: Splunk, a, check, dispatch, nows: list[int]) -> dict:
     want = sorted((x["session_id"], tuple(x["types"]), x["nn_score"], x["analysis"]["risk_score"],
                    x["analysis"]["verdict"], tuple(x["analysis"]["catalogue"])) for x in rep["anomalies"])
     v = Counter(r["verdict"] for r in rows)
+    # each row's archetype (archetypes.py): "| search archetype_emerging=1" lists the planted sprays
+    emerging = in_app(f"`entraprint_base` earliest={cut} latest=+10y | fields _raw | entraprintdetect "
+                      "| search archetype_emerging=1 | stats dc(archetype) AS groups count")
+    check("entraprintdetect rows carry the archetype (archetype_emerging=1 finds the emerging groups)",
+          emerging and int(emerging[0]["groups"]) >= 3 and int(emerging[0]["count"]) >= 14,
+          f"{emerging[0]['count'] if emerging else 0} sessions in {emerging[0]['groups'] if emerging else 0} emerging archetypes")
     # for the page check (page.cjs): where the baseline days end, and what the engine finds after
     Path(a.out).mkdir(parents=True, exist_ok=True)
     (Path(a.out) / "page_env.json").write_text(json.dumps({"cut": cut, "anomalies": len(rep["anomalies"])}))

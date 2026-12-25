@@ -567,6 +567,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
       `${rep.name}, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
     const csv = (await save("CSV")).text.trim().split("\r\n");
     check("export CSV (one row per session)", csv.length === rows1 + 1 && csv[0].includes(",summary,") && csv[0].includes(",attack_techniques,") && csv[0].includes(",ips,"), `${csv.length - 1} rows`);
+    check("export CSV carries the archetype columns (archetypes.py)", csv[0].endsWith(",archetype,archetype_label,archetype_emerging")
+      && csv.slice(1).some((r) => /,N\d+,.*,1$/.test(r)), `${csv.slice(1).filter((r) => /,1$/.test(r)).length} rows of emerging archetypes`);
     const bl = JSON.parse((await save("Baseline JSON")).text);
     check("export the baseline (entraprintstate action=info, action=sessions)", bl.format === "entraprint-baseline" && bl.info.baseline === NAME && bl.sessions.length === bl.info.sessions && bl.sessions.length > 710, `${bl.sessions.length} sessions`);
     const cfg = JSON.parse((await save("Config JSON")).text);

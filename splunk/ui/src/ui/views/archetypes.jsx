@@ -14,11 +14,11 @@ export function StatusTag({ status, drifting }) {
 
 const SECTION = {
   emerging: {
-    sub: "Behaviour this run has and the baseline does not: groups of similar sessions from several identities that fit no baseline archetype (new), and baseline archetypes with far more sessions than their baseline rate (grown). Emerging is reported, not flagged: a member is an anomaly only if detection flagged it.",
+    sub: "Behaviour this run has and the baseline does not: groups of similar sessions from several identities that fit no baseline archetype (new), and baseline archetypes with far more sessions than the baseline has at these hours (grown). Emerging is reported, not flagged: a member is an anomaly only if detection flagged it.",
     empty: "No emerging archetypes in this run.",
   },
   vanished: {
-    sub: "Baseline archetypes that should have had sessions in this run (from their baseline rate) and had none or few: a job that stopped, a connector or backup identity that went quiet.",
+    sub: "Baseline archetypes that should have had sessions in this run (from their baseline sessions at the same hours of the day or week) and had none or few: a job that stopped, a connector or backup identity that went quiet.",
     empty: "No vanished archetypes: every archetype with enough expected sessions was seen.",
   },
   drift: {
@@ -72,7 +72,7 @@ function ArchetypeDetail({ a, which, block, onSession, selectedSid }) {
             <button class="fp-btn sm" type="button" disabled={!a.sessions} onClick={showInGraph} data-testid="archetype-graph">Show in graph</button>
           </>}>
       <dl class="fp-kv" data-testid="archetype-detail">
-        <dt>Sessions in this run</dt><dd>{fmtNum(a.sessions)} from {fmtNum(a.identities)} identities{a.status !== "new" ? ` (expected ${fmtNum(a.expected, 1)} from the baseline rate)` : ""}</dd>
+        <dt>Sessions in this run</dt><dd>{fmtNum(a.sessions)} from {fmtNum(a.identities)} identities{a.status !== "new" ? ` (expected ${fmtNum(a.expected, 1)} from the baseline at these hours${a.active_hours != null ? `; ${fmtNum(a.active_hours, 1)} of its active hours in the window` : ""})` : ""}</dd>
         <dt>Share baseline → this run</dt><dd>{pct(a.share_base, 1)} → {pct(a.share_live, 1)}</dd>
         <dt>Anomalies</dt><dd>{a.sessions ? `${fmtNum(a.anomalies)} of ${fmtNum(a.sessions)} (${pct(a.anomaly_share)})` : "–"}</dd>
         <dt>Identity kinds</dt><dd>{Object.entries(a.sessions ? a.kinds : a.baseline_kinds || {}).map(([k, n]) => `${k} ${fmtNum(n)}`).join(", ") || "–"}</dd>

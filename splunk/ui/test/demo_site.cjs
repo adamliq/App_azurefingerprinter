@@ -492,7 +492,11 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("export Results JSONL (one session per line)", lines.length === 129 && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
     const csv = await save("CSV");
     const rows = csv.text.trim().split("\r\n");
-    check("export CSV (one row per session, key columns)", rows.length === 130 && rows[0].endsWith(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
+    check("export CSV (one row per session, key columns)", rows.length === 130 && rows[0].includes(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
+    // the archetype columns (archetypes.py): id, label, emerging 1 / 0 - the planted sprays are emerging N groups
+    const emergingRows = rows.filter((r) => /,N\d+,"?[^,]*.*,1$/.test(r));
+    check("export CSV carries the archetype columns", rows[0].endsWith(",archetype,archetype_label,archetype_emerging") && emergingRows.length >= 14
+      && rows.slice(1).some((r) => /,A\d\d,.*,0$/.test(r)), `${emergingRows.length} rows of emerging archetypes`);
     const bl = JSON.parse((await save("Baseline JSON")).text);
     check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === 710 && bl.sessions.length === 710, `${bl.sessions.length} sessions`);
     const cf = await save("Config JSON");

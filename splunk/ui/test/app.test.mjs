@@ -469,10 +469,13 @@ test("transfer: JSONL is one session per line; CSV has the key columns and defus
   assert.equal(lines.length, 2);
   assert.equal(JSON.parse(lines[0]).session_id, "a@contoso.com@20261214T100000Z");
   const csv = resultsCsv(openRun.results).trim().split("\r\n");
-  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa");
+  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa,archetype,archetype_label,archetype_emerging");
   assert.equal(csv.length, 3);
   assert.match(csv[1], /^2026-12-14T10:00:00Z,2026-12-14T11:00:00Z,a@contoso\.com,X,user,OUTLIER,likely_malicious,9,0\.5,0\.4,,OUTLIER session,'=new IP,SIN-001,T1078 Valid Accounts,192\.0\.2\.1; 198\.51\.100\.7,/);
   assert.match(csv[2], /,,normal,0,/);
+  const withArch = resultsCsv([{ ...openRun.results[0], archetype: { id: "N1", label: "user, ROPC", emerging: true } }]).trim().split("\r\n");
+  assert.match(withArch[1], /,N1,"user, ROPC",1$/);
+  assert.match(csv[2], /,,,$/);
   assert.equal(csvCell(-0.5), "-0.5");
   assert.equal(csvCell("-cmd"), "'-cmd");
   assert.equal(csvCell('a,"b"'), '"a,""b"""');
@@ -572,7 +575,7 @@ test("integration: the results CSV carries the top known pattern and the CISA st
   const r = { session_id: "s1", entity: "a@b", kind: "user", types: ["OUTLIER"], start: 0, end: 60, edges: [], signals: [],
     analysis: { verdict: "suspicious", risk_score: 5 }, patterns: [{ name: "Password spray", score: 0.812, confidence: "high" }], cisa: { strength: "weak" } };
   const lines = resultsCsv([r]).trim().split("\r\n");
-  assert.ok(lines[1].endsWith(",s1,\"Password spray (0.81, high)\",weak"));
+  assert.ok(lines[1].includes(",s1,\"Password spray (0.81, high)\",weak,"));  // archetype columns follow
 });
 
 // ---- archetypes (entraprint/archetypes.py; src/app/archetypes.js)

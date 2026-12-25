@@ -154,7 +154,15 @@ def anomaly_row(a: dict) -> dict:
         "cisa_ids": (a.get("cisa") or {}).get("ids") or [],
         "start": _iso(a["start"]),
         "end": _iso(a["end"]),
+        # the session's archetype (archetypes.py): "| search archetype_emerging=1" lists the emerging ones
+        **_archetype_fields(a.get("archetype")),
     }
+
+
+def _archetype_fields(x: dict | None) -> dict:
+    x = x or {}
+    return {"archetype": x.get("id"), "archetype_label": x.get("label") if x.get("id") else None,
+            "archetype_emerging": (1 if x.get("emerging") else 0) if x.get("id") else None}
 
 
 def _user(cmd) -> str:

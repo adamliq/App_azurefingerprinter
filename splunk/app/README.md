@@ -65,7 +65,10 @@ without a baseline, `entraprintdetect` stops with an error that says so. By hand
 when the session matched CISA ARTEX indicators, rule 261455; a strong or medium one also has the
 type `CISA`), `cisa_ids`, `start`, `end`, `top_pattern` (the id of the
 session's best known-pattern match, empty if none) and `patterns` (its matches as `name (score,
-confidence)`). Lists are multivalue fields.
+confidence)`), `archetype` (the session's archetype id, `A01` ... for a baseline archetype, `N1`
+... for an emerging new group, empty when unassigned), `archetype_label` (its readable label) and
+`archetype_emerging` (1 when the archetype is emerging, new or grown; `| search
+archetype_emerging=1`). Lists are multivalue fields.
 `entraprintbaseline`'s row also has `archetypes`: how many archetypes (behaviour kinds) it found
 and saved with the baseline for the page's Patterns tab (Emerging, Vanished, Drift).
 

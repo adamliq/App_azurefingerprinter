@@ -22,14 +22,21 @@ How (pure Python, bounded; the same on the CLI and in Splunk, which has no NumPy
   (``Config.archetype_sim``) on a hashed sample of at most ``archetype_sample`` baseline vectors
   (chronological order, so the result does not depend on the batch size), one refinement pass
   (each sample row to its best final centre), then every baseline row assigned to the fixed
-  centres. At most ``archetype_max`` archetypes; when full, a row that fits none joins its
-  nearest (counted in ``overflow``). Centres are kept as the top ``CENTRE_TERMS`` dimensions of
+  centres. At most ``archetype_max`` archetypes; a row below ``archetype_sim`` is counted in
+  ``unassigned``, except when the set is full: then it joins its nearest archetype (counted in
+  ``overflow``; a row sharing no dimension with any centre stays unassigned). ``update`` too. Centres are kept as the top ``CENTRE_TERMS`` dimensions of
   the members' sum (the "centroid sketch").
 * **Labels**: readable features of each session (identity kind, signals, apps, resources, client,
   platform, network, protocol ...; ``session_features``), counted per archetype; the label is the
   identity kind and the most distinctive features (class-based TF-IDF against the whole baseline).
 * **Update** (``update``, when ``extend_baseline`` adds sessions: a learning run, an append):
   new rows join their archetype; rows that fit none start new archetypes while there is room.
+* **Expected volume** (``_Expect``): from each archetype's hour-of-week histogram of member start
+  times (hour of week with >= 14 baseline days, hour of day with >= 1, else flat), so a night
+  window does not expect office-hour volume; vanished also needs the window to cover enough of
+  the archetype's active hours.
+* **Bounded while folding**: feature counters are trimmed whenever they reach ``TRIM_FACTOR`` x
+  their cap, not only at the end of a pass.
 * **Detection** (``observe`` in ``engine.detect`` before learning, then the POST enrich step):
   each live session goes to its best archetype; sessions below ``emerging_weak_sim`` are linked at
   ``emerging_link`` (union-find, as CLUSTER does, without its signal requirement) into emerging
@@ -45,7 +52,7 @@ Report block ``report["blocks"]["archetypes"]`` (the page's ``run.x.archetypes``
      or not evaluated),
      "thresholds": {...the Config archetype_* / emerging_* / vanished_* / drift_* values},
      "baseline": {"archetypes", "sessions", "unassigned", "overflow", "from", "to", "hours",
-                  "updated", "sample"},
+                  "updated", "sample", "profile": "hour-of-week" | "hour-of-day" | "flat"},
      "live": {"sessions", "assigned", "unassigned", "candidates", "candidates_more", "hours"},
      "summary": {"emerging", "new", "grown", "vanished", "drift", "stable", "absent"},
      "emerging": [row], "vanished": [row], "drift": [row],
@@ -56,7 +63,7 @@ Report block ``report["blocks"]["archetypes"]`` (the page's ``run.x.archetypes``
            "emerging": bool, "label": "service principal, client secret, svc-monitoring, ...",
            "features": [{"key", "label", "base", "live"}],   # shares of members with the feature
            "kinds": {"user": n, ...}, "sessions": live n, "identities": live n,
-           "baseline_sessions": n, "expected": x, "share_base": x, "share_live": x, "z": x | null,
+           "baseline_sessions": n, "expected": x, "active_hours": x, "share_base": x, "share_live": x, "z": x | null,
            "anomalies": n, "anomaly_share": x | null,
            "pattern": {"id", "name", "family", "share", "score", "source": "live" | "baseline"} | null,
            "similarity": cos(baseline centre, live centre) | null, "moved": [{"key", "label",
@@ -92,6 +99,10 @@ MAX_CANDIDATES = 2000    # live sessions linked into emerging groups (the rest a
 LABEL_FEATURES = 4       # features in a label, after the identity kind
 MOVED_MIN = 0.25         # a feature "moved" when its share of members changed by at least this
 MOVED_MAX = 8
+HOW_BINS = 168           # hour-of-week bins (UTC, Monday 00:00 first) of each archetype's member start times
+PROFILE_WEEK_DAYS = 14   # a baseline this long expects by hour of week; at least 1 day: by hour of day; less: flat
+ACTIVE_OF_PEAK = 0.25    # an hour bin is "active" for an archetype at this share of its busiest bin's rate
+TRIM_FACTOR = 4          # running feature counters are trimmed back to 2x their cap when they reach this x the cap
 
 KIND_LABELS = {"user": "user", "sp": "service principal", "mi": "managed identity",
                "probe": "sign-in attempts from a network"}
@@ -108,7 +119,8 @@ def thresholds(cfg: Config) -> dict:
     return {k: getattr(cfg, k) for k in (
         "archetype_sim", "archetype_max", "archetype_sample", "emerging_weak_sim", "emerging_link",
         "emerging_min_sessions", "emerging_min_identities", "emerging_growth", "emerging_z",
-        "vanished_min_expected", "vanished_max_ratio", "vanished_min_hours", "drift_min_sessions",
+        "vanished_min_expected", "vanished_max_ratio", "vanished_min_hours", "vanished_min_active_hours",
+        "drift_min_sessions",
         "drift_max_cos")}
 
 
@@ -334,7 +346,22 @@ def _hash(sid: str) -> int:
 def _new_arch(aid: str) -> dict:
     return {"id": aid, "size": 0, "sum": {}, "features": {}, "features_more": 0, "kinds": {}, "entities": {},
             "identities_more": 0, "exemplars": [], "pattern": None, "label": "", "label_keys": [],
-            "first": None, "last": None, "created": time.time()}
+            "first": None, "last": None, "created": time.time(), "hist": [0] * HOW_BINS}
+
+
+def how_bin(t: float) -> int:
+    """Hour of week (UTC) of a timestamp: Monday 00:00-01:00 is 0 (1970-01-01 was a Thursday)."""
+    t = int(t)
+    return ((t // 86400 + 3) % 7) * 24 + (t // 3600) % 24
+
+
+def _trim(counts: dict, cap: int) -> int:
+    """Keep the 2 x cap most frequent keys of a running counter; returns how many were dropped."""
+    keep = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    drop = len(keep) - 2 * cap
+    counts.clear()
+    counts.update(keep[:2 * cap])
+    return max(0, drop)
 
 
 def _fold(a: dict, r: dict, sim: float, meta: dict, feats: list[str]) -> None:
@@ -342,6 +369,8 @@ def _fold(a: dict, r: dict, sim: float, meta: dict, feats: list[str]) -> None:
     _add(a["sum"], r)
     for k in feats:
         a["features"][k] = a["features"].get(k, 0) + 1
+    if len(a["features"]) >= TRIM_FACTOR * FEATURES_KEEP:  # bounded while folding, not only at the end
+        a["features_more"] += _trim(a["features"], FEATURES_KEEP)
     kd = meta.get("kind") or "?"
     a["kinds"][kd] = a["kinds"].get(kd, 0) + 1
     e = meta.get("entity")
@@ -353,6 +382,8 @@ def _fold(a: dict, r: dict, sim: float, meta: dict, feats: list[str]) -> None:
     if st is not None:
         a["first"] = st if a["first"] is None else min(a["first"], st)
         a["last"] = st if a["last"] is None else max(a["last"], st)
+        if a.get("hist") is not None:
+            a["hist"][how_bin(st)] += 1
     ex = {k: meta.get(k) for k in ("session_id", "entity", "display", "kind", "start")}
     ex["sim"] = round(sim, 4)
     a["exemplars"].append(ex)
@@ -373,6 +404,8 @@ def _gdf_add(model: dict, feats: list[str]) -> None:
     g = model["features"]
     for k in feats:
         g[k] = g.get(k, 0) + 1
+    if len(g) >= TRIM_FACTOR * GLOBAL_FEATURES:
+        model["features_more"] += _trim(g, GLOBAL_FEATURES)
 
 
 def _gdf_tidy(model: dict) -> None:
@@ -457,7 +490,7 @@ def fit(state, fps: list | None = None, aggs: list | None = None, prog=None) -> 
     if n > cfg.archetype_sample:  # a hashed sample, kept in time order
         order = sorted(sorted(range(n), key=lambda i: (_hash(meta[i]["session_id"]), i))[:cfg.archetype_sample])
     sample = [_row_at(V, i) for i in order]
-    sums, overflow = _leader(sample, cfg.archetype_sim, max(1, cfg.archetype_max))
+    sums, _ = _leader(sample, cfg.archetype_sim, max(1, cfg.archetype_max))
     # one refinement pass: every sample row to its best final centre
     c = _Centres([_truncate(s) for s in sums])
     ref = [{} for _ in sums]
@@ -468,9 +501,10 @@ def fit(state, fps: list | None = None, aggs: list | None = None, prog=None) -> 
     sums = [s for s in ref if s] or sums
     c = _Centres([_truncate(s) for s in sums])
     archs = [_new_arch("") for _ in sums]
-    model = {"version": MODEL_VERSION, "sessions": n, "unassigned": 0, "overflow": overflow, "features": {},
+    full = len(sums) >= max(1, cfg.archetype_max)  # the cap is reached: a row that fits none joins its nearest
+    model = {"version": MODEL_VERSION, "sessions": n, "unassigned": 0, "overflow": 0, "features": {},
              "features_more": 0, "archetypes": [], "next_id": 1, "from": None, "to": None, "fitted": time.time(),
-             "updated": 0, "sample": len(sample), "thresholds": thresholds(cfg)}
+             "updated": 0, "sample": len(sample), "thresholds": thresholds(cfg), "profile": True}
     for i in range(n):
         r = _row_at(V, i)
         m = meta[i]
@@ -482,10 +516,12 @@ def fit(state, fps: list | None = None, aggs: list | None = None, prog=None) -> 
             model["from"] = st if model["from"] is None else min(model["from"], st)
             model["to"] = st if model["to"] is None else max(model["to"], st)
         a, s = c.best(r)
-        if a < 0 or s < cfg.archetype_sim:
-            model["unassigned"] += 1
-        else:
+        if a >= 0 and (s >= cfg.archetype_sim or full):
+            if s < cfg.archetype_sim:
+                model["overflow"] += 1
             _fold(archs[a], r, s, m, feats)
+        else:
+            model["unassigned"] += 1
         if i % 500 == 0:
             prog.tick(i)
     prog.tick(n)
@@ -532,16 +568,22 @@ def update(state, fps: list, aggs: list | None = None, prog=None) -> dict | None
         if a >= 0 and s >= cfg.archetype_sim:
             _fold(model["archetypes"][a], r, s, m, feats)
         else:
-            rest.append((r, m, feats))
+            rest.append((r, m, feats, a, s))
         prog.tick(i + 1)
     room = max(0, cfg.archetype_max - len(model["archetypes"]))
     if rest and room:
-        sums, _ = _leader([r for r, _, _ in rest], cfg.archetype_sim, room)
+        sums, _ = _leader([x[0] for x in rest], cfg.archetype_sim, room)
+        full = len(sums) >= room  # the cap is reached: a row that fits none joins its nearest new archetype
         cn = _Centres([_truncate(s) for s in sums])
         new = [_new_arch("") for _ in sums]
-        for r, m, feats in rest:
+        if not model.get("profile"):  # an older model has no hour-of-week profile: keep them alike
+            for a in new:
+                a["hist"] = None
+        for r, m, feats, _, _ in rest:
             a, s = cn.best(r)
-            if a >= 0 and s >= cfg.archetype_sim:
+            if a >= 0 and (s >= cfg.archetype_sim or full):
+                if s < cfg.archetype_sim:
+                    model["overflow"] += 1
                 _fold(new[a], r, s, m, feats)
             else:
                 model["unassigned"] += 1
@@ -550,8 +592,13 @@ def update(state, fps: list, aggs: list | None = None, prog=None) -> dict | None
             model["next_id"] += 1
             model["archetypes"].append(a)
             by_id[a["id"]] = a
-    else:
-        model["unassigned"] += len(rest)
+    elif rest:  # the set is full: each row joins its nearest archetype (or none, sharing no dimension)
+        for r, m, feats, a, s in rest:
+            if a >= 0:
+                model["overflow"] += 1
+                _fold(model["archetypes"][a], r, s, m, feats)
+            else:
+                model["unassigned"] += 1
     for a in model["archetypes"]:
         _tidy(a)
     _gdf_tidy(model)
@@ -588,6 +635,69 @@ def _top_features(base: dict, bsize: int, live: Counter, lsize: int, n: int = 10
     return [k for k, _ in sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
 
 
+def _slot_hours(t0: float, t1: float, nb: int) -> list[float]:
+    """Hours of [t0, t1) falling in each hour-of-week bin (nb 168) or hour-of-day bin (nb 24)."""
+    w = [0.0] * nb
+    h = math.floor(t0 / 3600)
+    while h * 3600 < t1:
+        ov = (min(t1, (h + 1) * 3600) - max(t0, h * 3600)) / 3600
+        if ov > 0:
+            w[how_bin(h * 3600) % nb] += ov
+        h += 1
+    return w
+
+
+def profile_kind(model: dict) -> str:
+    """How expected live volume is computed: "hour-of-week" (a baseline of PROFILE_WEEK_DAYS days or
+    more), "hour-of-day" (at least a day), else "flat" (also for a model saved without profiles)."""
+    span = (model.get("to") or 0) - (model.get("from") or 0)
+    if not model.get("profile") or span < 86400:
+        return "flat"
+    return "hour-of-week" if span >= PROFILE_WEEK_DAYS * 86400 else "hour-of-day"
+
+
+class _Expect:
+    """Expected live sessions of an archetype in the live window [t0, t1): the sum over the
+    window's hours of the archetype's baseline sessions started in that hour of the week (or of
+    the day) divided by how many hours of that bin the baseline covered, so a night or weekend
+    window does not expect office-hour volume. The profile is smoothed over the neighbouring
+    hours (1/4, 1/2, 1/4). Flat (size x live hours / baseline hours) without a profile.
+
+    Also the window's **active hours** for the archetype: its hours in bins whose rate is at least
+    ACTIVE_OF_PEAK of the archetype's busiest bin (all of the window when flat). Vanished needs
+    ``vanished_min_active_hours`` of them, so a window that only grazes an archetype's busy hour
+    (sessions come in bursts) does not report it gone."""
+
+    def __init__(self, model: dict, t0: float, t1: float, base_hours: float):
+        self.kind = profile_kind(model)
+        self.live_hours = max(0.0, (t1 - t0) / 3600)
+        self.base_hours = base_hours
+        if self.kind == "flat":
+            return
+        self.nb = HOW_BINS if self.kind == "hour-of-week" else 24
+        frm, to = model["from"], model["to"]
+        cover = _slot_hours(frm, max(to, frm + 3600), self.nb)
+        self.live = _slot_hours(t0, t1, self.nb) if t1 > t0 else [0.0] * self.nb
+        self.cover = cover
+
+    def __call__(self, a: dict) -> tuple[float, float]:
+        size = a["size"]
+        hist = a.get("hist")
+        if self.kind == "flat" or not hist or not sum(hist):
+            return (size * (self.live_hours / self.base_hours) if self.base_hours else 0.0), self.live_hours
+        nb = self.nb
+        cnt = [0.0] * nb
+        for b, v in enumerate(hist):
+            cnt[b % nb] += v
+        sm = [0.25 * cnt[b - 1] + 0.5 * cnt[b] + 0.25 * cnt[(b + 1) % nb] for b in range(nb)]
+        scale = size / (sum(hist) or 1)  # sessions without a start time are spread like the rest
+        rate = [sm[b] / self.cover[b] if self.cover[b] else 0.0 for b in range(nb)]
+        peak = max(rate)
+        E = math.fsum(self.live[b] * rate[b] for b in range(nb) if self.live[b]) * scale
+        active = math.fsum(self.live[b] for b in range(nb) if self.live[b] and rate[b] >= ACTIVE_OF_PEAK * peak)
+        return E, active
+
+
 def analyse(report: dict, ctx: Context, obs: dict) -> dict:
     cfg = ctx.cfg
     model = obs["model"]
@@ -604,7 +714,8 @@ def analyse(report: dict, ctx: Context, obs: dict) -> dict:
     block["baseline"] = {"archetypes": len(archs), "sessions": nb, "unassigned": model["unassigned"],
                          "overflow": model["overflow"], "from": model["from"], "to": model["to"],
                          "hours": round(max(1.0, ((model["to"] or 0) - (model["from"] or 0)) / 3600), 2),
-                         "updated": model.get("updated", 0), "sample": model.get("sample")}
+                         "updated": model.get("updated", 0), "sample": model.get("sample"),
+                         "profile": profile_kind(model)}
     c = _Centres([a["sum"] for a in archs])
     rows = list(_rows(V))
     best = [c.best(r) for r in rows]
@@ -658,6 +769,7 @@ def analyse(report: dict, ctx: Context, obs: dict) -> dict:
     ends = [fp.end for fp in fps]
     live_hours = max(0.0, (max(ends) - min(starts)) / 3600) if fps else 0.0
     base_hours = block["baseline"]["hours"]
+    expect = _Expect(model, min(starts) if fps else 0.0, max(ends) if fps else 0.0, base_hours)
     block["live"] = {"sessions": n, "assigned": sum(len(m) for m in members_of), "unassigned": unassigned,
                      "emerging": sum(len(m) for m in groups), "candidates": len(cand), "candidates_more": cand_more,
                      "hours": round(live_hours, 2)}
@@ -707,7 +819,7 @@ def analyse(report: dict, ctx: Context, obs: dict) -> dict:
         idx = members_of[k]
         sims = [best[i][1] for i in idx]
         size = a["size"]
-        E = size * (live_hours / base_hours) if base_hours else 0.0
+        E, active = expect(a)
         O = len(idx)
         z = (O - E) / math.sqrt(E + 1)
         lf = live_feats(idx)
@@ -717,7 +829,7 @@ def analyse(report: dict, ctx: Context, obs: dict) -> dict:
                "kinds": dict(Counter(fps[i].kind for i in idx)) if idx else {},
                "baseline_kinds": a["kinds"], "baseline_sessions": size,
                "baseline_identities": len(a["entities"]) + a.get("identities_more", 0),
-               "expected": round(E, 2), "share_base": _share(size, nb), "z": round(z, 2),
+               "expected": round(E, 2), "active_hours": round(active, 2), "share_base": _share(size, nb), "z": round(z, 2),
                "pattern": live_pattern(idx) or a.get("pattern"), "similarity": None, "moved": [],
                "exemplars": a["exemplars"]}
         common(row, idx, sims)
@@ -725,7 +837,8 @@ def analyse(report: dict, ctx: Context, obs: dict) -> dict:
         if ctx.mode != "ipscan":
             if O >= cfg.emerging_min_sessions and O >= cfg.emerging_growth * E and z >= cfg.emerging_z:
                 status = "grown"
-            elif live_hours >= cfg.vanished_min_hours and E >= cfg.vanished_min_expected \
+            elif live_hours >= cfg.vanished_min_hours and active >= cfg.vanished_min_active_hours \
+                    and E >= cfg.vanished_min_expected \
                     and O <= cfg.vanished_max_ratio * E:
                 status = "vanished"
             if O >= cfg.drift_min_sessions:

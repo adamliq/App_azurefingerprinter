@@ -1270,6 +1270,12 @@ def test_splunk_commands_match_cli(tmp_path):
     # the known-pattern library gives the alert rows the same top pattern as the CLI's report
     top = {a["session_id"]: (a.get("patterns") or [{}])[0].get("id") or "" for a in cli}
     assert all(r.get("top_pattern", "") == top[r["session_id"]] for r in rows) and any(top.values())
+    # ... and the same archetype (archetypes.py): "| search archetype_emerging=1" finds the emerging ones
+    arch = {a["session_id"]: a.get("archetype") or {} for a in cli}
+    assert all(r.get("archetype", "") == (arch[r["session_id"]].get("id") or "") for r in rows)
+    assert all(r.get("archetype_emerging", "") == ("" if not arch[r["session_id"]].get("id") else
+                                                   str(int(bool(arch[r["session_id"]].get("emerging"))))) for r in rows)
+    assert any(r.get("archetype_emerging") == "1" and r.get("archetype_label") for r in rows)
     assert len(rows) > 20 and out[0]["outlier_threshold"] == str(
         json.loads((tmp_path / "cli" / "config.json").read_text())["config"]["outlier_threshold"])
 
@@ -2647,6 +2653,10 @@ def test_archetypes_cap_and_pure_python_parity(tmp_path, monkeypatch):
     state, _, _ = _arch_build(tmp_path, Config(archetype_max=3))
     m = state.ext["archetypes"]
     assert len(m["archetypes"]) <= 3 and m["overflow"] > 0
+    # a full set puts a baseline session that fits none into its nearest archetype (counted in overflow);
+    # only a session sharing no dimension with any centre stays unassigned
+    assert sum(a["size"] for a in m["archetypes"]) + m["unassigned"] == m["sessions"]
+    assert m["unassigned"] < m["overflow"] and m["unassigned"] <= 5
     if vectors.np is None:
         return
     blocks = []
@@ -2665,3 +2675,61 @@ def test_archetypes_ip_scan_mode_places_sessions_only(arch_run):
     blk = report["blocks"]["archetypes"]
     assert blk["available"] and blk["mode"] == "ipscan" and not blk["emerging"] and not blk["vanished"] and "IP scan" in blk["note"]
     assert all("archetype" in r for r in report["results"])
+
+
+def test_archetypes_expected_volume_follows_the_time_of_day(arch_run):
+    """Expected live volume comes from each archetype's hour-of-week profile, not a flat rate: an
+    8-hour off-hours slice of the live day reports no archetype vanished (or grown)."""
+    from entraprint import archetypes as ar
+    state, live, aggs, report, blk = arch_run
+    m = state.ext["archetypes"]
+    assert all(len(a["hist"]) == ar.HOW_BINS and sum(a["hist"]) == a["size"] for a in m["archetypes"])
+    assert blk["baseline"]["profile"] == "hour-of-day"  # the synthetic baseline holds 10 days
+    srt = sorted(aggs, key=lambda a: a.start)
+    t0 = srt[0].start
+    for h in range(0, 22):
+        sl = [a for a in srt if t0 + h * 3600 <= a.start < t0 + (h + 8) * 3600]
+        _, b = _arch_run(state, live, sl)
+        assert not b["vanished"] and not any(r["status"] == "grown" for r in b["emerging"]), (h, b["summary"])
+    # the off-hours slice with the fewest sessions: the everyday user archetype expects few there
+    sl = min(([a for a in srt if t0 + h * 3600 <= a.start < t0 + (h + 8) * 3600] for h in range(0, 16)), key=len)
+    _, b = _arch_run(state, live, sl)
+    a01 = next(r for r in b["archetypes"] if r["id"] == "A01")
+    flat = a01["baseline_sessions"] * b["live"]["hours"] / b["baseline"]["hours"]
+    assert b["live"]["hours"] >= state.cfg.vanished_min_hours and a01["expected"] < flat / 2
+
+
+def test_archetypes_expectation_unit():
+    from entraprint import archetypes as ar
+    day = 86400
+    mon = 4 * day  # 1970-01-05 was a Monday
+    assert ar.how_bin(mon) == 0 and ar.how_bin(mon + 3600 * 25) == 25 and ar.how_bin(mon - 1) == 167
+    # an archetype seen every day 02:00-03:00 for 20 days (hour-of-week profile)
+    a = {"size": 40, "hist": [0] * ar.HOW_BINS}
+    for d in range(20):
+        a["hist"][ar.how_bin(mon + d * day + 2 * 3600 + 60)] += 2
+    model = {"profile": True, "from": mon, "to": mon + 20 * day}
+    night = ar._Expect(model, mon + 21 * day + 1 * 3600, mon + 21 * day + 4 * 3600, 480)
+    day_ = ar._Expect(model, mon + 21 * day + 10 * 3600, mon + 21 * day + 18 * 3600, 480)
+    assert night.kind == "hour-of-week"
+    E, active = night(a)
+    assert 1.5 <= E <= 2.5 and active >= 2.0  # two sessions a night, the busy hour and its neighbours
+    E, active = day_(a)
+    assert E == 0.0 and active == 0.0           # no office-hour volume expected of a nightly job
+    # no profile (a model saved before profiles): the flat rate
+    flat = ar._Expect({"from": mon, "to": mon + 20 * day}, mon, mon + 8 * 3600, 480)
+    assert flat.kind == "flat" and flat({"size": 40, "hist": None}) == (40 * 8 / 480, 8.0)
+
+
+def test_archetypes_feature_counters_are_bounded_while_folding():
+    from entraprint import archetypes as ar
+    a = ar._new_arch("A01")
+    model = {"features": {}, "features_more": 0}
+    for i in range(5000):
+        feats = [f"app:x{i}", f"res:y{i}", "kind:user"]
+        ar._gdf_add(model, feats)
+        ar._fold(a, {1: 1.0}, 1.0, {"session_id": str(i), "entity": "e", "kind": "user", "start": i}, feats)
+        assert len(a["features"]) < ar.TRIM_FACTOR * ar.FEATURES_KEEP
+    ar._tidy(a)
+    assert len(a["features"]) <= ar.FEATURES_KEEP and a["features"]["kind:user"] == 5000 and a["features_more"] > 0
+    assert len(model["features"]) == 10001  # below GLOBAL_FEATURES x TRIM_FACTOR: not trimmed yet
