@@ -345,7 +345,9 @@ export class EngineClient {
   async m_patterns() {
     if (this.run?.x?.patterns) return this.run.x.patterns;
     const rows = await this.state("action=patterns", { phase: "Reading the pattern library" });
-    return { version: rows[0]?.version, library: rows.length, scope: null, patterns: rows.map((r) => JSON.parse(r.json)) };
+    const r0 = rows[0] || {};
+    return { version: r0.version, library: rows.length, scope: null, source: r0.source || null,
+             ...(r0.error ? { error: r0.error } : {}), patterns: rows.map((r) => JSON.parse(r.json)) };
   }
 
   // ---- sessions

@@ -469,15 +469,24 @@ class EntraprintStateCommand(GeneratingCommand):
 
     def _patterns(self):
         from .patterns import LIBRARY_VERSION, library_version, load_library
-        d = state_dir(self.baseline)
-        cfg = State.load(d).cfg if (d / "config.json").exists() else Config()
-        defs = load_library(cfg)
+        cfg = _baseline_cfg(self.baseline)  # the config only: no need to load profiles and vectors
+        err = None
+        try:
+            defs = load_library(cfg)
+        except (OSError, ValueError) as e:  # as patternrun.score_report: fall back to the built-in library
+            err = f"pattern file {cfg.pattern_file}: {e}"
+            defs = load_library(None)
         ver = library_version(defs)
+        source = (cfg.pattern_file or None) if err is None else None
         for d_ in defs:
-            yield {"_time": time.time(), "pattern": d_.id, "name": d_.name, "family": d_.family,
+            row = {"_time": time.time(), "pattern": d_.id, "name": d_.name, "family": d_.family,
                    "kinds": list(d_.kinds), "mitre": list(d_.mitre), "catalogue": list(d_.catalogue),
                    "max_confidence": d_.max_confidence, "note": d_.note, "version": ver,
-                   "builtin": int(ver == LIBRARY_VERSION), "json": json.dumps(d_.to_dict(), separators=(",", ":"))}
+                   "builtin": int(ver == LIBRARY_VERSION), "source": source or "",
+                   "json": json.dumps(d_.to_dict(), separators=(",", ":"))}
+            if err:
+                row["error"] = err
+            yield row
 
     def _info(self):
         d, st = self._load()

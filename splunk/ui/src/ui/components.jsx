@@ -223,6 +223,16 @@ export function FamilyTag({ family }) {
   );
 }
 
+/** Just the family's shape (for compact cells), with the family as its title. */
+export function FamilyIcon({ family }) {
+  const f = FAMILY[family] || { color: "var(--text-secondary)", icon: "" };
+  return (
+    <svg class="fp-family-icon" width="9" height="9" viewBox="0 0 16 16" role="img" aria-label={family}>
+      <title>{family}</title><path d={f.icon} fill={f.color} />
+    </svg>
+  );
+}
+
 /** A session's pattern matches (best first): score, confidence and the evidence lines. */
 export function PatternMatches({ matches, onPattern }) {
   if (!matches?.length) return <div class="fp-muted fp-small">No pattern of the library matched this session.</div>;

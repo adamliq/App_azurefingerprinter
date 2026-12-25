@@ -137,6 +137,9 @@ test("patterns: library rows carry counts; sessions of a pattern come from the r
   const thin = { results: [{ session_id: "s9", start: 1 }], x: { patterns: { patterns: [{ id: "p", matches: [{ session_id: "s9", score: 0.7, confidence: "medium", anomaly: true }], matches_more: 4 }] } } };
   const t = sessionsOf(thin, "p");
   assert.deepEqual([t.rows.length, t.rows[0].types, t.more], [1, ["OUTLIER"], 4]);
+  // the block's match keeps the anomaly's types (a CLUSTER is not shown as an OUTLIER)
+  thin.x.patterns.patterns[0].matches[0].types = ["CLUSTER"];
+  assert.deepEqual(sessionsOf(thin, "p").rows[0].types, ["CLUSTER"]);
   const d = describePattern(def);
   assert.deepEqual(d.map((g) => g.label), ["Any of", "Supported by", "Against"]);
   assert.equal(d[1].items[0].text, "n accounts tested");

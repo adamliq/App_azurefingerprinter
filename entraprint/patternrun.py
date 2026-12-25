@@ -19,7 +19,7 @@ Report block ``report["blocks"]["patterns"]`` (the page's ``run.x.patterns``)::
      "patterns": [{**PatternDef.to_dict(), "sessions": n, "identities": n, "anomalies": n,
                    "top": n (sessions where it is the best match), "best_score": x,
                    "matches": [{"session_id", "entity", "display", "kind", "score", "confidence",
-                                "anomaly": bool}, ...],         # at most MAX_MATCHES, best first
+                                "anomaly": bool, "types": ["OUTLIER", ...]}, ...],  # at most MAX_MATCHES, best first
                    "matches_more": n}, ...],                    # the ones left out
      "error": "..."}                      # only if the override file could not be read
 
@@ -80,7 +80,8 @@ def score_report(report: dict, ctx: Context) -> dict:
             s["best_score"] = max(s["best_score"], x["score"])
             s["matches"].append({"session_id": agg.session_id, "entity": agg.entity, "display": agg.display,
                                  "kind": agg.kind, "start": agg.start, "score": x["score"],
-                                 "confidence": x["confidence"], "anomaly": an is not None})
+                                 "confidence": x["confidence"], "anomaly": an is not None,
+                                 "types": list((an or {}).get("types") or ())})
     out = []
     for d in defs:
         s = stats[d.id]

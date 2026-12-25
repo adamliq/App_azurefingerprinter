@@ -47,6 +47,14 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForSelector("[data-testid=session-patterns]");
   check("anomaly panel shows its known patterns", (await page.locator("[data-testid=session-patterns] .fp-pattern").count()) >= 1
     && /\+|−/.test(await page.evaluate(() => getComputedStyle(document.querySelector(".fp-evidence li"), "::before").content)));
+  // the best pattern is a second line under the top signal, and the table still fits its card
+  const atab = await page.evaluate(() => {
+    const w = document.querySelector(".fp-table-wrap");
+    return { lines: document.querySelectorAll("[data-testid=anomaly-pattern]").length, fits: w.scrollWidth <= w.clientWidth + 1,
+             missing: [...document.querySelectorAll("[data-testid=session-patterns] .fp-evidence li.missing")].map((li) => li.textContent) };
+  });
+  check("anomalies table names the best pattern and fits", atab.lines >= 10 && atab.fits, `${atab.lines} lines, fits ${atab.fits}`);
+  check("missing evidence states the threshold, not a contradiction", atab.missing.every((t) => !/^not: /.test(t)), atab.missing.slice(0, 2).join(" | "));
   await tab("Patterns");
   await page.waitForSelector("[data-testid=pattern-library] tbody tr");
   const lib = await page.$$eval("[data-testid=pattern-library] tbody tr", (rs) => rs.map((r) => [...r.querySelectorAll("td")].map((td) => td.textContent.trim())));

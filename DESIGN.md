@@ -800,7 +800,12 @@ ROPC, device-code and legacy-protocol sign-ins; MFA, MFA failures, Conditional A
 evasions, trusted-location IPs; the probe features (account names tried, unknown, tested,
 passwords confirmed, app secrets tried, spoofed client ids, tempo); devices, known devices, guest
 and external owner; AuditLogs counts by kind of change (roles, consents, app credentials, MFA
-methods, Conditional Access, accounts created, deletions, devices); the identity's baseline
+methods, Conditional Access, accounts created, deletions, devices); role changes whose target is a
+privileged role (`catalogue.role_ids`, AUD-051..055: a Message Center Reader assignment is a role
+change, not a privileged one, and "Update role setting in PIM" is a PIM configuration change, not
+an assignment); consents count consent and permission grants ("Add app role assignment to service
+principal"), not "Add app role assignment grant to user", which assigns a user to an enterprise
+app, routine admin work; the identity's baseline
 sessions; and one feature from the report, `cluster_identities` (the identities of the session's
 CLUSTER), so the sprayed accounts' own sessions match the spray. No new parsing and no new
 signal: a pattern only combines what the fingerprint already says.
@@ -822,18 +827,29 @@ hosting-network sign-ins and the traveller: sign-in logs cannot prove them). Cov
 of the pattern's predicate weight whose inputs the run could observe: AuditLogs features and
 signals count as unobservable in a run with no AuditLogs. Each match carries `because` (the
 predicates that held, strongest first, at most 6), `against` (at most 4) and `missing` (the
-heaviest supporting predicates that did not hold, at most 3).
+heaviest supporting predicates that did not hold, at most 3). A `missing` line states the
+threshold against the value seen ("accounts tested: at least 10 needed, observed 8", "no
+`legacy_auth` signal"), not the predicate's positive text, which would read as a contradiction.
 
 **Where it runs.** `patternrun` is a PRE step of `enrich.finish`, so every path that makes a
-report (CLI detect, `entraprintdetect`, `entraprintstate action=detect`, the IP scan, the demo)
-scores its sessions before the analyst runs. A report with `results` (detail) has every session
+report (CLI detect, `entraprintdetect`, `entraprintstate action=detect`, the IP scan with a
+baseline, the demo) scores its sessions before the analyst runs. The IP scan triages its own
+session list itself (`ipscan.scan` calls the heuristic analyst on every session from the IP, with
+or without a baseline, before any report step), so it scores those sessions with the same
+`Matcher` first (`ipscan._pattern_matches`; no baseline: no profile, signals that need no history
+only); the CLI `ipscan` prints the named pattern too. CLI `detect` passes the parsed sign-ins and
+audit events to the steps' `Context`, so `audit` is true when the input had AuditLogs even if none
+joined a session (coverage is then not lowered). A report with `results` (detail) has every session
 scored; one without (CLI `detect`, the hourly alert) has its anomalies scored, and the block says
 which (`scope`). Per session the matches go on `results[i].patterns` and `anomalies[i].patterns`
 (`uidata.ANOMALY_UI_KEYS`); the report block `blocks.patterns` (shape in `patternrun.py`'s
 docstring) lists every pattern in library order with its sessions, identities, anomalies, how
 often it was the best match, and at most 100 matched sessions (`matches_more` counts the rest).
 `entraprintdetect` rows add `top_pattern` and `patterns`; `| entraprintstate action=patterns`
-lists the library a baseline uses. Matching is pure Python, about 30 patterns times a few dozen
+lists the library a baseline uses, reading only the baseline's `config.json`; when its
+`pattern_file` cannot be read (a baseline built on another machine, a file moved or broken) it
+lists the built-in library with `error` on every row, as the report step does, and the page shows
+the error. Matching is pure Python, about 30 patterns times a few dozen
 predicate tests per session; nothing is kept between runs (no `state.ext`).
 
 **The analyst.** The heuristic analyst reads `patterns`: the top attack or abuse match at medium or
@@ -851,8 +867,9 @@ meant to be the next. The library table shows each pattern's family (shape and l
 ATT&CK ids and catalogue ids, with family, matched-only and text filters. Selecting a pattern
 shows its definition and its sessions by score; opening a session shows the session panel, whose
 "Known patterns" list (also on the Anomalies tab) has each match's score, confidence and evidence
-(+ for, − against, · missing), and links back to the pattern. The Anomalies table gains a Pattern
-column. The static demo shows the same, from `data.json`.
+(+ for, − against, · missing), and links back to the pattern. The Anomalies table shows the best
+match as a muted second line under the top signal (family shape and name, the full list in its
+tooltip) rather than a column of its own, which did not fit next to the session panel. The static demo shows the same, from `data.json`.
 
 **What differs from webprint, and why.**
 

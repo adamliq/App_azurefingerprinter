@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Sequence
 
-from .catalogue import PRIVILEGED_ROLES
+from .catalogue import PRIVILEGED_ROLES, role_ids
 from .config import HOSTING_ASNS, LEGACY_CLIENTS, SENSITIVE_RESOURCES, Config, is_scripted
 
 FAMILIES = ("attack", "abuse", "benign")
@@ -60,13 +60,13 @@ PATTERN_FEATURES: tuple[str, ...] = (
     "accounts_tried", "unknown_names", "accounts_tested", "passwords_confirmed", "app_targets",
     "spoofed_ids", "tempo", "spray_sources", "resource_burst", "cred_keys", "devices", "known_devices",
     "guest", "external", "agents", "disabled_attempts", "changed_before",
-    "audits", "role_changes", "consents", "app_credentials", "mfa_changes", "ca_changes", "user_changes",
+    "audits", "role_changes", "privileged_role_changes", "consents", "app_credentials", "mfa_changes", "ca_changes", "user_changes",
     "accounts_created", "deletions", "device_changes",
     "history", "signals", "strong_signals", "cluster_identities",
 )
 FSET = frozenset(PATTERN_FEATURES)
 # features that need AuditLogs in the run (coverage, see Matcher.match)
-AUDIT_FEATURES = frozenset({"audits", "role_changes", "consents", "app_credentials", "mfa_changes", "ca_changes",
+AUDIT_FEATURES = frozenset({"audits", "role_changes", "privileged_role_changes", "consents", "app_credentials", "mfa_changes", "ca_changes",
                             "user_changes", "accounts_created", "deletions", "device_changes",
                             "changed_before"})
 AUDIT_SIGNALS = frozenset({"risky_change", "config_weakening", "bulk_change", "changed_then_used"})
@@ -420,8 +420,9 @@ LIBRARY: tuple[PatternDef, ...] = (
     # ------------------------------------------------------------------ changes (AuditLogs)
     PatternDef(
         "privileged_role_change", "Privileged role change after sign-in", "attack", ("user", "sp"),
-        require=(_f("role_changes", ">=", 1, 3, "{v:.0f} role assignment(s)"),),
+        require=(_f("privileged_role_changes", ">=", 1, 3, "{v:.0f} privileged role assignment(s)"),),
         support=(_s("risky_change", 2, text="a change this identity never made before"),
+                 _f("role_changes", ">=", 2, text="{v:.0f} role changes in the session"),
                  _s("novel_network", text="from a network new for this identity"),
                  _s("hosting_network", text="from a hosting network"),
                  _s("session_multi_network", text="in a replayed session"),
@@ -615,9 +616,13 @@ def load_library(cfg: Config | None = None) -> tuple[PatternDef, ...]:
 
 # ================================================================================= the view
 
-_ROLE_ACTS = ("add member to role", "add eligible member to role", "add role definition", "update role definition",
-              "update role setting in pim")
-_CONSENT_ACTS = ("consent to application", "add delegated permission grant", "add app role assignment")
+# role assignments and definitions ("Update role setting in PIM" is a PIM configuration change, AUD-059,
+# not an assignment: fingerprint.py reports it as a risky change on its own)
+_ROLE_ACTS = ("add member to role", "add eligible member to role", "add role definition", "update role definition")
+# consent and application-permission grants. Not "Add app role assignment grant to user": that assigns a
+# user or group to an enterprise app, routine admin work (catalogue.py keys only the service-principal one)
+_CONSENT_ACTS = ("consent to application", "add delegated permission grant",
+                 "add app role assignment to service principal")
 _APPCRED_ACTS = ("add service principal credentials", "update application – certificates and secrets",
                  "update application - certificates and secrets")
 _MFA_ACTS = ("user registered security info", "user registered all required security info",
@@ -681,6 +686,9 @@ def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = ()) -> di
         elif fam not in ("none", "other", ""):
             browser += c
     acts = [str(a.get("activity", "")).lower() for a in agg.audits]
+    # role changes whose target is a privileged role (catalogue.PRIVILEGED_ROLES, AUD-051..055)
+    priv_roles = sum(1 for a, act in zip(agg.audits, acts)
+                     if act.startswith(_ROLE_ACTS) and role_ids(a.get("targets") or ()))
     known_dev = len([d for d in agg.ok_devices if profile is not None and d in profile.devices])
     strong = sum(1 for s in signals if s.get("severity", 0) >= 2 and s.get("kind") != "new_identity")
     f = {
@@ -707,7 +715,8 @@ def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = ()) -> di
         "guest": 1 if agg.guest_home else 0, "external": 1 if agg.external_owner else 0,
         "agents": len(agg.agent_types), "disabled_attempts": agg.disabled_attempts,
         "changed_before": len(agg.changed_before),
-        "audits": len(acts), "role_changes": _count(acts, _ROLE_ACTS), "consents": _count(acts, _CONSENT_ACTS),
+        "audits": len(acts), "role_changes": _count(acts, _ROLE_ACTS),
+        "privileged_role_changes": priv_roles, "consents": _count(acts, _CONSENT_ACTS),
         "app_credentials": _count(acts, _APPCRED_ACTS), "mfa_changes": _count(acts, _MFA_ACTS),
         "ca_changes": _count(acts, _CA_ACTS), "user_changes": _count(acts, _USER_ACTS),
         "accounts_created": _count(acts, _CREATE_ACTS), "deletions": _count(acts, _DELETE_ACTS), "device_changes": _count(acts, _DEVICE_ACTS),
@@ -789,6 +798,21 @@ def _text(p: Pred, x: float) -> str:
     return t
 
 
+def _missing_text(p: Pred, x: float) -> str:
+    """What a support predicate that did not hold wanted, against what was seen: "accounts tested:
+    at least 10 needed, observed 8" (not the positive text, which reads as a contradiction)."""
+    if p.what == "kind":
+        return f"not a {p.arg.replace(',', ' or ')} identity"
+    if p.what == "sig":
+        if p.op == "<=":
+            return f"{p.arg} signal present (severity {_num(x)})"
+        if x <= 0:
+            return f"no {p.arg} signal"
+        return f"{p.arg} signal at severity {_num(x)}, {_num(p.value)} needed"
+    need = {">=": "at least", "<=": "at most"}.get(p.op, "exactly")
+    return f"{p.arg.replace('_', ' ')}: {need} {_num(p.value)} needed, observed {_num(x)}"
+
+
 MAX_BECAUSE, MAX_AGAINST, MAX_MISSING = 6, 4, 3
 
 
@@ -842,7 +866,7 @@ class Matcher:
                 S += p.weight
                 because.append((p.weight, _text(p, x)))
             elif obs:
-                missing.append((p.weight, "not: " + _text(p, x)))
+                missing.append((p.weight, _missing_text(p, x)))
         A = 0.0
         against = []
         for p in d.against:
@@ -858,7 +882,7 @@ class Matcher:
 
     def match(self, v: PatternView, keep_all: bool = False) -> list[PatternMatch]:
         """The top ``top_k`` matches with score >= ``min_score``, by (-score, family, id); with
-        keep_all every applicable pattern (``entraprint patterns explain``)."""
+        keep_all every applicable pattern, whatever its score (for tests and tooling)."""
         res = []
         for i, d in enumerate(self.defs):
             r = self.evaluate(d, v)

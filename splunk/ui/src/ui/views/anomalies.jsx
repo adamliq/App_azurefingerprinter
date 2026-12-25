@@ -1,6 +1,6 @@
 import { useContext, useMemo, useState, useEffect } from "preact/hooks";
 import { Ctx } from "../app.jsx";
-import { Card, Empty, DataTable, Seg, TypeBadges, Verdict, Risk, SessionPanel } from "../components.jsx";
+import { Card, Empty, DataTable, Seg, TypeBadges, Verdict, Risk, SessionPanel, FamilyIcon } from "../components.jsx";
 import { fmtScore, fmtTime, fmtNum, download } from "../format.js";
 import { sigLabel } from "../signals.js";
 
@@ -49,15 +49,22 @@ export function AnomaliesView() {
     { key: "entity", label: "Identity", sort: (r) => r.display || r.entity, render: (r) => <span title={r.entity}>{r.display || r.entity}</span> },
     { key: "start", label: "Start (UTC)", render: (r) => fmtTime(r.start) },
     { key: "nn_score", label: "NN sim.", num: true, render: (r) => fmtScore(r.nn_score) },
-    { key: "signals", label: "Top signal", sort: (r) => (r.signals || []).length, render: (r) => {
+    { key: "signals", label: "Top signal · pattern", sort: (r) => (r.signals || []).length, render: (r) => {
       const sg = (r.signals || []).map((x) => (typeof x === "string" ? { kind: x } : x)).filter((x) => x.kind !== "new_identity")
         .sort((a, b) => (b.severity || 0) - (a.severity || 0));
-      return sg.length ? <span title={sg.map((x) => x.text || sigLabel(x.kind)).join("\n")}>{sigLabel(sg[0].kind)}{sg.length > 1 ? <span class="fp-muted"> +{sg.length - 1}</span> : ""}</span> : <span class="fp-muted">–</span>;
-    } },
-    // known-pattern library (patternrun.py): the session's best match
-    { key: "pattern", label: "Pattern", sort: (r) => r.patterns?.[0]?.name || "", render: (r) => {
+      // known-pattern library (patternrun.py): the session's best match, as a second line (no extra column)
       const m = r.patterns?.[0];
-      return m ? <span title={(r.patterns || []).map((x) => `${x.name} (${Number(x.score).toFixed(2)}, ${x.confidence})`).join("\n")}>{m.name}</span> : <span class="fp-muted">–</span>;
+      return (
+        <>
+          {sg.length ? <span title={sg.map((x) => x.text || sigLabel(x.kind)).join("\n")}>{sigLabel(sg[0].kind)}{sg.length > 1 ? <span class="fp-muted"> +{sg.length - 1}</span> : ""}</span> : <span class="fp-muted">–</span>}
+          {m && (
+            <div class="fp-pat-line" data-testid="anomaly-pattern"
+                 title={(r.patterns || []).map((x) => `${x.name} (${x.family}, ${Number(x.score).toFixed(2)}, ${x.confidence})`).join("\n")}>
+              <FamilyIcon family={m.family} /> {m.name}
+            </div>
+          )}
+        </>
+      );
     } },
   ];
 

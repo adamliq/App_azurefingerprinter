@@ -32,7 +32,7 @@ export function sessionsOf(run, id) {
   }
   const p = (run.x?.patterns?.patterns || []).find((x) => x.id === id);
   return {
-    rows: (p?.matches || []).map((m) => ({ session_id: m.session_id, entity: m.entity, display: m.display, kind: m.kind, start: m.start, types: m.anomaly ? ["OUTLIER"] : [],
+    rows: (p?.matches || []).map((m) => ({ session_id: m.session_id, entity: m.entity, display: m.display, kind: m.kind, start: m.start, types: m.types || (m.anomaly ? ["OUTLIER"] : []),
       match: { id, score: m.score, confidence: m.confidence }, rank: 0 })),
     more: p?.matches_more || 0,
   };

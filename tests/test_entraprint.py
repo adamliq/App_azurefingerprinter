@@ -1584,6 +1584,16 @@ def test_patterns_match_hand_built_sessions():
     # a privileged role assigned in an unusual session
     roles = [{"activity": "Add member to role", "targets": ["Global Administrator"]}]
     assert top(_agg(audits=roles), {"risky_change": 3, "novel_network": 2, "hosting_network": 2})[0] == "privileged_role_change"
+    # ... but not a harmless role, nor a PIM setting change (a configuration change, not an assignment)
+    for acts in ([{"activity": "Add member to role", "targets": ["Message Center Reader"]}],
+                 [{"activity": "Update role setting in PIM", "targets": ["Global Administrator"]}]):
+        assert "privileged_role_change" not in top(_agg(audits=acts), {"risky_change": 3, "novel_network": 2})
+        assert pt.build_view(_agg(audits=acts), cfg).feats["privileged_role_changes"] == 0
+    # assigning a user to an enterprise app is not a consent; an app permission grant to an SP is
+    f = pt.build_view(_agg(audits=[{"activity": "Add app role assignment grant to user", "targets": ["Payroll"]}]), cfg).feats
+    assert f["consents"] == 0
+    f = pt.build_view(_agg(audits=[{"activity": "Add app role assignment to service principal", "targets": ["x"]}]), cfg).feats
+    assert f["consents"] == 1
     # brute force on one account, not a spray
     assert top(_agg(events=40), {"failure_burst": 3, "machine_tempo": 2})[0] == "brute_force"
     # a workload doing what it always does is benign, and a new credential takes it out of that pattern
@@ -1599,6 +1609,12 @@ def test_patterns_match_hand_built_sessions():
     x = m.match(pv)[0]
     assert x.id == "password_spray" and "12 accounts tested" in x.because and "the password was right for 1 account(s)" in x.because
     assert len(x.because) <= pt.MAX_BECAUSE and len(m.match(pv, keep_all=True)) >= len(m.match(pv)) >= 1
+    # what was missing reads as the threshold against the observed value, not as a contradiction
+    pv = pt.build_view(_agg("probe", outcomes={f"u{i}": "wrong" for i in range(8)}), cfg, None,
+                       [{"kind": "credential_validation", "severity": 3}])
+    sp = next(x for x in m.match(pv, keep_all=True) if x.id == "password_spray")
+    assert not any(t.startswith("not: ") for t in sp.missing)
+    assert all(re.search(r"needed|^no \w+ signal|present|not a ", t) for t in sp.missing), sp.missing
 
 
 def test_patterns_name_the_planted_scenarios(pattern_report):
@@ -1700,3 +1716,57 @@ def test_cli_detect_with_a_pattern_file(demo_data, tmp_path, capsys):
     f.write_text("[{\"id\": 1}]")
     with pytest.raises(ValueError):
         main(["detect", str(d / "live.jsonl"), "--state", str(tmp_path / "st"), "--patterns", str(f)])
+
+
+def test_state_patterns_action_survives_a_missing_pattern_file(demo_data, tmp_path):
+    """entraprintstate action=patterns (the packaged command): a baseline whose pattern_file is gone
+    lists the built-in library with the error on every row, as the report step does."""
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    state, _, _, _ = demo_data
+    replace(state, cfg=replace(state.cfg, pattern_file="/nonexistent/p.json")).save(tmp_path / "state" / "b")
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state")}
+    rows = _chunked(root / "bin" / "entraprintstate.py", ["baseline=b", "action=patterns"], [], env)
+    assert len(rows) == len(pt.LIBRARY) and rows[0]["version"] == pt.LIBRARY_VERSION
+    assert all("/nonexistent/p.json" in r["error"] and not r.get("source") for r in rows)
+    assert pt.PatternDef.from_dict(json.loads(rows[0]["json"])) == pt.LIBRARY[0]
+
+
+def test_ipscan_sessions_are_pattern_scored(demo_data):
+    """The IP scan's own session list is scored before its analyst runs, with and without a baseline."""
+    from entraprint.engine import Records
+    from entraprint.ipscan import scan
+    from entraprint.parser import iter_records
+    state, _, _, d = demo_data
+    recs = Records()
+    recs.add(iter_records([d / "live.jsonl"]))
+    aggs = recs.aggs(state.cfg)
+    ip = next(e.ip for a in aggs if a.entity == RUBY for e in a.edges if e.successes)
+    for st in (state, None):
+        out = scan(aggs, recs.signins, ip, st, state.cfg)["scan"]
+        assert out["sessions"] and all("patterns" in s for s in out["sessions"])
+    out = scan(aggs, recs.signins, ip, state, state.cfg)["scan"]
+    ruby = [s for s in out["sessions"] if s["entity"] == RUBY]
+    assert any(s["patterns"] and s["analysis"].get("pattern") for s in ruby)
+
+
+def test_cli_detect_knows_auditlogs_were_in_the_run(tmp_path, demo_data):
+    """Audit events that join no session still mark the run as having AuditLogs (block.audit)."""
+    from entraprint.parser import iter_records
+    state, _, _, d = demo_data
+    state.save(tmp_path / "st")
+    recs = list(iter_records([d / "live.jsonl"]))
+    audit = next(r for r in recs if r.get("category") == "AuditLogs")
+    orphan = json.loads(json.dumps(audit))
+    orphan["properties"]["id"] = "orphan-1"
+    orphan["properties"]["initiatedBy"] = {"user": {"userPrincipalName": "nobody@elsewhere.example", "id": "0"}}
+    p = tmp_path / "logs.jsonl"
+    p.write_text("\n".join(json.dumps({"records": [r]}) for r in recs if r.get("category") != "AuditLogs")
+                 + "\n" + json.dumps({"records": [orphan]}) + "\n")
+    assert main(["detect", str(p), "--state", str(tmp_path / "st"), "--report", str(tmp_path / "r.json")]) in (0, 2)
+    b = json.loads((tmp_path / "r.json").read_text())["blocks"]["patterns"]
+    assert b["audit"] is True
+    # without the orphan, no AuditLogs at all
+    p.write_text("\n".join(json.dumps({"records": [r]}) for r in recs if r.get("category") != "AuditLogs") + "\n")
+    assert main(["detect", str(p), "--state", str(tmp_path / "st"), "--report", str(tmp_path / "r.json")]) in (0, 2)
+    assert json.loads((tmp_path / "r.json").read_text())["blocks"]["patterns"]["audit"] is False

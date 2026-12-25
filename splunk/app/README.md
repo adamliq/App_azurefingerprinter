@@ -61,7 +61,9 @@ without a baseline, `entraprintdetect` stops with an error that says so. By hand
 `min_risk=`, `outlier_threshold=` and `cluster_threshold=`. Each row has `session_id`,
 `entity`, `display`, `kind`, `types`, `nn_score`, `own_history_score`, `cluster`,
 `cluster_identities`, `risk_score`, `verdict`, `summary`, `signals`, `catalogue`,
-`attack_techniques`, `recommended_actions`, `privileged`, `start` and `end`. Lists are multivalue fields.
+`attack_techniques`, `recommended_actions`, `privileged`, `start`, `end`, `top_pattern` (the id of the
+session's best known-pattern match, empty if none) and `patterns` (its matches as `name (score,
+confidence)`). Lists are multivalue fields.
 
 Notes:
 * **NumPy.** Splunk's Python 3.13 has none. The engine then runs its pure-Python vector code
@@ -91,6 +93,7 @@ runs it through Splunk searches as the logged-in user:
 | Data & baseline | as on fortiprint's page, two steps each. A range is a preset, **Date and time…** (two pickers, in the browser's time zone, to the second) or Splunk time modifiers. Baseline: pick a range, **Search Splunk** (what was found: sessions, identities, span, warnings), then **Build baseline** or **Append to baseline**. Detect: pick a range, **Search Splunk**, then **Analyse**, with per-run threshold overrides, optionally folding the clean sessions into the baseline; **Re-score last run** after a threshold change. Auto-tune; the SPL | `entraprintcollect`, then `entraprintstate action=build` / `action=detect`; `action=tune` |
 | Overview | sessions, anomalies, OUTLIER and CLUSTER counts; sessions over time against the threshold; the similarity histogram; the identities to look at; key signals per identity; the CLUSTER groups | (the last run) |
 | Anomalies | every anomaly (or every session) by risk, with filters and CSV/JSON export; for one session: the triage, ATT&CK and catalogue ids, recommended actions, key signals, the fingerprint, the nearest baseline sessions (any identity, own history, other identities), the sign-ins, the LLM prompt and a link to the raw events | `entraprintstate action=session` for a baseline neighbour |
+| Patterns | the known-pattern library (28 named Entra behaviours: attack, abuse, benign) with, for the last run, the sessions, identities and anomalies each matched, its family, ATT&CK and catalogue ids; family, matched-only and text filters. Selecting a pattern shows its definition and its sessions by score; opening one shows the session panel, whose Known patterns list (also on Anomalies) gives each match's score, confidence and evidence. Built from sections, so archetypes can join it | the run's `_x:patterns` row (`entraprintdetect output=ui`, `entraprintstate action=detect`); without a run `entraprintstate action=patterns` |
 | Identity graph | identity → session → IP address and application, with failed sign-ins in red and CLUSTER members linked (sigma.js, ForceAtlas2 or columns). Filters: session type (anomalous, OUTLIER, CLUSTER, normal), identity kind, minimum risk, a signal, text in an IP, app, identity, location or network (an IP prefix such as `192.0.2.` works), failed sign-ins only, a session start window; hide the IP or app nodes, or keep only those shared by at least N identities. **Export image**: a high-definition PNG or JPEG of the graph, 1× to 8× the pixels on screen (as far as the GPU allows), of the current view or the whole graph, with the labels as on screen or every label, on the page colour or a transparent background, with a caption (scope, filters, counts, baseline, run) and the legend below | (the last run) |
 | IP scan | one IP address over a range: every session with a sign-in from it, kept whole, and what the IP itself did (sign-ins, identities, unknown account names tried, outcomes, error codes, apps, clients, networks, locations), with findings and a verdict for the IP. **With the baseline** the sessions are scored as Analyse scores them (OUTLIER, CLUSTER, nearest baseline) and open as a run in Overview and Anomalies; **without** it only the signals that need no history count, so it works before any baseline exists | `entraprintipscan ip= compare=t\|f` |
 | Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
@@ -99,7 +102,8 @@ runs it through Splunk searches as the logged-in user:
 
 `entraprintdetect output=ui` returns a `_run` summary row and then one row per session, anomalous
 or not, as JSON (fingerprint, signals, top 25 sign-in edges, neighbours, sparse vector; anomalies add
-the triage and the LLM prompt). For the demo's 127 sessions that is about 1.2 MB, in under a second.
+the triage and the LLM prompt), then one `_x:<name>` row per report block (`_x:patterns`: the
+known-pattern library with this run's counts). For the demo's 127 sessions that is about 1.2 MB, in under a second.
 `| entraprintstate` is a generating command that reads a saved baseline:
 
 | `action=` | Returns |
@@ -114,6 +118,7 @@ the triage and the LLM prompt). For the demo's 127 sessions that is about 1.2 MB
 | `dataset` | one row per purpose (`baseline`, `live`) the user has collected with `entraprintcollect`: records, sessions, identities, span, warnings |
 | `build` | builds the baseline from the user's collected `baseline` set: `mode=replace` (tuned, unless `autotune=f`) or `mode=append` |
 | `detect` | analyses the user's collected `live` set, as `entraprintdetect output=ui`; `outlier_threshold=` and `cluster_threshold=` for this run only; `learn=t` adds the clean sessions to the baseline |
+| `patterns` | one row per pattern of the library the baseline uses (its `pattern_file` merged over the built-in one): id, name, family, kinds, ATT&CK, catalogue ids, `version`, `builtin`, `source`, the definition as `json`; `error` on every row when the baseline's pattern file cannot be read (the built-in library is listed then) |
 
 **Collected data.** Search Splunk runs `` `entraprint_base` | fields _raw | entraprintcollect
 purpose=baseline|live ``. The command parses the records and keeps the parsed sign-ins and audit

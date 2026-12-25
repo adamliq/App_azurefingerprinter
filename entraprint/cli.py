@@ -91,7 +91,10 @@ def _is_aggregate_file(p: str) -> bool:
     return '"sessions"' in head and '"records"' not in head
 
 
-def _load_aggs(paths: list[str], cfg: Config) -> list[SessionAgg]:
+def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None) -> list[SessionAgg]:
+    """SessionAggs of raw logs and aggregate files. With ``records`` (a dict), the parsed sign-ins and
+    audit events of the raw logs are kept in records["signins"] / records["audits"] (for enrich.Context:
+    audit events that join no session still tell the steps that AuditLogs were in the run)."""
     aggs: list[SessionAgg] = []
     raw = []
     for p in _expand(paths):
@@ -102,7 +105,13 @@ def _load_aggs(paths: list[str], cfg: Config) -> list[SessionAgg]:
             raw.append(p)
     if raw:
         # AuditLogs streamed to the same Event Hub join the sessions of the identities that made them.
-        aggs.extend(to_aggs(sessionize(read_signins(raw), cfg), cfg, read_audits(raw)))
+        audits = read_audits(raw)
+        signins = read_signins(raw)
+        if records is not None:
+            signins = list(signins)
+            records.setdefault("signins", []).extend(signins)
+            records.setdefault("audits", []).extend(audits)
+        aggs.extend(to_aggs(sessionize(signins, cfg), cfg, audits))
     aggs.sort(key=lambda s: (s.start, s.entity))
     return aggs
 
@@ -244,6 +253,9 @@ def cmd_ipscan(a):
               f"{nn}  risk={an['risk_score']}/10 {an['verdict'].upper()}")
         for sg in x["signals"][:3]:
             print(f"    - {sg['text']}")
+        if an.get("pattern"):
+            pt = an["pattern"]
+            print(f"    pattern: {pt['name']} ({pt['score']:.2f}, {pt['confidence']})")
     if a.report:
         Path(a.report).write_text(json.dumps(out, indent=1, default=str))
         print(f"report written to {a.report}")
@@ -259,12 +271,14 @@ def cmd_detect(a):
     _apply_watch(cfg, a)
     saved_patterns = cfg.pattern_file
     _pattern_file(cfg, a)   # this run only: not saved with the baseline by --learn
-    aggs = _load_aggs(a.logs, cfg)
+    recs: dict = {}
+    aggs = _load_aggs(a.logs, cfg, recs)
     print("--- Running Anomaly Detection and Classification ---")
     print(f"Searching for nearest neighbours for {len(aggs)} new sessions "
           f"against {len(state.store)} baseline sessions...")
     report = detect(aggs, state, learn=a.learn)
-    report = finish(report, Context(cfg, state, aggs, learn=bool(a.learn)), a.analyst, a.model)
+    report = finish(report, Context(cfg, state, aggs, signins=recs.get("signins", []), audits=recs.get("audits", []),
+                                    learn=bool(a.learn)), a.analyst, a.model)
     outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
     clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
     print(f"Found {len(outl)} potential Outlier anomalies (score < {cfg.outlier_threshold}).")
