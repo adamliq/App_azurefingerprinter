@@ -182,9 +182,9 @@ comment1 = Build the baseline "default" from the last 30 days.
 related = entraprintdetect
 
 [entraprintdetect-command]
-syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)? (output=(alert|ui|ips))? (threat_ips=<string>)?
+syntax = entraprintdetect (baseline=<string>)? (recent=<int>)? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (min_risk=<int>)? (output=(alert|ui|ips|campaigns))? (threat_ips=<string>)?
 shortdesc = Scores Entra ID sessions against an entraprint baseline and returns the anomalous ones.
-description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals, catalogue ids and known patterns (top_pattern, patterns). recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range. output=ips returns one row per client IP instead (Threat IPs: sign-ins, outcomes, blocks, baseline class, anomalous sessions, ATT&CK, time to detect and to block). threat_ips="a,b,c/24" adds threat-intelligence IPs or CIDRs for this run only.
+description = Returns one row per OUTLIER or CLUSTER session with the analyst's risk score, verdict, signals, catalogue ids and known patterns (top_pattern, patterns). recent=<seconds> keeps only the sessions that ended in the last <seconds> of the time range. output=ips returns one row per client IP instead (Threat IPs: sign-ins, outcomes, blocks, baseline class, anomalous sessions, ATT&CK, time to detect and to block). output=campaigns returns one row per campaign (sessions grouped by shared evidence, with the kill chain from sign-ins and AuditLogs); the alert rows carry campaign. threat_ips="a,b,c/24" adds threat-intelligence IPs or CIDRs for this run only.
 usage = public
 example1 = `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
 comment1 = The anomalous sessions that ended in the last hour.
@@ -202,9 +202,9 @@ comment1 = Collect 30 days for a baseline; | entraprintstate action=build then b
 related = entraprintstate
 
 [entraprintstate-command]
-syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips))? (threat_ips=<string>)?
+syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips|campaigns))? (threat_ips=<string>)?
 shortdesc = Reads a saved entraprint baseline: statistics, sessions, tuning, query by example, thresholds.
-description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>, threat_ips=<list> for this run only) work on what entraprintcollect kept; action=ips lists its IPs. action=patterns lists the known-pattern library the baseline uses.
+description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=) changes the baseline's thresholds and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>, threat_ips=<list> for this run only) work on what entraprintcollect kept; action=ips lists its IPs. action=patterns lists the known-pattern library the baseline uses. action=campaigns lists the campaigns the baseline remembers (saved by action=detect learn=t).
 usage = public
 example1 = | entraprintstate action=info
 comment1 = Statistics of the baseline "default", as JSON.
@@ -584,6 +584,12 @@ JPEG (up to 8x the screen's pixels, with a caption and legend); the ranges have 
 The Threat IPs tab ranks every client IP of the last run: sign-ins, failures, Entra blocks,
 new or returning against the baseline, anomalous sessions, ATT&CK, time to detect and to block,
 and a time lapse per IP. The same rows come from `entraprintdetect output=ips [min_risk=N]`.
+The Campaigns tab groups the run's suspicious sessions into campaigns by shared evidence (the same
+IP, a CLUSTER, one spray, an AuditLogs change one member made to another) and shows each one's kill
+chain, from Reconnaissance to Impact, from the sign-ins and the AuditLogs (persistence, privileged
+roles, defense evasion), with its members, IPs, identities and link reasons, and Show in graph.
+The same campaigns come from `entraprintdetect output=campaigns [min_risk=N]`; a learning run saves
+them with the baseline (`entraprintstate action=campaigns`), so a campaign seen again is continuing.
 Splunk ES context (Settings > Splunk ES context, off by default): for the run's IPs and users the
 page shows what Enterprise Security knows (notables, the risk index, threat_activity, the ip_intel
 lookup), as your Splunk user, in the session panel, the IP scan and an "ES context" column. Only
@@ -597,7 +603,7 @@ configuration, and reopens an exported Report JSON read-only (also one written b
 `entraprint detect --ui-report FILE`); a config JSON dropped there is compared, and only its
 thresholds (admin_all_objects) and the page's time ranges are applied.
 A fourth command reads a saved baseline and runs those steps:
-    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips
+    | entraprintstate action=list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips|campaigns
 (`set` writes the thresholds into the baseline and needs admin_all_objects.)
 Known patterns: every session is also scored against a library of 28 named Entra behaviours
 (password spray, MFA fatigue, adversary-in-the-middle replay, device-code and consent phishing,
@@ -625,7 +631,7 @@ By hand:
     `entraprint_base` earliest=-24h | fields _raw | entraprintdetect
 
 entraprintdetect options: baseline=<name>, recent=<seconds>, min_risk=<0-10>,
-outlier_threshold=<n>, cluster_threshold=<n>, output=alert|ui|ips, threat_ips="<IPs or CIDRs>" (this run only). The commands keep every session of the search
+outlier_threshold=<n>, cluster_threshold=<n>, output=alert|ui|ips|campaigns, threat_ips="<IPs or CIDRs>" (this run only). The commands keep every session of the search
 in memory on the search head: about 9 KB per record in testing (130 MB at the peak for 9,185
 records), so a month of a million sign-ins needs about 9 GB. Shorten the baseline window if
 that is too much. The baseline directory has the same files as the CLI's
