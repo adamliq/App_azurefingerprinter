@@ -4,6 +4,7 @@ import { Card, CopyButton, DataTable, Risk, Tile, Timing, TypeBadges, Verdict } 
 import { fmtNum, fmtScore, fmtTime } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { TimeRange, whenText } from "./data.jsx";
+import { IpTimelapse } from "../iptl.jsx";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe" };
 const kindsText = (k) => Object.entries(k || {}).map(([x, n]) => `${fmtNum(n)} ${KIND[x] || x}`).join(", ") || "–";
@@ -16,10 +17,12 @@ const SEV = ["context", "low", "medium", "high"];
  * signals that need no history count, so it works before any baseline exists.
  */
 export function IpScanView() {
-  const { engine, env, status, runOp, toast, setTab } = useContext(Ctx);
+  const { engine, env, status, runOp, toast, setTab, focus, setFocus } = useContext(Ctx);
   const s = status.settings;
   const b = status.baseline;
-  const [ip, setIp] = useState(s.ipScanIp || "");
+  // "Scan this IP" on Threat IPs pre-fills the address
+  const [ip, setIp] = useState(focus.scanIp || s.ipScanIp || "");
+  useEffect(() => { if (focus.scanIp) { setIp(focus.scanIp); setFocus((f) => ({ ...f, scanIp: null })); } }, [focus.scanIp]);
   const [range, setRange] = useState({ e: s.ipScanEarliest || "-7d@d", l: s.ipScanLatest || "now" });
   const [compare, setCompare] = useState(s.ipScanCompare !== false && !!b.sessions);
   const [scan, setScan] = useState(null);
@@ -29,7 +32,7 @@ export function IpScanView() {
 
   const go = async () => {
     await engine.call("setConfig", { settings: { ipScanIp: ip.trim(), ipScanEarliest: range.e, ipScanLatest: range.l, ipScanCompare: compare } });
-    const r = await runOp("ipScan", { ip, earliest: range.e, latest: range.l, compare }, { refreshAfter: false }).catch(() => null);
+    const r = await runOp("ipScan", { ip, earliest: range.e, latest: range.l, compare: engine.demo ? true : compare }, { refreshAfter: false }).catch(() => null);
     if (!r) return;
     setScan(r); setSel(r.sessions[0]?.session_id || null);
     toast(r.sessions.length ? `${fmtNum(r.sessions.length)} sessions with a sign-in from ${r.ip}` : `No sign-in from ${r.ip} in this range`, r.sessions.length ? "info" : "warn");
@@ -43,7 +46,14 @@ export function IpScanView() {
   return (
     <div class="fp-steps">
       <Card title="Scan one IP address" sub="Every session with a sign-in from the IP, kept whole, and what the IP itself did. With the baseline the sessions are scored as Analyse scores them (OUTLIER, CLUSTER, nearest baseline sessions). Without it only the signals that need no history count (spraying, enumeration, risky protocols, MFA fatigue, Conditional Access failures, hosting networks, impossible travel …), so it works before any baseline is built.">
-        {env.inSplunk ? <>
+        {engine.demo ? <>
+          <div class="fp-row" style={{ alignItems: "flex-end" }}>
+            <label class="fp-field">IP address<input class="fp-mono" value={ip} placeholder="an IPv4 or IPv6 address" style={{ width: "220px" }}
+              onInput={(e) => setIp(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") go(); }} /></label>
+            <button class="fp-btn primary" type="button" disabled={!ip.trim()} onClick={go}>Scan IP</button>
+          </div>
+          <p class="fp-muted fp-small">The static demo has the scans of the riskiest Threat IPs, computed with the baseline: {(engine.demoScanIps?.() || []).join(", ")}. In Splunk, scan any IP address over any range, with or without the baseline.</p>
+        </> : env.inSplunk ? <>
           <div class="fp-row" style={{ alignItems: "flex-end" }}>
             <label class="fp-field">IP address<input class="fp-mono" value={ip} placeholder="an IPv4 or IPv6 address" style={{ width: "220px" }}
               onInput={(e) => setIp(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") go(); }} /></label>
@@ -61,7 +71,7 @@ export function IpScanView() {
           </div>
         </> : <p class="fp-muted fp-small">{engine.demo ? "In Splunk, scan any IP address here, with or without the baseline." : "Open this page inside Splunk Web: the engine runs as Splunk search commands."}</p>}
       </Card>
-      {scan && <IpResult scan={scan} sel={sel} setSel={setSel} onOpenRun={openRun} />}
+      {scan && <IpResult scan={scan} sel={sel} setSel={setSel} onOpenRun={engine.demo ? null : openRun} />}
     </div>
   );
 }
@@ -86,8 +96,8 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
   const cur = scan.sessions.find((x) => x.session_id === sel);
   return (
     <>
-      <Card title={<>IP <span class="fp-mono">{scan.ip}</span></>} sub={`${scan.compare ? `Scored against the baseline ${scan.baseline}` : "Without a baseline"} · ${range} · ${fmtNum(scan.records)} records searched, ${fmtNum(scan.sessions_scanned)} sessions, ${fmtNum(scan.sessions.length)} with a sign-in from this IP`}
-            actions={scan.compare && scan.sessions.length ? <button class="fp-btn" type="button" onClick={onOpenRun}>Open in Overview &amp; Anomalies</button> : null}>
+      <Card title={<>IP <span class="fp-mono">{scan.ip}</span></>} sub={[scan.compare ? `Scored against the baseline ${scan.baseline}` : "Without a baseline", range || (src.kind === "demo" ? "the demo's live day" : ""), `${fmtNum(scan.records)} records searched, ${fmtNum(scan.sessions_scanned)} sessions, ${fmtNum(scan.sessions.length)} with a sign-in from this IP`].filter(Boolean).join(" · ")}
+            actions={scan.compare && scan.sessions.length && onOpenRun ? <button class="fp-btn" type="button" onClick={onOpenRun}>Open in Overview &amp; Anomalies</button> : null}>
         <div class="fp-row" style={{ gap: "18px", marginBottom: "10px" }} data-ipverdict={scan.verdict}>
           <span>This IP: <Verdict verdict={scan.verdict} /></span>
           <span style={{ minWidth: "140px" }}><Risk score={scan.risk_score} /></span>
@@ -114,6 +124,9 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
           <dt>Error codes</dt><dd>{Object.entries(p.error_codes).map(([c, n]) => `${c} (${fmtNum(n)})`).join(", ") || "none"}</dd>
           <dt>Signals</dt><dd>{Object.entries(scan.signal_sessions || {}).slice(0, 12).map(([k, n]) => `${sigLabel(k)} (${fmtNum(n)})`).join(", ") || "none"}</dd>
         </dl>
+      </Card>
+      <Card title={<>Time lapse of <span class="fp-mono">{scan.ip}</span></>} sub="The IP's sign-ins by outcome, bucket by bucket, with its sessions: the same time lapse as its Threat IPs row.">
+        <div class="fp-ipscan-tl"><IpTimelapse timeline={scan.timeline} cols={scan.timeline_cols || []} ip={scan.ip} fileName="entraprint-ipscan" /></div>
       </Card>
       <div class="fp-grid cols-2" style={{ gridTemplateColumns: "minmax(0, 3fr) minmax(0, 2fr)" }}>
         <Card title="Sessions with a sign-in from this IP" sub="Sorted by risk. The whole session is scored: its other IPs are the context of what came from this one.">
