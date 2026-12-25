@@ -81,11 +81,15 @@ PW_INTERRUPT_CODES = (50055, 50072, 50074, 50076, 50079, 50125, 50140, 50158, 50
 BLOCK_CODES = LOCKOUT_CODES + DISABLED_CODES + CA_CODES + MFA_DENIED_CODES
 
 # Signals that say a credential, token or session is in someone else's hands.
-COMPROMISE_SIGNALS = ("session_multi_network", "impossible_travel", "hosting_network", "novel_credential",
-                      "device_code_lineage", "ca_evasion", "ca_probing", "auth_cycling", "client_switch",
-                      "credential_validation", "distributed_spray", "user_enumeration", "client_id_spoofing",
-                      "mfa_fatigue", "failure_burst", "threat_intel_ip", "risky_sign_in", "changed_then_used",
+COMPROMISE_SIGNALS = ("session_multi_network", "impossible_travel", "novel_credential", "device_code_lineage",
+                      "ca_evasion", "mfa_fatigue", "threat_intel_ip", "risky_sign_in", "changed_then_used",
                       "external_app", "cisa_ioc")
+# Signals of an attack being attempted (probing, spraying, guessing), which prove nothing was taken.
+ATTEMPT_SIGNALS = ("hosting_network", "ca_probing", "auth_cycling", "client_switch", "credential_validation",
+                   "distributed_spray", "user_enumeration", "client_id_spoofing", "failure_burst")
+# What rules an insider's abuse out: a stolen credential, or attack activity. A hosting network
+# alone does not (an insider on a cloud VM or a VPN).
+NOT_INSIDER_SIGNALS = COMPROMISE_SIGNALS + tuple(s for s in ATTEMPT_SIGNALS if s != "hosting_network")
 # What a legitimate identity can do wrong without a stolen credential.
 ABUSE_SIGNALS = ("bulk_change", "config_weakening", "break_glass_use", "dormant_identity", "disabled_account",
                  "ca_gap_client", "trusted_location_mfa_skip")
@@ -135,10 +139,13 @@ RULES: tuple[dict, ...] = (
     _r("i_malicious_compromise", "intent", "attack", "medium",
        "Triaged likely malicious (risk {risk}) with signs of a stolen credential or session: {compromise}",
        all_=(_MAL,), any_=(_sig(COMPROMISE_SIGNALS), _p("type", "CLUSTER"))),
+    _r("i_malicious_attempt", "intent", "attack", "medium",
+       "Triaged likely malicious (risk {risk}) with attack activity: {attempts}",
+       all_=(_MAL,), any_=(_sig(ATTEMPT_SIGNALS),)),
     _r("i_insider_abuse", "intent", "abuse", "medium",
        "Triaged {verdict} (risk {risk}) with no sign of a stolen credential, but: {abuse}",
        all_=(_FLAGGED, _p("kind", "user,sp,mi")), any_=(_sig(ABUSE_SIGNALS), _sig("risky_change", 2)),
-       none=(_sig(COMPROMISE_SIGNALS), _p("family", "attack", ">=", 0.6))),
+       none=(_sig(NOT_INSIDER_SIGNALS), _p("family", "attack", ">=", 0.6))),
     _r("i_probe", "intent", "attack", "medium",
        "Sign-in attempts from an outside network: {accounts} account name(s) tried, {failures} failed",
        all_=(_p("kind", "probe"), _FLAGGED)),
@@ -187,6 +194,12 @@ RULES: tuple[dict, ...] = (
     _r("o_succeeded", "outcome", "succeeded", "high",
        "{successes} of {sign_ins} sign-in(s) succeeded: a token was issued",
        all_=(_f("successes", ">=", 1),)),
+    # a probe that confirmed a password and was then stopped by Conditional Access or MFA: the
+    # password is known to the attacker, so this is partial (DESIGN: "the engine's passwords_confirmed"),
+    # not a defensive win
+    _r("o_blocked_confirmed", "outcome", "partial", "high",
+       "No token, but the password was right for {confirmed} account(s); stopped only by {blocks}: reset it",
+       all_=(_f("passwords_confirmed", ">=", 1), _f("blocks", ">=", 1))),
     _r("o_blocked", "outcome", "blocked", "high",
        "No sign-in succeeded; stopped by {blocks}",
        all_=(_f("blocks", ">=", 1),)),

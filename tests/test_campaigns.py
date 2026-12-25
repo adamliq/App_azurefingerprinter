@@ -323,3 +323,50 @@ def test_weak_keys_are_bounded_and_counted():
     small = {"net": ["n1", "n2"], "hasn": ["h"], "ua": [], "pattern": ["p"], "ident": ["a", "b", "c"], "cisa": []}
     keys, cut = cp._weak_keys(small)
     assert len(keys) == 15 and cut == 0 and len(set(keys)) == 15
+
+
+def test_audit_stage_roles_pim_and_mappings():
+    """Privileged roles beyond AUD-051..055 (by name or Role.TemplateId), PIM activations as the use
+    of an eligible role (not a new assignment), and the corrected technique of each mapping."""
+    from entraprint.campaigns import audit_stage
+    from entraprint.catalogue import audit_rule, privileged_role
+    for role in ("Security Administrator", "Hybrid Identity Administrator", "Exchange Administrator", "User Administrator"):
+        assert audit_stage("Add member to role", (f"role {role}",))[0] == "privilege_escalation", role
+    assert audit_stage("Add member to role", ("role Message Center Reader",)) is None
+    assert privileged_role(("62e90394-69f5-4237-9190-012177145e10",)) and not privileged_role(("role Reports Reader",))
+    for act in ("Add member to role requested (PIM activation)", "Add member to role completed (PIM activation)"):
+        st = audit_stage(act, ("role Global Administrator", "liam.jones@contoso.com.au"))
+        assert st[0] == "privilege_escalation" and st[1].startswith("T1078.004"), act
+        assert audit_rule(act) == (2, ("AUD-056",)), act
+    assert audit_stage("Add owner to application", ())[1] == "T1098 Account Manipulation"
+    assert audit_stage("Add app role assignment to service principal", ())[1].startswith("T1098.003")
+    assert audit_stage("Admin updated security info", ())[1].startswith("T1556.006")
+    assert audit_stage("Reset user password", ("jacob.ford@contoso.com.au",))[0] == "persistence"
+    assert audit_stage("Delete user", ())[0] == audit_stage("Disable account", ())[0] == "impact"
+    assert audit_stage("Update user", (), ("AUD-016",))[1].startswith("T1556.006") and audit_stage("Update user", ()) is None
+
+
+def test_parser_names_a_role_from_its_template_id_and_legacy_mfa_update():
+    from entraprint.parser import record_to_audit
+    rec = {"category": "AuditLogs", "time": "2026-12-14T18:10:00Z", "properties": {
+        "id": "r1", "activityDisplayName": "Add member to role", "activityDateTime": "2026-12-14T18:10:00Z",
+        "initiatedBy": {"user": {"userPrincipalName": "x@contoso.com.au"}},
+        "targetResources": [{"type": "User", "userPrincipalName": "y@contoso.com.au", "modifiedProperties": [
+            {"displayName": "Role.TemplateId", "newValue": '"8ac3fc64-6eca-42ea-9e69-59f4c7b60eb2"'}]},
+            {"type": "Role", "displayName": None, "id": "0f0e"}]}}
+    ev = record_to_audit(rec)
+    assert "role Hybrid Identity Administrator" in ev.targets
+    rec["properties"]["activityDisplayName"] = "Update user"
+    rec["properties"]["targetResources"] = [{"type": "User", "userPrincipalName": "y@contoso.com.au", "modifiedProperties": [
+        {"displayName": "StrongAuthenticationMethod", "oldValue": "[]", "newValue": '[{"MethodType":6}]'}]}]
+    assert [f["ids"] for f in record_to_audit(rec).findings] == [("AUD-016",)]
+
+
+def test_ca_gap_hunting_is_not_a_policy_change():
+    """T1556.009 means the policies were changed: CA gap hunting changes nothing, so it is tagged
+    valid accounts (and token use); the CA changes of the kill chain keep T1556.009."""
+    from entraprint import patterns as pt
+    from entraprint.campaigns import audit_stage
+    gap = next(d for d in pt.LIBRARY if d.id == "ca_policy_gap")
+    assert not any(m.startswith("T1556.009") for m in gap.mitre) and gap.mitre[0].startswith("T1078.004")
+    assert audit_stage("Update conditional access policy", ())[1].startswith("T1556.009")

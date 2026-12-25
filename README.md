@@ -495,11 +495,12 @@ by shared evidence, and builds each campaign's **kill chain** from its sign-ins 
 * **Kill chain:** eight stages: Reconnaissance (enumeration), Initial access (sprays, valid
   accounts, a successful sign-in from the campaign's IPs), Credential access (MFA fatigue,
   token replay, a confirmed password), Persistence (AuditLogs: app credentials and owners, MFA
-  methods, devices, consents, federation, created accounts), Privilege escalation (AuditLogs:
-  a role assignment, only for the privileged roles of `catalogue.PRIVILEGED_ROLES`), Defense
+  methods, devices, consents, federation, created accounts, password resets), Privilege escalation (AuditLogs:
+  a role assignment, only for a privileged role: `catalogue.privileged_role`), Defense
   evasion (Conditional Access and authentication-method changes, CA gap hunting, disabling an
   account the campaign created), Lateral movement / collection (sensitive resources reached,
-  an app used after its credentials changed) and Impact (deletions, password resets). An
+  an app used after its credentials changed) and Impact (deletions, disabled accounts, bulk
+  resets). An
   AuditLogs change is tied to a campaign when its actor is an identity the campaign
   compromised (within 24 hours after), it came from one of the campaign's IPs, it was joined
   to a member session, or it targeted a compromised identity just before the compromise (a

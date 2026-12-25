@@ -107,7 +107,7 @@ def profile_of(mine: list, ip: str, cfg: Config, audits=(), threat: bool | None 
         res[x.resource or x.resource_id] += 1
         clients[x.client or "?"] += 1
         asns[x.asn] += 1
-        loc = ", ".join(v for v in (x.city, x.country) if v)
+        loc = ", ".join(str(v) for v in (x.city, x.country) if v)
         if loc:
             places[loc] += 1
         if x.error_code:

@@ -35,19 +35,25 @@ def norm_ip(ip: str) -> str:
         return str(ip)
 
 
+def _text(x) -> str:
+    """A value as the search index keeps it: text (a malformed record can carry a number, a list
+    or an object where Entra writes a string)."""
+    return x if isinstance(x, str) else "" if x is None else str(x)
+
+
 def _capped(values, cap: int) -> tuple[list, int]:
-    v = sorted(x for x in values if x)
+    v = sorted({_text(x) for x in values} - {""})
     return v[:cap], max(0, len(v) - cap)
 
 
 def session_lookup(agg, object_ids=()) -> dict:
     """The ``lookup`` entry of one SessionAgg."""
     out: dict = {}
-    for key, vals in (("ips", {norm_ip(e.ip) for e in agg.edges if e.ip}),
-                      ("apps", {e.app for e in agg.edges}),
-                      ("app_ids", {e.app_id for e in agg.edges})):
+    for key, vals in (("ips", [norm_ip(_text(e.ip)) for e in agg.edges if e.ip]),
+                      ("apps", [e.app for e in agg.edges]),
+                      ("app_ids", [e.app_id for e in agg.edges])):
         out[key], out[f"{key}_more"] = _capped(vals, CAPS[key])
-    out["object_ids"] = sorted(object_ids)[:CAPS["object_ids"]]
+    out["object_ids"] = sorted({_text(x) for x in object_ids} - {""})[:CAPS["object_ids"]]
     return out
 
 
@@ -59,7 +65,7 @@ def lookup_step(report: dict, ctx) -> None:
     aggs = {a.session_id: a for a in ctx.aggs}
     ids: dict[str, set] = defaultdict(set)
     for s in ctx.signins:
-        uid = getattr(s, "user_id", "")  # absent on records collected before the field existed
+        uid = _text(getattr(s, "user_id", ""))  # absent on records collected before the field existed
         if uid:
             ids[s.entity].add(uid)
     capped = 0

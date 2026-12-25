@@ -22,13 +22,13 @@ import gzip
 import io
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator
 
 from . import cisa as _cisa
-from .catalogue import audit_findings, target_keys
+from .catalogue import ROLE_TEMPLATES, audit_findings, target_keys
 from .config import (AUDIT_CATEGORIES, CA_REPORT_ONLY_HITS, INTERRUPT_CODES, MFA_INTERRUPT_CODES,
                      SIGNIN_CATEGORIES, TRUSTED_NETWORK_TYPES, UNKNOWN_ACCOUNT_CODES, VALIDATION_CODES,
                      ua_family)
@@ -159,6 +159,23 @@ def _kind(rec: dict, p: dict) -> str | None:
     return None
 
 
+_STR_FIELDS: tuple[str, ...] = ()
+
+
+def _texts(s: SignIn) -> SignIn:
+    """Every text field as text: Entra writes strings, but a malformed or hand-edited record can
+    carry a number, a list or an object there, and the steps that sort, join or index them must
+    not fail on it (a number becomes its digits)."""
+    global _STR_FIELDS
+    if not _STR_FIELDS:
+        _STR_FIELDS = tuple(f.name for f in fields(SignIn) if f.type in ("str", str))
+    for k in _STR_FIELDS:
+        v = getattr(s, k)
+        if not isinstance(v, str):
+            setattr(s, k, "" if v is None else str(v))
+    return s
+
+
 def record_to_signin(rec: dict, cisa=True) -> SignIn | None:
     """One diagnostic-settings record (or one Graph signIn) -> SignIn. Other records -> None.
     ``cisa`` (True, False or a cisa.Matcher): match the raw record against the CISA indicator
@@ -235,7 +252,7 @@ def record_to_signin(rec: dict, cisa=True) -> SignIn | None:
             trusted = ", ".join(nl.get("networkNames") or []) or nl.get("networkType")
             break
 
-    return SignIn(
+    return _texts(SignIn(
         ts=ts,
         id=p.get("id") or p.get("originalRequestId") or "",
         category=rec.get("category") or ("SignInLogs" if kind == "user" else "ServicePrincipalSignInLogs"),
@@ -281,7 +298,7 @@ def record_to_signin(rec: dict, cisa=True) -> SignIn | None:
         agent_type=(agent.get("agentType") or "") if agent.get("agentType") not in (None, "notAgentic") else "",
         cisa=_cisa.record_ids(_cisa.matcher(cisa), rec, "aad_signin") if cisa else "",
         user_id=(p.get("userId") or "") if kind == "user" else "",
-    )
+    ))
 
 
 def records_from_body(body) -> list[dict]:
@@ -389,6 +406,11 @@ def _audit_targets(resources) -> tuple[str, ...]:
                     kind = k.split(".", 1)[0]
                     names.append(f"{kind.lower()} {v}")
                     named_by_props.add(kind.lower())
+            elif k == "Role.TemplateId" and mp.get("newValue"):  # a built-in role with no display name
+                v = ROLE_TEMPLATES.get(str(mp["newValue"]).strip().strip('"').lower())
+                if v and not any(n.startswith("role ") for n in names):
+                    names.append(f"role {v}")
+                    named_by_props.add("role")
     out: list[str] = []
     for t in resources or []:
         if not isinstance(t, dict):

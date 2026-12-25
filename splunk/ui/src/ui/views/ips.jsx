@@ -112,9 +112,9 @@ export function ThreatIpsView() {
           note={block.baseline_source ? `${fmtNum(t.new)} new · ${fmtNum(t.new_in_known_net)} in a known network · ${fmtNum(t.returning)} returning` : "not compared"}
           active={filter === "new"} onClick={() => toggle("new")} />
         <Tile label="Failed sign-ins" value={fmtNum(t.failures)} delta={<Delta pair={m.failures} labels={labels} />} note={`${fmtNum(t.interrupts)} interrupted`} />
-        <Tile label="Blocked sign-ins" value={fmtNum(t.blocked)} delta={<Delta pair={m.blocked} labels={labels} />} note={`from ${fmtNum(t.blocked_ips)} IPs (lockout, CA, disabled)`}
+        <Tile label="Blocked sign-ins" value={fmtNum(t.blocked)} delta={<Delta pair={m.blocked} labels={labels} />} note={`from ${fmtNum(t.blocked_ips)} IPs (lockout, CA, disabled)${t.blocked_after_password ? `; ${fmtNum(t.blocked_after_password)} by CA after a right password` : ""}`}
           active={filter === "blocked"} onClick={() => toggle("blocked")} />
-        <Tile label="Malicious blocked" value={`${fmtNum(t.malicious_blocked[0])}/${fmtNum(t.malicious_blocked[1])}`} note="likely-malicious IPs blocked at least once" />
+        <Tile label="Malicious blocked" value={`${fmtNum(t.malicious_blocked[0])}/${fmtNum(t.malicious_blocked[1])}`} note={`likely-malicious IPs blocked at least once${t.malicious_blocked_after_password ? `; ${fmtNum(t.malicious_blocked_after_password)} only after a right password (reset those accounts)` : ""}`} />
         <Tile label="Time to block" value={t.median_time_to_block === null ? "never" : fmtSpan(t.median_time_to_block)} note="median, risky IPs: first sign-in to the first block" />
         {t.detected_ips > 0 && <Tile label="Time to detect" value={fmtSpan(t.median_time_to_detect)}
           note={`median of ${fmtNum(t.detected_ips)} risky IPs: first sign-in to the first carrying a detection signal; ${fmtNum(t.detected_on_first_sign_in)} on their first`} />}

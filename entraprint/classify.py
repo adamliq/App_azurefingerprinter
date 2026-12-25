@@ -41,7 +41,7 @@ from collections import Counter
 
 from .classify_rules import (BLOCK_CODES, CA_CODES, CLASS_FEATURES, CONFIDENCES, DISABLED_CODES, INTENTS,
                              LOCKOUT_CODES, MFA_DENIED_CODES, MFA_PROMPT_CODES, PW_INTERRUPT_CODES, NOVELTY_SIGNALS, OPS, OUTCOMES,
-                             PRED_KINDS, RULES, RULES_VERSION, ABUSE_SIGNALS, AXES, COMPROMISE_SIGNALS)
+                             PRED_KINDS, RULES, RULES_VERSION, ABUSE_SIGNALS, ATTEMPT_SIGNALS, AXES, COMPROMISE_SIGNALS)
 from .config import ERROR_NAMES
 from .enrich import Context, step
 
@@ -208,7 +208,7 @@ def facts(v: dict) -> dict:
         "types": "+".join(v["types"]) or "none",
         "attack_pattern": _best(v["patterns"], ("attack", "abuse")), "abuse_pattern": _best(v["patterns"], ("abuse",)),
         "benign_pattern": benign, "benign_suffix": f"; best match {benign}" if benign != "none" else "",
-        "compromise": _kinds(sigs, COMPROMISE_SIGNALS), "abuse": _kinds(sigs, ABUSE_SIGNALS + ("risky_change",)),
+        "compromise": _kinds(sigs, COMPROMISE_SIGNALS), "attempts": _kinds(sigs, ATTEMPT_SIGNALS), "abuse": _kinds(sigs, ABUSE_SIGNALS + ("risky_change",)),
         "novelty": _kinds(sigs, NOVELTY_SIGNALS),
         "sign_ins": _num(f.get("sign_ins", 0)), "successes": _num(f.get("successes", 0)),
         "failures": _num(f.get("failures", 0)), "accounts": _num(f.get("accounts_tried", 0)),

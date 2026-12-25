@@ -62,7 +62,7 @@ import json
 from collections import Counter, defaultdict
 
 from .analyst import _TECHNIQUES as SIGNAL_TECHNIQUES
-from .catalogue import PRIVILEGED_ROLES, role_ids
+from .catalogue import PRIVILEGED_ROLES, is_pim_activation, privileged_role, role_ids
 from .config import HOSTING_ASNS, SENSITIVE_RESOURCES, is_scripted
 from .enrich import step
 from .ipstats import net_of, norm
@@ -132,17 +132,20 @@ _TRUST = "T1484.002 Domain or Tenant Policy Modification: Trust Modification"
 _CA = "T1556.009 Modify Authentication Process: Conditional Access Policies"
 _ROLE = "T1098.003 Account Manipulation: Additional Cloud Roles"
 _REMOVE = "T1531 Account Access Removal"
+_ISSUED = "T1098 Account Manipulation (credential issued)"
+_PIM_USE = "T1078.004 Valid Accounts: Cloud Accounts (eligible role activated)"
 AUDIT_STAGES: tuple[tuple[str, str, str], ...] = tuple(sorted((
     ("add service principal credentials", "persistence", _APP_CRED),
     ("update application – certificates and secrets management", "persistence", _APP_CRED),
     ("update application - certificates and secrets management", "persistence", _APP_CRED),
-    ("add owner to application", "persistence", _APP_CRED),
-    ("add owner to service principal", "persistence", _APP_CRED),
+    ("add owner to application", "persistence", "T1098 Account Manipulation"),
+    ("add owner to service principal", "persistence", "T1098 Account Manipulation"),
     ("add service principal", "persistence", "T1098 Account Manipulation"),
     ("add application", "persistence", "T1098 Account Manipulation"),
     ("user registered security info", "persistence", _MFA),
     ("user registered all required security info", "persistence", _MFA),
     ("admin registered security info", "persistence", _MFA),
+    ("admin updated security info", "persistence", _MFA),
     ("user changed default security info", "persistence", _MFA),
     ("add passkey", "persistence", _MFA),
     ("admin registered temporary access pass", "persistence", _MFA),
@@ -152,7 +155,7 @@ AUDIT_STAGES: tuple[tuple[str, str, str], ...] = tuple(sorted((
     ("add registered users to device", "persistence", "T1098.005 Account Manipulation: Device Registration"),
     ("consent to application", "persistence", _CONSENT),
     ("add delegated permission grant", "persistence", _CONSENT),
-    ("add app role assignment to service principal", "persistence", _CONSENT),
+    ("add app role assignment to service principal", "persistence", _ROLE),
     ("set federation settings on domain", "persistence", _TRUST),
     ("set domain authentication", "persistence", _TRUST),
     ("add verified domain", "persistence", _TRUST),
@@ -188,8 +191,10 @@ AUDIT_STAGES: tuple[tuple[str, str, str], ...] = tuple(sorted((
     ("delete user", "impact", _REMOVE),
     ("hard delete user", "impact", _REMOVE),
     ("disable account", "impact", _REMOVE),
-    ("reset user password", "impact", _REMOVE),
-    ("reset password (by admin)", "impact", _REMOVE),
+    # a reset issues a credential (persistence when an attacker does it); bulk resets are the
+    # bulk_change signal (impact), and deletes and disables remove access
+    ("reset user password", "persistence", _ISSUED),
+    ("reset password (by admin)", "persistence", _ISSUED),
 ), key=lambda r: -len(r[0])))
 
 # what a member reached from a campaign IP that counts as collection
@@ -214,17 +219,23 @@ LINK_LABEL = {"ip": "same source IP", "cluster": "near-identical sessions (CLUST
 _VRANK = {"benign": 0, "suspicious": 1, "likely_malicious": 2}
 
 
-def audit_stage(activity: str, targets=()) -> tuple[str, str] | None:
+def audit_stage(activity: str, targets=(), finding_ids=()) -> tuple[str, str] | None:
     """(stage, technique) of an AuditLogs activity, or None. Every privilege-escalation activity (a
     role assignment, a role definition, a PIM role setting) counts only when its targets name a
     privileged role (catalogue.role_ids, catalogue.PRIVILEGED_ROLES): a custom help-desk role or a
     Reports Reader setting is no escalation."""
     act = (activity or "").lower()
+    if is_pim_activation(act):
+        # an eligible admin using a role (time-bound, expires on its own): no new assignment. In a
+        # campaign the actor is a compromised identity using a role it was eligible for.
+        return ("privilege_escalation", _PIM_USE) if privileged_role(targets) else None
     for prefix, stage, tech in AUDIT_STAGES:
         if act.startswith(prefix):
-            if stage == "privilege_escalation" and not role_ids(targets):
+            if stage == "privilege_escalation" and not privileged_role(targets):
                 return None
             return stage, tech
+    if "AUD-016" in (finding_ids or ()):
+        return "persistence", _MFA  # "Update user" setting StrongAuthentication* (an admin's MFA change)
     return None
 
 
@@ -277,7 +288,8 @@ def _audits(ctx) -> tuple[list[dict], str]:
     if ctx.audits:
         return [{"ts": a.ts, "id": a.id, "activity": a.activity, "actor": a.actor, "ip": norm(a.ip),
                  "targets": list(a.targets), "target_keys": list(a.target_keys), "result": a.result,
-                 "findings": [f.get("text", "") for f in a.findings]} for a in ctx.audits], "records"
+                 "findings": [f.get("text", "") for f in a.findings],
+                 "finding_ids": sorted({i for f in a.findings for i in f.get("ids") or ()})} for a in ctx.audits], "records"
     seen, out = set(), []
     for g in ctx.aggs:
         for d in g.audits:
@@ -287,7 +299,8 @@ def _audits(ctx) -> tuple[list[dict], str]:
                 out.append({"ts": d.get("ts") or 0.0, "id": "", "activity": d.get("activity") or "",
                             "actor": d.get("actor") or g.entity, "ip": norm(d.get("ip") or ""),
                             "targets": list(d.get("targets") or ()), "target_keys": [], "result": d.get("result") or "",
-                            "findings": [f.get("text", "") for f in d.get("findings") or ()]})
+                            "findings": [f.get("text", "") for f in d.get("findings") or ()],
+                            "finding_ids": sorted({i for f in d.get("findings") or () for i in f.get("ids") or ()})})
     out.sort(key=lambda d: (d["ts"], d["activity"]))
     return out, "sessions" if out else "none"
 
@@ -555,7 +568,7 @@ def build(report: dict, ctx) -> dict:
     for g in ctx.aggs:
         for d in g.audits:
             joined[g.session_id].add((d.get("ts"), d.get("activity"), d.get("actor")))
-    staged = [(ev, audit_stage(ev["activity"], ev["targets"])) for ev in audits if _ok(ev["result"])]
+    staged = [(ev, audit_stage(ev["activity"], ev["targets"], ev.get("finding_ids"))) for ev in audits if _ok(ev["result"])]
     staged = [(ev, st) for ev, st in staged if st is not None]
 
     camps, tied_any = [], set()

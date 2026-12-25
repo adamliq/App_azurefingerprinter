@@ -70,6 +70,9 @@ AUDIT_RULES: dict[str, tuple[int, tuple[str, ...]]] = {
     # privilege escalation and group manipulation
     "add member to role in pim completed (permanent)": (3, ("AUD-057",)),
     "add member to role completed (pim activation)": (2, ("AUD-056",)),
+    "add member to role requested (pim activation)": (2, ("AUD-056",)),
+    "add member to role approval requested (pim activation)": (2, ("AUD-056",)),
+    "add member to role request approved (pim activation)": (2, ("AUD-056",)),
     "add member to role": (3, ("AUD-051", "AUD-052", "AUD-053", "AUD-054", "AUD-055")),
     "add eligible member to role": (3, ("AUD-058",)),
     "update role setting in pim": (3, ("AUD-059",)),
@@ -139,6 +142,63 @@ PRIVILEGED_ROLES = {
 }
 
 
+# Other built-in roles Microsoft labels PRIVILEGED: no catalogue row of their own, but assigning
+# one is privilege escalation (campaigns.audit_stage, patterns' privileged_role_changes).
+OTHER_PRIVILEGED_ROLES = frozenset({
+    "security administrator", "security operator", "hybrid identity administrator", "exchange administrator",
+    "sharepoint administrator", "user administrator", "helpdesk administrator", "password administrator",
+    "intune administrator", "cloud device administrator", "domain name administrator",
+    "external identity provider administrator", "partner tier1 support", "partner tier2 support",
+    "directory writers", "global reader", "authentication policy administrator",
+})
+# Role.TemplateId of the privileged built-in roles (the target's displayName is often null; the
+# parser names the role from this when nothing else does).
+ROLE_TEMPLATES = {
+    "62e90394-69f5-4237-9190-012177145e10": "Global Administrator",
+    "e8611ab8-c189-46e8-94e1-60213ab1f814": "Privileged Role Administrator",
+    "9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3": "Application Administrator",
+    "158c047a-c907-4556-b7ef-446551a6b5f7": "Cloud Application Administrator",
+    "c4e39bd9-1100-46d3-8c65-fb160da0071f": "Authentication Administrator",
+    "7be44c8a-adaf-4e2a-84d6-ab2649e08a13": "Privileged Authentication Administrator",
+    "b1be1c3e-b65d-4f19-8427-f6fa0d97feb9": "Conditional Access Administrator",
+    "194ae4cb-b126-40b2-bd5b-6091b380977d": "Security Administrator",
+    "5f2222b1-57c3-48ba-8ad5-d4759f1fde6f": "Security Operator",
+    "8ac3fc64-6eca-42ea-9e69-59f4c7b60eb2": "Hybrid Identity Administrator",
+    "29232cdf-9323-42fd-ade2-1d097af3e4de": "Exchange Administrator",
+    "f28a1f50-f6e7-4571-818b-6a12f2af6b6c": "SharePoint Administrator",
+    "fe930be7-5e62-47db-91af-98c3a49a38b1": "User Administrator",
+    "729827e3-9c14-49f7-bb1b-9608f156bbb8": "Helpdesk Administrator",
+    "966707d0-3269-4727-9be2-8c3a10f19b9d": "Password Administrator",
+    "3a2c62db-5318-420d-8d74-23affee5d9d5": "Intune Administrator",
+    "7698a772-787b-4ac8-901f-60d6b08affd2": "Cloud Device Administrator",
+    "8329153b-31d0-4727-b945-745eb3bc5f31": "Domain Name Administrator",
+    "be2f45a1-457d-42af-a067-6ec1fa63bc45": "External Identity Provider Administrator",
+    "4ba39ca4-527c-499a-b93d-d9b492c50246": "Partner Tier1 Support",
+    "e00e864a-17c5-4a4b-9c06-f5b95a8d5bd8": "Partner Tier2 Support",
+    "9360feb5-f418-4baa-8175-e2a00bac4301": "Directory Writers",
+    "f2ef992c-3afb-46b9-b7cf-a126ee74c451": "Global Reader",
+    "0526716b-113d-4c15-b2c8-68e3c22b9f80": "Authentication Policy Administrator",
+}
+
+
+def is_pim_activation(activity: str) -> bool:
+    """A PIM just-in-time activation record ("Add member to role requested / completed (PIM
+    activation)"): an eligible admin using a role, time-bound, not a new assignment."""
+    return "(pim activation)" in (activity or "").lower()
+
+
+def _role_name(t: str) -> str:
+    t = t.lower().strip()
+    name = t[5:] if t.startswith("role ") else t
+    return ROLE_TEMPLATES.get(name, name).lower()
+
+
+def privileged_role(targets) -> bool:
+    """Does a role change's targets name a privileged role (PRIVILEGED_ROLES or
+    OTHER_PRIVILEGED_ROLES, by name or Role.TemplateId)?"""
+    return any((n := _role_name(t)) in PRIVILEGED_ROLES or n in OTHER_PRIVILEGED_ROLES for t in targets)
+
+
 def audit_rule(activity: str) -> tuple[int, tuple[str, ...]] | None:
     act = activity.lower()
     for k, v in _RULES:
@@ -159,8 +219,7 @@ def role_ids(targets) -> tuple[str, ...]:
     """AUD-051..055 for the role named in a role assignment's targets ("role Global Administrator")."""
     out = []
     for t in targets:
-        t = t.lower()
-        name = t[5:] if t.startswith("role ") else t
+        name = _role_name(t)
         if name in PRIVILEGED_ROLES:
             out.append(PRIVILEGED_ROLES[name])
     return tuple(dict.fromkeys(out))
@@ -310,6 +369,12 @@ def audit_findings(activity: str, resources) -> list[dict]:
                 out.append({"sev": 3, "ids": ("AUD-044",), "text": f"{who}: made multitenant"})
             elif k == "federatedidentitycredentials" and _value(new) and _value(new) != _value(old):
                 out.append({"sev": 3, "ids": ("AUD-049",), "text": f"{who}: federated identity credential added"})
+            elif (k.startswith(("strongauthenticationmethod", "strongauthenticationuserdetails",
+                                "strongauthenticationphoneappdetail")) and act.startswith("update user")
+                  and _value(new) != _value(old)):
+                # the legacy path for an admin setting a user's MFA phone or methods (AUD-016's
+                # "Admin updated security info" under another name)
+                out.append({"sev": 2, "ids": ("AUD-016",), "text": f"{who}: MFA methods changed by an administrator"})
             elif k == "consentcontext.isadminconsent" and str(_value(new)).lower() == "true":
                 out.append({"sev": 3, "ids": ("AUD-046",), "text": f"tenant-wide admin consent to {who}"})
             elif k == "membershiprule" and _value(old) != _value(new):

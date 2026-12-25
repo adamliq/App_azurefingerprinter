@@ -801,11 +801,15 @@ evasions, trusted-location IPs; the probe features (account names tried, unknown
 passwords confirmed, app secrets tried, spoofed client ids, tempo); devices, known devices, guest
 and external owner; AuditLogs counts by kind of change (roles, consents, app credentials, MFA
 methods, Conditional Access, accounts created, deletions, devices); role changes whose target is a
-privileged role (`catalogue.role_ids`, AUD-051..055: a Message Center Reader assignment is a role
-change, not a privileged one, and "Update role setting in PIM" is a PIM configuration change, not
-an assignment); consents count consent and permission grants ("Add app role assignment to service
-principal"), not "Add app role assignment grant to user", which assigns a user to an enterprise
-app, routine admin work; the identity's baseline
+privileged role (`catalogue.privileged_role`: the AUD-051..055 roles and the other built-in roles
+Microsoft labels privileged, by name or `Role.TemplateId`; a Message Center Reader assignment is
+a role change, not a privileged one, "Update role setting in PIM" is a PIM configuration change,
+and a PIM activation, "Add member to role requested / completed (PIM activation)", is an eligible
+admin using a role: none is an assignment); consents count consent and permission grants
+("Add app role assignment to service principal") once per grant (one consent writes up to three
+records: the largest count of one kind), not "Add app role assignment grant to user", which
+assigns a user to an enterprise app, routine admin work; `admin_consents` counts tenant-wide
+admin consents (AUD-046), which count against consent phishing with a network the identity uses; the identity's baseline
 sessions; and one feature from the report, `cluster_identities` (the identities of the session's
 CLUSTER), so the sprayed accounts' own sessions match the spray. No new parsing and no new
 signal: a pattern only combines what the fingerprint already says.
@@ -924,6 +928,12 @@ not shipped in the app (`ENGINE_MODULES` has `cisa`, `cisa_c261455`, `cisa_repor
   address `@a`, the envelope's `callerIpAddress` as `@c`) and `aad_audit` (initiator, targets,
   additional details as text; the initiator's user or app `ipAddress` as `@a`). No headers,
   opaque fields, host sources, browser table or SPL macros.
+* An audit record's targets are matched only when the activity engages with them
+  (`cisa.ENGAGING_ACTIVITIES`: add, invite, consent, create, assign, a credential or owner on an
+  application ...). For any other activity (delete, disable, block, reset, update user) the
+  matcher sees the record without `targetResources` (`cisa.actor_side`): the hit would be
+  credited to the actor's session (`aggregate.attach_audits`), and a defender who removes a
+  listed account must not become a high-confidence attack (`i_cisa`).
 * `COVERAGE` and `NOT_OBSERVABLE` describe Entra fields. The indicator list, the IP set, the
   clause lists and the shared-egress addresses are webprint's, so the ids are the same (`c261455:N`)
   and a record gets the same ids from either matcher (`tests/test_cisa.py` keeps two vectors).
@@ -1466,6 +1476,17 @@ What differs from webprint, and why:
 The known-pattern library, CISA ARTEX indicators, Threat IPs, the search box, Splunk ES context,
 the graph filters and export were built on separate branches; where they touch:
 
+- **Steps fail alone.** `enrich.finish` runs each PRE and POST step in `enrich._run`: a step that
+  raises (a malformed record it did not expect) loses only its own block, the error goes to
+  `blocks["step_errors"]` (`[{step, error}]`) and stderr (search.log in Splunk), and the alert,
+  the page's Analyse and the IP scan go on; the page treats the missing block as absent. The
+  tests set `ENTRAPRINT_STRICT_STEPS=1` (tests/conftest.py) so a step bug still fails them. The
+  parser turns every text field of a sign-in into text (`parser._texts`), so a number or an
+  object where Entra writes a string reaches no step.
+- **One address form.** `target.ip_value` is the one normalisation of an address (no zone, an
+  IPv4-mapped IPv6 address as its IPv4 address); the scans (single, several, ranges), Threat IPs,
+  the search index (`lookup.norm_ip`) and the ES context scope (`escontext.canonical_ip`) use it.
+
 - **Threat IPs rows** carry the IP's CISA ARTEX entry (`cisa`, from `ipscan.profile_of`) and the
   known patterns the analyst named in the anomalous sessions the IP brought (`patterns`:
   `[[name, sessions], ...]`, top 3, `patterns_more`); each flagged session lists its `pattern`.
@@ -1550,13 +1571,17 @@ Credential access (TA0006), Persistence (TA0003), Privilege escalation (TA0004),
   or initial access.
 - **From AuditLogs:** `audit_stage(activity, targets)` maps the activity by its longest matching
   prefix (`AUDIT_STAGES`): app credentials, owners and service principals, MFA methods, TAP and
-  passkeys, device registration, consents and app role assignments, federation and domain
-  settings (T1484.002), created and invited users (T1136.003) to persistence; role assignments,
-  role definitions and PIM role settings to privilege escalation, **only** when
-  `catalogue.role_ids(targets)` finds a privileged role (a custom help-desk role or a PIM setting
-  on Reports Reader is no stage at all); Conditional Access policies, named locations, authentication methods and
+  passkeys (an admin's "Update user" of StrongAuthentication* too: finding AUD-016), device
+  registration, consents (an app role assignment to a service principal, an application
+  permission, as T1098.003), owners (T1098), federation and domain settings (T1484.002), created
+  and invited users (T1136.003) and password resets (a credential issued, T1098) to persistence;
+  role assignments, role definitions and PIM role settings to privilege escalation, **only** when `catalogue.privileged_role(targets)` finds a privileged
+  role (a custom help-desk role or a PIM setting on Reports Reader is no stage at all); a PIM
+  activation of a privileged role is privilege escalation as T1078.004 (a role the actor was
+  eligible for, not a new assignment); Conditional Access policies, named locations, authentication methods and
   SSPR, password and authorization policies, security defaults and diagnostic settings to
-  defense evasion; deleting users, disabling accounts and resetting passwords to impact.
+  defense evasion; deleting users and disabling accounts to impact (bulk resets are the
+  `bulk_change` signal, impact).
 - **Audit tie rules** (in order; the first that holds names the join): (a) the actor is an
   identity the campaign compromised, within 24 hours after the compromise; (b) the event's IP
   is one of the campaign's, between its first sign-in and 24 hours after its last; (c) the
@@ -1670,12 +1695,16 @@ on two axes, computed after triage by a POST step (`entraprint/classify.py`, blo
   password; or the engine's `passwords_confirmed`); *succeeded* is a token issued; *acted* is a
   success followed by audit changes joined to the session that succeeded (`agg.audits` with result
   success; a session whose changes were all denied is *succeeded*, rule `o_succeeded_denied`, and
-  its why names the failed activities).
+  its why names the failed activities). A probe that confirmed a password (`passwords_confirmed`)
+  and was then stopped is *partial*, not blocked (rule `o_blocked_confirmed`, before `o_blocked`:
+  Conditional Access and MFA answer only after the password was accepted, so the password is known
+  and must be reset). Threat IPs counts such blocks apart too (`blocked_after_password`, and
+  `malicious_blocked_after_password` in the totals: Conditional Access, 53000-53004 and 530032).
 
 Decisions:
 
-* **Rules as data, first match per axis.** `classify_rules.py` holds 26 rules in priority order (17
-  intent, 9 outcome). A rule has `all`, `any` and `none` predicates over `sig` (signals), `f`
+* **Rules as data, first match per axis.** `classify_rules.py` holds 28 rules in priority order (18
+  intent, 10 outcome). A rule has `all`, `any` and `none` predicates over `sig` (signals), `f`
   (pattern features, `patterns.features`), `err` (error codes), `pattern` and `family` (known
   pattern scores), `top` (the best pattern's family), `verdict`, `kind`, `type` (anomaly types)
   and `cisa`, plus a confidence and a `why` template filled from the session's facts. The last rule
@@ -1690,7 +1719,11 @@ Decisions:
   confidence, so the matrix shows what the detector missed.
 * **Abuse vs attack.** Abuse needs the identity's own risky changes without any compromise signal
   (no new network, travel, spoofing, spray, CA probing...) and no strong attack pattern; otherwise
-  the same changes read as an attacker acting, i.e. attack / acted.
+  the same changes read as an attacker acting, i.e. attack / acted. `COMPROMISE_SIGNALS` (a
+  credential, token or session in someone else's hands) and `ATTEMPT_SIGNALS` (probing, spraying,
+  guessing: `i_malicious_attempt`, "attack activity") are separate lists, so a probe is never
+  explained as a stolen session; a hosting network alone does not rule abuse out (an insider on a
+  cloud VM or a VPN: `NOT_INSIDER_SIGNALS`).
 * **Bounded.** Per cell the block keeps counts and at most `MAX_CELL_IDS` (200) ids, anomalies first
   then riskiest, with `ids_more`; `by_rule` and confidence counts complete it. Constant work per
   session, pure Python.

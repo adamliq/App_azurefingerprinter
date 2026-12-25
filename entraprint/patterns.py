@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Sequence
 
-from .catalogue import PRIVILEGED_ROLES, role_ids
+from .catalogue import PRIVILEGED_ROLES, is_pim_activation, privileged_role
 from .config import HOSTING_ASNS, LEGACY_CLIENTS, SENSITIVE_RESOURCES, Config, is_scripted
 
 FAMILIES = ("attack", "abuse", "benign")
@@ -60,13 +60,13 @@ PATTERN_FEATURES: tuple[str, ...] = (
     "accounts_tried", "unknown_names", "accounts_tested", "passwords_confirmed", "app_targets",
     "spoofed_ids", "tempo", "spray_sources", "resource_burst", "cred_keys", "devices", "known_devices",
     "guest", "external", "agents", "disabled_attempts", "changed_before",
-    "audits", "role_changes", "privileged_role_changes", "consents", "app_credentials", "mfa_changes", "ca_changes", "user_changes",
-    "accounts_created", "deletions", "device_changes",
+    "audits", "role_changes", "privileged_role_changes", "consents", "admin_consents", "app_credentials", "mfa_changes",
+    "ca_changes", "user_changes", "accounts_created", "deletions", "device_changes",
     "history", "signals", "strong_signals", "cluster_identities",
 )
 FSET = frozenset(PATTERN_FEATURES)
 # features that need AuditLogs in the run (coverage, see Matcher.match)
-AUDIT_FEATURES = frozenset({"audits", "role_changes", "privileged_role_changes", "consents", "app_credentials", "mfa_changes", "ca_changes",
+AUDIT_FEATURES = frozenset({"audits", "role_changes", "privileged_role_changes", "consents", "admin_consents", "app_credentials", "mfa_changes", "ca_changes",
                             "user_changes", "accounts_created", "deletions", "device_changes",
                             "changed_before"})
 AUDIT_SIGNALS = frozenset({"risky_change", "config_weakening", "bulk_change", "changed_then_used"})
@@ -336,6 +336,10 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _s("risky_change", text="a change this identity never made before"),
                  _s("novel_app", text="an app new for this identity"),
                  _f("sensitive_resources", ">=", 1, text="tokens for Graph or another sensitive resource")),
+        # what tells administration from phishing: a user's own consent to a foreign app, from
+        # somewhere new. An administrator's tenant-wide consent from a network they use is the job.
+        against=(_f("admin_consents", ">=", 1, 2, "an administrator's tenant-wide consent"),
+                 _no("novel_network", 1, "from a network this identity uses")),
         mitre=("T1528 Steal Application Access Token", "T1566.002 Phishing: Spearphishing Link"),
         catalogue=("AUD-045", "AUD-046"),
         note="A user consents to an 'AI assistant' registered in the attacker's tenant; the app then reads mail with its own secret."),
@@ -400,7 +404,9 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _s("ca_not_applied", text="no policy applied"),
                  _s("novel_platform", text="a device platform new for this identity"),
                  _s("ca_report_only", text="a report-only policy would have stopped it")),
-        mitre=("T1556.009 Modify Authentication Process: Conditional Access Policies", VALID),
+        # no policy is changed here (that is T1556.009, the security_weakening pattern and the CA
+        # changes of the kill chain): valid credentials used where the policies leave a gap
+        mitre=(VALID, "T1550.001 Use Alternate Authentication Material: Application Access Token"),
         catalogue=("SIN-004", "SIN-016", "SIN-017"),
         note="After a refusal, the platform, client or network is changed until a combination no policy covers gets in."),
     PatternDef(
@@ -685,10 +691,17 @@ def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = ()) -> di
             scripted += c
         elif fam not in ("none", "other", ""):
             browser += c
+    # a PIM activation (an eligible admin using a role, time-bound) is no role change
     acts = [str(a.get("activity", "")).lower() for a in agg.audits]
-    # role changes whose target is a privileged role (catalogue.PRIVILEGED_ROLES, AUD-051..055)
-    priv_roles = sum(1 for a, act in zip(agg.audits, acts)
-                     if act.startswith(_ROLE_ACTS) and role_ids(a.get("targets") or ()))
+    role_audits = [a for a, act in zip(agg.audits, acts) if act.startswith(_ROLE_ACTS) and not is_pim_activation(act)]
+    # role changes whose target is a privileged role (catalogue.privileged_role: AUD-051..055 and
+    # the other built-in roles Microsoft labels privileged)
+    priv_roles = sum(1 for a in role_audits if privileged_role(a.get("targets") or ()))
+    # one consent writes up to three records (Consent to application, Add delegated permission
+    # grant, Add app role assignment to service principal): count grants, not records
+    consents = max(_count(acts, (c,)) for c in _CONSENT_ACTS)
+    # an administrator's tenant-wide consent (ConsentContext.IsAdminConsent true: catalogue AUD-046)
+    admin_consents = sum(1 for a in agg.audits for f in a.get("findings") or () if "AUD-046" in (f.get("ids") or ()))
     known_dev = len([d for d in agg.ok_devices if profile is not None and d in profile.devices])
     strong = sum(1 for s in signals if s.get("severity", 0) >= 2 and s.get("kind") != "new_identity")
     f = {
@@ -715,8 +728,8 @@ def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = ()) -> di
         "guest": 1 if agg.guest_home else 0, "external": 1 if agg.external_owner else 0,
         "agents": len(agg.agent_types), "disabled_attempts": agg.disabled_attempts,
         "changed_before": len(agg.changed_before),
-        "audits": len(acts), "role_changes": _count(acts, _ROLE_ACTS),
-        "privileged_role_changes": priv_roles, "consents": _count(acts, _CONSENT_ACTS),
+        "audits": len(acts), "role_changes": len(role_audits),
+        "privileged_role_changes": priv_roles, "consents": consents, "admin_consents": admin_consents,
         "app_credentials": _count(acts, _APPCRED_ACTS), "mfa_changes": _count(acts, _MFA_ACTS),
         "ca_changes": _count(acts, _CA_ACTS), "user_changes": _count(acts, _USER_ACTS),
         "accounts_created": _count(acts, _CREATE_ACTS), "deletions": _count(acts, _DELETE_ACTS), "device_changes": _count(acts, _DEVICE_ACTS),

@@ -253,3 +253,26 @@ def test_splunk_package_carries_the_table_and_notice():
     if (splunk_app.UI_DIST / "THIRD-PARTY-NOTICES.txt").is_file():
         notices = splunk_app.ui_files()["THIRD-PARTY-NOTICES.txt"]
         assert notices.endswith(splunk_app.CISA_NOTICE)
+
+
+def test_audit_targets_count_against_the_actor_only_when_engaged():
+    """A defender who deletes or disables a listed account is not credited with the indicator:
+    targets are matched only for activities that engage with them (Add user, Invite, Consent ...)."""
+    from entraprint.parser import record_to_audit
+
+    def rec(activity):
+        return {"category": "AuditLogs", "time": "2026-12-14T18:10:00Z", "properties": {
+            "id": "d1", "activityDisplayName": activity, "activityDateTime": "2026-12-14T18:10:00Z",
+            "initiatedBy": {"user": {"userPrincipalName": "secops.admin@contoso.com.au", "ipAddress": "203.0.113.5"}},
+            "targetResources": [{"displayName": "wanyyj999@gmail.com", "type": "User"}]}}
+    m = cisa.default()
+    for act in ("Delete user", "Hard delete user", "Disable account", "Update user", "Reset user password"):
+        assert m.evaluate(rec(act), "aad_audit").ioc == "", act
+        assert record_to_audit(rec(act)).cisa == "", act
+    for act in ("Add user", "Invite external user", "Add owner to application"):
+        r = m.evaluate(rec(act), "aad_audit")
+        assert r.ioc == "c261455:354" and r.strength == "strong", act
+    # the initiator is always matched: a listed actor deleting anything is still a hit
+    bad = rec("Delete user")
+    bad["properties"]["initiatedBy"]["user"]["userPrincipalName"] = "wanyyj999@gmail.com"
+    assert m.evaluate(bad, "aad_audit").ioc

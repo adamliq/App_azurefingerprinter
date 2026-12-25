@@ -48,6 +48,12 @@ SHARED_MIN_IDENTITIES = 5     # identities succeeding from one IP: an office, VP
 # The Entra analogue of a WAF block: the tenant refused a sign-in from the IP. Smart lockout
 # (50053), a disabled account (50057), and Conditional Access or security defaults blocking it.
 BLOCK_CODES = frozenset({50053, 50057} | set(CA_BLOCK_CODES))
+# Of those, the ones Entra returns only after the password was accepted (Conditional Access): the
+# sign-in was stopped, but the password is known to whoever sent it, so a block here is no win:
+# rows and totals count them apart (``blocked_after_password``). MFA denied (500121, 500122, 50088)
+# is an "mfa" failure here, not a block; classify_rules.BLOCK_CODES counts it as a block of the
+# session's outcome.
+CONFIRMED_BLOCK_CODES = frozenset(CA_BLOCK_CODES)
 PASSWORD_CODES = frozenset({50126, 7000215, 7000222})
 ERROR_CLASSES = ("password", "mfa", "ca", "lockout", "unknown_account", "unknown_app", "other")
 
@@ -439,6 +445,9 @@ def build(report: dict, ctx) -> dict:
         "success_after_block_ips": sum(1 for r in rows if r["success_after_block"]),
         "ip_success_after_block": sum(r["ip_success_after_block"] for r in rows),
         "malicious_blocked": [sum(1 for r in lm_rows if r["blocked"]), len(lm_rows)],
+        "blocked_after_password": sum(r["blocked_after_password"] for r in rows),
+        # likely-malicious IPs whose every block came after a correct password (CA only)
+        "malicious_blocked_after_password": sum(1 for r in lm_rows if r["blocked"] and r["blocked"] == r["blocked_after_password"]),
         "median_time_to_detect": _median([r["time_to_detect"] for r in risky_detected]),
         "detected_ips": len(risky_detected),
         "detected_on_first_sign_in": sum(1 for r in risky_detected if r["time_to_detect"] == 0),
@@ -606,7 +615,8 @@ def _row(ip: str, xs: list, sess: list, anomalies: dict, implicated, seen: Seen,
         "aggressiveness": aggr,
         "detected_at": det[0] if det else None, "detected_by": det[1] if det else None,
         "time_to_detect": round(det[0] - first, 1) if det else None,
-        "blocked": len(blocks), "first_block": first_block, "block_code": blocks[0].error_code if blocks else None,
+        "blocked": len(blocks), "blocked_after_password": sum(1 for x in blocks if x.error_code in CONFIRMED_BLOCK_CODES),
+        "first_block": first_block, "block_code": blocks[0].error_code if blocks else None,
         "time_to_block": round(first_block - first, 1) if blocks else None,
         "success_after_block": len(after), "identities_after_block": len({x.entity for x in after}),
         "ip_success_after_block": after_ip,

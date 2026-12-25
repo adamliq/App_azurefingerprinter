@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from .aggregate import SessionAgg, aggregate, fastest_hop
 from .baseline import ProfileStore, start_hour
 from .cisa import signal_args as cisa_signal_args, view as cisa_view
-from .catalogue import BULK_ACTIVITIES, CREDENTIAL_LINKS, audit_rule, role_ids
+from .catalogue import BULK_ACTIVITIES, CREDENTIAL_LINKS, audit_rule, is_pim_activation, role_ids
 from .config import (CA_GAP_CLIENTS, DEV_TOOL_CLIENTS, ERROR_NAMES, SELF_SERVICE_AUDIT, HOSTING_ASNS, LEGACY_CLIENTS, RISKY_PROTOCOLS, SENSITIVE_RESOURCES,
                      Config, is_scripted)
 from .sessionize import Session
@@ -499,7 +499,7 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
             routine = prof is not None and act in prof.audits
             rule = audit_rule(act)
             sev, ids = rule if rule else (0, ())
-            if act.startswith("add member to role"):
+            if act.startswith("add member to role") and not is_pim_activation(act):
                 ids = role_ids(a["targets"]) or ids
             if sev and act.startswith(SELF_SERVICE_AUDIT) and a.get("ip") in known_ips:
                 sev = 1  # a new device or authenticator, set up from where this person always works

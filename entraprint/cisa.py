@@ -426,7 +426,10 @@ class Matcher:
 
     def ids(self, rec: dict, src: str) -> str:
         """The record's ids with roles ('' when none): text hits, clause-filtered, and the listed
-        addresses of its IP fields; capped at max_ids by priority, sorted by id number."""
+        addresses of its IP fields; capped at max_ids by priority, sorted by id number. An audit
+        record's targets count only when the change engages with them (``actor_side``)."""
+        if src == "aad_audit":
+            rec = actor_side(rec)
         tx, ips = self.event(rec, src)
         text = self.text_ids(tx)
         roles = []
@@ -505,6 +508,31 @@ class Matcher:
                 "shared_egress": sum(1 for i in t["indicators"] if i["shared_egress"]),
                 "sources": sorted(t["fields"]), "coverage": t["coverage"],
                 "not_observable": list(t["not_observable"])}
+
+
+# AuditLogs activities where the targets say what the actor *worked with* (created, invited,
+# consented to, gave a credential or an owner, assigned): a listed target there is evidence
+# against the actor. Any other activity (delete, disable, block, remove, reset, a user update)
+# is matched on the initiator and the details only, so a defender who removes or disables a
+# listed account is never credited with the indicator (the hit belongs to the target).
+ENGAGING_ACTIVITIES = ("add ", "invite ", "consent to ", "create ", "assign ", "redeem ", "set ",
+                       "update application", "update service principal", "upload ")
+
+
+def actor_side(rec: dict) -> dict:
+    """The audit record as matched against the actor: without ``targetResources`` unless its
+    activity is one of ENGAGING_ACTIVITIES."""
+    if not isinstance(rec, dict):
+        return rec
+    p = _maybe_json(rec.get("properties"))
+    body = p if isinstance(p, dict) else rec
+    act = str(body.get("activityDisplayName") or rec.get("operationName") or "").strip().lower()
+    if act.startswith(ENGAGING_ACTIVITIES) or not any(k.lower() == "targetresources" for k in body):
+        return rec
+    stripped = {k: v for k, v in body.items() if k.lower() != "targetresources"}
+    if body is rec:
+        return stripped
+    return {**{k: v for k, v in rec.items() if k.lower() != "targetresources"}, "properties": stripped}
 
 
 class Result:

@@ -1634,6 +1634,25 @@ def test_patterns_match_hand_built_sessions():
                  [{"activity": "Update role setting in PIM", "targets": ["Global Administrator"]}]):
         assert "privileged_role_change" not in top(_agg(audits=acts), {"risky_change": 3, "novel_network": 2})
         assert pt.build_view(_agg(audits=acts), cfg).feats["privileged_role_changes"] == 0
+    # a PIM activation (an eligible admin using a role) is no role assignment
+    pim = [{"activity": f"Add member to role {x} (PIM activation)", "targets": ["Global Administrator"]}
+           for x in ("requested", "completed")]
+    f = pt.build_view(_agg(audits=pim), cfg).feats
+    assert f["privileged_role_changes"] == f["role_changes"] == 0
+    assert "privileged_role_change" not in top(_agg(audits=pim), {"risky_change": 3})
+    # a privileged role beyond AUD-051..055 counts
+    assert pt.build_view(_agg(audits=[{"activity": "Add member to role", "targets": ["role Hybrid Identity Administrator"]}]),
+                         cfg).feats["privileged_role_changes"] == 1
+    # one admin consent writes three records: one consent, and an admin's consent from a network they
+    # use is administration, not consent phishing
+    grant = [{"activity": a, "targets": ["Contoso HR Connector"]} for a in pt._CONSENT_ACTS]
+    grant[0]["findings"] = [{"sev": 3, "ids": ["AUD-046"], "text": "tenant-wide admin consent"}]
+    f = pt.build_view(_agg(audits=grant), cfg).feats
+    assert f["consents"] == 1 and f["admin_consents"] == 1
+    assert "consent_phishing" not in top(_agg(audits=grant), {"risky_change": 3})
+    # a user's own consent from a new network still is
+    user = [{"activity": "Consent to application", "targets": ["MeetingMind AI Notetaker"]}]
+    assert "consent_phishing" in top(_agg(audits=user), {"risky_change": 3, "novel_network": 2, "rare_app": 2})
     # assigning a user to an enterprise app is not a consent; an app permission grant to an SP is
     f = pt.build_view(_agg(audits=[{"activity": "Add app role assignment grant to user", "targets": ["Payroll"]}]), cfg).feats
     assert f["consents"] == 0
@@ -2588,8 +2607,10 @@ def test_classify_names_the_planted_scenarios(pattern_report):
     assert next(iter(_cls(res, "william.white@contoso.com.au")))["outcome"] == "partial"
     src = _cls(res, "probe:AS20473")[0]
     assert src["intent"] == "attack" and src["outcome"] in ("attempted", "blocked", "partial")
-    # Conditional Access stopped the leaked secret on Linode: attack, blocked
-    assert _cls(res, "probe:AS63949")[0]["outcome"] == "blocked"
+    # Conditional Access stopped the leaked secret on Linode, but only after the secret was accepted:
+    # attack, partial (the secret is known: rotate it), not a defensive "blocked"
+    leak = _cls(res, "probe:AS63949")[0]
+    assert (leak["outcome"], leak["rules"]["outcome"]) == ("partial", "o_blocked_confirmed") and "reset it" in leak["why"][1]
     # stolen sessions that then changed things: attack, succeeded and acted
     for who in (GRACE, RUBY, "isla.johnson@contoso.com.au", "jane.citizen@contoso.com.au", HR):
         assert any(c["intent"] == "attack" and c["outcome"] == "acted" for c in _cls(res, who)), who
@@ -2994,3 +3015,82 @@ def test_classes_matrix_lines_whole_labels_aligned():
     assert len({len(x) for x in lines[1:]}) == 1  # aligned
     ends = [lines[0].index(lb) + len(lb) for _, lb in OUTCOMES]
     assert all(lines[1][e - 1] == ")" for e in ends) and lines[2][ends[3] - 1] == "7"
+
+
+def test_classify_attempts_are_not_compromise_and_a_confirmed_password_is_no_block():
+    """Probing and spraying are attack activity, not a stolen credential; an insider on a hosting
+    network can still be abuse; a probe stopped by Conditional Access after a right password is
+    partial (reset it), while one stopped before any password check stays blocked."""
+    from entraprint.classify import classify_view
+    v = _class_view(errs={50126: 1}, failures=1, kind="probe")
+    v["sigs"] = {"hosting_network": 2}
+    c = classify_view(v)
+    assert c["rules"]["intent"] == "i_malicious_attempt" and "attack activity: hosting network" in c["why"][0]
+    assert "stolen" not in c["why"][0]
+    v["kind"] = "user"
+    c = classify_view(v)
+    assert c["rules"]["intent"] == "i_malicious_attempt" and "stolen" not in c["why"][0]
+    v["sigs"] = {"session_multi_network": 3}
+    assert classify_view(v)["rules"]["intent"] == "i_malicious_compromise"
+    ins = _class_view(successes=3, verdict="suspicious", audits=[("Delete user", "success")])
+    ins["sigs"] = {"bulk_change": 3, "hosting_network": 2}
+    assert classify_view(ins)["rules"]["intent"] == "i_insider_abuse"
+    ins["sigs"]["distributed_spray"] = 2
+    assert classify_view(ins)["rules"]["intent"] != "i_insider_abuse"
+    p = _class_view(errs={53003: 1}, failures=1, kind="probe")
+    p["f"]["passwords_confirmed"] = 1
+    c = classify_view(p)
+    assert (c["outcome"], c["rules"]["outcome"]) == ("partial", "o_blocked_confirmed") and "53003" in c["why"][1]
+    p = _class_view(errs={50053: 2}, failures=2, kind="probe")
+    assert classify_view(p)["outcome"] == "blocked"
+
+
+def test_threat_ips_count_blocks_after_a_right_password_apart():
+    from entraprint import ipstats
+    xs = [_si(1_800_000_000.0, "a@x", "192.0.2.9", 53003), _si(1_800_000_060.0, "b@x", "192.0.2.9", 50053),
+          _si(1_800_000_120.0, "c@x", "192.0.2.10", 53000)]
+    blk = _ips_block(xs)
+    rows = {r["ip"]: r for r in blk["rows"]}
+    assert (rows["192.0.2.9"]["blocked"], rows["192.0.2.9"]["blocked_after_password"]) == (2, 1)
+    assert (rows["192.0.2.10"]["blocked"], rows["192.0.2.10"]["blocked_after_password"]) == (1, 1)
+    assert blk["totals"]["blocked_after_password"] == 2 and "malicious_blocked_after_password" in blk["totals"]
+
+
+def test_malformed_ids_do_not_fail_the_ui_report(tmp_path, monkeypatch):
+    """A sign-in whose userId and appId are numbers (malformed input) still gives the page's report
+    (the path of entraprintdetect output=ui); a step that fails anyway loses only its own block."""
+    from entraprint import enrich
+    from entraprint.transfer import load_report
+    base, live = generate(tmp_path / "s", seed=7)
+    lines = Path(live).read_text().splitlines()
+    out, n = [], 0
+    for ln in lines:
+        body = json.loads(ln)
+        for rec in body.get("records", [body]):
+            if rec.get("category") == "SignInLogs" and n < 2:
+                rec["properties"]["userId"] = 12345
+                rec["properties"]["appId"] = 678
+                rec["properties"]["location"] = {"city": {"x": 1}, "countryOrRegion": "AU"}
+                n += 1
+        out.append(json.dumps(body))
+    assert n == 2
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("\n".join(out) + "\n")
+    st = tmp_path / "st"
+    assert main(["baseline", str(base), "--state", str(st)]) == 0
+    ui = tmp_path / "ui.json"
+    assert main(["detect", str(bad), "--state", str(st), "--ui-report", str(ui)]) == 2
+    doc = load_report(ui)
+    assert "lookup" in doc["run"]["blocks"] and "step_errors" not in doc["run"]["blocks"]
+    assert any("12345" in (r.get("lookup") or {}).get("object_ids", []) for r in doc["run"]["results"])
+    # a step that raises: the run goes on, its block is gone and the error is recorded
+    monkeypatch.setenv("ENTRAPRINT_STRICT_STEPS", "0")
+    enrich._load()
+
+    def boom(report, ctx):
+        raise TypeError("'<' not supported between instances of 'str' and 'int'")
+    monkeypatch.setattr(enrich, "POST", [(n_, boom if n_ == "lookup" else f) for n_, f in enrich.POST])
+    assert main(["detect", str(bad), "--state", str(st), "--ui-report", str(ui)]) == 2
+    blocks = load_report(ui)["run"]["blocks"]
+    assert "lookup" not in blocks and {"campaigns", "classes", "archetypes"} <= set(blocks)
+    assert blocks["step_errors"] == [{"step": "lookup", "error": "TypeError: '<' not supported between instances of 'str' and 'int'"}]
