@@ -225,7 +225,7 @@ function ExportImage({ sigma, run, scope, entity, filter, counts, onClose, toast
 
 export function GraphView() {
   const { run, runOp, focus, setFocus, openSession, toast, setTab, theme } = useContext(Ctx);
-  const [scope, setScope] = useState(focus.graphEntity ? "entity" : "anomalies");
+  const [scope, setScope] = useState(focus.graphEntity ? "entity" : focus.graphScope || "anomalies");
   const [entity, setEntity] = useState(focus.graphEntity || "");
   const [layout, setLayout] = useState("force");
   const [maxSessions, setMaxSessions] = useState(1500);
@@ -265,6 +265,8 @@ export function GraphView() {
     if (!run) return;
     if (focus.graphEntity) { setScope("entity"); setEntity(focus.graphEntity); draw({ scope: "entity", entity: focus.graphEntity }); setFocus((f) => ({ ...f, graphEntity: null })); }
     else if (!data) draw();
+    // a request from the Search tab (graphFilter, graphScope) is read once, when the view opens
+    if (focus.graphFilter || focus.graphScope) setFocus((f) => ({ ...f, graphFilter: null, graphScope: null }));
   }, [run?.at, focus.graphEntity]);
 
   // a filter change redraws (after a pause, so typing a number does not lay out each digit)

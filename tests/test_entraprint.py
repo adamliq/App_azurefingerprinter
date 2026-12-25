@@ -1278,6 +1278,7 @@ def test_splunk_commands_match_cli(tmp_path):
     # output=ui: one _run row, then every session; anomalies carry analysis, prompt and neighbours
     ui = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1", "output=ui"], lraw, env)
     run = json.loads(ui[0]["json"])
+    ui = [r for r in ui if not r["session_id"].startswith("_x:")]  # report blocks of the enrich steps
     assert ui[0]["session_id"] == "_run" and run["anomalies"] == len(cli) and run["sessions"] == len(ui) - 1
     sess = [json.loads(r["json"]) for r in ui[1:]]
     anom = [x for x in sess if x.get("analysis")]
@@ -1436,7 +1437,7 @@ def test_ipscan_with_and_without_baseline(tmp_path):
     assert head["compare"] and head["baseline"] == "default" and head["anomalies"] >= 1
     run = json.loads(rows[1]["json"])
     assert rows[1]["session_id"] == "_run" and run["ip"] == "192.0.2.140"
-    assert {r["session_id"] for r in rows[2:]} == {s["session_id"] for s in head["sessions"]}
+    assert {r["session_id"] for r in rows[2:] if not r["session_id"].startswith("_x:")} == {s["session_id"] for s in head["sessions"]}
     assert all(isinstance(s["nn_score"], float) for s in head["sessions"])
     assert "select" in {p["step"] for p in _progress(log[-1])}
 
@@ -1445,7 +1446,7 @@ def test_ipscan_with_and_without_baseline(tmp_path):
     assert office["verdict"] == "benign" and office["profile"]["identities_succeeded"] >= 5
 
     # not an IP
-    with pytest.raises(AssertionError, match="not an IPv4 or IPv6 address"):
+    with pytest.raises(AssertionError, match="(?i)not an IPv4 or IPv6 address"):
         ipscan("example.com", "compare=f")
 
 
@@ -1496,3 +1497,155 @@ def test_enrich_steps_blocks_and_state_ext(tmp_path):
     state.ext["demo"] = {"a": [1, 2]}
     state.save(tmp_path / "st")
     assert State.load(tmp_path / "st").ext == {"demo": {"a": [1, 2]}}
+
+
+# ---- search box and IP scan over ranges (target.py, ipscan.py, lookup.py)
+
+TARGET_CASES = ["192.0.2.140", "192.0.2.160/30", "192.0.2.161/30", "10.0.0.0/8", "10.1.0.0/16", "2001:DB8:0:0:1::1",
+                "2001:db8::/48", "2001:db8::/32", "::ffff:1.2.3.4", "::ffff:102:304", "1.2.3.4:80", "example.com", "01.2.3.4",
+                "1.2.3.4/33", "1.2.3.4/0x", "2001:db8:0:0:0:0:2:1/64", "1:0:0:2:0:0:3:4", "fe80::1%eth0", " 192.0.2.7 ", ""]
+
+
+def test_target_grammar_and_page_parity():
+    """target.parse_targets: normalised, sorted, de-duplicated ranges; strict errors; at most 16.
+    The page's port (splunk/ui/src/app/target.js) gives the same answer on every case."""
+    import shutil
+    import subprocess
+    from entraprint.target import MAX_TARGETS, SEARCH_MIN_PREFIX, Target, TargetError, parse_targets, split_items
+    cidrs, query, errors = parse_targets(split_items("192.0.2.160/30, 192.0.2.140 2001:DB8::1:0:0:1/64,192.0.2.140/32"))
+    assert cidrs == ["192.0.2.140/32", "192.0.2.160/30", "2001:db8::/64"] and len(query) == 4 and errors == []
+    code = lambda x, m=None: [e["code"] for e in (parse_targets([x], m) if m else parse_targets([x]))[2]]  # noqa: E731
+    assert code("10.0.0.0/8") == ["too_broad"] and code("10.0.0.0/8", SEARCH_MIN_PREFIX) == []
+    assert code("::ffff:1.2.3.4") == code("::ffff:102:304") == ["mapped"]
+    assert code("1.2.3.4:80") == code("01.2.3.4") == ["address"] and code("example.com") == ["chars"]
+    many = parse_targets([f"198.51.100.{i}" for i in range(18)])
+    assert len(many[0]) == MAX_TARGETS and many[2] == [{"item": "198.51.100.16", "code": "too_many"}]
+    assert parse_targets(["", " "])[2] == [{"item": "", "code": "empty"}]
+    t = Target.parse(["192.0.2.140", "192.0.2.160/30, 2001:db8::/48"])
+    assert t.single is None and t.label == "192.0.2.140, 192.0.2.160/30, 2001:db8::/48"
+    assert t.contains("192.0.2.163") and not t.contains("192.0.2.164") and t.contains("2001:db8:0:ffff::9")
+    assert Target.parse("192.0.2.140/32").single == "192.0.2.140"
+    with pytest.raises(TargetError, match="too broad"):
+        Target.parse("10.0.0.0/8")
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    ui = Path(__file__).resolve().parents[1] / "splunk" / "ui"
+    js = ("import('./src/app/target.js').then((t) => { const cases = JSON.parse(process.argv[1]);"
+          " console.log(JSON.stringify(cases.map((c) => { const r = t.parseTargets([c]); return [r.cidrs, r.errors]; })),"
+          " JSON.stringify(cases.map((c) => t.normIp(c)))); })")
+    out = subprocess.run([node, "-e", js, json.dumps(TARGET_CASES)], cwd=ui, capture_output=True, text=True, check=True).stdout.split()
+    py = [[c, e] for c, _, e in (parse_targets([x]) for x in TARGET_CASES)]
+    assert json.loads(out[0]) == py
+
+    import ipaddress
+    expect = []
+    for x in TARGET_CASES:
+        try:
+            expect.append(str(ipaddress.ip_address(x.strip().split("%", 1)[0])))
+        except ValueError:
+            expect.append(None)
+    assert json.loads(out[1]) == expect
+
+
+def test_ipscan_several_targets(tmp_path):
+    """Several addresses and ranges: the sessions with any sign-in from the set, a combined
+    verdict, and a row per range and per address seen; one address keeps the single-IP shape."""
+    from entraprint.engine import Records, State
+    from entraprint.ipscan import scan
+    from entraprint.parser import iter_records
+    from entraprint.target import TargetError
+    base, live = generate(tmp_path, seed=7)
+    recs = Records()
+    recs.add(iter_records([live]))
+    aggs = recs.aggs(Config())
+    one = scan(aggs, recs.signins, "192.0.2.140")["scan"]
+    assert set(one) >= {"ip", "compare", "profile", "sessions", "findings", "verdict", "risk_score", "worst_session"}
+    assert "by_target" not in one and "ips" not in one["sessions"][0] and one["target"]["single"] == "192.0.2.140"
+    rng = scan(aggs, recs.signins, "192.0.2.160/30")["scan"]
+    both = scan(aggs, recs.signins, "192.0.2.160/30, 192.0.2.140")["scan"]
+    assert both["ip"] == "192.0.2.140, 192.0.2.160/30" and both["target"]["cidrs"] == ["192.0.2.140/32", "192.0.2.160/30"]
+    assert {s["session_id"] for s in both["sessions"]} == {s["session_id"] for s in one["sessions"]} | {s["session_id"] for s in rng["sessions"]}
+    assert [t["cidr"] for t in both["by_target"]] == ["192.0.2.140/32", "192.0.2.160/30"]
+    assert both["by_target"][1]["addresses"] == 4 and both["addresses_seen"] == 5 and both["addresses_omitted"] == 0
+    by_ip = {r["ip"]: r for r in both["addresses"]}
+    assert by_ip["192.0.2.140"]["verdict"] == one["verdict"] == "likely_malicious"
+    assert by_ip["192.0.2.140"]["sign_ins"] == one["profile"]["sign_ins"]
+    assert both["verdict"] == "likely_malicious" and both["risk_score"] >= max(r["risk_score"] for r in both["addresses"])
+    assert both["profile"]["sign_ins"] == sum(r["sign_ins"] for r in both["addresses"])
+    assert all(s["ips"] and s["from_ip"]["sign_ins"] > 0 for s in both["sessions"])
+    # the range on its own: a spray spread over four addresses, each with a few failures
+    assert rng["verdict"] in ("suspicious", "likely_malicious") and rng["profile"]["identities_failed_only"] >= 10
+    assert any("never succeeded from these addresses" in f["text"] for f in rng["findings"])
+    # nothing from the range: an empty result, not an error
+    none = scan(aggs, recs.signins, "240.10.0.0/16")["scan"]
+    assert none["sessions"] == [] and none["verdict"] == "benign" and none["addresses_seen"] == 0
+    for bad, what in (("10.0.0.0/8", "too broad"), (",".join(f"198.51.100.{i}" for i in range(17)), "more than 16"),
+                      ("192.0.2.1/33", "prefix"), ("", "no address")):
+        with pytest.raises(TargetError, match=what):
+            scan(aggs, recs.signins, bad)
+    # with the baseline: detect's report on the selected sessions, with the lookup block
+    st = build_baseline(Records.aggs(_recs(base), Config()), Config())
+    st.save(tmp_path / "st")
+    st = State.load(tmp_path / "st")
+    out = scan(aggs, recs.signins, "192.0.2.160/30, 192.0.2.140", st)
+    assert out["scan"]["compare"] and out["report"]["sessions"] == len(out["scan"]["sessions"]) and out["scan"]["target"]["without_baseline"] == []
+
+
+def _recs(path):
+    from entraprint.engine import Records
+    from entraprint.parser import iter_records
+    r = Records()
+    r.add(iter_records([path]))
+    return r
+
+
+def test_ipscan_command_and_cli_several_targets(tmp_path):
+    """entraprintipscan ip="a,b/30" and entraprint ipscan --ip a --ip b/30: the breakdown; bad
+    targets give a clear message."""
+    import subprocess
+    import sys
+    from entraprint.parser import iter_records
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    base, live = generate(tmp_path, seed=7)
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state")}
+    lraw = [json.dumps(r) for r in iter_records([live])]
+    rows = _chunked(root / "bin" / "entraprintipscan.py", ["ip=192.0.2.140,192.0.2.160/30", "compare=f"], lraw, env, chunk=4000)
+    head = json.loads(rows[0]["json"])
+    assert rows[0]["ip"] == "192.0.2.140, 192.0.2.160/30" and len(head["by_target"]) == 2 and head["addresses_seen"] == 5
+    with pytest.raises(AssertionError, match="(?i)too broad"):
+        _chunked(root / "bin" / "entraprintipscan.py", ["ip=10.0.0.0/8", "compare=f"], lraw, env, chunk=4000)
+    run = lambda *a: subprocess.run([sys.executable, "-m", "entraprint", *a], capture_output=True, text=True)  # noqa: E731
+    out = run("ipscan", str(live), "--ip", "192.0.2.140", "--ip", "192.0.2.160/30", "--report", str(tmp_path / "r.json"))
+    assert out.returncode == 0, out.stderr
+    assert "192.0.2.160/30: 4 addresses seen" in out.stdout and "5 addresses seen" in out.stdout
+    assert json.loads((tmp_path / "r.json").read_text())["target"]["cidrs"] == ["192.0.2.140/32", "192.0.2.160/30"]
+    bad = run("ipscan", str(live), "--ip", "192.0.2.140,2001:db8::/32")
+    assert bad.returncode != 0 and "too broad" in bad.stderr
+
+
+def test_lookup_step_indexes_each_session(tmp_path):
+    """The lookup POST step: every IP, app and app id of each session (capped and counted), a
+    user's object id, and the report block the page reads as run.x.lookup."""
+    from entraprint.enrich import Context, finish
+    from entraprint.lookup import CAPS
+    from entraprint.uidata import ui_rows
+    base, live = generate(tmp_path, seed=7)
+    st = build_baseline(_recs(base).aggs(Config()), Config())
+    recs = _recs(live)
+    aggs = recs.aggs(st.cfg)
+    report = finish(detect(aggs, st, detail=True), Context(st.cfg, st, aggs, recs.signins, recs.audits))
+    blk = report["blocks"]["lookup"]
+    assert blk["sessions"] == len(report["results"]) == len(aggs) and blk["caps"] == CAPS and blk["ips"] > 50
+    by = {a.session_id: a for a in aggs}
+    for r in report["results"]:
+        lk = r["lookup"]
+        assert len(lk["ips"]) + lk["ips_more"] == len({e.ip for e in by[r["session_id"]].edges if e.ip})
+    jane = next(r for r in report["results"] if r["entity"] == "jane.citizen@contoso.com.au")
+    assert jane["lookup"]["object_ids"] and "192.0.2.77" in jane["lookup"]["ips"]
+    sp = next(r for r in report["results"] if r["kind"] == "sp")
+    assert sp["lookup"]["app_ids"] and not sp["lookup"]["object_ids"]
+    rows = list(ui_rows(report, recs, 0, "default"))
+    assert any(r["session_id"] == "_x:lookup" for r in rows)
+    assert all("lookup" in json.loads(r["json"]) for r in rows if not r["session_id"].startswith("_"))

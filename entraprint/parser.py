@@ -86,6 +86,7 @@ class SignIn:
     token_id: str = ""       # uniqueTokenIdentifier (joins Graph activity logs' SignInActivityId)
     transfer: str = ""       # originalTransferMethod: deviceCodeFlow | authenticationTransfer | none
     agent_type: str = ""     # agent.agentType for Entra Agent ID sign-ins
+    user_id: str = ""        # users: the object id (userId), for the page's search box
 
     @property
     def validation(self) -> str:
@@ -274,6 +275,7 @@ def record_to_signin(rec: dict) -> SignIn | None:
         mfa_skipped=mfa_skipped, sid=p.get("sessionId") or "", token_id=p.get("uniqueTokenIdentifier") or "",
         transfer=p.get("originalTransferMethod") or "",
         agent_type=(agent.get("agentType") or "") if agent.get("agentType") not in (None, "notAgentic") else "",
+        user_id=(p.get("userId") or "") if kind == "user" else "",
     )
 
 

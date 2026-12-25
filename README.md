@@ -250,6 +250,8 @@ None of them is flagged.
     exports as a high-definition PNG or JPEG. While each runs,
     the page shows the engine's step, count, rate and time left, and how long each step took.
     Its source is [`splunk/ui/`](splunk/ui/README.md);
+  * a search box in the page's header and an IP scan of up to 16 addresses and ranges (see
+    [Search box and IP scan over ranges](#search-box-and-ip-scan-over-ranges));
   * an `entraprint_base` macro for your index and sourcetype;
   * an overview dashboard.
 
@@ -272,6 +274,38 @@ None of them is flagged.
   Identity → Session → Resource, and Session → IP.
 * `entraprint export LOGS --out aggs.json` writes the session aggregates. `detect` and
   `baseline` accept that file in place of raw logs.
+
+### Search box and IP scan over ranges
+
+There are two ways to ask "what do we know about this address?":
+
+* **Search** looks it up in the run that is open in the page. It computes nothing new. Type
+  into the box in the header (`/` focuses it, `Escape` clears it) and press `Enter`: an IPv4
+  or IPv6 address, a CIDR range (`192.0.2.0/24`, `2001:db8::/48`), a UPN or display name, a
+  user's object id, a service principal or app id, a session id or an application name. The
+  **Search** tab lists the matching sessions with their verdicts and risk, the addresses seen
+  in a range and, for an address, the sessions of the same /24 (/64). From there a session
+  opens in the session panel, **Show in graph** opens the identity graph filtered on the
+  address, **Raw events in Search** opens the raw events in Splunk Search, and **Scan this
+  IP** opens the IP scan tab with the address filled in. The last query is kept in the URL
+  (`#search?q=…`).
+* **IP scan** (`entraprintipscan`) searches Splunk for one address, or up to 16 addresses and
+  CIDR ranges separated by commas (IPv4 /16 or narrower, IPv6 /48 or narrower), over any
+  range, with or without the baseline. Several targets add a combined verdict and a breakdown
+  per range and per address seen (sign-ins, identities, sessions, verdict). A banner says what
+  was targeted and what a targeted scan does not evaluate: it reads only the records of the
+  target's addresses and identities, so clusters and sprays across the rest of the tenant are
+  partial, and it never learns.
+
+On files:
+
+```bash
+entraprint ipscan sample_data/live.jsonl --ip 192.0.2.140 --ip 192.0.2.160/30 --state state
+```
+
+In the demo, the Search tab works on any query; the IP scan tab answers the three scans the
+demo holds (`192.0.2.140, 192.0.2.160/30` and `192.0.2.140` with the baseline,
+`192.0.2.160/30` without), and Splunk runs any other.
 
 ## Tests
 

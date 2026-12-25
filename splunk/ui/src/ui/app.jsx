@@ -10,13 +10,20 @@ import { VectorDbView } from "./views/vdb.jsx";
 import { DataView } from "./views/data.jsx";
 import { SettingsView } from "./views/settings.jsx";
 import { IpScanView } from "./views/ipscan.jsx";
+import { SearchView } from "./views/search.jsx";
+import { SearchBox, TargetBanner } from "./searchbox.jsx";
 
 export const Ctx = createContext(null);
 
 const TABS = [
   ["overview", "Overview"], ["anomalies", "Anomalies"], ["graph", "Identity graph"], ["map", "Embedding map"],
-  ["vdb", "Vector DB"], ["data", "Data & baseline"], ["ipscan", "IP scan"], ["settings", "Settings"],
+  ["vdb", "Vector DB"], ["data", "Data & baseline"], ["ipscan", "IP scan"],
+  ["search", "Search"],
+  ["settings", "Settings"],
 ];
+// the location hash: "#<tab>", or "#search?q=<query>" (the search box's last query)
+const hashTab = () => { const t = location.hash.slice(1).split("?")[0]; return TABS.some(([k]) => k === t) ? t : null; };
+const hashQuery = () => { const m = /^#search\?q=(.*)$/.exec(location.hash); try { return m ? decodeURIComponent(m[1]) : ""; } catch { return ""; } };
 
 const OP_LABEL = {
   status: "Reading the baseline", loadSplunk: "Searching Splunk", buildBaseline: "Building baseline", detect: "Detecting anomalies", tune: "Tuning thresholds",
@@ -73,7 +80,8 @@ function StepList({ steps }) {
 export function App({ engine, env }) {
   const [status, setStatus] = useState(null);
   const [run, setRun] = useState(null);
-  const [tab, setTab] = useState(() => (location.hash.slice(1) && TABS.some(([k]) => k === location.hash.slice(1)) ? location.hash.slice(1) : null));
+  const [tab, setTab] = useState(hashTab);
+  const [searchQuery, setSearchQuery] = useState(hashQuery);
   const [op, setOp] = useState(null); // {name, done, total, phase}
   const [toasts, setToasts] = useState([]);
   const [fatal, setFatal] = useState(null);
@@ -118,7 +126,7 @@ export function App({ engine, env }) {
       (e) => setFatal(e.message)).finally(() => setOp(null));
   }, []);
 
-  useEffect(() => { if (tab) history.replaceState(null, "", `#${tab}`); }, [tab]);
+  useEffect(() => { if (tab) history.replaceState(null, "", tab === "search" && searchQuery ? `#search?q=${encodeURIComponent(searchQuery)}` : `#${tab}`); }, [tab, searchQuery]);
   // a new tab starts at its top: Analyse, at the foot of the Data tab, opens the overview
   const firstTab = useRef(true);
   useEffect(() => {
@@ -146,13 +154,16 @@ export function App({ engine, env }) {
   const openSession = useCallback((sid) => { setFocus((f) => ({ ...f, session: sid })); setTab("anomalies"); }, []);
   const showGraph = useCallback((entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }, []);
 
-  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, focus, setFocus, setTab, logs, theme };
+  const search = useCallback((q) => { setSearchQuery(q); setTab("search"); }, []);
+
+  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, focus, setFocus, setTab, logs, theme, searchQuery, search };
   const anomalies = run?.anomalies?.length || 0;
 
   return (
     <Ctx.Provider value={ctx}>
       <header class="fp-header">
         <div class="fp-brand">entraprint<small>behaviour fingerprinting · Entra ID sign-ins and audit logs</small></div>
+        <SearchBox onSearch={search} value={searchQuery} />
         <div class="fp-pills">
           {status && <>
             {engine.demo
@@ -179,6 +190,7 @@ export function App({ engine, env }) {
         {fatal ? <div class="fp-empty"><h2>entraprint could not {engine.demo ? "load the demo" : "read its baseline"}</h2><pre class="fp-pre" style={{ textAlign: "left" }}>{fatal}</pre></div>
           : !status ? <div class="fp-empty">Reading the baseline from the search head…</div> : (
           <>
+            {run?.summary?.target && tab !== "ipscan" && <TargetBanner target={run.summary.target} sessions={run.summary.sessions} onOpenScan={() => setTab("ipscan")} />}
             {tab === "overview" && <OverviewView />}
             {tab === "anomalies" && <AnomaliesView />}
             {tab === "graph" && <GraphView />}
@@ -186,6 +198,7 @@ export function App({ engine, env }) {
             {tab === "vdb" && <VectorDbView />}
             {tab === "data" && <DataView />}
             {tab === "ipscan" && <IpScanView />}
+            {tab === "search" && <SearchView />}
             {tab === "settings" && <SettingsView />}
           </>
         )}

@@ -21,12 +21,15 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `sessionDetail` | the last run, or `\| entraprintstate action=session` for a baseline session |
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
 | `ipScan`, `openIpScanRun` | `` search `entraprint_base` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
+| `ipScan` with several targets or a range | `ipScanTargetsSpl`: the subsearch starts from raw terms (`prefilterTerms` in `src/app/target.js`: `"a.b.c.d"`, `TERM(a.b.c.*)`, `TERM(a.b.*)`; none for an IPv6 range), `spath`s the sign-in IP and keeps it with `cidrmatch`, then `entraprintipscan ip="<cidrs>"`; `parseTargets` validates first (the grammar of `entraprint/target.py`); the demo answers the scans `data.json` holds (`DemoEngine.m_ipScan`) |
+| (search box) | no call: `src/app/lookup.js` looks the query up in the open run (`engine.run`), `src/ui/views/search.jsx` shows it; the raw-events link is `rawSearch` (a Splunk Search URL) |
 | `graph`, `embeddingMap` | on the page, from the last run and `\| entraprintstate action=sessions`; the graph's filters are `filterSessions` and `buildGraph`'s `filter` (`src/app/graph.js`); its image export is `src/ui/graphExport.js` (`@sigma/export-image`, drawn with `devicePixelRatio` raised to the chosen scale) |
 
 | Path | What |
 |---|---|
 | `src/ui/` | the page: `main.jsx` (mounts on the page template or the classic dashboard), `app.jsx` (header, tabs, progress, toasts), `components.jsx` (tables, verdicts, the session panel), `charts.jsx`, `views/*.jsx` (one per tab), `signals.js` (labels of entraprint's signal kinds), `style.css` |
 | `src/app/engine.js` | the engine calls, as Splunk searches |
+| `src/app/target.js`, `src/app/lookup.js` | the IP scan's target grammar and SPL terms; the header search box's lookup over the open run |
 | `src/app/demo.js` | the engine of the static demo (`window.ENTRAPRINT_DEMO`): the same calls, answered from the `data.json` that `entraprint demo-site` writes |
 | `src/app/graph.js` | identity → session → IP / application graph, ForceAtlas2 and column layouts |
 | `src/app/project.js` | PCA, exact cosine kNN and UMAP for the embedding map; store statistics |

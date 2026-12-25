@@ -93,6 +93,8 @@ runs it through Splunk searches as the logged-in user:
 | Anomalies | every anomaly (or every session) by risk, with filters and CSV/JSON export; for one session: the triage, ATT&CK and catalogue ids, recommended actions, key signals, the fingerprint, the nearest baseline sessions (any identity, own history, other identities), the sign-ins, the LLM prompt and a link to the raw events | `entraprintstate action=session` for a baseline neighbour |
 | Identity graph | identity → session → IP address and application, with failed sign-ins in red and CLUSTER members linked (sigma.js, ForceAtlas2 or columns). Filters: session type (anomalous, OUTLIER, CLUSTER, normal), identity kind, minimum risk, a signal, text in an IP, app, identity, location or network (an IP prefix such as `192.0.2.` works), failed sign-ins only, a session start window; hide the IP or app nodes, or keep only those shared by at least N identities. **Export image**: a high-definition PNG or JPEG of the graph, 1× to 8× the pixels on screen (as far as the GPU allows), of the current view or the whole graph, with the labels as on screen or every label, on the page colour or a transparent background, with a caption (scope, filters, counts, baseline, run) and the legend below | (the last run) |
 | IP scan | one IP address over a range: every session with a sign-in from it, kept whole, and what the IP itself did (sign-ins, identities, unknown account names tried, outcomes, error codes, apps, clients, networks, locations), with findings and a verdict for the IP. **With the baseline** the sessions are scored as Analyse scores them (OUTLIER, CLUSTER, nearest baseline) and open as a run in Overview and Anomalies; **without** it only the signals that need no history count, so it works before any baseline exists | `entraprintipscan ip= compare=t\|f` |
+| IP scan, several targets | up to 16 addresses or CIDR ranges (IPv4 /16 or narrower, IPv6 /48 or narrower), comma separated, validated as you type: the sessions with a sign-in from any of them, a combined verdict, a row per range and per address seen (sign-ins, identities, sessions, verdict), and the targeted-scan banner (what was targeted; a scan reads only the target's records, so clusters and sprays across the rest of the tenant are not evaluated, and it never learns). The banner stays on every tab while the scan's sessions are open as the run | `entraprintipscan ip="a,b/24" compare=t\|f`, after a subsearch that `spath`s the sign-in IP and keeps it with `cidrmatch` |
+| Search (header search box) | `/` focuses the box in the header, Enter searches, Escape clears; the last query is in the URL (`#search?q=…`). It looks through the open run only and computes nothing: an IPv4 or IPv6 address, a CIDR range (/8 or narrower; /32 for IPv6), a UPN or display name, a user's object id, a service principal or app id, a session id or an application. The matching sessions with their verdicts and risk, the addresses of a range, and for an address the sessions of its /24 (/64); a session opens in the session panel; **Show in graph** (the graph's text filter), **Raw events in Search** and **Scan this IP** (the IP scan tab, filled in) | (the open run; the raw-events link is a Splunk Search URL) |
 | Embedding map | baseline and last-run session vectors in 2-D, by PCA or UMAP on exact nearest neighbours, with box and lasso selection | `entraprintstate action=sessions` (once per baseline) |
 | Vector DB | the store's statistics (vectors, dimensions, non-zeros, posting lists), query by example with identity and time filters, threshold tuning with the leave-one-out and cross-identity histograms, the baselines on the search head | `entraprintstate action=info`, `action=query`, `action=tune`, `action=list` |
 | Settings | the baseline name and base search (this browser's preferences), the baseline's thresholds (saved into the baseline, admin only) and its configuration | `entraprintstate action=set` |
@@ -141,6 +143,26 @@ successfully is noted as an office, VPN or proxy. Each session also has its own 
 can come from its other IPs. Without a baseline, signals that compare with the tenant's history
 (new identity, rare network, rare app, dormant identity) are left out. The CLI does the same on
 files: `entraprint ipscan LOG... --ip <address> [--state DIR]`.
+
+**Several addresses and ranges.** `ip=` also takes up to 16 addresses and CIDR ranges separated
+by commas (IPv4 /16 or narrower, IPv6 /48 or narrower; one grammar, `entraprint/target.py`, which
+the page's `src/app/target.js` ports, refuses anything else with a message per item: names,
+ports, zones, IPv4-mapped IPv6, too broad, more than 16). The head row then also has `by_target`
+(per range: addresses seen, sign-ins, identities, sessions, verdict), `addresses` (per address
+seen, the riskiest 256 first, `addresses_omitted` counts the rest) and a combined verdict: the
+higher of what the set did as a whole (a spray spread over a range shows only there) and its
+riskiest address. One address keeps the single-IP output. The page's search stays cheap for
+ranges: its subsearch starts from raw terms (`"a.b.c.d"`, `TERM(a.b.c.*)` for a /24 to /31,
+`TERM(a.b.*)` for a /16 to /23), then `spath`s `properties.ipAddress` (or `callerIpAddress`)
+and keeps the sign-ins inside the ranges with `cidrmatch`, so the prefix is only a prefilter.
+IPv6 has no raw term (one address has many spellings), so an IPv6 range reads the time range
+whole in the subsearch, which then returns the exact addresses it saw. On the CLI, `--ip` is
+repeatable and takes commas.
+
+**Search box.** The box in the page's header looks a query up in the run that is open: nothing
+is computed or searched in Splunk. The engine adds a small index to each session of a run
+(`lookup`: every IP, application and app id, and a user's object id, capped with counts), so a
+session matches on any of its addresses, not only the 25 sign-in edges the page shows.
 
 ![The IP scan tab: the spraying IP 192.0.2.140 against the baseline, its findings and its sessions](entraprint_ipscan.png)
 

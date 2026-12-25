@@ -1,4 +1,5 @@
-"""Scan one IP address: every session that signed in from it, with or without a baseline.
+"""Scan one IP address, or up to 16 addresses and ranges: every session that signed in from
+them, with or without a baseline.
 
 The records are cut into sessions as for detection, and the sessions that have a sign-in from
 the IP are kept whole: the rest of the session is the context of what came from the IP.
@@ -12,6 +13,12 @@ the IP are kept whole: the rest of the session is the context of what came from 
 
 Either way the scan also profiles the IP from its own sign-ins: identities, outcomes, error
 codes, apps, clients, networks and locations, first and last sign-in.
+
+Several targets (``ip`` a comma-separated string, a list, or a ``target.Target``; ranges IPv4
+/16 or narrower, IPv6 /48 or narrower): the sessions with any sign-in from the set, a combined
+profile and verdict, and a breakdown per range (``by_target``) and per address seen
+(``addresses``, the riskiest first, at most ``MAX_ADDRESSES`` with ``addresses_omitted``). One
+address keeps the single-IP output, with ``target`` added.
 """
 from __future__ import annotations
 
@@ -27,8 +34,11 @@ from .engine import State, detect
 from .fingerprint import _threat_hits, fingerprint_agg
 from .graph import edge_table
 from .progress import Progress, silent
+from .target import NOT_EVALUATED, PARTIAL, WITHOUT_BASELINE, Target
 
 VERDICT_RANK = {"benign": 0, "suspicious": 1, "likely_malicious": 2}
+MAX_ADDRESSES = 256       # per-address rows of a multi-target scan (the riskiest first; the rest counted)
+MAX_SESSION_IPS = 16      # target addresses listed on one session row (the rest counted)
 # signals that compare with what the tenant did before: without a baseline there is nothing to compare with
 NEEDS_HISTORY = {"new_identity", "rare_network", "rare_app", "dormant_identity", "external_app"}
 
@@ -70,6 +80,11 @@ def profile(signins, ip: str, cfg: Config) -> dict:
     """What the IP itself did, from its own sign-ins, each counted once (attempts for account
     names that do not exist have no identity: they are counted as names tried)."""
     mine = [x for x in signins if _same(x.ip, ip)]
+    threat = bool(cfg.threat_ips and _threat_hits({ip}, cfg.threat_ips))
+    return _profile(mine, ip, cfg, threat, is_internal(ip))
+
+
+def _profile(mine: list, ip: str, cfg: Config, threat: bool, private: bool) -> dict:
     first = min((x.ts for x in mine), default=None)
     last = max((x.ts for x in mine), default=None)
     idents: dict[str, str] = {}
@@ -107,12 +122,13 @@ def profile(signins, ip: str, cfg: Config) -> dict:
         "apps": top(apps), "resources": top(res), "clients": top(clients), "error_codes": dict(errors.most_common(12)),
         "asns": [x for x, _ in asns.most_common() if x], "locations": top(places, 5),
         "hosting": sorted({hosting[x] for x in asns if x in hosting}),
-        "threat_list": bool(cfg.threat_ips and _threat_hits({ip}, cfg.threat_ips)), "private": is_internal(ip),
+        "threat_list": threat, "private": private,
     }
 
 
-def findings(p: dict, cfg: Config) -> list[dict]:
-    """What the IP's own sign-ins say about it (severity 0 is context, not a risk)."""
+def findings(p: dict, cfg: Config, it: str = "it", this: str = "this IP") -> list[dict]:
+    """What the IP's own sign-ins say about it (severity 0 is context, not a risk). ``it`` and
+    ``this`` name the subject ("these addresses" for a multi-target scan)."""
     f = []
     add = lambda sev, text: f.append({"severity": sev, "text": text})  # noqa: E731
     if p["threat_list"]:
@@ -121,27 +137,28 @@ def findings(p: dict, cfg: Config) -> list[dict]:
         n = p["account_names_tried"]
         # people mistype their names: from an address many of them use, a few unknown names are typos
         typos = n < 3 or (p["identities_succeeded"] >= 5 and n * 2 <= p["identities_succeeded"])
-        add(1 if typos else 3, f"{n} account name{'s' if n > 1 else ''} that {'do' if n > 1 else 'does'} not exist in the tenant {'were' if n > 1 else 'was'} tried from it"
+        add(1 if typos else 3, f"{n} account name{'s' if n > 1 else ''} that {'do' if n > 1 else 'does'} not exist in the tenant {'were' if n > 1 else 'was'} tried from {it}"
                                 + (" (typos, or the start of enumeration)" if typos else " (user enumeration)"))
     if p["identities_failed_only"] >= 3 and p["failures"] >= p["successes"]:
-        add(3, f"Failed sign-ins for {p['identities_failed_only']} identities that never succeeded from it: a password-spraying pattern")
+        add(3, f"Failed sign-ins for {p['identities_failed_only']} identities that never succeeded from {it}: a password-spraying pattern")
     workload_only = p["identities"] and set(p["kinds"]) <= {"sp", "mi"}
     if p["hosting"] and workload_only:
         add(0, f"A hosting network ({', '.join(p['hosting'])}), used only by service principals and managed "
                "identities: expected for workloads in the cloud")
     elif p["hosting"]:
-        add(2, f"A hosting network ({', '.join(p['hosting'])}): people rarely sign in from a data centre")
+        add(2, f"{'Hosting networks' if len(p['hosting']) > 1 else 'A hosting network'} ({', '.join(p['hosting'])}): "
+               "people rarely sign in from a data centre")
     if p["sign_ins"] >= 5 and p["failure_ratio"] >= 0.5:
-        add(2, f"Most of its sign-ins failed ({p['failure_ratio']:.0%} of {p['sign_ins']})")
+        add(2, f"Most of {'its' if it == 'it' else 'their'} sign-ins failed ({p['failure_ratio']:.0%} of {p['sign_ins']})")
     legacy = [c for c, _ in p["clients"] if c in LEGACY_CLIENTS]
     if legacy:
         add(2, f"Legacy authentication clients: {', '.join(legacy)}")
     if p["identities_succeeded"] >= 5 and p["failure_ratio"] < 0.2:
-        add(0, f"{p['identities_succeeded']} identities signed in successfully from it: probably an office, VPN or proxy address")
+        add(0, f"{p['identities_succeeded']} identities signed in successfully from {it}: probably an office, VPN or proxy address")
     if p["private"]:
-        add(0, "A private address: inside your network, or the address a proxy or gateway reports")
+        add(0, ("Private addresses" if it != "it" else "A private address") + ": inside your network, or the address a proxy or gateway reports")
     if not p["sign_ins"]:
-        add(0, "No sign-in from this IP in the range searched")
+        add(0, f"No sign-in from {this} in the range searched")
     return f
 
 
@@ -150,26 +167,49 @@ def _signals(fp) -> list[dict]:
              "catalogue": list(signal_ids(s.kind, fp.kind, s.refs))} for s in fp.signals]
 
 
-def _ip_part(a: SessionAgg, ip: str) -> dict:
-    mine = [e for e in a.edges if _same(e.ip, ip)]
+def _ip_part(a: SessionAgg, ip) -> dict:
+    """What came from the target in one session. ``ip``: an address, or a predicate on one."""
+    match = ip if callable(ip) else (lambda x: _same(x, ip))
+    mine = [e for e in a.edges if match(e.ip)]
     return {"sign_ins": sum(e.events for e in mine), "succeeded": sum(e.successes for e in mine),
             "failed": sum(e.failures for e in mine),
             "errors": dict(sum((Counter(e.errors) for e in mine), Counter())),
             "first": min((e.first for e in mine), default=a.start), "last": max((e.last for e in mine), default=a.end)}
 
 
-def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = None, cfg: Config | None = None,
+def scan(aggs: list[SessionAgg], signins: list, ip, state: State | None = None, cfg: Config | None = None,
          prog: Progress | None = None) -> dict:
-    """The IP's profile and its sessions, each triaged; with ``state`` also scored against that
-    baseline, and ``report`` is detect's report on them (for the page's run view)."""
+    """The target's profile and its sessions, each triaged; with ``state`` also scored against
+    that baseline, and ``report`` is detect's report on them (for the page's run view).
+
+    ``ip``: one address, or several addresses and ranges (a comma-separated string, a list or a
+    ``Target``); ValueError (``target.TargetError``) names each invalid item."""
     prog = silent(prog)
-    ip = normalise_ip(ip)
+    target = Target.parse(ip)
+    single = target.single
     cfg = state.cfg if state is not None else (cfg or Config())
-    prog.step("select", f"Keeping the sessions with a sign-in from {ip}", len(aggs))
-    sel = sessions_from(aggs, ip)
+    match = (lambda x, ip=single: _same(x, ip)) if single else target.contains
+    label = target.label
+    prog.step("select", f"Keeping the sessions with a sign-in from {label}", len(aggs))
+    sel = [a for a in aggs if any(match(e.ip) for e in a.edges)]
     prog.note(ip_sessions=len(sel))
-    out = {"ip": ip, "compare": state is not None, "sessions_scanned": len(aggs),
-           "profile": profile(signins, ip, cfg), "sessions": []}
+    if single:
+        prof = profile(signins, single, cfg)
+        addr_signins = None
+    else:
+        mine = [x for x in signins if match(x.ip)]
+        addr_signins = defaultdict(list)
+        for x in mine:
+            addr_signins[_norm(x.ip)].append(x)
+        seen = sorted(addr_signins)
+        threat = bool(cfg.threat_ips and _threat_hits(set(seen), cfg.threat_ips))
+        private = all(is_internal(a) for a in seen) if seen else all(
+            is_internal(c.split("/")[0]) for c in target.cidrs)
+        prof = _profile(mine, label, cfg, threat, private)
+    out = {"ip": label, "compare": state is not None, "sessions_scanned": len(aggs),
+           "profile": prof, "sessions": [],
+           "target": {**target.payload(), "not_evaluated": list(NOT_EVALUATED), "partial": list(PARTIAL),
+                      "without_baseline": [] if state is not None else list(WITHOUT_BASELINE)}}
     report = None
     if state is not None:
         report = detect(sel, state, detail=True, prog=prog)
@@ -185,7 +225,7 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
             atype = "CLUSTER" if "CLUSTER" in r["types"] else "OUTLIER" if r["types"] else "IP"
             item.pop("vector", None)
             item.pop("neighbours", None)
-            out["sessions"].append({**_row(a, ip), "types": r["types"], "nn_score": r["nn_score"],
+            out["sessions"].append({**_row(a, single or match), "types": r["types"], "nn_score": r["nn_score"],
                                     "own_history_score": r["own_history_score"], "cluster": item.get("cluster"),
                                     "signals": r["signals"], "fingerprint": r["fingerprint"],
                                     "analysis": heuristic_analysis(item, atype)})
@@ -199,7 +239,7 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
             item = {"session_id": fp.session_id, "entity": fp.entity, "display": fp.display, "kind": fp.kind,
                     "types": [], "nn_score": None, "signals": _signals(fp), "features": fp.features,
                     "privileged": fp.entity in {x.lower() for x in cfg.privileged} or fp.display in cfg.privileged}
-            out["sessions"].append({**_row(a, ip), "types": [], "nn_score": None, "own_history_score": None,
+            out["sessions"].append({**_row(a, single or match), "types": [], "nn_score": None, "own_history_score": None,
                                     "cluster": None, "signals": item["signals"], "fingerprint": fp.text,
                                     "analysis": heuristic_analysis(item, "IP")})
             prog.tick(i + 1)
@@ -212,9 +252,12 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
         for k in {x["kind"] for x in s["signals"]}:
             signal_count[k] += 1
     # the IP is judged on what came from it; a session's verdict can come from its other IPs
-    out["findings"] = findings(out["profile"], cfg)
-    score = max(0, min(10, sum(f["severity"] for f in out["findings"])))
-    out["verdict"] = "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
+    if single:
+        out["findings"] = findings(out["profile"], cfg)
+        score = max(0, min(10, sum(f["severity"] for f in out["findings"])))
+    else:
+        score = _multi(out, target, addr_signins, sel, cfg)
+    out["verdict"] = _verdict(score)
     out["risk_score"] = score
     out["worst_session"] = ({"verdict": worst["verdict"], "risk_score": worst["risk_score"]} if worst else None)
     out["session_verdicts"] = dict(Counter(s["analysis"]["verdict"] for s in out["sessions"]))
@@ -226,7 +269,69 @@ def scan(aggs: list[SessionAgg], signins: list, ip: str, state: State | None = N
     return {"scan": out, "report": report, "aggs": sel}
 
 
-def _row(a: SessionAgg, ip: str) -> dict:
-    return {"session_id": a.session_id, "entity": a.entity, "display": a.display, "kind": a.kind,
-            "start": a.start, "end": a.end, "session_sign_ins": a.events, "from_ip": _ip_part(a, ip),
-            "edges": edge_table(a, limit=25)}
+def _verdict(score: int) -> str:
+    return "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
+
+
+def _norm(ip: str) -> str:
+    try:
+        return normalise_ip(ip)
+    except ValueError:
+        return ip
+
+
+def _multi(out: dict, target: Target, addr_signins: dict, sel: list[SessionAgg], cfg: Config) -> int:
+    """The breakdown of a multi-target scan, and its combined risk: the higher of what the set
+    did as a whole (a spray spread over the range shows only there) and its riskiest address."""
+    sessions_of: dict[str, set] = defaultdict(set)
+    for a in sel:
+        for e in a.edges:
+            if target.contains(e.ip):
+                sessions_of[_norm(e.ip)].add(a.session_id)
+    rows = []
+    for ip in sorted(addr_signins):
+        p = _profile(addr_signins[ip], ip, cfg, bool(cfg.threat_ips and _threat_hits({ip}, cfg.threat_ips)),
+                     is_internal(ip))
+        f = findings(p, cfg)
+        sc = max(0, min(10, sum(x["severity"] for x in f)))
+        rows.append({"ip": ip, "cidr": target.which(ip), "sign_ins": p["sign_ins"], "successes": p["successes"],
+                     "failures": p["failures"], "identities": p["identities"],
+                     "identities_succeeded": p["identities_succeeded"], "account_names_tried": p["account_names_tried"],
+                     "sessions": len(sessions_of.get(ip, ())), "asns": p["asns"][:4], "locations": p["locations"][:2],
+                     "first": p["first"], "last": p["last"], "verdict": _verdict(sc), "risk_score": sc,
+                     "findings": [x["text"] for x in f if x["severity"] > 0][:4]})
+    rows.sort(key=lambda r: (-r["risk_score"], -r["sign_ins"], r["ip"]))
+    by_target = []
+    for c in target.cidrs:
+        mine = [r for r in rows if r["cidr"] == c]
+        ids = {x.entity for ip in (r["ip"] for r in mine) for x in addr_signins[ip] if x.kind != "probe"}
+        top = max(mine, key=lambda r: r["risk_score"], default=None)
+        by_target.append({"cidr": c, "addresses": len(mine), "sign_ins": sum(r["sign_ins"] for r in mine),
+                          "failures": sum(r["failures"] for r in mine), "identities": len(ids),
+                          "sessions": len({s for r in mine for s in sessions_of.get(r["ip"], ())}),
+                          "verdict": top["verdict"] if top else "benign", "risk_score": top["risk_score"] if top else 0,
+                          "riskiest": top["ip"] if top and top["risk_score"] else None})
+    out["by_target"] = by_target
+    out["addresses_seen"] = len(rows)
+    out["addresses"] = rows[:MAX_ADDRESSES]
+    out["addresses_omitted"] = max(0, len(rows) - MAX_ADDRESSES)
+    out["findings"] = findings(out["profile"], cfg, it="these addresses", this="these addresses")
+    set_score = max(0, min(10, sum(f["severity"] for f in out["findings"])))
+    bad = [r["ip"] for r in rows if r["verdict"] == "likely_malicious"]
+    if bad:
+        out["findings"].append({"severity": 0, "text": f"{len(bad)} of the {len(rows)} addresses seen "
+                                f"{'is' if len(bad) == 1 else 'are'} likely malicious on {'its' if len(bad) == 1 else 'their'} own: "
+                                + ", ".join(bad[:6]) + (f" (+{len(bad) - 6} more)" if len(bad) > 6 else "")})
+    return max(set_score, max((r["risk_score"] for r in rows), default=0))
+
+
+def _row(a: SessionAgg, ip) -> dict:
+    match = ip if callable(ip) else None
+    row = {"session_id": a.session_id, "entity": a.entity, "display": a.display, "kind": a.kind,
+           "start": a.start, "end": a.end, "session_sign_ins": a.events, "from_ip": _ip_part(a, ip),
+           "edges": edge_table(a, limit=25)}
+    if match is not None:
+        ips = sorted({_norm(e.ip) for e in a.edges if match(e.ip)})
+        row["ips"] = ips[:MAX_SESSION_IPS]
+        row["ips_more"] = max(0, len(ips) - MAX_SESSION_IPS)
+    return row

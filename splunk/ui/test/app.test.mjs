@@ -111,3 +111,88 @@ test("graph filters: type, kind, risk, signal, text, failures, time, shared node
   assert.ok(g.edges.every((e) => g.nodes.some((n) => n.key === e.target)));
   assert.equal(buildGraph(run, { scope: "all", filter: { type: "OUTLIER" } }).matched, 3);
 });
+
+// ---- search box and IP scan over ranges (src/app/target.js, src/app/lookup.js, ipScanSpl)
+import { inCidr, normIp, parseTargets, prefilterTerms, splitItems, SEARCH_MIN_PREFIX } from "../src/app/target.js";
+import { checkSearch, lookup, rawSearch } from "../src/app/lookup.js";
+import { ipScanSpl } from "../src/app/engine.js";
+
+test("target grammar: normalised CIDRs, strict errors, at most 16", () => {
+  const t = parseTargets(splitItems("192.0.2.160/30, 192.0.2.140 2001:DB8:0:0:1::1/64,192.0.2.140/32"));
+  assert.deepEqual(t.cidrs, ["192.0.2.140/32", "192.0.2.160/30", "2001:db8:0:0::/64"].map((c) => (c === "2001:db8:0:0::/64" ? "2001:db8::/64" : c)));
+  assert.deepEqual(t.errors, []);
+  const codes = (x, m) => parseTargets([x], m).errors.map((e) => e.code);
+  assert.deepEqual(codes("10.0.0.0/8"), ["too_broad"]);
+  assert.deepEqual(codes("10.0.0.0/8", SEARCH_MIN_PREFIX), []);
+  assert.deepEqual(codes("2001:db8::/32"), ["too_broad"]);
+  assert.deepEqual(codes("::ffff:1.2.3.4"), ["mapped"]);
+  assert.deepEqual(codes("::ffff:102:304"), ["mapped"]);
+  assert.deepEqual(codes("1.2.3.4:443"), ["address"]);
+  assert.deepEqual(codes("01.2.3.4"), ["address"]);
+  assert.deepEqual(codes("example.com"), ["chars"]);
+  assert.deepEqual(codes("1.2.3.4/33"), ["prefix"]);
+  assert.deepEqual(parseTargets([]).errors, [{ item: "", code: "empty" }]);
+  const many = parseTargets(Array.from({ length: 18 }, (_, i) => `198.51.100.${i}`));
+  assert.equal(many.cidrs.length, 16);
+  assert.deepEqual(many.errors, [{ item: "198.51.100.16", code: "too_many" }]);
+  assert.equal(normIp("2001:0DB8:0:0:0:0:0:1"), "2001:db8::1");
+  assert.equal(normIp("1:0:0:2:0:0:3:4"), "1::2:0:0:3:4");
+  const net = parseTargets(["192.0.2.160/30"]).cidrs[0];
+  const parsed = checkSearch(net).net;
+  assert.ok(inCidr(parsed, "192.0.2.163") && !inCidr(parsed, "192.0.2.164") && !inCidr(parsed, "2001:db8::1"));
+});
+
+test("ipScanSpl: one address keeps its search; ranges get a raw-term prefilter and an exact cidrmatch", () => {
+  const one = ipScanSpl("`entraprint_base`", "192.0.2.140", true, '"default"');
+  assert.match(one, /\[search `entraprint_base` "192\.0\.2\.140"\n/);
+  assert.match(one, /entraprintipscan ip=192\.0\.2\.140 compare=t baseline="default"$/);
+  const multi = ipScanSpl("`entraprint_base`", "192.0.2.160/30, 192.0.2.140, 10.1.0.0/16", false, '"default"');
+  assert.match(multi, /^search `entraprint_base` \[search `entraprint_base` \(TERM\(10\.1\.\*\) OR TERM\(192\.0\.2\.\*\)\)\n/);
+  assert.match(multi, /\n  \| where cidrmatch\("10\.1\.0\.0\/16", ip\) OR cidrmatch\("192\.0\.2\.140\/32", ip\) OR cidrmatch\("192\.0\.2\.160\/30", ip\)\n/);
+  assert.match(multi, /entraprintipscan ip="10\.1\.0\.0\/16,192\.0\.2\.140,192\.0\.2\.160\/30" compare=f/);
+  // an IPv6 range has no raw term: no prefilter; the addresses seen replace it
+  const v6 = ipScanSpl("`entraprint_base`", "2001:db8::/48", true, '"default"');
+  assert.match(v6, /^search `entraprint_base` \[search `entraprint_base`\n/);
+  assert.match(v6, /mvjoin\(mvindex\(ip, 0, 999\)/);
+  assert.deepEqual(prefilterTerms(["10.0.0.0/8", "192.0.2.0/24", "192.0.2.7/32"]), { terms: ["TERM(10.*)", "TERM(192.0.2.*)"], complete: true });
+  assert.deepEqual(prefilterTerms(["192.0.2.7/32", "198.51.100.0/24"]), { terms: ['"192.0.2.7"', "TERM(198.51.100.*)"], complete: true });
+  assert.throws(() => prefilterTerms(['1.2.3.4" OR *']), /not a normalised CIDR/);
+  assert.throws(() => ipScanSpl("`entraprint_base`", "10.0.0.0/8, 192.0.2.1", true, '"default"'), /too broad/);
+  // a base search that starts with a pipe filters in the pipeline
+  assert.match(ipScanSpl("| inputlookup x", "192.0.2.0/24", true, '"d"'), /^\| inputlookup x\n\| search \(TERM\(192\.0\.2\.\*\)\)\n.*\n\| where cidrmatch\("192\.0\.2\.0\/24", ip\)/);
+});
+
+test("lookup: the open run by address, range, identity, id and application", () => {
+  const r = (sid, entity, ips, extra = {}) => ({ session_id: sid, entity, display: extra.display || entity, kind: entity.startsWith("sp:") ? "sp" : "user", start: 100, end: 200, types: extra.types || [],
+    analysis: { risk_score: extra.risk ?? 0, verdict: extra.verdict || "benign" }, edges: ips.slice(0, 1).map((ip) => edge(ip, extra.app || "Teams")),
+    lookup: { ips, apps: [extra.app || "Teams"], app_ids: extra.app_ids || [], object_ids: extra.oid ? [extra.oid] : [] } });
+  const run = { results: [
+    r("a@x@1", "a@x", ["192.0.2.140", "198.51.100.7"], { risk: 9, verdict: "likely_malicious", types: ["OUTLIER"], oid: "11111111-2222" }),
+    r("b@x@1", "b@x", ["192.0.2.141"], { risk: 3, verdict: "suspicious" }),
+    r("c@x@1", "c@x", ["203.0.113.9"], { display: "Carol Jones" }),
+    r("sp:9f8e@1", "sp:9f8e-7d6c", ["2001:db8::5"], { app: "Azure Key Vault", app_ids: ["0a1b-2c3d"] }),
+  ] };
+  const ip = lookup(run, "192.0.2.140");
+  assert.equal(ip.kind, "ip");
+  assert.deepEqual(ip.rows.map((x) => x.r.session_id), ["a@x@1"]);
+  assert.deepEqual(ip.neighbours.rows.map((x) => x.r.session_id), ["b@x@1"]);
+  assert.equal(ip.neighbours.cidr, "192.0.2.0/24");
+  const range = lookup(run, "192.0.2.128/25");
+  assert.deepEqual(range.rows.map((x) => x.r.session_id), ["a@x@1", "b@x@1"]);
+  assert.deepEqual(range.addresses.map((a) => a.ip), ["192.0.2.140", "192.0.2.141"]);
+  assert.deepEqual(lookup(run, "2001:DB8:0::5").rows.map((x) => x.r.session_id), ["sp:9f8e@1"]);
+  assert.equal(lookup(run, "2001:db8::5").neighbours.cidr, "2001:db8::/64");
+  assert.deepEqual(lookup(run, "carol").rows[0].why, ["display name"]);
+  assert.deepEqual(lookup(run, "11111111").rows[0].why, ["object id"]);
+  assert.deepEqual(lookup(run, "0a1b").rows[0].why, ["app id"]);
+  assert.deepEqual(lookup(run, "9f8e").rows[0].why.slice(0, 1), ["service principal id"]);
+  assert.deepEqual(lookup(run, "key vault").rows[0].why, ["application"]);
+  assert.match(lookup(run, "10.0.0.0/7").error, /too broad/);
+  assert.match(lookup(run, "1.2.3.999").error, /not an IPv4/);
+  assert.ok(checkSearch("a").message);
+  // raw events in Search: quoted address; range: TERM prefix then cidrmatch; text: the identities
+  assert.equal(rawSearch(ip, "`entraprint_base`").spl, '`entraprint_base` "192.0.2.140"');
+  assert.deepEqual([rawSearch(ip, "x").earliest, rawSearch(ip, "x").latest], [-200, 500]);
+  assert.match(rawSearch(range, "`entraprint_base`").spl, /^`entraprint_base` TERM\(192\.0\.2\.\*\) \| spath .* \| where cidrmatch\("192\.0\.2\.128\/25", ip\)$/);
+  assert.equal(rawSearch(lookup(run, "9f8e"), "search `b`").spl, '`b` ("9f8e-7d6c")');
+});
