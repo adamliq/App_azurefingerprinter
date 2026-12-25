@@ -198,6 +198,14 @@ count) for dashboards and `| spath input=json`.
 
 ![The identity graph filtered to the OUTLIER sessions from one IP, apps hidden](entraprint_graph_filters.png)
 
+![The Threat IPs tab: an IP's drawer with its metrics, known patterns and the time lapse](entraprint_threat_ips.png)
+
+![The Campaigns tab: kill-chain stages per campaign, AuditLogs changes in no campaign, and the campaigns remembered by the baseline](entraprint_campaigns.png)
+
+![The Patterns tab: a known pattern (device-code phishing), its predicates, ATT&CK and catalogue ids, and the session it matched](entraprint_patterns.png)
+
+![The identity graph: presets, Hide / Dim, the filters panel and one campaign's members](entraprint_graph_presets.png)
+
 **Progress.** While Search Splunk, Build baseline, Append, Analyse, Re-score or Auto-tune run,
 the panel at the bottom right (also for an IP scan) shows the engine's own step (reading records, cutting sessions,
 fingerprinting, embedding, nearest neighbours, clusters, tuning, triage, saving), how far it is

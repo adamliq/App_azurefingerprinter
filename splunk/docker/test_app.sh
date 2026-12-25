@@ -60,9 +60,11 @@ if node -e 'require("playwright")' 2>/dev/null; then
   # the page (fortiprint's UI on the engine's commands): build a baseline, detect, open every tab
   PAGE_ENV="$WORK/app-results/page_env.json"
   # a Report JSON written by the CLI from the same demo tenant, for the page's import check
+  # (detect exits 2 when it finds anomalies, so the report file decides, not the exit status)
+  rm -f "$WORK/cli-report.json"
   python3 -m entraprint.cli baseline "$WORK/demo/baseline.jsonl" --state "$WORK/cli-state" >/dev/null \
-    && python3 -m entraprint.cli detect "$WORK/demo/live.jsonl" --state "$WORK/cli-state" --ui-report "$WORK/cli-report.json" >/dev/null \
-    && export UI_REPORT="$WORK/cli-report.json"
+    && { python3 -m entraprint.cli detect "$WORK/demo/live.jsonl" --state "$WORK/cli-state" --ui-report "$WORK/cli-report.json" >/dev/null || true; }
+  [ -s "$WORK/cli-report.json" ] && export UI_REPORT="$WORK/cli-report.json"
   CUT=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["cut"])' "$PAGE_ENV") \
   EXPECT_ANOMALIES=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["anomalies"])' "$PAGE_ENV") \
   OUT="$WORK/app-results/page" node splunk/docker/page.cjs || status=1
