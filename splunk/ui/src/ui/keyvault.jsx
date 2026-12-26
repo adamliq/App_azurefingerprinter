@@ -3,7 +3,7 @@
 // is src/app/keyvault.js; the tab is views/keyvault.jsx.
 import { fmtNum, fmtTime } from "./format.js";
 import { sigLabel } from "./signals.js";
-import { changeLabel, classLabel, kvForIp, kvForScan, kvIndicator, noHistoryIn, NO_HISTORY, opsText, outcomeLabel, sessionKvView } from "../app/keyvault.js";
+import { changeLabel, classLabel, kvNoSignalText, kvForIp, kvForScan, kvIndicator, noHistoryIn, NO_HISTORY, opsText, outcomeLabel, sessionKvView } from "../app/keyvault.js";
 
 const MAX_OBJECTS = 12;
 
@@ -16,7 +16,7 @@ export function KvLine({ r }) {
   if (!k) return null;
   return (
     <div class={`fp-kv-line${k.worst >= 3 ? " hot" : ""}`} data-testid="kv-indicator" title={k.text}>
-      <VaultMark /> KV {fmtNum(k.events)} req{k.activity ? ` +${fmtNum(k.activity)} chg` : ""}{k.signals ? <b> · {k.signals} sig</b> : ""}
+      <VaultMark /> KV {k.signals ? <b>{k.signals} sig · </b> : ""}{fmtNum(k.events)} req{k.activity ? ` +${fmtNum(k.activity)} chg` : ""}
     </div>
   );
 }
@@ -110,7 +110,7 @@ export function KvSection({ doc, onVault }) {
       )}
       {v.signals.length > 0 && <div class="fp-small" style={{ fontWeight: 600, marginTop: "6px" }}>Key Vault signals</div>}
       {v.signals.length > 0 ? <ul class="fp-findings" data-testid="kv-session-signals">{v.signals.map((s, i) => <KvSignal key={i} s={s} />)}</ul>
-        : <p class="fp-small fp-muted">No Key Vault signal: this activity matched the identity's history.</p>}
+        : <p class="fp-small fp-muted" data-testid="kv-no-signal">{kvNoSignalText(noHist)}</p>}
     </section>
   );
 }

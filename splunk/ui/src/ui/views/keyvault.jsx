@@ -9,7 +9,7 @@ import { Chart, themeVars } from "../charts.jsx";
 import { fmtNum, fmtTime } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { VaultMark } from "../keyvault.jsx";
-import { KV_COLLECT, NO_HISTORY, breadth, classLabel, coverageSummary, filterPrincipals, filterVaults, kvBlock, kvTiles, opsList, opsText,
+import { KV_CHART_CLASSES, KV_COLLECT, NO_HISTORY, breadth, classLabel, coverageSummary, filterPrincipals, filterVaults, kvBlock, kvTiles, opsList, opsText,
   outcomeLabel, outcomesList, vaultChanges, vaultFlags, vaultObjects, vaultSessions, vaultTimeline } from "../../app/keyvault.js";
 
 function Tile({ label, value, note, onClick, active, testid }) {
@@ -85,11 +85,13 @@ export function KeyVaultView() {
   const pcols = [
     { key: "entity", label: "Identity", sort: (p) => p.display || p.entity, render: (p) => <span title={p.entity}>{p.display || p.entity}<span class="fp-muted fp-small"> · {p.kind}</span></span> },
     { key: "vaults", label: "Vaults", sort: (p) => Object.keys(p.vaults || {}).length, render: (p) => <span class="fp-small">{Object.keys(p.vaults || {}).join(", ")}</span> },
-    { key: "breadth", label: "Objects vs normal", sort: (p) => breadth(p).ratio ?? breadth(p).burst, render: (p) => { const b = breadth(p); return <span class={`fp-small${b.wide ? " fp-warnnum" : ""}`} data-testid="kv-breadth">{b.text}</span>; } },
+    { key: "breadth", label: "Objects vs normal", sort: (p) => breadth(p, block.history !== false).ratio ?? breadth(p, block.history !== false).burst, render: (p) => { const b = breadth(p, block.history !== false); return <span class={`fp-small${b.wide ? " fp-warnnum" : ""}`} data-testid="kv-breadth">{b.text}</span>; } },
     { key: "ops", label: "By class", sort: (p) => p.events, render: (p) => <span class="fp-small">{opsText(p.ops)}</span> },
     { key: "signals", label: "Key Vault signals", sort: (p) => (p.signals || []).length, render: (p) => <span class="fp-small">{(p.signals || []).map(sigLabel).join(", ") || <span class="fp-muted">–</span>}</span> },
     { key: "worst_verdict", label: "Worst verdict", sort: (p) => p.max_risk ?? -1, render: (p) => (p.worst_verdict ? <><Verdict verdict={p.worst_verdict} /> <span class="fp-small fp-muted">{p.max_risk}</span></> : <span class="fp-muted">normal</span>) },
   ];
+  // Anomalies, all sessions, filtered to Key Vault (focus.anKv presets its Key Vault filter once)
+  const openAn = (k) => { setFocus((f) => ({ ...f, anScope: "all", anKv: k })); setTab("anomalies"); };
   const notes = [...(block.notes || [])];
   if (block.caps && Object.keys(block.caps).length) notes.push(`Capped: ${Object.entries(block.caps).map(([k, n]) => `${fmtNum(n)} ${k}`).join(", ")} not listed.`);
   return (
@@ -107,6 +109,9 @@ export function KeyVaultView() {
         <Tile label="Config changes" value={fmtNum(t.changes)} note={t.logging ? `${fmtNum(t.logging)} logging disabled` : "Azure Activity Log"} />
         <Tile label="Silent vaults" value={fmtNum(t.silent)} note={block.history ? "quiet against the baseline" : "needs baseline history"} onClick={() => setVflag((f) => (f === "silent" ? "" : "silent"))} active={vflag === "silent"} testid="kv-tile-silent" />
       </div>
+      {t.sessions > 0 && <p class="fp-small" data-testid="kv-open-anomalies">Open in Anomalies:{" "}
+        <button class="fp-link" type="button" onClick={() => openAn("activity")}>the {fmtNum(t.sessions)} Key Vault session{t.sessions === 1 ? "" : "s"}</button>
+        {" · "}<button class="fp-link" type="button" onClick={() => openAn("signals")}>those with a Key Vault signal</button></p>}
       {notes.length > 0 && <div class="fp-ips-notes">{notes.map((n) => <div key={n} class="fp-small fp-warntext" data-testid={/no Key Vault history/i.test(n) ? "kv-no-history" : undefined}>{/no Key Vault history/i.test(n) ? NO_HISTORY : n}</div>)}</div>}
       {block.findings?.length > 0 && (
         <Card title={`Run findings (${fmtNum(block.findings.length)})`} sub="What no single session holds: vault silence, logging disabled, unauthenticated probing from addresses that never authenticated, callers outside the approved inventory.">
@@ -128,7 +133,7 @@ export function KeyVaultView() {
           <input class="fp-input" type="search" placeholder="Identity, vault, signal" value={pq} onInput={(e) => setPq(e.target.value)} style={{ flex: "1 1 180px" }} aria-label="Filter principals" />
         </div>
         <div data-testid="kv-principals"><DataTable rows={prows} columns={pcols} rowKey={(p) => p.entity} maxHeight={420}
-          isClickable={(p) => (p.anomalous_sessions || p.sessions || []).length > 0}
+          isClickable={(p) => (p.anomalous_sessions?.length || p.sessions?.length || 0) > 0}
           onRowClick={(p) => openSession((p.anomalous_sessions?.length ? p.anomalous_sessions : p.sessions)[0])} /></div>
       </Card>
       <Card title={`Activity Log changes (${fmtNum((block.changes || []).length)})`} sub="Access policies, role assignments, vault configuration, private endpoints and diagnostic settings, with the session that made them. AuditLogs do not record vault configuration: these come from the Azure Activity Log.">
@@ -182,8 +187,9 @@ function ChangesTable({ rows, onOpen, onVault, testid }) {
   );
 }
 
-const CLASS_COLOR = (t) => ({ read: t.s1, list: t.s3, crypto: t.vault, write: t.s2, backup: t.warning, restore: t.warning, delete: t.critical, purge: t.critical,
-  recover: t.good, meta: t.base, vault: t.host, auth: t.serious, system: t.grid, other: t.axis });
+// one categorical slot per charted class in the stack's fixed order (keyvault.js KV_CHART_CLASSES), never
+// cycled; unauthenticated (401) in the dark neutral and the folded rest in the light one
+const CLASS_COLOR = (t) => ({ ...Object.fromEntries(KV_CHART_CLASSES.slice(0, 8).map((c, i) => [c, t.kv[i]])), auth: t.host, other: t.base });
 
 function timelineChartOption(tl) {
   const t = themeVars();
@@ -222,10 +228,15 @@ function VaultDrawer({ row, block, onClose }) {
   const flags = vaultFlags(block, row);
   const objs = useMemo(() => vaultObjects(run, row.vault), [run, row.vault]);
   const sess = useMemo(() => vaultSessions(run, row.vault), [run, row.vault]);
-  const tl = useMemo(() => vaultTimeline(row), [row]);
+  const tl = useMemo(() => vaultTimeline(row, 336, block.window?.last ?? null), [row, block]);
   const chg = vaultChanges(block, row.vault);
   // callers by display name (the principals' rows), the entity in the title
-  const names = useMemo(() => new Map((block.principals || []).map((p) => [p.entity, p.display || p.entity])), [block]);
+  const names = useMemo(() => {
+    const m = new Map();
+    for (const r of run?.results || []) if (r.entity && r.display) m.set(r.entity, r.display);
+    for (const p of block.principals || []) if (p.display) m.set(p.entity, p.display);
+    return m;
+  }, [block, run]);
   const who = (e) => <span title={e}>{names.get(e) || e}</span>;
   const fs = (block.findings || []).filter((f) => f.vault === row.vault);
   const showGraph = () => { setFocus((f) => ({ ...f, graphFilter: { text: row.vault, keyvault: "activity", showVaults: true }, graphScope: "all" })); setTab("graph"); };
@@ -247,12 +258,13 @@ function VaultDrawer({ row, block, onClose }) {
           <dt>Outcomes</dt><dd>{outcomesList(row.outcomes).map(([o, n]) => `${outcomeLabel(o)} ${fmtNum(n)}`).join(" · ") || "–"}</dd>
           <dt>Clients</dt><dd>{Object.entries(row.clients || {}).map(([c, n]) => `${c} (${fmtNum(n)})`).join(", ") || "–"}</dd>
           {row.silence && <><dt>Silence</dt><dd class="fp-warntext" data-testid="kv-vault-silence">No request for {(row.silence.gap_s / 3600).toFixed(1)} h since {fmtTime(row.silence.since)}; the baseline expected about {fmtNum(row.silence.expected)}
-            {row.silence.callers_still_signing_in?.length ? `, while ${row.silence.callers_still_signing_in.join(", ")} kept signing in` : ""}{row.silence.logging_changes ? `, after ${row.silence.logging_changes} diagnostic setting change${row.silence.logging_changes === 1 ? "" : "s"}` : ""}.</dd></>}
+            {row.silence.callers_still_signing_in?.length ? `, while ${row.silence.callers_still_signing_in.map((e) => names.get(e) || e).join(", ")} kept signing in` : ""}{row.silence.logging_changes ? `, after ${row.silence.logging_changes} diagnostic setting change${row.silence.logging_changes === 1 ? "" : "s"}` : ""}.</dd></>}
         </dl>
         {fs.length > 0 && <ul class="fp-findings">{fs.map((f, i) => <li key={i} class={`sev-${f.severity}`}><KvFindingBody f={f} onVault={() => {}} /></li>)}</ul>}
         <h3>Requests per hour, by class</h3>
         {tl.hours.length ? <Chart option={timelineChartOption(tl)} height={170} label={`Requests per hour to ${row.vault} by class: ${tl.classes.map((c) => `${classLabel(c)} ${tl.series[c].reduce((a, b) => a + b, 0)}`).join(", ")}`} />
           : <p class="fp-small fp-muted">No timeline in this run's block{row.events ? " (made by an older engine)" : ""}.</p>}
+        {tl.hours.length > 0 && (tl.dropped > 0 || row.timeline_dropped > 0) && <p class="fp-small fp-muted" data-testid="kv-timeline-dropped">The last {fmtNum(tl.hours.length)} hours are drawn; {fmtNum(tl.dropped + (row.timeline_dropped || 0))} earlier request{tl.dropped + (row.timeline_dropped || 0) === 1 ? " is" : "s are"} left out.</p>}
         <h3>Callers ({fmtNum(row.callers)}{row.baseline_callers ? `; ${fmtNum(row.baseline_callers)} in the baseline` : ""})</h3>
         <table class="fp-table fp-small" data-testid="kv-vault-callers">
           <thead><tr><th>Caller</th><th class="num">Requests</th></tr></thead>

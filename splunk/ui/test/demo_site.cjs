@@ -868,7 +868,27 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.waitForSelector("[data-testid=kv-vault-silence]");
     check("Key Vault: a silent vault's drawer explains the silence and its logging change", /silent|No request for/.test(await page.textContent("[data-testid=kv-vault-silence]"))
       && (await page.locator("[data-testid=kv-vault-changes] tbody tr").count()) >= 1);
+    check("Key Vault: the silence names the callers still signing in by display name", !/kept signing in/.test(await page.textContent("[data-testid=kv-vault-silence]"))
+      || !/(sp|mi|kvcaller):[0-9a-f-]{8}/.test(await page.textContent("[data-testid=kv-vault-silence]")), await page.textContent("[data-testid=kv-vault-silence]"));
     await page.keyboard.press("Escape");
+    // a principal with no anomalous session still opens its (normal) session
+    const calm = kvb.principals.find((p) => !(p.anomalous_sessions || []).length && (p.sessions || []).length);
+    if (calm) {
+      const row = page.locator("[data-testid=kv-principals] tbody tr", { hasText: calm.display || calm.entity }).first();
+      check("Key Vault: a principal without an anomalous session is clickable", /clickable/.test(await row.getAttribute("class") || ""), calm.display);
+      await row.click();
+      await page.waitForFunction((sid) => (document.querySelector("[data-testid=session-keyvault]")?.closest("aside, .fp-card, section")?.textContent || "").length > 0 && location.hash.startsWith("#anomalies"), calm.sessions[0], { timeout: 10000 }).catch(() => {});
+      check("Key Vault: clicking it opens its session on Anomalies", /^#anomalies/.test(await page.evaluate(() => location.hash)) && (await page.locator("[data-testid=session-keyvault]").count()) === 1);
+      await tab("Key Vault");
+    }
+    // the tab's link to Anomalies presets the Key Vault filter
+    await page.locator("[data-testid=kv-open-anomalies] .fp-link").first().click();
+    await page.waitForSelector("[data-testid=kv-filter]");
+    check("Key Vault: the tab's link opens all sessions on Anomalies filtered to Key Vault activity", (await page.inputValue("[data-testid=kv-filter]")) === "activity"
+      && (await page.locator("main .fp-grid.split .fp-table").first().locator("tbody tr.clickable").count()) === kvb.totals.kv_sessions, `${await page.locator("main .fp-grid.split .fp-table").first().locator("tbody tr.clickable").count()} rows`);
+    await page.selectOption("[data-testid=kv-filter]", "");
+    await page.locator(".fp-seg button", { hasText: "Anomalies" }).first().click();
+    await tab("Key Vault");
 
     // Anomalies: the Key Vault filter and the compact indicator (the table still fits its card)
     await tab("Anomalies");
@@ -1070,6 +1090,13 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       const nohist = JSON.parse(JSON.stringify(doc));
       nohist.run.blocks.keyvault.history = false;
       nohist.run.blocks.keyvault.notes = ["the baseline has no Key Vault history: rebuild it with the Key Vault records (no vault silence, and no novelty in the sessions' signals)"];
+      // as the engine writes it: no baseline breadth for anyone, and the sessions carry the note
+      for (const p of nohist.run.blocks.keyvault.principals) p.baseline = null;
+      const nhNote = "the baseline has no Key Vault history: rebuild it";
+      for (const r of nohist.run.results) if (r.features?.keyvault) r.features.keyvault.notes = [nhNote];
+      // one anomalous Key Vault session without a Key Vault signal: its panel must not claim it matched a history
+      const quiet = nohist.run.results.find((r) => r.features?.keyvault && r.analysis);
+      if (quiet) quiet.signals = (quiet.signals || []).filter((x) => !String(x.kind || "").startsWith("kv_"));
       const nhFile = path.join(OUT, "nohist-report-kv.json");
       fs.writeFileSync(nhFile, JSON.stringify(nohist));
       await tab("Data & baseline");
@@ -1078,6 +1105,19 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await tab("Key Vault");
       await page.waitForSelector("[data-testid=kv-view]");
       check("a baseline without Key Vault history: the tab says to rebuild it", /rebuild it/.test(await page.textContent("[data-testid=kv-no-history]")));
+      const brs = await page.$$eval("[data-testid=kv-breadth]", (xs) => xs.map((x) => x.textContent));
+      check("a baseline without Key Vault history: no principal is called new to Key Vault or marked wide", brs.length > 0 && brs.every((t) => /no Key Vault history/.test(t) && !/new to Key Vault/.test(t))
+        && !(await page.locator("[data-testid=kv-principals] .fp-warnnum[data-testid=kv-breadth]").count()), brs.slice(0, 3).join(" | "));
+      if (quiet) {
+        const qrow = nohist.run.blocks.keyvault.principals.find((p) => (p.anomalous_sessions || []).includes(quiet.session_id) && p.anomalous_sessions[0] === quiet.session_id);
+        if (qrow) {
+          await page.locator("[data-testid=kv-principals] tbody tr", { hasText: qrow.display || qrow.entity }).first().click();
+          await page.waitForSelector("[data-testid=kv-no-signal]", { timeout: 10000 }).catch(() => {});
+          const ns = (await page.locator("[data-testid=kv-no-signal]").count()) ? await page.textContent("[data-testid=kv-no-signal]") : "";
+          check("a baseline without Key Vault history: a session without a Key Vault signal says novelty is off", /novelty is off/.test(ns) && !/matched the identity/.test(ns), ns);
+          await tab("Key Vault");
+        }
+      }
       await tab("Data & baseline");
     }
 

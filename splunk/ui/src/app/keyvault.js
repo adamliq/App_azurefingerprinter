@@ -49,6 +49,10 @@ export function kvFilterMatch(r, mode) {
 
 /** The Notes of a session's features (keyvault.features): the old-baseline note among them. */
 export const sessionKvNotes = (r) => r?.features?.keyvault?.notes || [];
+/** The session panel's line for a Key Vault session without a Key Vault signal (noHist: the baseline has no Key Vault history). */
+export const kvNoSignalText = (noHist) => (noHist
+  ? "No Key Vault signal, but novelty is off until the baseline has Key Vault history: only the history-free checks (bulk reads, sequences, denials, destructive and configuration changes) ran."
+  : "No Key Vault signal: this activity matched the identity's history.");
 export const noHistoryIn = (notes) => (notes || []).some((n) => /no Key Vault history/i.test(n));
 
 /**
@@ -152,38 +156,59 @@ export function vaultObjects(run, vault) {
   return { rows, more };
 }
 
+/** The classes the vault timeline draws, in stack order: the rest (recover, metadata, vault config, system, other) fold into "other". */
+export const KV_CHART_CLASSES = ["read", "list", "crypto", "write", "backup", "restore", "delete", "purge", "auth", "other"];
+const CHART = new Set(KV_CHART_CLASSES);
+const chartClass = (c) => (CHART.has(c) ? c : "other");
+
 /**
  * A vault's timeline by operation class: the block's hourly counts ([[epoch hour, {class: n}]]) with the
- * empty hours filled in. -> {hours: [epoch s], classes: [class], series: {class: [n]}} (empty: hours = []).
+ * empty hours filled in, anchored at the end: the axis runs to the run's end (end, epoch s, e.g.
+ * block.window.last) so a vault that fell silent shows its empty hours, and only the last maxHours hours are
+ * drawn (the same cap as kvreport.TIMELINE_HOURS_MAX, which keeps the newest hours).
+ * -> {hours: [epoch s], classes: [class], series: {class: [n]}, dropped: requests left out} (empty: hours = []).
  */
-export function vaultTimeline(row, maxHours = 336) {
+export function vaultTimeline(row, maxHours = 336, end = null) {
   const tl = row?.timeline || [];
-  if (!tl.length) return { hours: [], classes: [], series: {} };
-  const lo = tl[0][0], hi = Math.min(tl[tl.length - 1][0], lo + maxHours - 1);
-  const classes = [...new Set(tl.flatMap(([, c]) => Object.keys(c)))].sort((a, b) => (ORDER.get(a) ?? 99) - (ORDER.get(b) ?? 99));
+  if (!tl.length) return { hours: [], classes: [], series: {}, dropped: 0 };
+  const last = tl[tl.length - 1][0];
+  const endH = Number.isFinite(end) ? Math.floor(end / 3600) : last;
+  const hi = Math.max(last, endH);
+  const lo = Math.max(tl[0][0], hi - maxHours + 1);
+  const present = new Set(tl.flatMap(([, c]) => Object.keys(c).map(chartClass)));
+  const classes = KV_CHART_CLASSES.filter((c) => present.has(c));
   const hours = [];
   for (let h = lo; h <= hi; h++) hours.push(h * 3600);
   const series = Object.fromEntries(classes.map((c) => [c, new Array(hours.length).fill(0)]));
+  let dropped = 0;
   for (const [h, c] of tl) {
-    if (h > hi) continue;
-    for (const [k, n] of Object.entries(c)) series[k][h - lo] += n;
+    for (const [k, n] of Object.entries(c)) {
+      if (h < lo) dropped += n;
+      else series[chartClass(k)][h - lo] += n;
+    }
   }
-  return { hours, classes, series };
+  return { hours, classes, series, dropped };
 }
 
 /** The block's Activity Log changes on a vault (or on a parent scope naming it), newest first. */
 export const vaultChanges = (block, vault) => (block?.changes || []).filter((c) => c.vault === vault).sort((a, b) => b.ts - a.ts);
 
-/** An identity's breadth against its normal: {objects, burst, usual, ratio, text}; usual is null without history. */
-export function breadth(p) {
-  const usual = p?.baseline ? p.baseline.breadth : null;
+/**
+ * An identity's breadth against its normal: {objects, burst, usual, ratio, text, wide}; usual is null without
+ * history. history false (the baseline has no Key Vault history) says so instead of "new to Key Vault" and never
+ * marks the breadth as wide: the engine holds novelty back then, and so does the page.
+ */
+export function breadth(p, history = true) {
+  const usual = history && p?.baseline ? p.baseline.breadth : null;
   const burst = p?.read_burst ?? 0;
   const objects = p?.objects ?? null;
   const ratio = usual ? burst / usual : null;
   let text = objects === null ? "–" : `${objects} object${objects === 1 ? "" : "s"}`;
   if (burst || usual !== null) text += ` · burst ${burst}`;
-  text += usual === null ? (p?.baseline === undefined ? "" : " · new to Key Vault") : ` (usual ${usual})`;
-  return { objects, burst, usual, ratio, text, wide: usual !== null ? burst > Math.max(usual * 1.5, usual + 2) : burst >= 10 };
+  if (!history) text += " · no Key Vault history";
+  else text += usual === null ? (p?.baseline === undefined ? "" : " · new to Key Vault") : ` (usual ${usual})`;
+  const wide = !history ? false : usual !== null ? burst > Math.max(usual * 1.5, usual + 2) : burst >= 10;
+  return { objects, burst, usual, ratio, text, wide };
 }
 
 /** Principal rows by filter: q (identity, display, vault, signal), flagged: only those with an anomalous session. */

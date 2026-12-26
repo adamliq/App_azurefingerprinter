@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { breadth, coverageSummary, filterPrincipals, filterVaults, findVaults, hasKv, hasKvSignals, kvFilterMatch, kvForIp, kvForScan, kvIndicator,
-  kvTiles, noHistoryIn, opsList, outcomesList, sessionKvView, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, vaultChanges } from "../src/app/keyvault.js";
+  kvNoSignalText, kvTiles, noHistoryIn, opsList, outcomesList, sessionKvView, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, vaultChanges } from "../src/app/keyvault.js";
 import { buildGraph, columnsLayout, filterCounts, filterSessions, graphMatch, linkRows, nodeRows, NO_FILTER, presetActive, applyPreset, structFilter, scopeSessions } from "../src/app/graph.js";
 import { checkSearch, lookup } from "../src/app/lookup.js";
 
@@ -100,6 +100,14 @@ test("Key Vault: vault flags and filters; principal breadth against the baseline
   assert.ok(b.wide);
   assert.equal(breadth(block.principals[1]).text, "2 objects · burst 1 · new to Key Vault");
   assert.ok(!breadth(block.principals[1]).wide);
+  // a baseline without Key Vault history (the engine sets every baseline to null): no "new to Key Vault", never wide
+  const nh = breadth({ ...block.principals[0], baseline: null }, false);
+  assert.equal(nh.text, "25 objects · burst 25 · no Key Vault history");
+  assert.ok(!nh.wide && nh.usual === null);
+  assert.ok(!/new to Key Vault/.test(breadth({ ...block.principals[1], baseline: null }, false).text));
+  assert.match(kvNoSignalText(true), /novelty is off/);
+  assert.doesNotMatch(kvNoSignalText(true), /matched the identity's history/);
+  assert.match(kvNoSignalText(false), /matched the identity's history/);
   assert.deepEqual(filterPrincipals(block, { flagged: true }).map((p) => p.entity), ["jane@c"]);
   assert.deepEqual(filterPrincipals(block, { q: "kv-app" }).map((p) => p.entity), ["sp:app"]);
   assert.deepEqual(filterPrincipals(block, { q: "bulk" }).map((p) => p.entity), ["jane@c"]);
@@ -115,6 +123,20 @@ test("Key Vault: a vault's sessions, objects, timeline and changes", () => {
   assert.deepEqual(tl.classes, ["read", "list", "delete"]); // the engine's class order
   assert.deepEqual(tl.series.read, [6, 0, 5]);
   assert.deepEqual(vaultTimeline(block.vaults[0]).hours, []);
+  // the axis runs to the run's end, so a silent vault's empty hours show
+  const end = vaultTimeline(block.vaults[1], 336, 499242 * 3600 + 1800);
+  assert.equal(end.hours.length, 6);
+  assert.deepEqual(end.series.read, [6, 0, 5, 0, 0, 0]);
+  // longer than the cap: the newest hours stay (a burst on the last day), the dropped requests are counted
+  const day = 24, h0 = 470000;
+  const long = { timeline: [...Array.from({ length: 60 }, (_, d) => [h0 + d * day, { read: 1 }]), [h0 + 60 * day, { read: 500, recover: 2, auth: 3 }]] };
+  const lt = vaultTimeline(long, 336);
+  assert.equal(lt.hours.length, 336);
+  assert.equal(lt.hours[lt.hours.length - 1], (h0 + 60 * day) * 3600);
+  assert.equal(lt.series.read[lt.hours.length - 1], 500);
+  assert.equal(lt.series.read.reduce((a, b) => a + b, 0) + lt.dropped, 560);
+  assert.deepEqual(lt.classes, ["read", "auth", "other"]); // recover folds into other
+  assert.equal(lt.series.other[lt.hours.length - 1], 2);
   assert.deepEqual(vaultChanges(block, "kv-finance").map((c) => c.kind), ["access_policy"]);
 });
 

@@ -2191,18 +2191,28 @@ session section, an IP's Key Vault calls, the IP scan line).
 * **Small engine additions, for the page only.** kvreport adds `coverage` (the 31 catalogue rows
   from `catalogue.KV_TITLES` / `KV_COVERAGE`, the signal kinds behind each and how many of the
   run's sessions and findings hit it: one table, not a copy in JavaScript), each vault's
-  `timeline` (`[[epoch hour, {class: n}]]`, at most 336 hours, counted in `caps.timeline`) and
+  `timeline` (`[[epoch hour, {class: n}]]`, the newest 336 distinct hours: an hour past the cap
+  drops the oldest one, its requests counted in the row's `timeline_dropped` and `caps.timeline`,
+  because an attack or a silence shows at the end of a run) and
   each principal's `objects`, `read_burst` and `baseline` (`breadth`, `objects`, `vaults`,
   `sessions` of its Key Vault profile, or null). None changes a session, a signal or a verdict.
   A block without them (an older report) still renders: the coverage card and the timeline say so.
 * **Breadth against the normal**: "25 objects · burst 25 (usual 3)" is the run's distinct objects,
   the largest number of distinct secrets read within `kv_bulk_window`, and the identity's largest
-  burst in the baseline; "new to Key Vault" when the baseline has no Key Vault profile for it.
+  burst in the baseline; "new to Key Vault" when the baseline has Key Vault history but no profile
+  for it. With `history: false` the engine gives every principal `baseline: null` and holds novelty
+  back, so the page does too: `breadth(p, block.history)` says "no Key Vault history" and never
+  marks the breadth as wide. A Key Vault session without a Key Vault signal says "matched the
+  identity's history" only when there is one; under the old-baseline note it says novelty is off.
+  Principals without an anomalous session are clickable too (their first session opens).
 * **Indicator without a column.** The engine already adds the `KEYVAULT` type (a purple square in
   the Type badge). The Top signal cell gets one more line, `KV 26 req · 3 sig` (truncated at
   128 px, the request, change and signal texts in its title), as the pattern line does: a column
-  pushed the table out of its card at 1024 px. The Anomalies filter (*with Key Vault activity* /
-  *with Key Vault signals*) appears only when the run has the block.
+  pushed the table out of its card at 1024 px. The signal count comes first (`KV 3 sig · 7 req
+  +2 chg`), so the truncation never hides it. The Anomalies filter (*with Key Vault activity* /
+  *with Key Vault signals*) and a `KEYVAULT` option in the Type buttons appear only when the run
+  has the block. The tab's "Open in Anomalies" links set `focus.anKv` (and the all-sessions
+  scope), which presets that filter once; the filter itself is local state, not in the URL.
 * **Session panel order**: triage, class, known patterns, CISA, **Key Vault**, then campaign and
   ES context. Key Vault is the session's own activity (as patterns and CISA are judgments of it);
   campaign and ES context are context from outside it. The section lists classes and outcomes,
@@ -2228,6 +2238,13 @@ session section, an IP's Key Vault calls, the IP scan line).
   and a lookup index's `vaults` should lookup.py add one) and lists the block's vaults the query
   names (`findVaults`: by name, subscription or resource group; for an address or range, the
   vaults called from it). A row opens the vault drawer (`openVault`, `focus.kvVault`).
+* **Timeline**: requests per hour by class, stacked, one validated categorical slot per class in
+  a fixed order (read, list, crypto, write, backup, restore, delete, purge: `--kv-1`..`--kv-8`,
+  light and dark, checked with the dataviz palette validator), unauthenticated (401) in the dark
+  neutral and recover, metadata, vault config and system folded into a light-neutral *other* (the
+  drawer's *By class* line lists them all). The axis runs to the end of the run (`block.window.last`),
+  so a silent vault's empty hours show, and keeps the last 336 hours like the engine; what was
+  left out is said under the chart.
 * **Empty states**: no block (an old report, or no Key Vault records and no Key Vault history):
   "No Key Vault records in this run" with what to collect (AuditEvent diagnostic logs and the
   Activity Log to the Event Hub). A block with `history: false`: the rebuild note, on the tab and

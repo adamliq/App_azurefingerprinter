@@ -108,7 +108,7 @@ export function AnomaliesView() {
             </>}>
         <div class="fp-row" style={{ marginBottom: "10px" }}>
           <Seg value={scope} options={[["anomalies", "Anomalies"], ["all", "All sessions"]]} onChange={setScope} />
-          <Seg value={type} options={[["all", "Any type"], ["OUTLIER", "OUTLIER"], ["CLUSTER", "CLUSTER"], ["CISA", "CISA"]]} onChange={setType} />
+          <Seg value={type} options={[["all", "Any type"], ["OUTLIER", "OUTLIER"], ["CLUSTER", "CLUSTER"], ["CISA", "CISA"], ...(run.x?.keyvault ? [["KEYVAULT", "KEYVAULT"]] : [])]} onChange={setType} />
           <label class="fp-check">CISA <select class="fp-input" value={cisa} onChange={(e) => setCisa(e.target.value)} aria-label="CISA indicators">
             <option value="any">any</option><option value="hit">any hit</option><option value="strong">strong</option><option value="medium">medium</option><option value="weak">weak (context)</option>
           </select></label>

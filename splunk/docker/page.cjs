@@ -510,6 +510,11 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
       const nv = await page.locator("[data-testid=kv-vaults] tbody tr").count();
       check("Key Vault tab: tiles, vaults, principals and coverage", kt.includes("Vaults seen") && kt.includes("Silent vaults") && nv >= 1
         && (await page.locator("[data-testid=kv-coverage] tbody tr").count()) >= 1, `${kt.length} tiles, ${nv} vaults`);
+      // without Key Vault history in the baseline no principal may be called new to Key Vault
+      if (await page.locator(".fp-kv-view [data-testid=kv-no-history]").count()) {
+        const brs = await page.$$eval("[data-testid=kv-breadth]", (xs) => xs.map((x) => x.textContent));
+        check("Key Vault tab: no history, no novelty in the principals' breadth", brs.every((t) => !/new to Key Vault/.test(t)), brs.slice(0, 3).join(" | "));
+      }
       await page.locator("[data-testid=kv-vaults] tbody tr").first().click();
       await page.waitForSelector("[data-testid=kv-vault-drawer]", { timeout: 10000 });
       check("Key Vault tab: the vault drawer opens", (await page.locator("[data-testid=kv-vault-drawer] [data-testid=kv-vault-callers]").count()) === 1);

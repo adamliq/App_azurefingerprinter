@@ -104,7 +104,8 @@ def build(report: dict, ctx) -> dict | None:
             vaults[name] = {"vault": name, "subscription": sub, "resource_group": rg, "events": 0, "activity": 0,
                             "system": 0, "unauthenticated": 0, "ops": Counter(), "outcomes": Counter(),
                             "callers": Counter(), "clients": Counter(), "first": None, "last": None,
-                            "anomalous_sessions": [], "changes": [], "silence": None, "hours": defaultdict(Counter)}
+                            "anomalous_sessions": [], "changes": [], "silence": None, "hours": defaultdict(Counter),
+                            "timeline_dropped": 0}
         r = vaults[name]
         r["subscription"] = r["subscription"] or sub
         r["resource_group"] = r["resource_group"] or rg
@@ -137,10 +138,12 @@ def build(report: dict, ctx) -> dict | None:
             r["events"] += 1
             r["ops"][e.cls] += 1
             r["outcomes"][e.outcome] += 1
-            if len(r["hours"]) < TIMELINE_HOURS_MAX or int(e.ts // 3600) in r["hours"]:
-                r["hours"][int(e.ts // 3600)][e.cls] += 1
-            else:
-                caps["timeline"] += 1
+            # the newest TIMELINE_HOURS_MAX hours (an attack or a silence shows at the end): events come in time
+            # order (engine.py sorts them), so an hour past the cap drops the oldest hour, counted per vault
+            n = timeline_add(r["hours"], e.ts, e.cls)
+            if n:
+                r["timeline_dropped"] += n
+                caps["timeline"] += n
             r["first"] = e.ts if r["first"] is None else min(r["first"], e.ts)
             r["last"] = e.ts if r["last"] is None else max(r["last"], e.ts)
             if e.client:
@@ -316,6 +319,7 @@ def build(report: dict, ctx) -> dict | None:
                       "clients": dict(r["clients"].most_common(LIST_CAP)),
                       "changes": r["changes"][:20],
                       "timeline": [[h, dict(c)] for h, c in sorted(r["hours"].items())],
+                      "timeline_dropped": r["timeline_dropped"],
                       "baseline_callers": len(store.vaults[r["vault"]]["callers"]) if hist and r["vault"] in store.vaults else 0,
                       "new_vault": bool(hist and r["vault"] not in store.vaults)})
     prows = []
@@ -348,6 +352,19 @@ def build(report: dict, ctx) -> dict | None:
     }
 
 
+def timeline_add(hours: dict, ts: float, cls: str, cap: int = TIMELINE_HOURS_MAX) -> int:
+    """Count one request in hours ({epoch hour: Counter(class)}), keeping the newest ``cap`` hours: a new hour
+    past the cap drops the oldest one. Returns how many requests that dropped (0 mostly)."""
+    h = int(ts // 3600)
+    dropped = 0
+    if h not in hours:
+        while hours and len(hours) >= cap:
+            dropped += sum(hours.pop(min(hours)).values())
+        hours[h] = Counter()
+    hours[h][cls] += 1
+    return dropped
+
+
 def coverage_rows(report: dict, findings: list) -> list[dict]:
     """The catalogue's Key Vault rows (catalogue.KV_TITLES, KV_COVERAGE) for the page's coverage card, each
     with the signal kinds that cover it and how many of the run's sessions and findings carry one."""
@@ -358,12 +375,11 @@ def coverage_rows(report: dict, findings: list) -> list[dict]:
             kinds[i].append(k)
     hits: Counter = Counter()
     for r in report.get("results") or report.get("anomalies") or []:
-        for k in {s["kind"] for s in r.get("signals", []) if isinstance(s, dict) and s.get("kind", "").startswith("kv_")}:
-            for i in KV_SIGNAL_IDS.get(k, ()):
-                hits[i] += 1
+        # one hit per session and catalogue row, however many of its kinds map to the row
+        hits.update({i for s in r.get("signals", []) if isinstance(s, dict) and s.get("kind", "").startswith("kv_")
+                     for i in KV_SIGNAL_IDS.get(s["kind"], ())})
     for f in findings:
-        for i in f.get("catalogue", ()):
-            hits[i] += 1
+        hits.update(set(f.get("catalogue", ())))
     return [{"id": i, "title": t, "priority": prio, "status": KV_COVERAGE[i][0], "how": KV_COVERAGE[i][1],
              "signals": sorted(kinds.get(i, [])), "hits": hits.get(i, 0)} for i, (t, prio) in KV_TITLES.items()]
 

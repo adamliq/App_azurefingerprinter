@@ -743,3 +743,31 @@ def test_keyvault_block_for_the_page(tenant):
     p = {x["display"]: x for x in b["principals"]}
     assert p["Jane Citizen"]["objects"] == 25 and p["Jane Citizen"]["read_burst"] == 25
     assert p["mi-app-web"]["baseline"]["breadth"] >= 1 and p["mi-app-web"]["baseline"]["sessions"] >= 1
+
+
+def test_keyvault_timeline_keeps_the_newest_hours():
+    # 60 days of one read a day, then a 500-read burst on the last day: the drawer must show the end
+    from collections import Counter
+    from entraprint.kvreport import timeline_add
+    hours: dict = {}
+    t0 = 1_700_000_000
+    dropped = 0
+    for d in range(60):
+        dropped += timeline_add(hours, t0 + d * 86400, "read", cap=10)
+    for i in range(500):
+        dropped += timeline_add(hours, t0 + 60 * 86400 + i, "read", cap=10)
+    assert len(hours) == 10 and dropped == 51
+    assert max(hours) == int((t0 + 60 * 86400) // 3600) and hours[max(hours)] == Counter(read=500)
+    assert sum(sum(c.values()) for c in hours.values()) + dropped == 560
+
+
+def test_keyvault_coverage_hits_once_per_session_and_row():
+    from entraprint.catalogue import KV_SIGNAL_IDS
+    from entraprint.kvreport import coverage_rows
+    # two kinds of one session that map to the same row count once
+    shared = next((i, [k for k, ids in KV_SIGNAL_IDS.items() if i in ids]) for i in {i for ids in KV_SIGNAL_IDS.values() for i in ids}
+                  if sum(1 for ids in KV_SIGNAL_IDS.values() if i in ids) >= 2)
+    row, kinds = shared
+    rep = {"results": [{"signals": [{"kind": k} for k in kinds]}]}
+    cov = {r["id"]: r for r in coverage_rows(rep, [{"catalogue": [row, row]}])}
+    assert cov[row]["hits"] == 2
