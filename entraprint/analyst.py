@@ -199,6 +199,7 @@ _TECHNIQUES = {
     "st_coverage_growth": "T1530 Data from Cloud Storage",
     "st_cred_new_network": "T1550.001 Use Alternate Authentication Material: Application Access Token",
     "st_cred_spread": "T1550.001 Use Alternate Authentication Material: Application Access Token",
+    "st_new_sas": "T1550.001 Use Alternate Authentication Material: Application Access Token",
     "st_new_client": "T1530 Data from Cloud Storage",
     "st_anonymous": "T1530 Data from Cloud Storage",
     "st_blob_hunting": "T1619 Cloud Storage Object Discovery",
@@ -558,7 +559,7 @@ def _st_actions(kinds: set[str], a: dict) -> list[str]:
         acts.append(f"Treat the data read from {accts} as exposed: list the containers and objects (the session's "
                     "storage samples and containers) and their owners, and check the destinations of any copies or "
                     "replication policies")
-    if cred or kinds & {"st_cred_new_network", "st_cred_spread", "st_key_listed_then_used", "st_list_keys"}:
+    if cred or kinds & {"st_cred_new_network", "st_cred_spread", "st_new_sas", "st_key_listed_then_used", "st_list_keys"}:
         acts.append(f"Rotate the account keys of {accts} (regenerate key1 and key2 in turn) and revoke SAS tokens "
                     "(rotate the key that signed them, or delete the stored access policy; for a user delegation "
                     "SAS revoke the delegation keys); then disable Shared Key authorization where workloads allow")

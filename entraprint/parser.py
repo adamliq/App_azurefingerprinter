@@ -1844,7 +1844,8 @@ class StEvent:
     ip: str = ""           # callerIpAddress without its port
     auth: str = ""         # normalised identity.type: oauth | sas | accountkey | anonymous | kerberos | ...
     key: str = ""          # account key slot ("key1" / "key2") from identity.tokenHash
-    token: str = ""        # first 8 hex characters of the SAS signature hash (else of the key hash)
+    token: str = ""        # first 8 hex characters of the signing key's hash (account key, key-signed SAS)
+    sas: str = ""          # first 8 hex characters of the SAS signature hash (one per SAS issued)
     oid: str = ""          # OAuth requester.objectId (activity: the caller's object id claim)
     upn: str = ""
     appid: str = ""
@@ -1915,6 +1916,49 @@ def st_auth(t) -> str:
     if a in ("kerberos", "delegationsas", "localuser"):
         return a
     return a[:20] or "other"
+
+
+def st_ip(v) -> str:
+    """callerIpAddress without its port: "a.b.c.d:port", "[v6]:port", a bare v4 or v6 address; an
+    IPv4-mapped IPv6 address ("::ffff:a.b.c.d") becomes its IPv4 address. Anything unparsable is kept
+    as given (without a port when one is obvious)."""
+    ip = _str(v).strip()
+    if ip.startswith("["):   # [v6]:port
+        ip = ip[1:].split("]", 1)[0]
+    elif ip.count(":") == 1:   # v4:port
+        ip = ip.split(":", 1)[0]
+    if ":" in ip:
+        try:
+            a = ipaddress.ip_address(ip.split("%", 1)[0])
+        except ValueError:
+            # "2001:db8::1:443": an unbracketed v6 address with a port cannot be split reliably; a v4-mapped
+            # one with a port ("::ffff:1.2.3.4:443") can
+            m = re.match(r"^(.*?)(?::\d{1,5})?$", ip)
+            try:
+                a = ipaddress.ip_address(m.group(1)) if m else None
+            except ValueError:
+                a = None
+            if a is None:
+                return ip
+        if a.version == 6 and a.ipv4_mapped is not None:
+            return str(a.ipv4_mapped)
+        return str(a)
+    return ip
+
+
+def _st_status(code) -> int:
+    """statusCode as an int: 403, "403", 403.0, " 403 "; 0 for "Unknown" (SMB) or anything else."""
+    if isinstance(code, bool):
+        return 0
+    if isinstance(code, int):
+        return code
+    if isinstance(code, float):
+        return int(code) if code == code and abs(code) < 1e6 else 0
+    t = _str(code).strip()
+    try:
+        return int(t) if t.lstrip("-").isdigit() else int(float(t)) if t and abs(float(t)) < 1e6 else 0
+    except ValueError:
+        return 0
 
 
 def st_outcome(status: int, text: str, metric: str) -> str:
@@ -2024,28 +2068,23 @@ def record_to_st(rec: dict, stats: dict | None = None, categories=None, services
     op = _str(R.get("operationname"))
     from .storage import op_class
     cls = op_class(op)
-    code = R.get("statuscode")
-    status = _int(code) if str(code).strip().lstrip("-").isdigit() else 0
+    status = _st_status(R.get("statuscode"))
     text = _str(R.get("statustext"))
     metric = _str(P.get("metricresponsetype")) or _str(IP.get("metricresponsetype"))
     outcome = st_outcome(status, text, metric)
     okey = _str(P.get("objectkey")) or _str(IP.get("objectkey"))
     cont, obj = _st_object(okey, acct)
-    ip = _str(R.get("calleripaddress"))
-    if ip.startswith("["):   # [v6]:port
-        ip = ip[1:].split("]", 1)[0]
-    elif ip.count(":") == 1:   # v4:port
-        ip = ip.split(":", 1)[0]
+    ip = st_ip(R.get("calleripaddress"))
     auth = st_auth(I.get("type"))
     th = _str(I.get("tokenhash"))
-    key = token = ""
+    key = token = sas = ""
     if th and auth != "oauth":
         k = _ST_TOKEN_KEY.search(th)
         s = _ST_TOKEN_SAS.search(th)
-        if k:
+        if k:   # the signing key (an account key, or the key a service / account SAS is signed with)
             key, token = f"key{k.group(1)}", k.group(2)[:8].lower()
-        if s:
-            token = s.group(1)[:8].lower()
+        if s:   # the SAS itself: an attribute of the credential, not its identity (storage.caller_key)
+            sas = s.group(1)[:8].lower()
     Q = _low(I.get("requester"))
     oid = _str(Q.get("objectid") or Q.get("oid")).lower()
     upn = _str(Q.get("upn") or Q.get("uniquename")).lower()
@@ -2096,7 +2135,7 @@ def record_to_st(rec: dict, stats: dict | None = None, categories=None, services
     _bump(stats, "st_events")
     return StEvent(ts=ts, id=f"{eid}|{op}" if corr else eid, source="st", op=op, cls=cls, outcome=outcome,
                    status=status, account=acct, service=svc, sub=sub, rg=rg, container=cont, obj=obj, ip=ip,
-                   auth=auth, key=key, token=token, oid=oid, upn=upn, appid=appid, tenant=tenant, sid=sid,
+                   auth=auth, key=key, token=token, sas=sas, oid=oid, upn=upn, appid=appid, tenant=tenant, sid=sid,
                    delegated=delegated, ua=ua, bytes_in=_int(P.get("requestbodysize")),
                    bytes_out=_int(P.get("responsebodysize")), flags=flags, skoid=skoid, peer=peer,
                    peer_dir=peer_dir, protocol=_str(R.get("protocol")).upper()[:8])

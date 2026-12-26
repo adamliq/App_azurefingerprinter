@@ -44,10 +44,13 @@ NOT_COVERED = [
     "(a lifecycle rule's deletes are seen only as the rule's Activity Log change, st_lifecycle_delete)",
     "Values written by SetContainerACL and SetBlobServiceProperties (public access level, static website, CORS, "
     "soft delete): not logged; the Activity Log's container and service writes carry them",
-    "SAS permissions, expiry and the identity a key or SAS belongs to: not logged; a credential is followed by its "
-    "key or SAS hash (identity.tokenHash) when the log has one, else by account, type and client",
+    "SAS permissions, expiry and the identity a key or SAS belongs to: not logged; a credential is followed by the "
+    "hash of its signing key (identity.tokenHash keyN(...): an account key, or every service / account SAS signed "
+    "with it, the SAS signatures counted as its attribute), a user delegation SAS by its delegating principal "
+    "(skoid), else by account, type and client",
     "Countries of storage callers: storage logs carry an address only; networks are compared by /24 (or /48)",
-    "Data plane requests over the caps (Config.st_max_events, st_max_buckets) are counted, not folded",
+    "Data plane requests over the caps (Config.st_max_events, st_max_buckets) are counted, not folded; past the "
+    "run's object-hash budget, distinct objects are estimated and overlaps (read then overwrite) are sampled",
     "Microsoft internal and trusted-service callers (Config.st_internal_agents) are counted per account, never judged",
     "Defender for Storage alerts and malware scanning results are context (no verdict); alerts that reach only "
     "Defender XDR or Sentinel are not seen",
@@ -114,6 +117,14 @@ def build(report: dict, ctx) -> dict | None:
     if caps:
         notes.append(f"{sum(caps.values()):,} storage requests or changes over the caps (Config.st_max_events, "
                      "st_max_buckets) were counted, not folded: the sessions they belong to are incomplete")
+    if stats.get("st_exact_budget_exhausted"):
+        caps["st_exact_budget_exhausted"] = stats["st_exact_budget_exhausted"]
+        caps["st_sample_level"] = stats.get("st_sample_level", 0)
+        notes.append(f"the run's object-hash budget was spent: distinct objects are estimates and read-then-overwrite "
+                     f"counts come from a 1-in-{2 ** stats.get('st_sample_level', 0)} sample of the objects")
+    trunc = sum(a.st.get("objects_hashes_more", 0) for a in aggs)
+    if trunc:
+        caps["st_session_objects"] = trunc   # object hashes over Config.st_session_objects (24 h coverage)
 
     # ---- per account (the run's tallies: every request, internal and over-the-cap ones included)
     accounts: dict[str, dict] = {}
@@ -257,7 +268,7 @@ def build(report: dict, ctx) -> dict | None:
     idx_ip: dict[str, list] = defaultdict(list)
     idx_who: dict[str, list] = defaultdict(list)
     for a in aggs:
-        for ip in a.st["ips"]:
+        for ip in sorted(set(a.st["ips"]) | set(a.st.get("_ips_ok") or ())):
             idx_ip[ip].append(a)
         for w in _principals_of(a):
             idx_who[w].append(a)
@@ -321,29 +332,41 @@ def build(report: dict, ctx) -> dict | None:
     ctx.data["st_defender_sessions"] = hits
 
     # ---- silence: a busy account with no request at the end of the run (ST-027)
-    run_hi = None
-    for t in [s.ts for s in ctx.signins] + [t["last"] for t in tallies.values()]:
-        run_hi = t if run_hi is None else max(run_hi, t)
-    if hist and run_hi is not None:
+    # Judged on the run's storage records only (their first and last time): a run whose storage records span
+    # less than st_silence_gap, or that has none (the storage index not searched), says nothing about silence;
+    # an account whose services or categories the configuration leaves out is not judged either.
+    run_lo = run_hi = None
+    for t in tallies.values():
+        run_lo = t["first"] if run_lo is None else min(run_lo, t["first"])
+        run_hi = t["last"] if run_hi is None else max(run_hi, t["last"])
+    cats = run.categories if run is not None else None
+    svcs = run.services if run is not None else None
+    all_cats = cats is None or all(c.lower() in cats for c in ("StorageRead", "StorageWrite", "StorageDelete"))
+    if hist and run_hi is not None and run.requests and run_hi - run_lo >= cfg.st_silence_gap and all_cats:
         gap_h = cfg.st_silence_gap / 3600
         for name, ac in sorted(store.accounts.items()):
+            if svcs is not None and ac.get("services") and not set(ac["services"]) & svcs:
+                continue
             exp, share = store.account_rate(name, gap_h)
             if exp < cfg.st_silence_min_expected or share < cfg.st_silence_active:
                 continue
             last = tallies.get(name, {}).get("last")
             if last is not None and run_hi - last < cfg.st_silence_gap:
                 continue
-            since = last if last is not None else None
+            since = last if last is not None else run_lo
             why = [x for x in chg_rows if x["account"] == name and x["kind"] in ("diag_delete", "diag_write")]
             bad = [c for c in ctx_rows if c.kind == "resource_health" and c.vault == name and c.bad]
             sev = 1 if bad else 2
-            txt = (f"{name} silent for {((run_hi - since) / 3600) if since else gap_h:.1f} h at the end of the run "
-                   f"(the baseline expected about {exp:.0f} requests in {gap_h:.0f} h)")
+            exp_all, _ = store.account_rate(name, (run_hi - since) / 3600)
+            txt = (f"{name} silent for {(run_hi - since) / 3600:.1f} h at the end of the run"
+                   + (", with no request in the whole run" if last is None else "")
+                   + f": the baseline expected about {exp_all:.0f} requests in that time")
             if why:
                 txt += f"; logging changed by {why[-1]['actor_display']} ({why[-1]['what']})"
             if bad:
                 txt += f"; Resource Health: {bad[-1].title or bad[-1].status}"
-            sil = {"since": since, "expected": round(exp, 1), "hours": round(gap_h, 1), "explained_by_health": bool(bad)}
+            sil = {"since": since, "expected": round(exp_all, 1), "hours": round((run_hi - since) / 3600, 1),
+                   "absent": last is None, "explained_by_health": bool(bad)}
             if name in accounts:
                 accounts[name]["silence"] = sil
             findings.append({"kind": "st_silence", "severity": sev, "account": name, "ts": since or run_hi,

@@ -39,6 +39,12 @@ class NumpyStore:
                 if sc is not None:
                     m = np.asarray([x == mode and bool(x) for x in kv_free], dtype=bool)
                     sims[m] = np.minimum(sims[m] * np.asarray(sc, dtype=np.float32), np.float32(1.0))
+            gone = storage_only_rows(self.meta)
+            if gone:
+                cols = np.asarray(gone, dtype=np.int64)
+                for n, x in enumerate(kv_free):
+                    if x in ST_FREE_MODES:
+                        sims[n, cols] = -np.inf
         if exclude_entity or only_entity:
             ents = np.array([m["entity"] for m in self.meta])
             if exclude_entity:
@@ -65,6 +71,14 @@ class NumpyStore:
 
 
 SCALE_KEYS = {True: ("kvr",), "kvr": ("kvr",), "str": ("str",), "ax": ("axr", "kvr")}
+ST_FREE_MODES = ("str", "ax")   # query modes without Azure Storage tokens
+
+
+def storage_only_rows(meta: list[dict]) -> list[int]:
+    """Rows of storage-only sessions (engine._embed_into meta "sto"): never a neighbour of a query
+    without Azure Storage tokens (a session without storage events then scores exactly as it would against
+    a baseline built without the storage records, where those rows do not exist)."""
+    return [i for i, m in enumerate(meta) if m.get("sto")]
 
 
 def kv_scale(meta: list[dict], mode=True):

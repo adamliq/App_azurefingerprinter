@@ -1189,26 +1189,45 @@ Entra identity (OAuth, `identity.requester` object id, UPN or app id) is activit
 and starts or extends its session under the same idle-gap rules, resolved with the Key Vault
 resolution order and the shared app id map. A request without an identity is activity of its
 **credential**: `stcred:<account>:<type>:<hash8>` (type `accountkey`, `sas`, `delegationsas`,
-`kerberos`, `localuser`; `hash8` the first 8 hex characters of the key's or SAS's hash in
-`identity.tokenHash`, else a hash of account, type and client family), shown as "Account key
-7c1e4a9b on stbackup01", "SAS 5a5a3c3c on stdatalake01". Anonymous requests are one caller per
+`kerberos`, `localuser`; `hash8` the first 8 hex characters of the signing key's hash in
+`identity.tokenHash`: the account key, or the key a service or account SAS is signed with, so every
+SAS minted with key1 is one credential however many are issued, each SAS signature being counted as
+its attribute; a user delegation SAS is keyed by its delegating principal, `skoid`; else a hash of
+account, type and client family), shown as "Account key 7c1e4a9b on stbackup01", "SAS 5a5a3c3c on
+stdatalake01". A credential the baseline never saw (a rotated key) is judged with its client
+family's pace and addresses (account, type and client). Anonymous requests are one caller per
 account, `stanon:<account>` ("Anonymous access to stappdata01"): an anonymous caller has no
 identity, and the question is who reads this account anonymously (the sources hunting for blobs are
 tracked per IP inside it). Credential and anonymous callers have their own sessions (kinds `cred`
 and `anon`) and baselines. Microsoft internal callers (object replication, Defender's malware
-scanner, trusted Azure services: `st_internal_agents`) are counted per account, never judged.
+scanner, trusted Azure services: `st_internal_agents`) are counted per account, never judged. The
+user agent is the client's choice, so a user agent pattern alone exempts nothing: it also needs an
+Entra identity acting for an Azure resource (`identity.delegatedResource`) or a private source
+address; `rp:` patterns match the delegated resource's provider and `app:` an Entra app id. A key,
+SAS or anonymous request is always judged.
 
 Storage logs are 10 to 1000 times the sign-in volume, so the records are never kept: each request
-is folded as it is read into a 5-minute bucket per caller (counters, bytes, distinct objects exact
-up to a cap and then estimated, containers, addresses, clients). Memory stays bounded whatever the
-volume (500,000 records in under 256 MiB in the tests); requests over `st_max_events` or
-`st_max_buckets` are counted, not folded, and the run says so. Event Hub redeliveries are dropped
-by request id.
+is folded as it is read into a 5-minute bucket per caller (counters, bytes, distinct objects,
+containers, addresses, clients). Distinct objects are exact while the run's budget of 400,000 object
+hashes lasts; past it every set keeps the same 1-in-2^n sample of objects (so a read set and a write
+set still intersect: read-then-overwrite survives the volume) and an estimate of its size, and the
+run says so (`st_exact_budget_exhausted`). Addresses, networks, containers and clients past their
+per-bucket caps are kept by smallest hash, so the aggregate does not depend on the order of the
+records (Splunk returns the newest first), and with the baseline loaded (`detect`) every address
+the baseline never saw is kept on top, so a new network cannot hide behind a workload spread over
+many addresses. Memory stays bounded whatever the volume (500,000 records, a SAS minted per request,
+in under 256 MiB in the tests). A bucket takes about 6 KB, so `st_max_buckets` (40,000 caller x
+5-minute windows, about 250 MB) and `st_max_events` cap a run; what goes over is counted, not
+folded, and the run says so. Event Hub redeliveries are dropped by request id.
 
-Sessions without storage events are fingerprinted and scored exactly as before (tests pin it: the
-same fingerprint, signals, vector, types and verdict, and the same Key Vault block). Storage tokens
-are in the vectors of storage sessions only, and a session without them compares with the baseline
-rows' storage part discounted (`str`, as Key Vault's `kvr`). With a baseline built before Storage
+Sessions without storage events are fingerprinted and judged as before (tests pin it: the same
+fingerprint, signals, vector, types and verdict, the same Key Vault block, and the same nearest
+baseline session and score, except that a score against a baseline session mixing sign-ins and
+storage events can drift by a few hundredths). Storage tokens are in the vectors of storage sessions only; a session without
+them compares with the baseline rows' storage part discounted (`str`, as Key Vault's `kvr`) and
+never with a storage-only baseline session (one with no sign-in, audit or Key Vault event), which
+did not exist before. The auto-tuned outlier threshold is computed over the whole baseline, storage
+sessions included, so it can move slightly when storage records are added. With a baseline built before Storage
 support, storage novelty (new account, container, network, anonymous access) is suppressed, pace is
 capped at 2 and each storage session says "the baseline has no Azure Storage history: rebuild it
 with the Storage records".
@@ -1243,7 +1262,8 @@ the coverage table is in [docs/CATALOGUE.md](docs/CATALOGUE.md)):
   and the baseline), `st_delete_burst`, `st_snapshot_delete`, `st_overwrite_burst` (read then
   rewritten in place: ransomware), `st_denied_then_success`, `st_flood`;
 * credentials: `st_cred_new_network` (a key or SAS from a network new for it and for the account),
-  `st_cred_spread`, `st_new_client` (AzCopy, Storage Explorer, rclone, scripts), `st_new_account`,
+  `st_cred_spread`, `st_new_sas` (a credential that always used one SAS presents another),
+  `st_new_client` (AzCopy, Storage Explorer, rclone, scripts), `st_new_account`,
   `st_new_container`; linked across sessions: `st_key_listed_then_used` (listKeys, then the account
   key from a new address within `st_listkeys_window`, on both sessions), `st_grant_then_use`,
   `st_public_then_read`, `st_sftp_local_user` (a local user created, then used);
@@ -1258,7 +1278,11 @@ the coverage table is in [docs/CATALOGUE.md](docs/CATALOGUE.md)):
 A severity-3 storage signal makes the session a `STORAGE` anomaly (as `KEYVAULT`). Thresholds come
 from the catalogue and are in `Config` (`st_bulk_objects` 200, `st_bulk_bytes` 1 GB,
 `st_bulk_window` 15 min, `st_bulk_factor` 5, `st_delete_min` 100, `st_overwrite_min` 50,
-`st_copy_min` 50, `st_denied_min` 10, `st_hunt_paths` 10, `st_silence_gap` 3 h ...); `st_critical`
+`st_copy_min` 50, `st_denied_min` 10, `st_hunt_paths` 10, `st_silence_gap` 3 h ...); a caller or
+credential new to an account, or reading from a network new for it, uses the first-seen thresholds
+(`st_bulk_new_objects` 50, `st_bulk_new_bytes` 100 MB) once the baseline is past its warm-up. Burst
+windows are exactly their length, counted in whole 5-minute buckets (a burst straddling a bucket
+boundary is seen in part); `st_critical`
 names critical accounts or containers (globs, or `re:` regexes), `st_hash_names` keeps container
 and blob names as hashes.
 
@@ -1266,7 +1290,10 @@ and blob names as hashes.
 per account its subscription and resource group, services, callers by authentication type,
 operations by class and outcome, bytes, anomalous sessions, internal traffic, Activity Log changes,
 public-access and Shared Key flags, Defender alerts and malware results, and **silence** (an
-account the baseline saw busy with no request at the end of the run: telemetry loss, ST-027); per
+account the baseline saw busy with no request for `st_silence_gap` at the end of the run, or none
+in the whole run: telemetry loss, ST-027; judged only when the run's storage records span at least
+`st_silence_gap`, and not for an account whose services or categories the configuration leaves
+out); per
 principal or credential what it did and its worst verdict; the changes of the run with their
 session; anonymous access per account; findings (`st_silence`, `st_logging_disabled`,
 `st_public_access`, `st_shared_key_enabled`, `st_defender_alert`, `st_malware`); the catalogue

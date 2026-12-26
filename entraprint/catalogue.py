@@ -948,8 +948,9 @@ ST_COVERAGE: dict[str, tuple[str, str]] = {
     "ST-004": ("partial", "`st_cred_spread`: one key from `st_spread_ips` addresses in a session; countries are not "
                           "in storage logs (networks by /24)"),
     "ST-005": ("partial", "`st_cred_spread`: one SAS from `st_sas_networks` /24 networks in a session (no countries)"),
-    "ST-006": ("yes", "`st_cred_new_network` for a SAS (public address new for the SAS and the account), with "
-                      "`st_bulk_read` when it reads in bulk"),
+    "ST-006": ("yes", "`st_cred_new_network` for a SAS (public address new for the SAS's signing key and the "
+                      "account), with `st_bulk_read` at the first-seen thresholds when it reads in bulk; `st_new_sas` "
+                      "when a credential that always used one SAS presents another"),
     "ST-007": ("yes", "`st_blob_hunting`: an anonymous source with `st_hunt_paths` distinct paths, most failing"),
     "ST-008": ("yes", "`st_anonymous`: anonymous success on an account with no anonymous success in the baseline"),
     "ST-009": ("yes", "`st_public_access` (allowBlobPublicAccess true in the Activity Log), then "
@@ -962,7 +963,9 @@ ST_COVERAGE: dict[str, tuple[str, str]] = {
                       "`st_enum_window`, 3x the caller's most), `st_enum_then_read`, `st_cross_account`"),
     "ST-013": ("yes", "`st_bulk_read`: `st_bulk_objects` distinct objects, `st_bulk_bytes` bytes or "
                       "`st_bulk_containers` containers within `st_bulk_window`, `st_bulk_factor` x the caller's most; "
-                      "lower thresholds for a caller new to the account"),
+                      "the first-seen thresholds (`st_bulk_new_objects`, `st_bulk_new_bytes`) for a caller or "
+                      "credential new to the account or reading from a new network, once the baseline is past its "
+                      "warm-up (a rotated key inherits its client family's most)"),
     "ST-014": ("yes", "`st_coverage_growth`: distinct objects read over 24 h (this run and the baseline's last days) "
                       "`st_coverage_factor` x the caller's most in a day"),
     "ST-015": ("yes", "`st_new_client` (AzCopy, Storage Explorer, rclone new for the caller: severity 2; scripted "
@@ -980,8 +983,9 @@ ST_COVERAGE: dict[str, tuple[str, str]] = {
                       "(1)"),
     "ST-022": ("partial", "`st_encryption_change` (keySource to a customer-managed key, encryption scopes); the key's "
                           "deletion is in the Key Vault records"),
-    "ST-023": ("yes", "`st_overwrite_burst`: objects read then rewritten in place within `st_overwrite_window` "
-                      "(exact counting up to the per-bucket caps); renames to one extension are not counted"),
+    "ST-023": ("yes", "`st_overwrite_burst`: objects read and rewritten in place within `st_overwrite_window` "
+                      "(exact while the run's object-hash budget lasts, then a coordinated hash sample of the reads "
+                      "and writes, scaled up); renames to one extension are not counted"),
     "ST-024": ("partial", "`st_executable_upload` (an executable or archive uploaded by a caller that never did); "
                           "malware scanning results and Defender alerts as context in the block"),
     "ST-025": ("partial", "`st_static_website` (static website enabled in the Activity Log, uploads to $web); page "
@@ -995,7 +999,9 @@ ST_COVERAGE: dict[str, tuple[str, str]] = {
     "ST-029": ("partial", "the existing `changed_then_used` / `novel_credential` signals (AuditLogs and sign-ins) in "
                           "the same session as the application's storage requests"),
     "ST-030": ("partial", "`st_sas_issued` for GetUserDelegationKey by a caller that never minted one and the ARM "
-                          "action; the delegation SAS reads that follow are followed by the delegating principal"),
+                          "action; requests with a user delegation SAS are a credential of their delegating principal "
+                          "(`skoid`), whose object id is listed with the session, not joined to that principal's own "
+                          "sessions"),
     "ST-031": ("partial", "`st_sas_issued` (listAccountSas / listServiceSas); SAS policy violations are not in the "
                           "Event Hub schema"),
     "ST-032": ("yes", "`st_sftp_local_user` (SFTP / local users enabled, a local user written) and its use by the "
@@ -1020,6 +1026,7 @@ ST_SIGNAL_IDS: dict[str, tuple[str, ...]] = {
     "st_new_container": ("ST-013",),
     "st_cred_new_network": ("ST-034", "ST-006", "ST-002"),
     "st_cred_spread": ("ST-004", "ST-005"),
+    "st_new_sas": ("ST-006", "ST-031"),
     "st_new_client": ("ST-015",),
     "st_anonymous": ("ST-008",),
     "st_blob_hunting": ("ST-007",),

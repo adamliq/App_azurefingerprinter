@@ -137,6 +137,7 @@ def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None, state
             from .storage import StRun
             from .storage import resolve_all as st_resolve
             run = StRun(cfg)
+            run.prime(getattr(state.profiles, "st", None) if state is not None else None)
             for rec in iter_records(raw):
                 k = st_category(rec)
                 if k:
@@ -366,6 +367,7 @@ def cmd_ipscan(a):
     state = State.load(Path(a.state)) if a.state else None
     cfg = state.cfg if state is not None else Config()
     recs = Records(cfg.cisa, kv=cfg.kv, kv_max=cfg.kv_max_events, st=cfg if cfg.st else None)
+    recs.prime(state)
     recs.add(iter_records(_expand(a.logs)))
     out = scan(recs.aggs(cfg, state=state), recs.signins, target, state, cfg, audits=recs.audits)["scan"]
     p = out["profile"]
@@ -424,6 +426,7 @@ def cmd_detect(a):
         from .engine import Records
         from .parser import iter_records
         parsed = Records(cfg.cisa, kv=cfg.kv, kv_max=cfg.kv_max_events, st=cfg if cfg.st else None)
+        parsed.prime(state)
         parsed.add(iter_records(_expand(a.logs)))
         aggs = parsed.aggs(cfg, state=state)
         recs = {"signins": parsed.signins, "audits": parsed.audits, "kv": parsed.kv, "kv_stats": parsed.kv_stats,

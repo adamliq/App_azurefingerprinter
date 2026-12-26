@@ -205,13 +205,18 @@ class SparseStore:
         self._ensure()
         excluded = set(self._by_entity.get(exclude_entity, [])) if exclude_entity else set()
         scales: dict = {}
+        sto: set = set()
         if kv_free is not None and any(kv_free):
-            from .store import kv_scale
+            from .store import ST_FREE_MODES, kv_scale, storage_only_rows
             for mode in dict.fromkeys(x for x in kv_free if x):
                 scales[mode] = kv_scale(self.meta, mode)
+            if any(x in ST_FREE_MODES for x in kv_free):
+                sto = set(storage_only_rows(self.meta))
+        base_excluded = excluded
         out = []
         for n, qr in enumerate(q):
             sc = scales.get(kv_free[n]) if scales and kv_free[n] else None
+            excluded = base_excluded | sto if sto and kv_free[n] in ("str", "ax") else base_excluded
             if only_entity:
                 cand = self._by_entity.get(only_entity, [])
                 scored = [(_scaled(dot(qr, self.rows[i]), sc, i), i) for i in cand if i not in excluded]

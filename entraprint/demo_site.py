@@ -63,6 +63,7 @@ def demo_data(seed: int = 7) -> dict:
         state = State.load(d)
 
         live = Records(st=state.cfg)
+        live.prime(state)
         live.add(iter_records([live_file]))
         aggs = live.aggs(state.cfg, state=state)
         report = finish(detect(aggs, state, detail=True), Context(state.cfg, state, aggs, live.signins, live.audits,

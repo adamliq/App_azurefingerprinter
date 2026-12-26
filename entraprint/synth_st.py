@@ -69,7 +69,10 @@ UA_REPL = "xAzure/1.0 AzureStorage/1.0 ObjectReplication/0.1"
 SCANNER = (f"/subscriptions/{SUB}/resourceGroups/rg-security/providers/Microsoft.Security/dataScanners/"
            "StorageDataScanner")
 BACKUP_KEY = "7c1e4a9b" + "3f" * 28
-PARTNER_SAS = "5a5a3c3c" + "9e" * 28
+# the partner's service SAS is signed with stdatalake01's key1: its credential is that key's hash (the SAS's
+# own signature is an attribute: storage.caller_key)
+DATALAKE_KEY1 = "5a5a3c3c" + "17" * 28
+PARTNER_SAS = "e1d2c3b4" + "9e" * 28
 PARTNER_IP = "203.0.113.80"
 BACKUP_IP = "20.53.110.170"
 EVIL_JANE = "192.0.2.77"
@@ -135,7 +138,7 @@ class StWriter:
 
     def req(self, ts: float, account: str, op: str, *, who=None, auth: str = "OAuth", ip: str = "",
             path: str = "", status: int = 200, text: str = "Success", out: int = 0, inn: int = 0, ua: str = UA_SDK,
-            service: str = "blob", token: str = "", key: str = "", query: str = "", dst: str = "",
+            service: str = "blob", token: str = "", key: str = "", sas: str = "", query: str = "", dst: str = "",
             delegated: str = "", user: str = "", protocol: str = "HTTPS", port: int | None = None) -> None:
         """One request. ``who``: an SP dict or a User (OAuth requester); ``auth``: identity.type; ``path``:
         "<container>/<blob path>" (or "<container>" / "")."""
@@ -145,7 +148,7 @@ class StWriter:
         cat = "StorageDelete" if cls in ("delete",) else "StorageRead" if cls in ("read", "list", "meta") else "StorageWrite"
         ident: dict = {"type": auth}
         if key:
-            ident["tokenHash"] = f"{key}({token})"
+            ident["tokenHash"] = f"{key}({token})" + (f",SasSignature({sas})" if sas else "")
         elif token:
             ident["tokenHash"] = f"SasSignature({token})"
         if isinstance(who, dict):
@@ -259,7 +262,8 @@ def routine_day(w, sw: StWriter, day: datetime, d: int, live: bool) -> None:
     for _ in range(rng.randint(2, 4)):
         t = utc0 + rng.uniform(8, 18) * 3600
         name = f"partner-inbox/orders-{d:03d}-{rng.randint(0, 99999):05d}.csv"
-        sw.req(t, "stdatalake01", "PutBlob", auth="SAS", token=PARTNER_SAS, ip=PARTNER_IP, path=name, status=201,
+        sw.req(t, "stdatalake01", "PutBlob", auth="SAS", key="key1", token=DATALAKE_KEY1,
+               sas=PARTNER_SAS, ip=PARTNER_IP, path=name, status=201,
                inn=rng.randint(10, 300) * 1024, ua=UA_PARTNER)
         sw.req(t + rng.uniform(5, 30), "stdatalake01", "GetBlob", who=_scanner_mi(), ip="10.20.0.5", path=name,
                out=rng.randint(10, 300) * 1024, delegated=SCANNER, ua="Azure-Storage-Scanner/1.0")
@@ -319,11 +323,13 @@ def live_attacks(w, sw: StWriter, day: datetime, users: dict) -> None:
         sw.req(t, "stdatalake01", "GetBlob", who=jane, ip=EVIL_JANE, path=n, out=rng.randint(4, 12) * 2**20, ua=UA_PY)
     # (b) the partner's SAS, leaked: listing then 220 downloads from a new country at 02:30
     t = (day + timedelta(hours=2, minutes=30)).timestamp()
-    sw.req(t, "stdatalake01", "ListBlobs", auth="SAS", token=PARTNER_SAS, ip=LEAK_IP, path="partner-inbox",
+    sw.req(t, "stdatalake01", "ListBlobs", auth="SAS", key="key1", token=DATALAKE_KEY1,
+               sas=PARTNER_SAS, ip=LEAK_IP, path="partner-inbox",
            out=88000, ua="python-requests/2.32.3")
     for i in range(220):
         t += rng.uniform(0.8, 2.0)
-        sw.req(t, "stdatalake01", "GetBlob", auth="SAS", token=PARTNER_SAS, ip=LEAK_IP,
+        sw.req(t, "stdatalake01", "GetBlob", auth="SAS", key="key1", token=DATALAKE_KEY1,
+               sas=PARTNER_SAS, ip=LEAK_IP,
                path=f"partner-inbox/orders-{i % 10:03d}-{i:05d}.csv", out=rng.randint(2, 4) * 2**20,
                ua="python-requests/2.32.3")
     # (c) listKeys from a hosting network, then key1 used from another address six minutes later
@@ -441,7 +447,8 @@ def live_attacks(w, sw: StWriter, day: datetime, users: dict) -> None:
         t += 1.5 + (i % 3)
     # the partner uploads a .zip that malware scanning reports Malicious
     t = (day + timedelta(hours=9, minutes=10)).timestamp()
-    sw.req(t, "stdatalake01", "PutBlob", auth="SAS", token=PARTNER_SAS, ip=PARTNER_IP,
+    sw.req(t, "stdatalake01", "PutBlob", auth="SAS", key="key1", token=DATALAKE_KEY1,
+               sas=PARTNER_SAS, ip=PARTNER_IP,
            path="partner-inbox/invoice-2026-12.zip", status=201, inn=812_000, ua=UA_PARTNER)
 
 

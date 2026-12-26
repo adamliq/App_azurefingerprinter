@@ -4,8 +4,9 @@ Storage resource logs (StorageRead / StorageWrite / StorageDelete of the blob, f
 services) are 10 to 1000 times the sign-in volume, so they are never kept: each request is parsed into a
 compact ``parser.StEvent`` and folded at once (``StRun.add``) into a **bucket**: one caller, one
 ``Config.st_bucket`` window (5 min). A bucket holds counters by operation class and outcome, bytes in and
-out, distinct objects read / written / deleted (exact up to a cap, then a 256-register HyperLogLog
-estimate, both bounded by a run-wide budget), containers, IPs, client families and the few things the
+out, distinct objects read / written / deleted (exact under a run-wide budget, then a coordinated hash
+sample plus a 256-register HyperLogLog estimate: Distinct), containers, IPs, client families (kept by
+smallest hash past their caps: order independent) and the few things the
 signals need (denials then success, copies to other accounts, executable uploads, anonymous paths per
 IP ...). Memory is bounded by ``Config.st_max_buckets`` and ``st_max_events`` (both counted when they
 bite), whatever the number of records.
@@ -17,14 +18,16 @@ resolution order and the shared app id map (``keyvault.IdMap``; an object id nob
 ``kvcaller:<oid>``, the same entity as in Key Vault, shown as "Azure caller <oid>"). A request without a
 principal is activity of its **credential**: ``stcred:<account>:<type>:<hash8>`` with ``type`` the
 normalised ``identity.type`` (accountkey, sas, delegationsas, kerberos, localuser) and ``hash8`` the first
-8 hex characters of the key's or SAS's hash in ``identity.tokenHash`` (a SAS without a token hash: a hash
-of the account, type and client family; a Kerberos caller: a hash of its SID; an SFTP local user: a hash
-of its name). Anonymous requests are one entity per account, ``stanon:<account>`` (the blob hunting of
+8 hex characters of the signing key's hash in ``identity.tokenHash`` (the account key, or the key a
+service / account SAS is signed with: the SAS signature is an attribute, counted per session; a user
+delegation SAS: its delegating principal, skoid; without a token hash: a hash of the account, type and
+client family; a Kerberos caller: a hash of its SID; an SFTP local user: a hash of its name). Anonymous requests are one entity per account, ``stanon:<account>`` (the blob hunting of
 one source is tracked per IP inside it): an anonymous caller has no identity at all, and the question is
 "who reads this account anonymously", not "what does this IP do" (an IP's anonymous requests to several
 accounts are several sessions). Credential and anonymous entities have their own sessions (kinds
 ``cred`` and ``anon``) and baselines. Callers matching ``Config.st_internal_agents`` (object replication,
-Defender's malware scanner, trusted Azure services) are counted per account, never sessionized.
+Defender's malware scanner, trusted Azure services) are counted per account, never sessionized; a user
+agent pattern needs an unforgeable property too (``internal``).
 
 Storage relevant Azure Activity Log changes (``parser.record_to_st_change``) are kept as events of their
 caller's sessions. Defender for Storage alerts and malware scanning results are display-only context
@@ -50,13 +53,17 @@ from .config import ST_CLASS_NOTES, ST_KEY_ROLES, ST_OP_CLASS_ORDER, ST_OP_CLASS
 
 ST_VERSION = 1
 NO_HISTORY_NOTE = "the baseline has no Azure Storage history: rebuild it with the Storage records"
-EXACT_CAP = 512             # distinct objects kept exactly per bucket and kind (beyond: the estimate)
-EXACT_BUDGET = 400_000      # object hashes kept exactly over the whole run (beyond: estimates only)
+EXACT_CAP = 512             # IP hashes kept exactly per bucket (Distinct without a run; beyond: the estimate)
+EXACT_BUDGET = 400_000      # object hashes kept over the whole run; beyond, a coordinated hash sample (StRun.level)
 SEEN_GENERATION = 262_144   # request ids remembered for de-duplication, per generation (two generations)
-IPS_MAX = 16                # IPs kept per bucket / session (the distinct count is an estimate beyond)
+IPS_MAX = 16                # IPs shown per session (the busiest)
+IPS_KEEP = 64               # IPs kept per bucket (the smallest hashes: order independent; beyond, an estimate)
+IPS_SESSION = 256           # IPs kept per session for novelty and learning (the same rule)
+NEW_IPS_MAX = 16            # IPs the baseline never saw (StRun.prime), kept per bucket / session on top
 NETS_MAX = 64
 CLIENTS_MAX = 8
-CONTAINERS_MAX = 64         # containers kept per bucket / session
+CONTAINERS_MAX = 64         # containers kept per bucket / session (the smallest hashes; the rest counted)
+SAS_MAX = 8                 # SAS signature hashes kept per bucket / session (the smallest; distinct count beyond)
 ANON_IPS_MAX = 64           # anonymous sources tracked per bucket
 ANON_PATHS_MAX = 64
 SAMPLES_MAX = 5
@@ -249,9 +256,23 @@ def _hll_count(reg: bytearray) -> int:
     return int(round(est))
 
 
+def _sampled(h: int, level: int) -> bool:
+    """Whether an object hash is in the run's coordinated sample at ``level`` (StRun.level): 1 in 2**level
+    hashes, chosen by bits the HyperLogLog does not use for its rank, so every set keeps the same objects."""
+    return level == 0 or ((h >> 8) & 0xFFFF) < (0x10000 >> level)
+
+
 class Distinct:
-    """Distinct 64-bit hashes: exact up to a cap (and the run's budget), then a HyperLogLog estimate
-    over everything added (the exact set stays as a sample, used for overlaps such as read-then-overwrite)."""
+    """Distinct 64-bit hashes.
+
+    Without a run (IP hashes): exact up to ``cap``, then a HyperLogLog estimate.
+
+    With a run (objects read / written / deleted): exact while the run's budget allows (StRun.kept <=
+    EXACT_BUDGET). Beyond it the run raises its sample level (StRun._raise): every set then keeps only the
+    hashes of a coordinated 1-in-2**level sample (the same objects in every set, so a read set and a write
+    set still intersect: read-then-overwrite survives the budget) and a HyperLogLog of everything it saw
+    (for counts). ``hll is None`` means the set is complete. The result does not depend on record order:
+    the final level is the smallest at which the sample fits the budget."""
     __slots__ = ("exact", "hll")
 
     def __init__(self) -> None:
@@ -259,20 +280,45 @@ class Distinct:
         self.hll: bytearray | None = None
 
     def add(self, h: int, run=None, cap: int = EXACT_CAP) -> None:
+        if run is None:
+            if self.hll is not None:
+                _hll_add(self.hll, h)
+                return
+            if h in self.exact:
+                return
+            if len(self.exact) < cap:
+                self.exact.add(h)
+                return
+            self._to_hll()
+            _hll_add(self.hll, h)
+            return
         if self.hll is not None:
             _hll_add(self.hll, h)
+        if not _sampled(h, run.level):
+            if self.hll is None:
+                self._to_hll()
+                _hll_add(self.hll, h)
             return
         if h in self.exact:
             return
-        if len(self.exact) < cap and (run is None or run.exact_left > 0):
-            self.exact.add(h)
-            if run is not None:
-                run.exact_left -= 1
-            return
+        self.exact.add(h)
+        run.kept += 1
+        if run.kept > run.budget:
+            run._raise()
+
+    def _to_hll(self) -> None:
         self.hll = bytearray(_M)
         for x in self.exact:
             _hll_add(self.hll, x)
-        _hll_add(self.hll, h)
+
+    def _resample(self, level: int) -> int:
+        """Keep the hashes sampled at ``level`` (StRun._raise); returns how many are kept."""
+        keep = {x for x in self.exact if _sampled(x, level)}
+        if len(keep) < len(self.exact):
+            if self.hll is None:
+                self._to_hll()
+            self.exact = keep
+        return len(self.exact)
 
     def count(self) -> int:
         return len(self.exact) if self.hll is None else max(len(self.exact), _hll_count(self.hll))
@@ -280,6 +326,9 @@ class Distinct:
     @property
     def is_exact(self) -> bool:
         return self.hll is None
+
+
+NO_OBJECTS = Distinct()   # shared, never added to: the write / delete set of a bucket without any
 
 
 def union_count(ds) -> tuple[int, bool]:
@@ -300,8 +349,39 @@ def union_count(ds) -> tuple[int, bool]:
         else:
             for x in d.exact:
                 _hll_add(reg, x)
-        n_exact = max(n_exact, len(d.exact))
+            n_exact = max(n_exact, len(d.exact))
     return max(n_exact, _hll_count(reg)), False
+
+
+def _bk(d: dict, k, h: int, cap: int, make):
+    """Bottom-k retention: ``d`` maps a key to a list whose last item is the key's hash; a new key is kept
+    while there is room, else it replaces the kept key with the largest hash when its own is smaller.
+    Returns (the key's list or None, (evicted key, its list) or None). The kept keys are the ``cap``
+    smallest hashes of all keys seen and their counts are complete, whatever the order of arrival."""
+    x = d.get(k)
+    if x is not None:
+        return x, None
+    if len(d) < cap:
+        x = d[k] = make(h)
+        return x, None
+    j = max(d, key=lambda q: d[q][-1])
+    if h < d[j][-1]:
+        old = d.pop(j)
+        x = d[k] = make(h)
+        return x, (j, old)
+    return None, None
+
+
+def _small_add(lst: list, x, cap: int) -> None:
+    """lst: the ``cap`` smallest distinct values seen (order independent)."""
+    if x in lst:
+        return
+    if len(lst) < cap:
+        lst.append(x)
+        lst.sort()
+    elif x < lst[-1]:
+        lst[-1] = x
+        lst.sort()
 
 
 # ------------------------------------------------------------------ the run's fold
@@ -313,7 +393,7 @@ class StBucket:
                  "bout", "rd", "wr", "dl", "ipd", "ips", "nets", "uas", "ua_raw", "lists", "lconts", "den",
                  "den_first", "den_last", "ok_first", "ok_last", "snapdel", "copies", "copy_n", "acl", "cfgops",
                  "web", "exe", "exe_names", "udk", "skoids", "throttled", "tier", "undel", "samples", "anon",
-                 "keys", "tokens", "source", "id", "delegated", "notfound", "proto")
+                 "keys", "tokens", "source", "id", "delegated", "notfound", "proto", "nips", "sas", "sasd", "run")
 
     def __init__(self, key: str, idx: int, ts: float) -> None:
         self.key, self.idx, self.ts, self.last, self.n = key, idx, ts, ts, 0
@@ -328,19 +408,20 @@ class StBucket:
         self.svc: dict[str, int] = {}
         self.accts: dict[str, int] = {}
         self.subs: dict[str, str] = {}       # account -> "sub/rg"
-        self.conts: dict[str, list] = {}     # "acct/cont" -> [requests, reads ok, writes ok, deletes ok, lists]
+        self.conts: dict[str, list] = {}     # "acct/cont" -> [requests, reads ok, writes ok, deletes ok, lists, hash]
         self.conts_more = 0
         self.bin = self.bout = 0
         self.rd = Distinct()
-        self.wr = Distinct()
-        self.dl = Distinct()
+        self.wr = NO_OBJECTS                 # created at the bucket's first write / delete (memory)
+        self.dl = NO_OBJECTS
         self.ipd = Distinct()
-        self.ips: dict[str, list] = {}       # ip -> [requests, ok]
-        self.nets: set[str] = set()
-        self.uas: dict[str, int] = {}
+        self.ips: dict[str, list] = {}       # ip -> [requests, ok, hash] (bottom-k: _bk)
+        self.nips: dict[str, list] = {}      # ... IPs the baseline never saw (StRun.prime), kept on top
+        self.nets: dict[str, list] = {}      # network -> [hash] (successful requests)
+        self.uas: dict[str, list] = {}       # client family -> [requests, hash]
         self.ua_raw: list[str] = []
         self.lists = 0
-        self.lconts: set[str] = set()
+        self.lconts: dict[str, list] = {}    # containers listed -> [hash]
         self.den = 0
         self.den_first = self.den_last = self.ok_first = self.ok_last = 0.0
         self.snapdel = self.copy_n = self.acl = self.cfgops = self.web = self.exe = 0
@@ -349,9 +430,12 @@ class StBucket:
         self.exe_names: list[str] = []
         self.skoids: list[str] = []
         self.samples: dict[str, list] = {}
-        self.anon: dict[str, list] = {}      # anonymous: ip -> [requests, failures, paths]
+        self.anon: dict[str, list] = {}      # anonymous: ip -> [requests, failures, paths, hash]
         self.keys: list[str] = []
         self.tokens: list[str] = []
+        self.sas: list[str] = []             # SAS signature hashes (the smallest SAS_MAX)
+        self.sasd: Distinct | None = None    # ... and their distinct count
+        self.run = None                      # the StRun (its sample level)
         self.delegated: list[str] = []
         self.proto: dict[str, int] = {}
 
@@ -369,10 +453,13 @@ def caller_key(ev) -> tuple[str, str]:
     if a == "anonymous":
         return f"stanon:{ev.account}", a
     if ev.token:
+        # the signing key: an account key, or the key every service / account SAS of the account is signed
+        # with (one entity for all of them, however many SAS are minted: the SAS is an attribute, ev.sas)
         t = ev.token
     elif a == "accountkey":
         t = h8(f"{ev.account}|{ev.key or 'key'}")
-    elif a == "delegationsas" and ev.skoid:
+    elif a in ("delegationsas", "sas") and ev.skoid:
+        # a user delegation SAS (no key part): its delegating principal
         t = h8(f"{ev.account}|{ev.skoid}")
     elif a == "kerberos" and ev.sid:
         t = ev.sid
@@ -393,20 +480,28 @@ def cred_display(entity: str) -> str:
     return f"{label} {t} on {acct}"
 
 
+UNFORGED_AUTHS = ("oauth", "kerberos")
+
+
 def internal(ev, patterns) -> bool:
-    """A caller of Config.st_internal_agents (counted per account, not sessionized)."""
+    """A caller of Config.st_internal_agents (counted per account, not sessionized). The user agent is
+    chosen by the client, so a user agent pattern alone never exempts a request: it must also come with an
+    Entra identity acting for an Azure resource (identity.delegatedResource) or from a private address
+    (Azure's own network). A key, SAS or anonymous request with "ObjectReplication/" in its user agent is
+    judged like any other. "app:" (an Entra app id) and "rp:" (the delegatedResource's provider) patterns
+    match properties the caller cannot choose."""
     if not patterns:
         return False
     ua = ev.ua or ""
     for p in patterns:
         p = str(p)
         if p.startswith("app:"):
-            if ev.appid and ev.appid == p[4:].lower():
+            if ev.appid and ev.appid == p[4:].lower() and ev.auth in UNFORGED_AUTHS:
                 return True
         elif p.startswith("rp:"):
             if ev.delegated and ev.delegated.startswith(p[3:].lower()):
                 return True
-        elif p and p in ua:
+        elif p and p in ua and ev.auth in UNFORGED_AUTHS and (ev.delegated or (ev.ip and is_private(ev.ip))):
             return True
     return False
 
@@ -420,7 +515,7 @@ class StRun:
         cfg = cfg or Config()
         self.bucket = float(getattr(cfg, "st_bucket", 300.0)) or 300.0
         self.max_events = getattr(cfg, "st_max_events", None)
-        self.max_buckets = getattr(cfg, "st_max_buckets", 60_000)
+        self.max_buckets = getattr(cfg, "st_max_buckets", 40_000)
         self.hash_names = bool(getattr(cfg, "st_hash_names", False))
         self.internal = list(getattr(cfg, "st_internal_agents", []) or [])
         cats = getattr(cfg, "st_categories", None)
@@ -432,7 +527,14 @@ class StRun:
         self.accounts: dict[str, dict] = {}
         self.stats: dict = {}
         self.requests = 0
-        self.exact_left = EXACT_BUDGET
+        # object hashes: kept exactly up to the budget, then a coordinated sample (Distinct, _raise)
+        self.budget = EXACT_BUDGET
+        self.kept = 0
+        self.level = 0
+        self._distincts: list[Distinct] = []
+        # the baseline's addresses and networks (prime): an address outside them is kept in every bucket
+        self.known_ips: set[str] | None = None
+        self.known_nets: set[str] | None = None
         self._seen: set[int] = set()
         self._seen_old: set[int] = set()
         self._ids: dict[str, object] = {}   # Activity Log change id -> its event
@@ -449,6 +551,30 @@ class StRun:
 
     def _bump(self, k: str, n: int = 1) -> None:
         self.stats[k] = self.stats.get(k, 0) + n
+
+    def _raise(self) -> None:
+        """The object-hash budget is spent: halve the sample (Distinct) until it fits again (counted)."""
+        while self.kept > self.budget and self.level < 16:
+            self.level += 1
+            self.kept = sum(d._resample(self.level) for d in self._distincts)
+            self._bump("st_exact_budget_exhausted")
+        self.stats["st_sample_level"] = self.level
+
+    def prime(self, store: "StStore | None") -> None:
+        """Before the run's records: the addresses and networks the baseline's Storage history knows
+        (identities, client families, accounts). A bucket then keeps every address outside them (up to
+        NEW_IPS_MAX) however many known addresses share it, so a new network cannot hide behind a busy,
+        widely spread workload (st_cred_new_network). Without it (building a baseline, or a caller that
+        has no state), a bucket keeps its IPS_KEEP addresses with the smallest hashes."""
+        if store is None or not getattr(store, "history", False):
+            return
+        ips: set[str] = set()
+        nets: set[str] = set()
+        for group in (store.identities, store.families, store.accounts):
+            for p in group.values():
+                ips.update(p.get("ips") or ())
+                nets.update(p.get("nets") or ())
+        self.known_ips, self.known_nets = ips, nets
 
     def add_record(self, rec: dict, kind: str) -> None:
         """One record of st_category ``kind`` ("storage" | "activity" | "context")."""
@@ -539,6 +665,8 @@ class StRun:
                 return
             b = self.buckets[(key, idx)] = StBucket(key, idx, ev.ts)
             b.oid, b.upn, b.appid, b.auth = ev.oid, ev.upn, ev.appid, auth
+            b.run = self
+            self._distincts.append(b.rd)
         self.requests += 1
         self._fold(b, ev)
 
@@ -562,13 +690,12 @@ class StRun:
             b.subs[ev.account] = f"{ev.sub}/{ev.rg}"
         ck = f"{ev.account}/{ev.container}" if ev.container else ""
         if ck:
-            c = b.conts.get(ck)
+            c, gone = _bk(b.conts, ck, h64(ck), CONTAINERS_MAX, lambda h: [0, 0, 0, 0, 0, h])
+            if gone is not None:
+                b.conts_more += gone[1][0]
             if c is None:
-                if len(b.conts) < CONTAINERS_MAX:
-                    c = b.conts[ck] = [0, 0, 0, 0, 0]
-                else:
-                    b.conts_more += 1
-            if c is not None:
+                b.conts_more += 1
+            else:
                 c[0] += 1
                 if ok:
                     i = {"read": 1, "write": 2, "copy": 2, "delete": 3, "list": 4}.get(cls)
@@ -588,6 +715,9 @@ class StRun:
                 b.bin += ev.bytes_in
                 op = ev.op.lower()
                 if objkey and (op in CONTENT_WRITES or cls == "copy" and ev.peer_dir != "out"):
+                    if b.wr is NO_OBJECTS:
+                        b.wr = Distinct()
+                        self._distincts.append(b.wr)
                     b.wr.add(h64(objkey), run)
                     self._sample(b, "write", ev)
                 if objkey and ev.obj.lower().endswith(EXE_SUFFIXES) and op in CONTENT_WRITES:
@@ -597,14 +727,17 @@ class StRun:
                     b.web += 1
             elif cls == "delete":
                 if objkey or ev.container:
+                    if b.dl is NO_OBJECTS:
+                        b.dl = Distinct()
+                        self._distincts.append(b.dl)
                     b.dl.add(h64(objkey or ck), run)
                     self._sample(b, "delete", ev)
                 if "s" in ev.flags:
                     b.snapdel += 1
             elif cls == "list":
                 b.lists += 1
-                if ev.container and len(b.lconts) < CONTAINERS_MAX:
-                    b.lconts.add(ck)
+                if ev.container:
+                    _bk(b.lconts, ck, h64(ck), CONTAINERS_MAX, lambda h: [h])
             elif cls == "config":
                 b.cfgops += 1
             elif cls == "acl" and ev.op.lower().startswith("set"):
@@ -630,39 +763,48 @@ class StRun:
         if cls == "list" and not ok:
             b.lists += 1
         if ev.ip:
-            b.ipd.add(h64(ev.ip))
-            x = b.ips.get(ev.ip)
-            if x is None and len(b.ips) < IPS_MAX:
-                x = b.ips[ev.ip] = [0, 0]
+            hip = h64(ev.ip)
+            b.ipd.add(hip)
+            x = b.ips.get(ev.ip) or b.nips.get(ev.ip)
+            if x is None:
+                net = network(ev.ip)
+                if self.known_ips is not None and ev.ip not in self.known_ips and net not in self.known_nets \
+                        and not is_private(ev.ip):
+                    x = _bk(b.nips, ev.ip, hip, NEW_IPS_MAX, lambda h: [0, 0, h])[0]
+                if x is None:
+                    x = _bk(b.ips, ev.ip, hip, IPS_KEEP, lambda h: [0, 0, h])[0]
             if x is not None:
                 x[0] += 1
                 x[1] += ok
-            if ok and len(b.nets) < NETS_MAX:
+            if ok and (x is None or x[1] == 1):   # a network is noted at an address's first success
                 net = network(ev.ip)
                 if net:
-                    b.nets.add(net)
+                    _bk(b.nets, net, h64(net), NETS_MAX, lambda h: [h])
         if ev.ua:
             fam = ua_family(ev.ua)
-            _cap_add(b.uas, fam, 1, CLIENTS_MAX)
-            if len(b.ua_raw) < 3 and ev.ua not in b.ua_raw:
-                b.ua_raw.append(ev.ua)
-        if ev.key and ev.key not in b.keys and len(b.keys) < 2:
-            b.keys.append(ev.key)
-        if ev.token and ev.token not in b.tokens and len(b.tokens) < 4:
-            b.tokens.append(ev.token)
-        if ev.skoid and ev.skoid not in b.skoids and len(b.skoids) < 4:
-            b.skoids.append(ev.skoid)
-        if ev.delegated and ev.delegated not in b.delegated and len(b.delegated) < 4:
-            b.delegated.append(ev.delegated)
+            u = _bk(b.uas, fam, h64(fam), CLIENTS_MAX, lambda h: [0, h])[0]
+            if u is not None:
+                u[0] += 1
+            _small_add(b.ua_raw, ev.ua, 3)
+        if ev.key:
+            _small_add(b.keys, ev.key, 2)
+        if ev.token:
+            _small_add(b.tokens, ev.token, 4)
+        if ev.sas:
+            if b.sasd is None:
+                b.sasd = Distinct()
+            b.sasd.add(h64(ev.sas))
+            _small_add(b.sas, ev.sas, SAS_MAX)
+        if ev.skoid:
+            _small_add(b.skoids, ev.skoid, 4)
+        if ev.delegated:
+            _small_add(b.delegated, ev.delegated, 4)
         if ev.auth == "anonymous" and ev.ip:
-            a = b.anon.get(ev.ip)
-            if a is None and len(b.anon) < ANON_IPS_MAX:
-                a = b.anon[ev.ip] = [0, 0, set()]
+            a = _bk(b.anon, ev.ip, h64(ev.ip), ANON_IPS_MAX, lambda h: [0, 0, [], h])[0]
             if a is not None:
                 a[0] += 1
                 a[1] += not ok
-                if len(a[2]) < ANON_PATHS_MAX:
-                    a[2].add(h64(objkey or ck or ev.account) & 0xFFFFFFFF)
+                _small_add(a[2], h64(objkey or ck or ev.account) & 0xFFFFFFFF, ANON_PATHS_MAX)
 
     def _name(self, ev) -> str:
         n = f"{ev.account}/{ev.container}/{ev.obj}"[:200]
@@ -753,20 +895,33 @@ def _detail_value(detail, key: str) -> str | None:
     return None
 
 
+def ok_ips(st: dict) -> list[str]:
+    """Every address a session's successful requests came from that the aggregate kept (its shown IPs are
+    the busiest only)."""
+    x = st.get("_ips_ok")
+    if x is not None:
+        return list(x)
+    return [ip for ip, v in st.get("ips", {}).items() if v.get("ok")]
+
+
 def _change_dict(c) -> dict:
     return {"ts": c.ts, "kind": c.cls, "op": c.op, "account": c.account, "scope": c.scope, "sub": c.sub,
             "rg": c.rg, "container": c.container, "detail": list(c.detail), "outcome": c.outcome,
             "target": c.target, "target_entity": c.target_entity, "ip": c.ip}
 
 
-def _window_max(bs: list, window: float, fn) -> tuple:
-    """max over windows starting at each bucket of fn(buckets in [b.ts, b.ts + window)); returns (value, start)."""
+def _window_max(bs: list, window: float, fn, bucket: float = 300.0) -> tuple:
+    """max over windows of fn(buckets): a window starts at each bucket and holds the buckets whose index
+    is less than window / bucket after it, so it never spans more than ``window`` of requests (a burst that
+    straddles a bucket boundary can be seen in part: thresholds are "within at most the window");
+    returns (value, the window's first request)."""
+    n = max(1, int(round(window / bucket))) if bucket > 0 else 1
     best, at = 0, 0.0
     j = 0
     for i, b in enumerate(bs):
         if j < i:
             j = i
-        while j < len(bs) and bs[j].ts - b.ts < window:
+        while j < len(bs) and bs[j].idx - b.idx < n:
             j += 1
         v = fn(bs[i:j])
         if v > best:
@@ -776,7 +931,7 @@ def _window_max(bs: list, window: float, fn) -> tuple:
 
 def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
     """A session's storage buckets and changes -> its storage aggregate (SessionAgg.st). Bounded."""
-    bs = sorted((x for x in items if x.source == "bucket"), key=lambda b: (b.ts, b.id))
+    bs = sorted((x for x in items if x.source == "bucket"), key=lambda b: (b.idx, b.ts, b.id))
     chg = sorted((x for x in items if x.source == "activity"), key=lambda c: (c.ts, c.id))
     cls, ok, out, svc, accts, auth = Counter(), Counter(), Counter(), Counter(), Counter(), Counter()
     conts: dict[str, list] = {}
@@ -790,6 +945,11 @@ def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
     hours = Counter()
     n = bin_ = bout = den = snapdel = copy_n = acl = cfgops = web = exe = udk = thr = tier = undel = lists = nf = 0
     anon: dict[str, list] = {}
+    nips: dict[str, list] = {}
+    nets_d: dict[str, list] = {}
+    uas_d: dict[str, list] = {}
+    sas: list[str] = []
+    lvl = max((b.run.level for b in bs if getattr(b, "run", None) is not None), default=0)
     for b in bs:
         n += b.n
         cls.update(b.cls)
@@ -802,26 +962,35 @@ def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
         for a, s in b.subs.items():
             subs.setdefault(a, s)
         for k, v in b.conts.items():
-            c = conts.get(k)
+            c, gone = _bk(conts, k, v[-1], CONTAINERS_MAX, lambda h: [0, 0, 0, 0, 0, h])
+            if gone is not None:
+                conts_more += gone[1][0]
             if c is None:
-                if len(conts) < CONTAINERS_MAX:
-                    conts[k] = list(v)
-                else:
-                    conts_more += v[0]
+                conts_more += v[0]
             else:
                 for i in range(5):
                     c[i] += v[i]
         conts_more += b.conts_more
-        for ip, (r, o) in b.ips.items():
-            x = ips.get(ip)
-            if x is None and len(ips) < IPS_MAX:
-                x = ips[ip] = [0, 0]
-            if x is not None:
-                x[0] += r
-                x[1] += o
-        if len(nets) < NETS_MAX:
-            nets |= set(list(b.nets)[:NETS_MAX - len(nets)])
-        uas.update(b.uas)
+        for src, dst, cap in ((b.ips, ips, IPS_SESSION), (b.nips, nips, NEW_IPS_MAX)):
+            for ip, (r, o, h) in src.items():
+                x = dst.get(ip)
+                if x is None and dst is ips:
+                    x = nips.get(ip)
+                if x is None:
+                    x = _bk(dst, ip, h, cap, lambda h: [0, 0, h])[0]
+                    if x is None and dst is nips:
+                        x = _bk(ips, ip, h, IPS_SESSION, lambda h: [0, 0, h])[0]
+                if x is not None:
+                    x[0] += r
+                    x[1] += o
+        for k, v in b.nets.items():
+            _bk(nets_d, k, v[-1], NETS_MAX, lambda h: [h])
+        for k, (m, h) in b.uas.items():
+            u = _bk(uas_d, k, h, CLIENTS_MAX, lambda h: [0, h])[0]
+            if u is not None:
+                u[0] += m
+        for x in b.sas:
+            _small_add(sas, x, SAS_MAX)
         copies.update(b.copies)
         for k, s in b.samples.items():
             t = samples.setdefault(k, [])
@@ -832,8 +1001,7 @@ def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
         for src, dst, m in ((b.keys, keys, 2), (b.tokens, tokens, 4), (b.skoids, skoids, 4),
                             (b.delegated, delegated, 4), (b.ua_raw, ua_raw, 3)):
             for x in src:
-                if x not in dst and len(dst) < m:
-                    dst.append(x)
+                _small_add(dst, x, m)
         bin_ += b.bin
         bout += b.bout
         den += b.den
@@ -850,31 +1018,35 @@ def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
         lists += b.lists
         nf += b.notfound
         hours[_hour(b.ts)] += b.n
-        for ip, (r, f, paths) in b.anon.items():
-            a = anon.get(ip)
-            if a is None and len(anon) < ANON_IPS_MAX:
-                a = anon[ip] = [0, 0, set()]
+        for ip, (r, f, paths, h) in b.anon.items():
+            a = _bk(anon, ip, h, ANON_IPS_MAX, lambda h: [0, 0, [], h])[0]
             if a is not None:
                 a[0] += r
                 a[1] += f
-                if len(a[2]) < ANON_PATHS_MAX:
-                    a[2] |= set(list(paths)[:ANON_PATHS_MAX - len(a[2])])
+                for x in paths:
+                    _small_add(a[2], x, ANON_PATHS_MAX)
+    nets = set(nets_d)
+    for k, (m, _h) in uas_d.items():
+        uas[k] = m
+    sas_n = union_count([b.sasd for b in bs if b.sasd is not None])[0] if sas else 0
     objs_read, exact_r = union_count([b.rd for b in bs])
     objs_written, exact_w = union_count([b.wr for b in bs])
     objs_deleted, exact_d = union_count([b.dl for b in bs])
     ip_n, _ = union_count([b.ipd for b in bs])
     W = cfg.st_bulk_window
-    read_burst, read_at = _window_max(bs, W, lambda w: union_count([x.rd for x in w])[0])
-    bytes_burst, _ = _window_max(bs, W, lambda w: sum(x.bout for x in w))
-    cont_burst, _ = _window_max(bs, W, lambda w: len({k for x in w for k, v in x.conts.items() if v[1]}))
-    list_burst, list_at = _window_max(bs, cfg.st_enum_window, lambda w: sum(x.lists for x in w))
-    lconts_burst, lc_at = _window_max(bs, cfg.st_enum_window, lambda w: len({k for x in w for k in x.lconts}))
+    B = float(getattr(cfg, "st_bucket", 300.0)) or 300.0
+    read_burst, read_at = _window_max(bs, W, lambda w: union_count([x.rd for x in w])[0], B)
+    bytes_burst, _ = _window_max(bs, W, lambda w: sum(x.bout for x in w), B)
+    cont_burst, _ = _window_max(bs, W, lambda w: len({k for x in w for k, v in x.conts.items() if v[1]}), B)
+    list_burst, list_at = _window_max(bs, cfg.st_enum_window, lambda w: sum(x.lists for x in w), B)
+    lconts_burst, lc_at = _window_max(bs, cfg.st_enum_window, lambda w: len({k for x in w for k in x.lconts}), B)
     acct_burst, _ = _window_max(bs, cfg.st_cross_window,
-                                lambda w: len({a for x in w for a in x.accts if x.ok.get("read") or x.ok.get("list")}))
-    del_burst, _ = _window_max(bs, cfg.st_delete_window, lambda w: union_count([x.dl for x in w])[0])
-    del_conts, _ = _window_max(bs, cfg.st_delete_window, lambda w: len({k for x in w for k, v in x.conts.items() if v[3]}))
-    ow_burst, _ = _window_max(bs, cfg.st_overwrite_window, _overwrites)
-    copy_burst, _ = _window_max(bs, cfg.st_copy_window, lambda w: sum(x.copy_n for x in w))
+                                lambda w: len({a for x in w for a in x.accts if x.ok.get("read") or x.ok.get("list")}), B)
+    del_burst, _ = _window_max(bs, cfg.st_delete_window, lambda w: union_count([x.dl for x in w])[0], B)
+    del_conts, _ = _window_max(bs, cfg.st_delete_window,
+                               lambda w: len({k for x in w for k, v in x.conts.items() if v[3]}), B)
+    ow_burst, _ = _window_max(bs, cfg.st_overwrite_window, lambda w: _overwrites(w, lvl), B)
+    copy_burst, _ = _window_max(bs, cfg.st_copy_window, lambda w: sum(x.copy_n for x in w), B)
     # a discovery burst followed by reads: distinct objects read from the burst's start on, within twice
     # the enumeration window
     list_then_read = 0
@@ -899,17 +1071,21 @@ def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
         if den_success:
             break
     hunt = {}
-    for ip, (r, f, paths) in anon.items():
+    for ip, (r, f, paths, _h) in anon.items():
         if len(paths) >= cfg.st_hunt_paths and f * 2 > r:
             hunt[ip] = [len(paths), f, r]
     hunt = dict(sorted(hunt.items(), key=lambda kv: (-kv[1][0], kv[0]))[:8])
-    rh: list[int] = []
+    # object hashes for the 24 h coverage (link, StStore.update): the st_session_objects with the smallest
+    # sample bits (order independent; the HyperLogLog rank uses other bits), the rest counted
+    allr: set[int] = set()
     for b in bs:
-        for h in b.rd.exact:
-            if len(rh) >= cfg.st_session_objects:
-                break
-            rh.append(h)
-    hh = sorted(set(rh))
+        allr |= b.rd.exact
+    cap = cfg.st_session_objects
+    hh = sorted(sorted(allr, key=lambda h: ((h >> 8) & 0xFFFFFF, h))[:cap]) if len(allr) > cap else sorted(allr)
+    rh_more = max(0, len(allr) - cap)
+    # the busiest IPs are shown; every kept IP (and those the baseline never saw) serve novelty and learning
+    allips = {**ips, **nips}
+    shown = sorted(allips.items(), key=lambda kv: (-kv[1][0], kv[0]))[:IPS_MAX]
     return {
         "requests": n, "activity": len(chg), "first": bs[0].ts if bs else (chg[0].ts if chg else 0.0),
         "last": max([b.last for b in bs] + [c.ts for c in chg] or [0.0]),
@@ -929,24 +1105,32 @@ def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
         "snapshot_deletes": snapdel, "acl_writes": acl, "config_writes": cfgops, "web_writes": web,
         "exe_uploads": exe, "exe_names": [x for _, x in sorted(exe_pairs)], "udk": udk, "throttled": thr, "tier": tier, "undelete": undel,
         "lists": lists, "notfound": nf,
-        "ips": {ip: {"requests": r, "ok": o} for ip, (r, o) in sorted(ips.items())}, "ip_count": ip_n,
+        "ips": {ip: {"requests": v[0], "ok": v[1]} for ip, v in sorted(shown)}, "ip_count": ip_n,
+        "_ips_ok": sorted(ip for ip, v in allips.items() if v[1]), "ips_more": max(0, ip_n - len(shown)),
         "networks": sorted(nets), "clients": dict(sorted(uas.items())), "user_agents": ua_raw,
-        "protocols": dict(sorted(proto.items())), "keys": keys, "tokens": tokens, "skoids": skoids,
+        "protocols": dict(sorted(proto.items())), "keys": keys, "tokens": tokens, "sas": sas, "sas_count": sas_n,
+        "skoids": skoids,
         "delegated": delegated, "hunt": hunt, "samples": {k: [x for _, x in sorted(v)] for k, v in samples.items()}, "hours": {str(k): v for k, v in sorted(hours.items())},
         "changes": [_change_dict(c) for c in chg[:CHANGES_MAX]], "changes_more": max(0, len(chg) - CHANGES_MAX),
-        "linked": [], "_rh": hh,
+        "linked": [], "_rh": hh, "objects_hashes_more": rh_more, "sample_level": lvl,
     }
 
 
-def _overwrites(w) -> int:
-    """Objects read then rewritten in place within the window (exact hashes only: beyond the exact caps
-    an overwrite burst is under-counted)."""
+def _overwrites(w, level: int = 0) -> int:
+    """Objects read and rewritten in place within the window: exact while every set is complete, else
+    the coordinated sample's intersection scaled up (Distinct: the read and write sets keep the same
+    sampled objects, whatever the run's volume)."""
     r: set[int] = set()
     wr: set[int] = set()
+    complete = True
     for x in w:
         r |= x.rd.exact
         wr |= x.wr.exact
-    return len(r & wr)
+        complete = complete and x.rd.hll is None and x.wr.hll is None
+    both = r & wr
+    if complete or level == 0:
+        return len(both)
+    return sum(1 for h in both if _sampled(h, level)) << level
 
 
 # ------------------------------------------------------------------ cross-session links
@@ -993,7 +1177,7 @@ def link(aggs, cfg: Config, store: "StStore | None" = None) -> None:
                         a.start <= ts <= a.end and a.st["last"] >= ts):
                     continue
                 known = set((store.identities.get(a.entity) or {}).get("ips", {})) if store is not None else set()
-                fresh = [ip for ip, v in a.st["ips"].items() if v["ok"] and ip not in known]
+                fresh = [ip for ip in ok_ips(a.st) if ip not in known]
                 if fresh:
                     mins = max(0.0, (a.st["first"] - ts) / 60)
                     add(a, "st_key_listed_then_used", 3,
@@ -1074,12 +1258,22 @@ def link(aggs, cfg: Config, store: "StStore | None" = None) -> None:
 
 # ------------------------------------------------------------------ baseline profiles
 
+# the pace maxima of a profile (identity / credential, and a credential's client family): profile key,
+# session aggregate key
+PACE_KEYS = (("read_max", "read_burst"), ("bytes_max", "bytes_burst"), ("cont_max", "cont_burst"),
+             ("list_max", "list_burst"), ("lconts_max", "list_containers"), ("acct_max", "acct_burst"),
+             ("del_max", "delete_burst"), ("ow_max", "overwrite_burst"), ("copy_max", "copy_burst"),
+             ("den_max", "denied"), ("req_max", "requests"), ("snapdel_max", "snapshot_deletes"),
+             ("thr_max", "throttled"))
+ID_SAS_MAX = 32
+
+
 def _new_identity() -> dict:
     return {"sessions": 0, "first": 0.0, "last": 0.0, "accounts": {}, "containers": {}, "ops": {}, "auth": {},
             "read_max": 0, "bytes_max": 0, "cont_max": 0, "list_max": 0, "lconts_max": 0, "acct_max": 0,
             "del_max": 0, "ow_max": 0, "copy_max": 0, "den_max": 0, "req_max": 0, "exe": 0, "acl": 0, "udk": 0,
             "snapdel_max": 0, "thr_max": 0, "ips": {}, "nets": {}, "clients": {}, "hours": [0] * 24, "cov": {},
-            "cov_max": 0, "changes": {}}
+            "cov_max": 0, "changes": {}, "sas": {}, "sas_max": 0}
 
 
 def _new_account() -> dict:
@@ -1151,18 +1345,17 @@ class StStore:
             p["ops"][c] = p["ops"].get(c, 0) + n
         for c, n in st["auth"].items():
             p["auth"][c] = p["auth"].get(c, 0) + n
-        for k, f in (("read_max", "read_burst"), ("bytes_max", "bytes_burst"), ("cont_max", "cont_burst"),
-                     ("list_max", "list_burst"), ("lconts_max", "list_containers"), ("acct_max", "acct_burst"),
-                     ("del_max", "delete_burst"), ("ow_max", "overwrite_burst"), ("copy_max", "copy_burst"),
-                     ("den_max", "denied"), ("req_max", "requests"), ("snapdel_max", "snapshot_deletes"),
-                     ("thr_max", "throttled")):
+        for k, f in PACE_KEYS:
             p[k] = max(p.get(k, 0), st.get(f, 0))
+        for x in st.get("sas") or ():
+            _touch(p["sas"], x, st["last"], ID_SAS_MAX)
+        p["sas_max"] = max(p.get("sas_max", 0), st.get("sas_count", 0))
         p["exe"] += st["exe_uploads"]
         p["acl"] += st["acl_writes"]
         p["udk"] += st["udk"]
-        for ip, v in st["ips"].items():
-            if v["ok"]:
-                _touch(p["ips"], ip, st["last"], ID_IPS_MAX)
+        okips = ok_ips(st)
+        for ip in okips:
+            _touch(p["ips"], ip, st["last"], ID_IPS_MAX)
         for net in st["networks"]:
             _touch(p["nets"], net, st["last"], ID_NETS_MAX)
         for c in st["clients"]:
@@ -1191,9 +1384,10 @@ class StStore:
                         continue
                     f = self.families[fk] = {"ips": {}, "nets": {}, "sessions": 0}
                 f["sessions"] += 1
-                for ip, v in st["ips"].items():
-                    if v["ok"]:
-                        _touch(f["ips"], ip, st["last"], ID_IPS_MAX)
+                for k, fk2 in PACE_KEYS:
+                    f[k] = max(f.get(k, 0), st.get(fk2, 0))
+                for ip in okips:
+                    _touch(f["ips"], ip, st["last"], ID_IPS_MAX)
                 for net in st["networks"]:
                     _touch(f["nets"], net, st["last"], ID_NETS_MAX)
         for a, n in st["accounts"].items():
@@ -1216,9 +1410,8 @@ class StStore:
                 ac["anon_ok"] += sum(st["ok_ops"].values())
             if st["auth"].get("accountkey") or st["auth"].get("sas"):
                 ac["shared_key"] += 1
-            for ip, v in st["ips"].items():
-                if v["ok"]:
-                    _touch(ac["ips"], ip, st["last"], ACCT_IPS_MAX)
+            for ip in okips:
+                _touch(ac["ips"], ip, st["last"], ACCT_IPS_MAX)
             for s in st["services"]:
                 ac["services"][s] = 1
             # requests per epoch hour (the account's expected volume, for silence): spread over the session's hours
@@ -1477,9 +1670,34 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
             ac = store.accounts.get(a)
             if ac is not None and agg.entity not in ac["callers"]:
                 new_acct_cred = True
+    # a credential the baseline never saw (a rotated key, a SAS signed with a new key) inherits the pace and
+    # addresses of its client family (account | auth | client family), so a nightly job does not become a
+    # bulk reader the day its key is rotated
+    fam = None
+    if hist and not known and agg.kind == "cred":
+        for a in accts:
+            fam = store.families.get(f"{a}|{next(iter(st['auth']), '')}|{next(iter(st['clients']), '-')}")
+            if fam:
+                break
+    base = p or fam
+    if fam is not None and lf == 2:
+        lf = 1
 
     def usual(k):
-        return p[k] if p else 0
+        return (base or {}).get(k, 0)
+
+    # addresses new for this caller (and its family, and its accounts): every kept address, not only the
+    # busiest shown (aggregate_st)
+    kips = set((p or fam or {}).get("ips", {}))
+    knets = set((p or fam or {}).get("nets", {}))
+    acct_ips = set()
+    for a in accts:
+        acct_ips |= set((store.accounts.get(a) or {}).get("ips", {}))
+    fresh = [ip for ip in ok_ips(st) if ip not in kips and network(ip) not in knets
+             and ip not in acct_ips and not is_private(ip)] if hist and agg.kind != "anon" else []
+    # first-seen thresholds (ST-013): a caller or credential new to the account, or reading from a new
+    # network, once the baseline is past its warm-up
+    first_seen = (not known and fam is None) or new_acct_cred or bool(fresh)
 
     # ---- pace: bulk read, discovery, cross-account, deletes, overwrites, copies, flooding
     rb, bb, cb = st["read_burst"], st["bytes_burst"], st["cont_burst"]
@@ -1487,14 +1705,17 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
     big = ((rb >= cfg.st_bulk_objects * lf and rb > f * usual("read_max")) or
            (bb >= cfg.st_bulk_bytes * lf and bb > f * usual("bytes_max")) or
            (cb >= cfg.st_bulk_containers * lf and cb > f * usual("cont_max") and rb >= cfg.st_bulk_new_objects * lf))
-    small = not big and (not known or new_acct_cred) and hist and not learning and \
+    small = not big and first_seen and hist and (not learning or unknown_principal or fam is not None) and \
         (rb >= cfg.st_bulk_new_objects * lf or bb >= cfg.st_bulk_new_bytes * lf) and rb > f * usual("read_max")
     if big or small:
         out.append(_sig("pace", "st_bulk_read", (rel_cap if big else 2),
                         f"Storage bulk read: {rb} distinct objects, {_human(bb)} returned, {cb} containers within "
                         f"{cfg.st_bulk_window / 60:.0f} min" + (f" (this caller's most was {usual('read_max')} objects, "
                                                                  f"{_human(usual('bytes_max'))})" if p else
-                                                                 " (a caller new to the account)" if small else "")
+                                                                 f" (its client family's most was {usual('read_max')} "
+                                                                 "objects)" if fam is not None and not small else
+                                                                 " (first seen: a caller new to the account or a new "
+                                                                 "network)" if small else "")
                         + rel_note, ("ST-013",), tags=["bulk"]))
     lb, lc = st["list_burst"], st["list_containers"]
     if (lb >= cfg.st_enum_lists * lf and lb > 3 * usual("list_max")) or \
@@ -1572,28 +1793,22 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
                 out.append(_sig("novelty", "st_new_container", 2 if crit else 1,
                                 f"Reads or deletes in {len(nc)} containers this caller never used "
                                 f"({', '.join(nc[:3])})", ("ST-013",)))
-        fam = None
-        if not known and agg.kind == "cred":
-            for a in accts:
-                fam = store.families.get(f"{a}|{next(iter(st['auth']), '')}|{next(iter(st['clients']), '-')}")
-                if fam:
-                    break
-        kips = set((p or fam or {}).get("ips", {}))
-        knets = set((p or fam or {}).get("nets", {}))
-        acct_ips = set()
-        for a in accts:
-            acct_ips |= set((store.accounts.get(a) or {}).get("ips", {}))
-        fresh = [ip for ip, v in st["ips"].items() if v["ok"] and ip not in kips and network(ip) not in knets
-                 and ip not in acct_ips and not is_private(ip)]
         if fresh and (known or fam is not None or unknown_principal):
             a0 = next(iter(st["auth"]), "")
             sev = 2 if a0 in ("accountkey", "sas", "delegationsas", "localuser") else 1
-            if big or st["copy_n"]:
+            if big or small or st["copy_n"]:
                 sev += 1
             out.append(_sig("novelty", "st_cred_new_network", sev,
                             f"Storage {a0 or 'access'} from a network new for this "
                             f"{'credential' if agg.kind == 'cred' else 'caller'}: {', '.join(fresh[:3])}",
                             ("ST-034", "ST-006" if a0 == "sas" else "ST-002" if a0 == "accountkey" else "ST-034")))
+        if known and agg.kind == "cred" and p.get("sas") and p.get("sas_max", 0) <= 1 and st.get("sas"):
+            # a credential that always used one SAS presents another (a new SAS minted with the same key)
+            news = [x for x in st["sas"] if x not in p["sas"]]
+            if news:
+                out.append(_sig("novelty", "st_new_sas", 2 if fresh else 1,
+                                f"A SAS new for this credential (signature {news[0]}; it always used one SAS)"
+                                + (f", from {', '.join(fresh[:2])}" if fresh else ""), ("ST-006", "ST-031")))
         if known:
             newc = [c for c in st["clients"] if c not in p["clients"]]
             tools = [c for c in newc if c.lower().startswith(("azcopy", "storage explorer", "storageexplorer", "rclone"))
@@ -1696,4 +1911,13 @@ def features(agg, notes) -> dict:
             "delete_burst": st["delete_burst"], "overwrite_burst": st["overwrite_burst"],
             "containers": list(st["containers"])[:10], "changes": [CHANGE_KINDS.get(c["kind"], c["kind"])
                                                                    for c in st["changes"]][:10],
-            "ips": list(st["ips"])[:8], "clients": list(st["clients"]), "notes": notes}
+            "ips": list(st["ips"])[:8], "clients": list(st["clients"]), "notes": notes,
+            "storage_only": storage_only(agg)}
+
+
+def storage_only(agg) -> bool:
+    """A session made of Azure Storage events only (no sign-in, AuditLogs or Key Vault event). Its baseline
+    row is left out of the searches of sessions without storage events (engine._embed_into, meta "sto"):
+    such rows did not exist before Storage support, and their few non-storage dimensions would otherwise
+    make them the nearest neighbours of unrelated sign-in sessions."""
+    return bool(agg.st) and not agg.events and not getattr(agg, "kv", None) and not getattr(agg, "audits", None)

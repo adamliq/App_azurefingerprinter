@@ -2548,8 +2548,17 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
    same entity as in Key Vault, shown as "Azure caller <oid>".
 2. **No principal: the credential is the caller.** `stcred:<account>:<type>:<hash8>`: type from
    `identity.type` (accountkey, sas, delegationsas, kerberos, localuser), `hash8` the first 8 hex of
-   the key or SAS signature hash in `identity.tokenHash` (only the hash prefix is kept, never a key or
-   a query string); without a token hash, a hash of account, type and client family. **Anonymous** is
+   the **signing key's** hash in `identity.tokenHash` (`keyN(...)`: the account key, or the key a
+   service / account SAS is signed with; only the hash prefix is kept, never a key or a query string).
+   The SAS signature (`SasSignature(...)`) is an attribute, not the caller: an application that mints
+   a SAS per download is one credential, not one per request (which would make a session per request
+   and spend `st_max_buckets`); the session counts its distinct signatures (`sas_count`, the smallest
+   eight kept as `sas`) and `st_new_sas` notes a credential that always used one SAS presenting
+   another. A user delegation SAS (no key part) is keyed by its delegating principal (`skoid` in the
+   URL); without a token hash, a hash of account, type and client family. A credential the baseline
+   never saw (a rotated key) is judged with the pace maxima and addresses of its client family
+   (`StStore.families`: account | auth | client family), so a job does not turn into a bulk reader the
+   night its key is rotated. **Anonymous** is
    `stanon:<account>`, one caller per account: an anonymous caller has no identity, the question an
    analyst asks is who reads this account anonymously, and per-IP entities would make one session per
    CDN visitor; blob hunting is tracked per IP inside the entity (`hunt`). Credential and anonymous
@@ -2557,22 +2566,46 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
    users for `Config.kinds`.
 3. **Streaming, bounded.** `engine.Records` routes storage records to `storage.StRun` as they are read
    (`parser.st_category`): each request becomes a slotted `StEvent` and is folded at once into a
-   `StBucket` per (caller, `st_bucket` window of 5 min). Distinct objects are exact sets of 64-bit
-   hashes up to 512 per bucket and kind and 400,000 per run, then 256-register HyperLogLog sketches;
-   redeliveries are dropped by request id (two generations of 262,144 hashes). `st_max_events`
-   (2,000,000 folded requests) and `st_max_buckets` (60,000) cap the run, counted (`st_dropped`,
-   `st_dropped_buckets`); each account's tallies still see every request, so a busy account over the
-   cap is never reported silent. Samples (the first names read, written, deleted) are the earliest by
-   time, whatever order the records arrive in (Splunk returns the newest first): the aggregate is
-   order independent (tests). `st_categories` / `st_services` filter while parsing. 500,000 records:
-   under 256 MiB peak and about 27 s on the pure path (tests).
+   `StBucket` per (caller, `st_bucket` window of 5 min). Distinct objects (read, written, deleted) are
+   sets of 64-bit hashes under a run-wide budget of 400,000 (`StRun.kept`): exact while it lasts; past
+   it the run raises its sample level and every set keeps only the hashes of a **coordinated**
+   1-in-2^level sample (bits the HyperLogLog rank does not use) plus a 256-register HyperLogLog of
+   everything it saw for counts. Because every set samples the same objects, read and write sets still
+   intersect, so `overwrite_burst` (ST-023) is the sample's intersection scaled up instead of 0 once
+   routine traffic has spent the budget; the raise is counted (`st_exact_budget_exhausted`,
+   `st_sample_level`, the block's caps). The final level is the smallest at which the sample fits, so
+   it does not depend on record order. Redeliveries are dropped by request id (two generations of
+   262,144 hashes). `st_max_events` (2,000,000 folded requests) and `st_max_buckets` (40,000: a bucket
+   is about 6 KB, so about 250 MB; a session aggregate about 10 KB more) cap the run, counted
+   (`st_dropped`, `st_dropped_buckets`); each account's tallies still see every request. The kept
+   sets past their caps are **bottom-k by hash** (addresses: 64 per bucket and 256 per session, the 16
+   busiest shown; networks, containers, listed containers, client families, anonymous sources and
+   their paths), and the small lists (user agents, keys, token and SAS hashes, skoids) keep their
+   smallest values: the kept members are a function of the set and their counts are complete, so the
+   aggregate is order independent (tests reverse the records with more than 16 addresses and 64
+   containers per bucket). Samples (the first names read, written, deleted) are the earliest by time.
+   With the baseline loaded (`Records.prime(state)`, `StRun.prime`: the CLI's detect, ipscan and the
+   demo), each bucket also keeps up to 16 addresses outside every address and network of the
+   baseline's Storage history, which no known address can displace; novelty (`st_cred_new_network`,
+   the listKeys link) and learning read every kept address (`_ips_ok`), not only the shown ones.
+   `st_categories` / `st_services` filter while parsing. 500,000 records with a SAS minted per request:
+   under 256 MiB peak (tests).
 4. **Invariance.** A session without storage events gets no storage token, signal or feature: its
    fingerprint, vector, types and verdict are the same with and without storage records (tests compare
    the full tenant with the tenant minus its storage records, and `generate(st=False)` is the tenant of
-   0.7.1 byte for byte). Storage-only rows in the baseline do not move other sessions' scores: each row
-   keeps `str` (its norm over its norm without storage tokens) and the store scales per query by mode
-   (`ax`: no Key Vault and no storage tokens, rows scaled by `axr`; `kvr`: storage only; `str`: Key
-   Vault only), as Key Vault's `kvr`. A storage Activity Log or context record that Key Vault also reads
+   0.7.1 byte for byte). Each row with storage tokens keeps `str` (its norm over its norm without them)
+   and the store scales per query by mode (`ax`: no Key Vault and no storage tokens, rows scaled by
+   `axr`; `kvr`: storage only; `str`: Key Vault only), as Key Vault's `kvr`. **Storage-only** baseline
+   rows (a session with storage events and no sign-in, audit or Key Vault event: meta `sto`,
+   `storage.storage_only`) are left out of the searches of queries without storage tokens: they did not
+   exist without the storage records, and their few remaining dimensions made them the nearest
+   neighbour of unrelated sign-in sessions. The tests pin the nearest session and its score as well,
+   with one tolerance: a neighbour whose own session mixes sign-ins and storage events is scored on its
+   non-storage part through the `axr` ratio, which the storage events can still nudge (a longer
+   session, hashing collisions between storage and other tokens), so such a score may drift by a few
+   hundredths (in the demo a probe's best match, a service principal's mixed session, went from 0.248
+   to 0.258); verdicts and types do not move. The auto-tuned outlier threshold (`tune` runs over every
+   baseline row, storage ones included) can move slightly too. A storage Activity Log or context record that Key Vault also reads
    (a parent-scope role assignment with a role both care about) still goes to the Key Vault parser, so
    the Key Vault block and counters are identical with storage on, off, or absent (tests). A baseline
    without storage history (`profiles.json` without `st`): novelty is suppressed, pace capped at 2,
@@ -2592,7 +2625,17 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
 7. **Signals and context.** `st_*` signals (storage.signals) carry ATT&CK techniques
    (`analyst._TECHNIQUES`) and catalogue ids; a severity-3 signal adds the `STORAGE` anomaly type.
    Learning sessions (a caller new to the baseline) do not get relative pace or "first anonymous read"
-   signals: the first session of a workload is how it learns. Defender for Storage alerts and malware
+   signals: the first session of a workload is how it learns, except that past the warm-up a caller or
+   credential new to an account, or reading from a network new for it, gets the catalogue's
+   first-seen thresholds (ST-013: `st_bulk_new_objects`, `st_bulk_new_bytes`; with a new network,
+   `st_cred_new_network` is raised one severity). Burst windows (`_window_max`) hold the buckets whose
+   index is less than window / `st_bucket` after the first: never more than the window of requests (a
+   burst straddling a bucket boundary is seen in part). Silence (`st_silence`) is judged only when the
+   run's storage records span `st_silence_gap` and all three categories are read, never for an account
+   whose services the configuration leaves out; an account absent from the run is silent for the
+   run's whole storage span. `st_internal_agents` user agent patterns exempt a request only with an
+   Entra identity acting for an Azure resource (`delegatedResource`) or from a private address: a key,
+   SAS or anonymous caller choosing the user agent "ObjectReplication/" is judged. Defender for Storage alerts and malware
    scanning results are display-only: listed in the block and on the sessions they name (`st_defender`:
    a Defender alert by principal or by an address the session used on that account, within two hours; a
    malware result by the blob the session uploaded).
@@ -2608,7 +2651,9 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
 * `parser.StEvent` (slots): ts, id, source ("st" | "activity"), op, cls (operation class:
   `config.ST_OP_CLASSES`, `entraprint st ops`), outcome (ok, denied, network, notfound, throttled,
   conflict, range, failed), status, account, service, sub, rg, container, obj, ip, auth, key (key1 /
-  key2), token (hash8), oid, upn, appid, tenant, sid (hashed), delegated, ua, bytes_in, bytes_out,
+  key2), token (the signing key's hash8), sas (the SAS signature's hash8), oid, upn, appid, tenant,
+  sid (hashed), delegated, ua (IPv4-mapped IPv6 addresses become IPv4; a float or string status code
+  is read as an int), bytes_in, bytes_out,
   flags ("s" snapshot or version, "d" delegation SAS), skoid, peer and peer_dir (copies), protocol;
   for Activity Log changes scope, detail (a few "field=value" strings), target, target_type,
   pending; resolved: entity, kind, display.
@@ -2618,8 +2663,11 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
   write, delete, list), the windowed bursts (read_burst, bytes_burst, cont_burst, list_burst,
   list_then_read, acct_burst, delete_burst, overwrite_burst, copy_burst), copies (peer accounts),
   denied, denied_then_success, snapshot_deletes, acl_writes, config_writes, web_writes, exe_uploads and
-  exe_names, udk, throttled, ips, ip_count, networks, clients, keys, tokens, skoids, delegated, hunt,
-  samples, hours, changes (up to 50), linked (cross-session links, set by `storage.link`).
+  exe_names, udk, throttled, ips (the 16 busiest), ip_count, ips_more, `_ips_ok` (every kept address
+  with a success: novelty and learning), networks, clients, keys, tokens, sas and sas_count, skoids,
+  delegated, hunt, samples, hours, changes (up to 50), linked (cross-session links, set by
+  `storage.link`), objects_hashes_more (object hashes over `st_session_objects`, counted in the
+  block's caps), sample_level, `_rh` (working state).
 * `report["blocks"]["storage"]`: version, history, notes, totals, accounts, principals, changes,
   anonymous, findings, defender, malware, health, policy, coverage, not_covered, parse, caps
   (`streport.build`).

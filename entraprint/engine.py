@@ -67,6 +67,12 @@ class Records:
             from .storage import StRun
             self.st = StRun(st if isinstance(st, Config) else None)
 
+    def prime(self, state) -> None:
+        """Before the records, with the baseline they will be detected against (None: nothing): the
+        storage fold keeps the addresses that baseline never saw (storage.StRun.prime)."""
+        if getattr(self, "st", None) is not None and state is not None:
+            self.st.prime(getattr(state.profiles, "st", None))
+
     def add(self, records) -> None:
         from .cisa import matcher
         from .config import ACTIVITY_CATEGORIES, KV_CATEGORIES, KV_CONTEXT_CATEGORIES
@@ -188,6 +194,7 @@ def aggs_from_records(records: list[dict], cfg: Config, state=None) -> list[Sess
     """Diagnostic records (sign-ins, AuditLogs and Key Vault, any order) -> session aggregates, as
     the CLI builds them from log files."""
     r = Records(st=cfg if getattr(cfg, "st", True) else None)
+    r.prime(state)
     r.add(records)
     return r.aggs(cfg, state=state)
 
@@ -272,6 +279,9 @@ def _embed_into(store, emb, fps: list[Fingerprint], prog: Progress) -> None:
         if ratio is not None:
             for m, fp in zip(meta, part):
                 m.update(ratio(fp))   # "kvr" with Key Vault tokens; "str" and "axr" with Storage tokens
+        for m, fp in zip(meta, part):
+            if (fp.features.get("storage") or {}).get("storage_only"):
+                m["sto"] = 1   # a storage-only row: not a neighbour of sessions without storage (store.kv_scale)
         store.add(emb.embed(part), meta)
         prog.tick(min(i + EMBED_BATCH, len(fps)))
 

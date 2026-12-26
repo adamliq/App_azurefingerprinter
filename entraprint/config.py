@@ -346,7 +346,7 @@ class Config:
     st_silence_active: float = 0.5    #   ... for an account active in at least this share of its baseline hours
     # bounded memory: requests folded per run, and caller buckets kept; the rest are counted (st_dropped)
     st_max_events: int = 2_000_000
-    st_max_buckets: int = 60_000
+    st_max_buckets: int = 40_000     # a bucket is about 6 KB: about 250 MB at the cap
     st_session_objects: int = 2000    # object hashes kept exactly per session (beyond: an estimate, counted)
     # critical accounts and containers: globs (or "re:" regexes) on "<account>" or "<account>/<container>"
     st_critical: list[str] = field(default_factory=list)
