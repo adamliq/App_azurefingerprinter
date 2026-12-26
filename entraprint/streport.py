@@ -29,6 +29,23 @@ from collections import Counter, defaultdict
 from .enrich import step
 from .storage import CHANGE_KINDS, NO_HISTORY_NOTE, _human, history
 
+# Activity Log details that turn a recovery control off (storage._change_signals, st_protection_removed): the
+# account row's "recovery" list for the page
+RECOVERY_KEYS = ("deleteRetentionPolicy", "containerDeleteRetentionPolicy", "shareDeleteRetentionPolicy",
+                 "isVersioningEnabled", "changeFeed", "restorePolicy")
+RECOVERY_KINDS = ("immutability_removed", "legal_hold_cleared", "lock_removed")
+
+
+def recovery_off(kind: str, detail: list) -> list[str]:
+    """What a successful Activity Log change turned off among the recovery controls (soft delete, versioning,
+    change feed, point-in-time restore, immutability, legal hold, resource lock): [] for anything else."""
+    if kind in RECOVERY_KINDS:
+        return [CHANGE_KINDS[kind]]
+    if kind != "service_write":
+        return []
+    return [x.split("=", 1)[0] for x in detail
+            if x.lower().endswith("=false") and x.split("=", 1)[0].split(".")[0] in RECOVERY_KEYS]
+
 STREPORT_VERSION = 1
 ACCOUNTS_MAX = 200
 PRINCIPALS_MAX = 300
@@ -142,7 +159,10 @@ def build(report: dict, ctx) -> dict | None:
                           "anonymous_failed": t["anon_fail"], "denied": t["denied"],
                           "callers_by_auth": defaultdict(list), "anomalous_sessions": [], "changes": [],
                           "silence": None, "defender": [], "public": False, "shared_key": None, "flags": [],
-                          "baseline": None}
+                          "baseline": None, "recovery": [],
+                          # requests per hour by operation class: the newest storage.TIMELINE_HOURS_MAX hours
+                          "timeline": [[h, dict(sorted(c.items()))] for h, c in sorted(t.get("tl", {}).items())],
+                          "timeline_dropped": t.get("tl_dropped", 0)}
     if store is not None and hist:
         for name, r in accounts.items():
             ac = store.accounts.get(name)
@@ -221,11 +241,16 @@ def build(report: dict, ctx) -> dict | None:
                                               "anonymous_ok": 0, "anonymous_failed": 0, "denied": 0,
                                               "callers_by_auth": defaultdict(list), "anomalous_sessions": [],
                                               "changes": [], "silence": None, "defender": [], "public": False,
-                                              "shared_key": None, "flags": [], "baseline": None}
+                                              "shared_key": None, "flags": [], "baseline": None, "recovery": [],
+                                              "timeline": [], "timeline_dropped": 0}
             if r is not None:
                 r["changes"].append({k: row[k] for k in ("ts", "what", "actor", "outcome")})
             if c["outcome"] != "ok":
                 continue
+            if r is not None:
+                for w in recovery_off(c["kind"], c["detail"]):
+                    if w not in r["recovery"]:
+                        r["recovery"].append(w)
             d = " ".join(c["detail"]).lower()
             if c["kind"] == "diag_delete" or (c["kind"] == "diag_write" and "logs=none" in d):
                 findings.append({"kind": "st_logging_disabled", "severity": 3, "account": c["account"], "ts": c["ts"],
@@ -297,7 +322,7 @@ def build(report: dict, ctx) -> dict | None:
                 defender.append(d)
             if c.vault in accounts and len(accounts[c.vault]["defender"]) < 5:
                 accounts[c.vault]["defender"].append({"ts": c.ts, "title": c.title, "severity": c.severity,
-                                                      "status": c.status})
+                                                      "status": c.status, "kind": "defender"})
             if not c.dismissed:
                 findings.append({"kind": "st_defender_alert", "severity": 1, "account": c.vault, "ts": c.ts,
                                  "catalogue": [], "text": f"Defender for Storage: {c.title} on {c.vault or '?'} "
@@ -321,7 +346,7 @@ def build(report: dict, ctx) -> dict | None:
                 malware.append(d)
             if c.vault in accounts and len(accounts[c.vault]["defender"]) < 5:
                 accounts[c.vault]["defender"].append({"ts": c.ts, "title": c.title, "severity": c.severity,
-                                                      "status": c.status})
+                                                      "status": c.status, "kind": "malware"})
             findings.append({"kind": "st_malware", "severity": 2, "account": c.vault, "ts": c.ts, "catalogue": ["ST-024"],
                              "text": f"Malware scanning: {c.status} {c.text}"})
         elif c.kind in ("service_health", "resource_health"):
@@ -382,6 +407,8 @@ def build(report: dict, ctx) -> dict | None:
             flags.append("Shared Key in use")
         if r["silence"]:
             flags.append("silent")
+        if r["recovery"]:
+            flags.append("recovery controls off")
         r["flags"] = flags
     findings.sort(key=lambda f: (-f["severity"], f["ts"] or 0, f["kind"]))
     totals = {
@@ -396,6 +423,8 @@ def build(report: dict, ctx) -> dict | None:
     }
     return {
         "version": STREPORT_VERSION, "history": hist, "notes": notes, "totals": totals,
+        # the run's storage records, first and last (the page anchors the account timelines at the end)
+        "window": {"first": run_lo, "last": run_hi},
         "accounts": sorted(accounts.values(), key=lambda r: (-len(r["anomalous_sessions"]), -r["requests"], r["account"])),
         "principals": sorted(principals.values(), key=lambda p: (-_sev_rank(p["worst_verdict"]), -(p["max_risk"] or 0),
                                                                  -p["requests"], p["entity"])),

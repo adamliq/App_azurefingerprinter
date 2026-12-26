@@ -6,7 +6,7 @@
   --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10); --border-strong: rgba(11,11,11,0.18);
   --accent: #1b64be; --accent-wash: rgba(37,125,224,0.10);
   --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --baseline-pt: #b9b9b9;
-  --host-node: #4a4a4a; --peer-int: #9c9c9c; --peer-ext: #c9c9c9; --vault-node: #7b4fd0;
+  --host-node: #4a4a4a; --peer-int: #9c9c9c; --peer-ext: #c9c9c9; --vault-node: #7b4fd0; --st-node: #8a6100;
   /* the vault drawer's timeline by class: the validated categorical slots 1-8 in fixed order (read .. purge) */
   --kv-1: #257de0; --kv-2: #f47230; --kv-3: #00b894; --kv-4: #f2a600; --kv-5: #ee7fac; --kv-6: #008a17; --kv-7: #6a4ce2; --kv-8: #ec4647;
   --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d; --good-text: #006c10;
@@ -22,7 +22,7 @@
   --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10); --border-strong: rgba(255,255,255,0.18);
   --accent: #519ced; --accent-wash: rgba(51,140,237,0.16);
   --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --baseline-pt: #5a5a5a;
-  --host-node: #d8d8d8; --peer-int: #7d7d7d; --peer-ext: #555555; --vault-node: #a983ef;
+  --host-node: #d8d8d8; --peer-int: #7d7d7d; --peer-ext: #555555; --vault-node: #a983ef; --st-node: #c9a13b;
   --kv-1: #338ced; --kv-2: #e76624; --kv-3: #00a888; --kv-4: #d28e05; --kv-5: #e24d8b; --kv-6: #0aac23; --kv-7: #9887ef; --kv-8: #eb6263; --good-text: #53c556;
 }
 .fp-root *, .fp-root *::before, .fp-root *::after { box-sizing: border-box; }
@@ -421,3 +421,14 @@
 .fp-kv-changes { margin: 4px 0 6px 16px; padding: 0; font-size: 12.5px; }
 .fp-kv-changes li { margin: 2px 0; }
 .fp-kv-view { display: grid; gap: 14px; }
+/* ---- Azure Storage (views/storage.jsx, storage.jsx): the account colour is the graph's account node (a
+   rounded square, the vault's is sharp); every state is a word or a shape too, never colour alone */
+.fp-st-mark { display: inline-block; width: 8px; height: 8px; border-radius: 3px; background: var(--st-node); margin-right: 3px; vertical-align: 0; }
+.fp-badge.type-STORAGE .dot { background: var(--st-node); border-radius: 3px; }
+.fp-st-section h3 .fp-st-mark, .fp-drawer h2 .fp-st-mark, .fp-card h2 .fp-st-mark { width: 10px; height: 10px; }
+.fp-tag.st-out-denied, .fp-tag.st-out-network { border-color: var(--serious); border-style: dashed; }
+.fp-tag.st-flag-public { border-color: var(--critical); font-weight: 600; }
+.fp-tag.st-flag-key { border-color: var(--serious); font-weight: 600; }
+.fp-tag.st-flag-keyuse { border-style: dashed; color: var(--text-secondary); }
+.fp-tag.st-flag-recovery { border-color: var(--critical); border-style: dashed; }
+.fp-tag.st-flag-malware { border-color: var(--critical); }

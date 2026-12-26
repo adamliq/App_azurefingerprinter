@@ -9,6 +9,7 @@ import { IpMetrics, IpTimelapse } from "../iptl.jsx";
 import { CisaBadge, CisaIp } from "../cisa.jsx";
 import { ContextPanel } from "../escontext.jsx";
 import { IpKeyVault } from "../keyvault.jsx";
+import { IpStorage } from "../storage.jsx";
 import { campaignsByIp } from "../../app/crosslinks.js";
 import { AGGR_LABEL, BASELINE_LABEL, delta, filterIpRows, fmtSpan, ipRowsCsv, ipsBlock } from "../../app/ips.js";
 
@@ -199,7 +200,7 @@ function KvOnlyCard({ kv }) {
 
 /** The drawer of one IP: its metrics, its time lapse, its anomalous sessions, and where to go next. */
 function IpDrawer({ row, block, onClose }) {
-  const { scanIp, graphText, openSession, run, openVault } = useContext(Ctx);
+  const { scanIp, graphText, openSession, run, openVault, openAccount } = useContext(Ctx);
   const ref = useRef(null);
   useEffect(() => {
     ref.current?.querySelector("button")?.focus();
@@ -235,6 +236,7 @@ function IpDrawer({ row, block, onClose }) {
             <span class="fp-muted fp-small"> · named by the analyst in the anomalous sessions this IP brought</span></dd></>}
         </dl>}
         <IpKeyVault run={run} ip={row.ip} row={row} onOpen={openSession} onVault={openVault} />
+        <IpStorage run={run} ip={row.ip} row={row} onOpen={openSession} onAccount={openAccount} />
         <ContextPanel ips={[row.ip]} runScoped title={`Splunk ES context of ${row.ip}`} />
         <h3>Time lapse</h3>
         <IpTimelapse timeline={row.timeline} cols={block.timeline.cols} ip={row.ip} fileName={name} omitted={row.timeline_omitted} />

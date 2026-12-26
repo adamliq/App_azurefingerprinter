@@ -4,6 +4,7 @@ import { sigLabel, SIGNAL_HELP } from "./signals.js";
 import { CisaSection } from "./cisa.jsx";
 import { ClassSection } from "./classify.jsx";
 import { KvSection } from "./keyvault.jsx";
+import { StSection } from "./storage.jsx";
 
 export const Card = ({ title, sub, actions, children, style }) => (
   <section class="fp-card" style={style}>
@@ -131,10 +132,11 @@ function Neighbours({ title, hits, onOpen }) {
   );
 }
 
-const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "unknown account (probe)", source: "source network" };
+const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "unknown account (probe)", source: "source network",
+  cred: "storage credential (account key, SAS or local user)", anon: "anonymous storage access" };
 
 /** Everything about one session: verdict, signals, fingerprint, vector-store neighbours, sign-in edges. */
-export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, onPattern, onArchetype, onVault, cisaTable, children }) {
+export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, onPattern, onArchetype, onVault, onAccount, cisaTable, children }) {
   if (!detail) return <Empty title="Select a session">Pick a row to see its fingerprint, key signals and nearest baseline sessions.</Empty>;
   const { doc, anomaly, neighbours, spl, collection } = detail;
   const a = anomaly?.analysis || doc?.analysis;
@@ -184,6 +186,8 @@ export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, 
       {doc.cisa && <CisaSection cisa={doc.cisa} table={cisaTable} />}
       {/* Azure Key Vault (kvreport.compact): the session's own activity, before the context of its campaign and Splunk ES */}
       <KvSection doc={doc} onVault={onVault} history={detail.kvHistory} />
+      {/* Azure Storage (streport.compact): after Key Vault */}
+      <StSection doc={doc} onAccount={onAccount} history={detail.stHistory} />
       {children}
       <h3>Key signals</h3>
       {signals.length ? signals.map((s, i) => (

@@ -204,6 +204,27 @@ def is_private(ip: str) -> bool:
     return any(a.version == n.version and a in n for n in _PRIVATE)
 
 
+TIMELINE_HOURS_MAX = 336   # hours of an account's timeline by class (the page's account drawer): two weeks
+
+
+def timeline_add(tl: dict, hour: int, cls: str, cap: int = TIMELINE_HOURS_MAX) -> int:
+    """Count one request in tl ({epoch hour: {class: n}}), keeping the newest ``cap`` hours whatever the order the
+    records arrive in: an hour older than every kept one is not kept when tl is full, a newer one drops the oldest.
+    Returns how many requests that left out (0 mostly)."""
+    h = tl.get(hour)
+    if h is None:
+        if len(tl) >= cap:
+            low = min(tl)
+            if hour < low:
+                return 1
+            gone = tl.pop(low)
+            h = tl[hour] = {cls: 1}
+            return sum(gone.values())
+        h = tl[hour] = {}
+    h[cls] = h.get(cls, 0) + 1
+    return 0
+
+
 def _cap_add(c: dict, k, n: int, cap: int) -> bool:
     """c[k] += n when k is kept or there is room; False when dropped."""
     if k in c:
@@ -617,7 +638,8 @@ class StRun:
                 return None
             t = self.accounts[acct] = {"n": 0, "sub": sub, "rg": rg, "svc": {}, "auth": {}, "cls": {}, "out": {},
                                        "bin": 0, "bout": 0, "first": ts, "last": ts, "internal": 0, "internal_agents": {},
-                                       "anon_ok": 0, "anon_fail": 0, "denied": 0, "hours": {}, "callers": {}}
+                                       "anon_ok": 0, "anon_fail": 0, "denied": 0, "hours": {}, "callers": {},
+                                       "tl": {}, "tl_dropped": 0}
         t["sub"] = t["sub"] or sub
         t["rg"] = t["rg"] or rg
         t["first"] = min(t["first"], ts)
@@ -638,6 +660,7 @@ class StRun:
             t["out"][ev.outcome] = t["out"].get(ev.outcome, 0) + 1
             hr = int(ev.ts // 3600)
             _cap_add(t["hours"], hr, 1, 2000)
+            t["tl_dropped"] += timeline_add(t["tl"], hr, ev.cls)
             if ev.outcome == "ok":
                 t["bin"] += ev.bytes_in
                 t["bout"] += ev.bytes_out

@@ -5,12 +5,14 @@ import Graph from "graphology";
 import forceAtlas2 from "graphology-layout-forceatlas2";
 import noverlap from "graphology-layout-noverlap";
 import { normIp } from "./target.js";
+import { sessionAccounts } from "./storage.js";
 
 const sessionKey = (sid) => `s:${sid}`;
 const idKey = (e) => `i:${e}`;
 const ipKey = (ip) => `n:${ip}`;
 const appKey = (a) => `a:${a}`;
 const vaultKey = (v) => `v:${v}`;
+const accountKey = (a) => `sa:${a}`;
 export const sessionLabel = (sid) => sid.slice(sid.lastIndexOf("@") + 1);
 
 export const NO_FILTER = { type: "any", kinds: [], verdicts: [], minRisk: 0, signal: "", text: "", failedOnly: false, from: null, to: null,
@@ -37,6 +39,14 @@ export const sessionVaults = (r) => {
   for (const c of kv.changes || []) if (c.vault) { const x = out.get(c.vault) || { n: 0, ok: 0, changes: 0 }; x.changes++; out.set(c.vault, x); }
   return [...out.entries()];
 };
+// Azure Storage (storage.py, streport.py): the same three choices as Key Vault; showAccounts draws the storage
+// accounts as nodes (off by default: a graph without it is the graph of a run without Storage); stAccount keeps
+// the sessions that used or changed one account (the account drawer's "Show in graph")
+NO_FILTER.storage = "";
+NO_FILTER.showAccounts = false;
+NO_FILTER.stAccount = "";
+export { sessionAccounts };
+const hasStSignal = (r) => (r.signal_kinds || (r.signals || []).map((x) => x.kind)).some((k) => String(k).startsWith("st_"));
 const hasKvSignal = (r) => (r.signal_kinds || (r.signals || []).map((x) => x.kind)).some((k) => String(k).startsWith("kv_"));
 /** campaign "*": the members of any campaign (the "Campaign members" preset); an id: the members of that one */
 export const ANY_CAMPAIGN = "*";
@@ -75,11 +85,14 @@ export function filterSessions(results, f = NO_FILTER) {
     if (f.keyvault === "activity" && !r.keyvault) return false;
     if (f.keyvault === "signals" && !hasKvSignal(r)) return false;
     if (f.vault && !sessionVaults(r).some(([v]) => v === f.vault)) return false;
+    if (f.storage === "activity" && !r.storage) return false;
+    if (f.storage === "signals" && !hasStSignal(r)) return false;
+    if (f.stAccount && !sessionAccounts(r).some(([a]) => a === f.stAccount)) return false;
     if (addr) {
       if (!(r.edges || []).some((e) => e.ip && normIp(e.ip) === addr)) return false;
     } else if (text) {
       const hay = [r.entity, r.display, r.session_id, ...(r.edges || []).flatMap((e) => [e.ip, e.app, e.resource, e.location, e.client, e.asn ? `as${e.asn}` : ""]),
-        ...sessionVaults(r).map(([v]) => v)];
+        ...sessionVaults(r).map(([v]) => v), ...sessionAccounts(r).map(([a]) => a)];
       if (!hay.some((x) => x && String(x).toLowerCase().includes(text))) return false;
     }
     return true;
@@ -164,6 +177,17 @@ export function buildGraph(run, { scope = "anomalies", entity = null, maxSession
       }
     }
   }
+  if (f.showAccounts) {
+    // Azure Storage: the accounts each session called (requests, with how many failed) or changed (Activity Log)
+    for (const r of picked) {
+      for (const [a, x] of sessionAccounts(r)) {
+        const n = addNode(accountKey(a), { kind: "account", label: a, account: a, fanIn: 0, identities: new Set(), requests: 0 });
+        n.fanIn++; n.identities.add(r.entity); n.requests += x.n;
+        edges.push({ source: sessionKey(r.session_id), target: accountKey(a), kind: "st", requests: x.n, failed: Math.max(0, x.n - x.ok), changes: x.changes,
+                     weight: Math.log10(10 + x.n + x.changes) });
+      }
+    }
+  }
   if (includeSimilarity) {
     // cluster members are linked to each other so a campaign across identities is visible
     const byCluster = new Map();
@@ -181,29 +205,29 @@ export function buildGraph(run, { scope = "anomalies", entity = null, maxSession
   let kept = edges;
   if (f.minShared > 1) {
     // only the IPs and apps several identities share: common infrastructure, or a campaign's
-    const gone = new Set(out.filter((n) => (n.kind === "ip" || n.kind === "app" || n.kind === "vault") && n.identities < f.minShared).map((n) => n.key));
+    const gone = new Set(out.filter((n) => (n.kind === "ip" || n.kind === "app" || n.kind === "vault" || n.kind === "account") && n.identities < f.minShared).map((n) => n.key));
     out = out.filter((n) => !gone.has(n.key));
     kept = edges.filter((e) => !gone.has(e.target));
   }
   return { nodes: out, edges: kept, dropped, sessions: picked.length, matched, inScope };
 }
 
-const COL = { identity: 0, session: 1, ip: 2, app: 3, vault: 4 };
+const COL = { identity: 0, session: 1, ip: 2, app: 3, vault: 4, account: 5 };
 
-/** Deterministic layout: identities | sessions | IPs | applications | key vaults in columns. */
+/** Deterministic layout: identities | sessions | IPs | applications | key vaults | storage accounts in columns. */
 export function columnsLayout(data) {
-  const cols = { identity: [], session: [], ip: [], app: [], vault: [] };
+  const cols = { identity: [], session: [], ip: [], app: [], vault: [], account: [] };
   for (const n of data.nodes) cols[n.kind].push(n);
   cols.identity.sort((a, b) => (a.label < b.label ? -1 : 1));
   const rank = new Map(cols.identity.map((h, i) => [h.entity, i]));
   cols.session.sort((a, b) => rank.get(a.entity) - rank.get(b.entity) || (a.label < b.label ? -1 : 1));
   const sessRank = new Map(cols.session.map((s, i) => [`s:${s.session_id}`, i]));
   const peerRank = new Map();
-  for (const e of data.edges) if (e.kind === "flow" || e.kind === "kv") {
+  for (const e of data.edges) if (e.kind === "flow" || e.kind === "kv" || e.kind === "st") {
     const r = sessRank.get(e.source);
     if (!peerRank.has(e.target) || r < peerRank.get(e.target)) peerRank.set(e.target, r);
   }
-  for (const k of ["ip", "app", "vault"]) cols[k].sort((a, b) => (peerRank.get(a.key) ?? 0) - (peerRank.get(b.key) ?? 0) || (a.label < b.label ? -1 : 1));
+  for (const k of ["ip", "app", "vault", "account"]) cols[k].sort((a, b) => (peerRank.get(a.key) ?? 0) - (peerRank.get(b.key) ?? 0) || (a.label < b.label ? -1 : 1));
   const pos = {};
   const H = Math.max(...Object.values(cols).map((c) => c.length), 1);
   for (const [k, ci] of Object.entries(COL)) {
@@ -240,7 +264,7 @@ export function forceLayout(data, { iterations = 300, onProgress } = {}) {
 // matching sessions) or dims it (every node keeps its place; the matching part is highlighted).)
 
 /** The filter keys that shape the drawn graph itself (which node kinds, which IPs / apps); the rest pick sessions. */
-export const STRUCT_KEYS = ["showIps", "showApps", "minShared", "showVaults"];
+export const STRUCT_KEYS = ["showIps", "showApps", "minShared", "showVaults", "showAccounts"];
 export const SESSION_KEYS = Object.keys(NO_FILTER).filter((k) => !STRUCT_KEYS.includes(k));
 // arrays are sets here (kinds, verdicts): the checkboxes and the presets may list them in another order
 const norm = (v) => (Array.isArray(v) ? [...v].sort() : v);
@@ -267,6 +291,8 @@ export const PRESETS = [
   ["pattern", "Known pattern matched", { patternMatched: true }],
   // the sessions with Key Vault requests or changes, with their vaults drawn
   ["keyvault", "Key Vault activity", { keyvault: "activity", showVaults: true }],
+  // the sessions with Storage requests or changes, with their storage accounts drawn
+  ["storage", "Storage activity", { storage: "activity", showAccounts: true }],
   ["clear", "Clear", null],
 ];
 const presetPatch = (key) => PRESETS.find((p) => p[0] === key)?.[2];
@@ -308,6 +334,8 @@ export function filterCounts(sessions) {
     if (attackPatterns(r).length) out.patternMatched = (out.patternMatched || 0) + 1;
     if (r.keyvault) out.kvActivity = (out.kvActivity || 0) + 1;
     if (hasKvSignal(r)) out.kvSignals = (out.kvSignals || 0) + 1;
+    if (r.storage) out.stActivity = (out.stActivity || 0) + 1;
+    if (hasStSignal(r)) out.stSignals = (out.stSignals || 0) + 1;
   }
   out.signals = [...sig.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   // archetypes: [[id, label, n, emerging]] (emerging first, then most sessions)
@@ -341,7 +369,7 @@ export function graphMatch(data, results, f = NO_FILTER, scoped = null) {
   for (const n of data.nodes) if (n.kind === "session" && ok.has(n.session_id)) nodes.add(n.key);
   for (const e of data.edges) {
     if (e.kind === "owns" && nodes.has(e.target)) nodes.add(e.source);
-    else if ((e.kind === "flow" || e.kind === "kv") && nodes.has(e.source)) nodes.add(e.target);
+    else if ((e.kind === "flow" || e.kind === "kv" || e.kind === "st") && nodes.has(e.source)) nodes.add(e.target);
   }
   const edges = new Set();
   data.edges.forEach((e, i) => { if (nodes.has(e.source) && nodes.has(e.target)) edges.add(i); });
@@ -375,7 +403,7 @@ export function statusText(counts, { mode = "hide", dropped = 0, fmt = (n) => Nu
   return s;
 }
 
-const KIND_TEXT = { identity: "identity", session: "session", ip: "IP address", app: "app / resource", vault: "key vault" };
+const KIND_TEXT = { identity: "identity", session: "session", ip: "IP address", app: "app / resource", vault: "key vault", account: "storage account" };
 const VERDICT_TEXT = { likely_malicious: "Likely malicious", suspicious: "Suspicious", benign: "Benign" };
 const isoUtc = (t) => (Number.isFinite(t) ? `${new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ")}` : "");
 const sessionType = (n) => (n.types?.length ? n.types.join("+") : "normal");
@@ -419,8 +447,8 @@ export function linkRows(data, match = null, { all = false } = {}) {
     if (!shown && !all) return;
     const a = byKey.get(e.source), b = byKey.get(e.target);
     if (!a || !b) return;
-    out.push({ key: String(i), a: name(a), ak: KIND_TEXT[a.kind], kind: e.kind === "owns" ? "owns" : e.kind === "similar" ? `same cluster ${e.cluster}` : e.kind === "kv" ? (e.requests ? "used vault" : "changed vault") : "signed in",
-      b: name(b), bk: KIND_TEXT[b.kind], signIns: e.kind === "flow" ? e.signIns : e.kind === "kv" ? e.requests : null, failed: e.kind === "flow" || e.kind === "kv" ? e.failed : null,
+    out.push({ key: String(i), a: name(a), ak: KIND_TEXT[a.kind], kind: e.kind === "owns" ? "owns" : e.kind === "similar" ? `same cluster ${e.cluster}` : e.kind === "kv" ? (e.requests ? "used vault" : "changed vault") : e.kind === "st" ? (e.requests ? "used storage account" : "changed storage account") : "signed in",
+      b: name(b), bk: KIND_TEXT[b.kind], signIns: e.kind === "flow" ? e.signIns : e.kind === "kv" || e.kind === "st" ? e.requests : null, failed: e.kind === "flow" || e.kind === "kv" || e.kind === "st" ? e.failed : null,
       session_id: a.kind === "session" ? a.session_id : b.kind === "session" ? b.session_id : null, shown: shown ? "Yes" : "Dimmed" });
   });
   return out;

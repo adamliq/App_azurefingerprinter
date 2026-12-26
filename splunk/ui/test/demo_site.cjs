@@ -1009,6 +1009,179 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.keyboard.press("Escape");
   }
 
+  // ---- Azure Storage (streport.py, src/app/storage.js): the tab, an account drawer, the principals and credentials,
+  // the session panel's section, the Anomalies filter and indicator, the graph's accounts, the Threat IPs drawer, search
+  {
+    const stb = await page.evaluate(async () => {
+      const d = await (await fetch("demo/data.json")).json();
+      const r = d.run.find((x) => x.session_id === "_x:storage");
+      return r?.block || null;
+    });
+    check("Storage: the demo run carries the storage block", !!stb && stb.accounts.length === 4);
+    await tab("Storage");
+    await page.waitForSelector("[data-testid=st-view]", { timeout: 20000 });
+    check("Storage: the tab sits after Key Vault", await page.evaluate(() => {
+      const t = [...document.querySelectorAll(".fp-tab")].map((b) => b.textContent);
+      return t.findIndex((x) => x.startsWith("Storage")) === t.findIndex((x) => x.startsWith("Key Vault")) + 1;
+    }));
+    const stt = await page.$$eval("[data-testid=st-tiles] .fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, [t.querySelector(".value").textContent, t.querySelector(".note")?.textContent || ""]])));
+    check("Storage: tiles (accounts, principals, credentials, reads, bytes out, writes, deletes, denied, anonymous, changes, silent)",
+      ["Accounts", "Principals", "Credentials", "Reads", "Bytes out", "Writes", "Deletes", "Denied", "Anonymous", "Config changes", "Silent accounts"].every((k) => stt[k])
+      && stt.Accounts[0] === "4" && stt.Principals[0] === "7" && stt.Credentials[0] === "3" && /1 account key · 1 SAS/.test(stt.Credentials[1])
+      && /GB$/.test(stt["Bytes out"][0]) && stt["Config changes"][0] === String(stb.totals.changes) && stt.Anonymous[0] === String(stb.totals.anonymous), JSON.stringify(stt));
+    check("Storage: every account and principal listed; run findings shown", (await page.locator("[data-testid=st-accounts] tbody tr").count()) === stb.accounts.length
+      && (await page.locator("[data-testid=st-principals] tbody tr").count()) === stb.principals.length
+      && (await page.locator("[data-testid=st-findings] li").count()) === stb.findings.length);
+    const app = page.locator("[data-testid=st-accounts] tbody tr", { hasText: "stappdata01" });
+    const lake = page.locator("[data-testid=st-accounts] tbody tr", { hasText: "stdatalake01" });
+    check("Storage: account flags (public, recovery off, logging disabled on stappdata01; Defender and malware on stdatalake01; shared key on stbackup01)",
+      (await app.locator(".st-flag-public").count()) === 1 && (await app.locator(".st-flag-recovery").count()) === 1 && (await app.locator(".kv-flag-log").count()) === 1
+      && (await lake.locator(".kv-flag-defender").count()) === 1 && (await lake.locator(".st-flag-malware").count()) === 1
+      && (await page.locator("[data-testid=st-accounts] tbody tr", { hasText: "stbackup01" }).locator(".st-flag-keyuse").count()) === 1, await app.textContent());
+    await page.locator("[data-testid=st-view] [aria-label='Account flags'] button", { hasText: "Recovery off" }).click();
+    check("Storage: the Recovery off filter keeps stappdata01 only", (await page.locator("[data-testid=st-accounts] tbody tr").count()) === 1 && /stappdata01/.test(await page.textContent("[data-testid=st-accounts]")));
+    await page.locator("[data-testid=st-view] [aria-label='Account flags'] button", { hasText: /^All$/ }).click();
+    const sas = page.locator("[data-testid=st-principals] tbody tr", { hasText: "SAS 5a5a3c3c on stdatalake01" });
+    check("Storage: a credential row has its accounts, volume vs normal and signals", (await sas.count()) === 1 && /stdatalake01/.test(await sas.textContent())
+      && /220 objects · 651\.0 MB \(usual burst ≤ 0 · 0 B\)/.test(await sas.textContent()) && /credential/.test(await sas.textContent())
+      && (await sas.locator(".fp-warnnum[data-testid=st-volume]").count()) === 1, await sas.textContent());
+    const jn = page.locator("[data-testid=st-principals] tbody tr", { hasText: "Jane Citizen" });
+    check("Storage: an identity without Storage history in the baseline is new to Storage", /new to Storage/.test(await jn.textContent()), await jn.textContent());
+    await page.locator("[data-testid=st-tile-credentials]").click();
+    check("Storage: the Credentials tile filters the table to keys, SAS and local users", (await page.locator("[data-testid=st-principals] tbody tr").count()) === 3);
+    await page.locator("[data-testid=st-tile-credentials]").click();
+    check("Storage: Activity Log changes and anonymous access listed", (await page.locator("[data-testid=st-changes] tbody tr").count()) === stb.changes.length
+      && (await page.locator("[data-testid=st-anonymous] tbody tr").count()) === stb.anonymous.length
+      && /first anonymous use/.test(await page.textContent("[data-testid=st-anonymous]")) && /192\.0\.2\.140/.test(await page.textContent("[data-testid=st-anonymous]")));
+    check("Storage: the Defender and malware cards list their rows with the sessions they name (context)",
+      (await page.locator("[data-testid=st-defender] tbody tr").count()) === stb.defender.length && /Access from a suspicious IP address/.test(await page.textContent("[data-testid=st-defender]"))
+      && (await page.locator("[data-testid=st-defender] .fp-link", { hasText: "Jane Citizen" }).count()) >= 1
+      && (await page.locator("[data-testid=st-malware] tbody tr").count()) === stb.malware.length && /AgentTesla/.test(await page.textContent("[data-testid=st-malware]")));
+    const scov = await page.locator("[data-testid=st-coverage] tbody tr").count();
+    const nst = (s) => stb.coverage.filter((c) => c.status === s).length;
+    check("Storage: the coverage card lists the 40 catalogue rows", scov === 40 && new RegExp(`${nst("yes")} covered, ${nst("partial")} partly, ${nst("no")} not covered`).test(await page.textContent("[data-testid=st-view]")), `${scov} rows`);
+    await page.locator("[data-testid=st-view] [aria-label=Coverage] button", { hasText: "Not covered" }).click();
+    check("Storage: coverage filter (not covered)", (await page.locator("[data-testid=st-coverage] tbody tr").count()) === nst("no"));
+    await page.locator("[data-testid=st-view] [aria-label=Coverage] button", { hasText: "All rows" }).click();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot("storage");
+    // the account drawer: stappdata01 (ransomware: recovery off, logging deleted, deletes, public)
+    await app.click();
+    const sd = page.locator("[data-testid=st-account-drawer]");
+    await sd.waitFor();
+    await page.waitForTimeout(500);
+    check("Storage: the account drawer (callers by auth, containers, timeline, bytes, recovery, changes, sessions)", (await sd.getAttribute("data-account")) === "stappdata01"
+      && (await sd.locator("[data-testid=st-account-callers] tbody tr").count()) >= 2 && (await sd.locator("[data-testid=st-account-containers] tbody tr").count()) >= 2
+      && (await sd.locator("canvas").count()) >= 1 && /isVersioningEnabled/.test(await sd.locator("[data-testid=st-account-recovery]").textContent())
+      && (await sd.locator("[data-testid=st-account-changes] tbody tr").count()) === stb.changes.filter((c) => c.account === "stappdata01").length
+      && (await sd.locator("[data-testid=st-account-sessions] tbody tr").count()) >= 3 && /read · /.test(await sd.locator("[data-testid=st-account-bytes]").textContent()));
+    await shot("storage-drawer");
+    await page.keyboard.press("Escape");
+    await sd.waitFor({ state: "detached" });
+    await lake.click();
+    await sd.waitFor();
+    check("Storage: the stdatalake01 drawer shows its Defender alert and malware result", (await sd.locator("[data-testid=st-account-defender] tbody tr").count()) === 1
+      && /AgentTesla/.test(await sd.locator("[data-testid=st-account-malware]").textContent()));
+    await sd.locator("[data-testid=st-account-sessions] tbody tr", { hasText: "Jane Citizen" }).first().click();
+    await page.waitForSelector("[data-testid=session-storage]");
+    check("Storage: a drawer session opens with its Storage section", /stdatalake01/.test(await page.textContent("[data-testid=session-storage]")));
+    await tab("Storage");
+    // the tab's link to Anomalies presets the Storage filter
+    await page.locator("[data-testid=st-open-anomalies] .fp-link").first().click();
+    await page.waitForSelector("[data-testid=st-filter]");
+    const nAct = await page.locator("main .fp-grid.split .fp-table").first().locator("tbody tr.clickable").count();
+    check("Storage: the tab's link opens all sessions on Anomalies filtered to Storage activity", (await page.inputValue("[data-testid=st-filter]")) === "activity" && nAct === stb.totals.st_sessions, `${nAct} rows`);
+    await page.selectOption("[data-testid=st-filter]", "");
+    await page.locator(".fp-seg button", { hasText: "Anomalies" }).first().click();
+
+    // Anomalies: the Storage filter and the compact indicator; the STORAGE type
+    await page.selectOption("[data-testid=st-filter]", "signals");
+    await page.waitForTimeout(300);
+    const sSig = await page.locator("main .fp-grid.split .fp-table tbody tr.clickable").count();
+    const sInd = await page.locator("main .fp-grid.split [data-testid=st-indicator]").count();
+    const fitSt = await page.evaluate(() => { const w = document.querySelector(".fp-table-wrap"); return w.scrollWidth <= w.clientWidth + 1; });
+    check("Anomalies: the Storage filter keeps sessions with Storage signals, each with its indicator; the table fits", sSig >= 10 && sInd === sSig && fitSt, `${sSig} rows, ${sInd} indicators`);
+    await page.locator("main .fp-grid.split .fp-table tbody tr.clickable", { hasText: "Jane Citizen" }).first().click();
+    await page.waitForFunction(() => /stdatalake01/.test(document.querySelector("[data-testid=session-storage]")?.textContent || ""), null, { timeout: 10000 });
+    const ss = await page.textContent("[data-testid=session-storage]");
+    check("session panel: the Storage section (accounts, auth, classes, bytes, list then read, containers, signals)", /read 400/.test(ss) && /Entra identity \(OAuth\) 406/.test(ss)
+      && (await page.locator("[data-testid=st-list-read]").count()) === 1 && (await page.locator("[data-testid=st-session-containers] tbody tr").count()) === 5
+      && (await page.locator("[data-testid=st-session-signals] li").count()) >= 3 && /GB read/.test(await page.textContent("[data-testid=st-session-bytes]")), ss.slice(0, 200));
+    const sdf = (await page.locator("[data-testid=st-session-defender]").count()) ? await page.textContent("[data-testid=st-session-defender]") : "";
+    check("session panel: the Defender for Storage alert that names Jane's address, as context", /Access from a suspicious IP address/.test(sdf) && /matches its address 192\.0\.2\.77/.test(sdf)
+      && /does not change this session's verdict/.test(sdf), sdf.slice(0, 200));
+    check("session panel: the Storage section after the Key Vault section, before the ES context", await page.evaluate(() => {
+      const st = document.querySelector("[data-testid=session-storage]");
+      const kv = document.querySelector("[data-testid=session-keyvault]");
+      const es = document.querySelector("[data-testid=es-ctx-demo]");
+      return !!st && !!es && !!(st.compareDocumentPosition(es) & Node.DOCUMENT_POSITION_FOLLOWING) && (!kv || !!(kv.compareDocumentPosition(st) & Node.DOCUMENT_POSITION_FOLLOWING));
+    }));
+    await page.locator("[data-testid=session-storage]").scrollIntoViewIfNeeded();
+    await shot("anomalies-storage");
+    // a credential session: the panel says what the caller is
+    await page.locator("main .fp-grid.split .fp-table tbody tr.clickable", { hasText: "SAS 5a5a3c3c" }).first().click();
+    await page.waitForFunction(() => /storage credential/.test(document.querySelector("[data-testid=st-caller-type]")?.textContent || ""), null, { timeout: 10000 }).catch(() => {});
+    check("session panel: a credential session says it is a storage credential, not an identity", /storage credential/.test(await page.textContent("[data-testid=st-caller-type]").catch(() => "")));
+    await page.locator("[data-testid=st-session-accounts] .fp-link", { hasText: "stdatalake01" }).first().click();
+    await page.waitForSelector("[data-testid=st-account-drawer][data-account=stdatalake01]");
+    check("session panel: an account opens its drawer on the Storage tab", true);
+    await page.keyboard.press("Escape");
+    await tab("Anomalies");
+    await page.selectOption("[data-testid=st-filter]", "");
+    await page.locator(".fp-seg button", { hasText: "STORAGE" }).first().click();
+    await page.waitForTimeout(300);
+    const nType = await page.locator("main .fp-grid.split .fp-table tbody tr.clickable").count();
+    check("Anomalies: the STORAGE type option keeps the STORAGE anomalies", nType >= 1 && (await page.locator("main .fp-grid.split .fp-badge.type-STORAGE").count()) >= nType, `${nType} rows`);
+    await page.locator(".fp-seg button", { hasText: "Any type" }).first().click();
+
+    // the graph: the Storage activity preset draws the accounts
+    await tab("Identity graph");
+    await page.waitForSelector("[data-preset=storage]");
+    await idle();
+    await page.locator("[data-preset=storage]").click();
+    await page.waitForTimeout(800); await idle();
+    await page.waitForTimeout(800);
+    const sm = (await page.textContent(".fp-gf-status")).match(/([\d,]+) of ([\d,]+) sessions match/);
+    const am = (await page.textContent("main")).match(/· (\d+) storage accounts ·/);
+    check("graph: the Storage activity preset keeps the Storage sessions and draws their accounts", sm && Number(sm[1]) > 0 && Number(sm[1]) <= stb.totals.st_sessions
+      && am && Number(am[1]) >= 2 && Number(am[1]) <= stb.accounts.length, `${sm?.[0]} · ${am?.[0]}`);
+    check("graph: storage legend and Show: storage ticked", (await page.locator("[data-testid=graph-legend-storage]").count()) === 1);
+    await shot("graph-storage");
+    await page.locator("[data-preset=storage]").click();
+    await page.waitForTimeout(600); await idle();
+
+    // Threat IPs drawer: Storage requests from Jane's address
+    await tab("Threat IPs");
+    await page.fill(".fp-ips input[type=search]", "192.0.2.77");
+    await page.waitForTimeout(300);
+    if (await page.locator(".fp-ips .fp-table tbody tr.clickable").count()) {
+      await page.locator(".fp-ips .fp-table tbody tr.clickable").first().click();
+      await page.getByRole("dialog").waitFor();
+      check("Threat IPs drawer: Storage requests from the IP", /406 requests by 1 caller/.test(await page.textContent("[data-testid=ip-storage]")) && /stdatalake01/.test(await page.textContent("[data-testid=ip-storage]")),
+        await page.textContent("[data-testid=ip-storage]"));
+      await page.locator("[data-testid=ip-storage]").scrollIntoViewIfNeeded();
+      await shot("threat-ips-storage");
+      await page.keyboard.press("Escape");
+    } else check("Threat IPs drawer: Storage requests from the IP", false, "192.0.2.77 not listed");
+    await page.fill(".fp-ips input[type=search]", "");
+
+    // the search box: a container name finds its account, and the row opens the drawer; an address finds the accounts it called
+    await page.fill("[data-testid=search-box]", "partner-inbox");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("[data-testid=search-accounts] tbody tr");
+    check("search: a container name finds its account and the sessions that used it", /stdatalake01/.test(await page.textContent("[data-testid=search-accounts]"))
+      && /partner-inbox/.test(await page.textContent("[data-testid=search-containers]")) && Number(await page.getAttribute("[data-search-total]", "data-search-total")) >= 2);
+    await page.locator("[data-testid=search-accounts] tbody tr").first().click();
+    await page.waitForSelector("[data-testid=st-account-drawer][data-account=stdatalake01]");
+    check("search: the account opens its drawer", true);
+    await page.keyboard.press("Escape");
+    await page.fill("[data-testid=search-box]", "192.0.2.140");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("[data-testid=search-accounts] tbody tr", { timeout: 10000 }).catch(() => {});
+    check("search: an anonymous hunter's address finds the account it hunted", /stcdnweb01/.test(await page.textContent("[data-testid=search-accounts]").catch(() => "")));
+    await page.fill("[data-testid=search-box]", "");
+  }
+
   await tab("Data & baseline");
   await page.waitForSelector("text=Copy alert SPL");
   check("demo explained", /About this demo/.test(await page.textContent("main")));
@@ -1238,6 +1411,71 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await tab("Data & baseline");
     }
 
+    // a report made before Storage support: the Storage tab says what to collect, no filter, no preset; a baseline
+    // without Storage history says to rebuild it; a block from before the page fields (timeline, recovery, window)
+    {
+      const old = JSON.parse(JSON.stringify(doc));
+      delete old.run.blocks.storage;
+      for (const r of old.run.results) { delete r.storage; delete r.st_defender; if (r.features) delete r.features.storage; }
+      const oldFile = path.join(OUT, "old-report-st.json");
+      fs.writeFileSync(oldFile, JSON.stringify(old));
+      await page.setInputFiles("[data-testid=import-file]", oldFile);
+      await page.waitForFunction(() => /old-report-st\.json/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
+      await tab("Storage");
+      await page.waitForSelector("[data-testid=st-empty]");
+      check("an old report without Storage: the empty state says what to collect", /No Azure Storage records in this run/.test(await page.textContent("main"))
+        && /StorageRead/.test(await page.textContent("main")) && /Activity Log/.test(await page.textContent("main")));
+      await shot("import-old-storage");
+      await tab("Anomalies");
+      check("an old report without Storage: no Storage filter or STORAGE type on Anomalies", !(await page.locator("[data-testid=st-filter]").count())
+        && !(await page.locator(".fp-seg button", { hasText: "STORAGE" }).count()));
+      await tab("Identity graph");
+      await page.waitForSelector("[data-preset=clear]", { timeout: 30000 });
+      check("an old report without Storage: no Storage preset on the graph", !(await page.locator("[data-preset=storage]").count()));
+      await tab("Data & baseline");
+
+      const pre = JSON.parse(JSON.stringify(doc));
+      const sb = pre.run.blocks.storage;
+      delete sb.window; delete sb.defender; delete sb.malware; delete sb.health; delete sb.policy; delete sb.coverage;
+      for (const a of sb.accounts) { delete a.timeline; delete a.timeline_dropped; delete a.recovery; for (const d of a.defender || []) delete d.kind; }
+      const preFile = path.join(OUT, "pre-page-report-st.json");
+      fs.writeFileSync(preFile, JSON.stringify(pre));
+      await page.setInputFiles("[data-testid=import-file]", preFile);
+      await page.waitForFunction(() => /pre-page-report-st\.json/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
+      await tab("Storage");
+      await page.waitForSelector("[data-testid=st-view]");
+      check("an older Storage block: the tab renders without context cards or coverage rows, recovery still flagged from the changes",
+        !(await page.locator("[data-testid=st-defender], [data-testid=st-malware], [data-testid=st-coverage]").count())
+        && (await page.locator("[data-testid=st-accounts] tbody tr", { hasText: "stappdata01" }).locator(".st-flag-recovery").count()) === 1);
+      await page.locator("[data-testid=st-accounts] tbody tr", { hasText: "stdatalake01" }).first().click();
+      await page.locator("[data-testid=st-account-drawer]").waitFor();
+      check("an older Storage block: the drawer says there is no timeline, and lists the account's own Defender rows",
+        (await page.locator("[data-testid=st-no-timeline]").count()) === 1 && (await page.locator("[data-testid=st-account-defender] li").count()) === 2);
+      await page.keyboard.press("Escape");
+      await tab("Data & baseline");
+
+      const nh = JSON.parse(JSON.stringify(doc));
+      nh.run.blocks.storage.history = false;
+      nh.run.blocks.storage.notes = ["the baseline has no Azure Storage history: rebuild it with the Storage records (no account silence, and no novelty in the sessions' signals)"];
+      for (const x of nh.run.blocks.storage.principals) x.baseline = null;
+      for (const a of nh.run.blocks.storage.accounts) a.baseline = null;
+      const nhFile = path.join(OUT, "nohist-report-st.json");
+      fs.writeFileSync(nhFile, JSON.stringify(nh));
+      await page.setInputFiles("[data-testid=import-file]", nhFile);
+      await page.waitForFunction(() => /nohist-report-st\.json/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
+      await tab("Storage");
+      await page.waitForSelector("[data-testid=st-view]");
+      check("a baseline without Storage history: the tab says to rebuild it", /rebuild it/.test(await page.textContent("[data-testid=st-no-history]")));
+      const vols = await page.$$eval("[data-testid=st-volume]", (xs) => xs.map((x) => x.textContent));
+      check("a baseline without Storage history: no caller is called new to Storage or marked wide", vols.length > 0 && vols.every((t) => /no Storage history/.test(t) && !/new to Storage/.test(t))
+        && !(await page.locator("[data-testid=st-principals] .fp-warnnum[data-testid=st-volume]").count()), vols.slice(0, 3).join(" | "));
+      await page.locator("[data-testid=st-principals] tbody tr", { hasText: "mi-storage-web" }).first().click();
+      await page.waitForSelector("[data-testid=session-storage]", { timeout: 10000 }).catch(() => {});
+      check("a baseline without Storage history: a normal storage session says novelty is off, with the rebuild banner",
+        /novelty is off/.test(await page.textContent("[data-testid=st-no-signal]").catch(() => "")) && (await page.locator("[data-testid=session-storage] [data-testid=st-no-history]").count()) === 1);
+      await tab("Data & baseline");
+    }
+
     // leave the imported report: the demo run is back
     await page.getByRole("button", { name: "Leave imported report" }).click();
     await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
@@ -1320,6 +1558,31 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   check("Key Vault drawer in dark", (await page.getByRole("dialog").count()) === 1);
   await shot("keyvault-drawer-dark");
   await page.keyboard.press("Escape");
+  await tab("Storage");
+  await page.waitForSelector("[data-testid=st-view]");
+  await page.waitForTimeout(400);
+  await shot("storage-dark");
+  await page.locator("[data-testid=st-accounts] tbody tr", { hasText: "stappdata01" }).click();
+  await page.waitForSelector("[data-testid=st-account-drawer] canvas");
+  await page.waitForTimeout(600);
+  check("Storage drawer in dark", (await page.getByRole("dialog").count()) === 1);
+  await shot("storage-drawer-dark");
+  await page.keyboard.press("Escape");
+  await tab("Anomalies");
+  await page.selectOption("[data-testid=st-filter]", "signals");
+  await page.locator("main .fp-grid.split .fp-table tbody tr.clickable", { hasText: "svc-ops-runner" }).first().click();
+  await page.waitForSelector("[data-testid=session-storage]");
+  await page.locator("[data-testid=session-storage]").scrollIntoViewIfNeeded();
+  await shot("anomalies-storage-dark");
+  await page.selectOption("[data-testid=st-filter]", "");
+  await tab("Identity graph");
+  await page.waitForSelector("[data-preset=storage]");
+  await idle();
+  await page.locator("[data-preset=storage]").click();
+  await page.waitForTimeout(1200); await idle();
+  await shot("graph-storage-dark");
+  await page.locator("[data-preset=storage]").click();
+  await page.waitForTimeout(600); await idle();
   await tab("Campaigns");
   await page.waitForSelector(".fp-camps .fp-table tbody tr");
   await page.locator(".fp-camps .fp-table tbody tr").first().click();
@@ -1424,6 +1687,24 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.waitForTimeout(300);
     check("1024 px: the Key Vault tables fit their cards", await page.evaluate(() => [...document.querySelectorAll(".fp-kv-view .fp-table-wrap")].every((w) => w.scrollWidth <= w.clientWidth + 1)));
     await shot("keyvault-1024");
+    await tab("Anomalies");
+    await page.selectOption("[data-testid=st-filter]", "signals");
+    await page.waitForTimeout(300);
+    check("1024 px: the Anomalies table with Storage indicators fits its card", await page.evaluate(() => { const w = document.querySelector(".fp-table-wrap"); return w.scrollWidth <= w.clientWidth + 1; }));
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot("anomalies-storage-1024");
+    await page.selectOption("[data-testid=st-filter]", "");
+    await tab("Storage");
+    await page.waitForSelector("[data-testid=st-view]");
+    await page.waitForTimeout(300);
+    const stFit = await page.evaluate(() => [...document.querySelectorAll("[data-testid=st-view] .fp-table-wrap")].map((w) => w.scrollWidth - w.clientWidth));
+    check("1024 px: the Storage tables fit their cards", stFit.every((d) => d <= 1), stFit.join(","));
+    await shot("storage-1024");
+    await page.locator("[data-testid=st-accounts] tbody tr", { hasText: "stdatalake01" }).click();
+    await page.waitForSelector("[data-testid=st-account-drawer] canvas");
+    await page.waitForTimeout(500);
+    await shot("storage-drawer-1024");
+    await page.keyboard.press("Escape");
     await tab("Settings");
     await page.waitForTimeout(200);
     check("1024 px: the selected tab is scrolled into view", await page.evaluate(() => {

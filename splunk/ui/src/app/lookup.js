@@ -12,6 +12,7 @@
 // user's object id), falling back on the top sign-in edges for runs made before that existed.
 import { findArchetypes, findCampaigns } from "./crosslinks.js";
 import { findVaults } from "./keyvault.js";
+import { findAccounts, stTextWhy } from "./storage.js";
 import { inCidr, MESSAGES, neighbourhood, normIp, parseCidr, SEARCH_MIN_PREFIX, MIN_PREFIX } from "./target.js";
 
 export const MAX_ROWS = 500;
@@ -38,7 +39,9 @@ export const scannable = (c) => c.ok && c.kind !== "text" && c.net.prefix >= MIN
 
 // the indexed addresses plus the top sign-in edges' (the edges also cover runs made before the
 // index existed, and a capped index's omitted addresses when they are among the top edges)
-const ipsOf = (r) => [...new Set([...(r.lookup?.ips || []), ...(r.edges || []).filter((e) => e.ip).map((e) => normIp(e.ip) || e.ip)])];
+// (and a storage session's busiest addresses, its "storage" entry: storage-only sessions have no sign-in edge)
+const ipsOf = (r) => [...new Set([...(r.lookup?.ips || []), ...(r.edges || []).filter((e) => e.ip).map((e) => normIp(e.ip) || e.ip),
+  ...Object.keys(r.storage?.ips || {}).map((ip) => normIp(ip) || ip)])];
 
 /** did the session's index drop values (over a cap) that this kind of query looks at? Such a session
  * may match on an omitted value: the page says the result can be incomplete. */
@@ -69,6 +72,8 @@ function textWhy(r, needle) {
   // the name an "h:" hash with kv_hash_names)
   if ([...(r.lookup?.kv_vaults || []), ...(r.lookup?.vaults || []), ...Object.keys(r.keyvault?.vaults || {}), ...(r.keyvault?.changes || []).map((c) => c.vault)].some(has)) why.push("key vault");
   if ((r.lookup?.kv_objects || []).some(has)) why.push("Key Vault object");
+  // Azure Storage: an account the session called or changed, or one of its containers (its "storage" entry)
+  why.push(...stTextWhy(r, needle));
   // a campaign or archetype id, typed whole (campaigns.py, archetypes.py): its sessions
   if (r.campaign && String(r.campaign).toLowerCase() === needle) why.push("campaign");
   if (r.archetype?.id && String(r.archetype.id).toLowerCase() === needle) why.push("archetype");
@@ -138,7 +143,7 @@ export function lookup(run, text) {
     probes: new Set(rows.filter((x) => isProbe(x.r)).map((x) => x.r.entity)).size, verdicts: verdicts(rows),
     anomalies: rows.filter((x) => x.r.types.length).length, addresses, neighbours, incomplete,
     threatIps: threatIpRows(run, c),
-    campaigns: findCampaigns(run, c), archetypes: findArchetypes(run, c), vaults: findVaults(run, c),
+    campaigns: findCampaigns(run, c), archetypes: findArchetypes(run, c), vaults: findVaults(run, c), accounts: findAccounts(run, c),
   };
 }
 

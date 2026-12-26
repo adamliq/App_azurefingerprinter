@@ -28,6 +28,22 @@ const LABEL = {
   kv_network_weakened: "vault network weakened", kv_private_endpoint_change: "vault private endpoint change", kv_logging_disabled: "Key Vault logging disabled",
   kv_flood: "Key Vault request flood", kv_silence: "key vault silent", kv_unauth_probing: "unauthenticated Key Vault probing",
   kv_unapproved_caller: "caller outside the vault's inventory",
+  // Azure Storage (entraprint/storage.py; the run-level findings of streport.py)
+  st_bulk_read: "Storage bulk read", st_enum: "Storage discovery burst", st_enum_then_read: "Storage list, then reads",
+  st_cross_account: "many storage accounts in a short time", st_new_account: "new storage account", st_new_container: "new storage container",
+  st_cred_new_network: "storage credential from a new network", st_cred_spread: "storage credential from many addresses", st_new_sas: "new SAS for a known key",
+  st_new_client: "new Storage client", st_anonymous: "anonymous Storage access", st_blob_hunting: "anonymous blob hunting",
+  st_public_then_read: "made public, then read anonymously", st_list_keys: "storage account keys listed", st_key_listed_then_used: "account key listed, then used",
+  st_regenerate_key: "storage account key regenerated", st_sas_issued: "SAS or user delegation key issued", st_public_access: "storage public access enabled",
+  st_shared_key_enabled: "Shared Key authorization enabled", st_network_weakened: "storage network weakened", st_protection_removed: "storage recovery controls removed",
+  st_lifecycle_delete: "lifecycle rule deletes data", st_replication: "object replication to another account", st_sftp_local_user: "SFTP / local user access",
+  st_logging_disabled: "Storage logging disabled", st_account_deleted: "storage account deleted", st_encryption_change: "storage encryption changed",
+  st_access_grant: "storage data role granted", st_grant_then_use: "storage grant, then use", st_delete_burst: "Storage mass deletion",
+  st_snapshot_delete: "snapshots or versions deleted", st_overwrite_burst: "Storage overwrite burst (ransomware)", st_denied_then_success: "Storage denied, then success",
+  st_change_denied: "storage change refused", st_copy_external: "server-side copy to another account", st_static_website: "static website enabled",
+  st_executable_upload: "executable uploaded", st_flood: "Storage request flood", st_coverage_growth: "Storage coverage growth (low and slow)",
+  st_failover: "storage account failover", st_silence: "storage account silent", st_malware: "malware scanning result",
+  st_defender_alert: "Defender for Storage alert",
 };
 export const SIGNAL_HELP = {};
 export const sigLabel = (k) => LABEL[k] || String(k).replace(/_/g, " ");

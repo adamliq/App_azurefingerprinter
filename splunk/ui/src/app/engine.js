@@ -579,9 +579,12 @@ export class EngineClient {
     if (live) {
       // kvHistory: the run's Key Vault block says whether the baseline has Key Vault history; the
       // engine writes the "no history" note into the features of anomalous sessions only
+      // (stHistory: the same for Azure Storage, from the run's storage block)
       const kvb = this.run?.x?.keyvault;
+      const stb = this.run?.x?.storage;
       return { collection: "live", doc: { ...live, text: live.fingerprint }, anomaly: live.types.length ? live : null,
-               neighbours: live.neighbours, spl: this.rawSpl(live.entity), kvHistory: kvb ? kvb.history !== false : null };
+               neighbours: live.neighbours, spl: this.rawSpl(live.entity), kvHistory: kvb ? kvb.history !== false : null,
+               stHistory: stb ? stb.history !== false : null };
     }
     const rows = await this.state(`action=session session_id=${q(sessionId)}`, { phase: "Reading the baseline session" });
     const m = JSON.parse(rows[0].json);

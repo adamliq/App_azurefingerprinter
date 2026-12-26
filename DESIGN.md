@@ -2674,7 +2674,81 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
 
 ### Seams for later work
 
-The page has no Storage tab yet (the block and the per-session entries are in `--ui-report` and the
-demo data); Splunk searches for the ST catalogue (`spl_st.py`) and the `entraprint_st` macro are not
+The page's Storage tab is described in *Storage on the page* below. Splunk searches for the ST catalogue (`spl_st.py`) and the `entraprint_st` macro are not
 written; the known-pattern library has no storage patterns (storage sessions match none); archetypes
 treat storage sessions like any other (their tests run without the storage workloads).
+
+## Storage on the page
+
+The page reads what Key Vault's page reads, for Storage: the run's `storage` block (`run.x.storage`,
+streport.py), each result row's `storage` entry (`streport.compact`), `features.storage` on
+anomalous sessions (notes, `storage_only`) and `st_defender` on the sessions a Defender for Storage
+alert or malware result names. The model is `splunk/ui/src/app/storage.js` (pure functions,
+unit-tested in `test/storage.test.mjs`); `src/ui/views/storage.jsx` is the tab and the account
+drawer, `src/ui/storage.jsx` the shared pieces (row indicator, session section, an IP's Storage
+requests, the IP scan line). The Key Vault code is untouched apart from shared helpers it already
+exported (`coverageSummary`, `spanText`, `entityNames`).
+
+### Decisions
+
+* **A tab after Key Vault**, laid out like it: tiles (accounts, principals, credentials, reads,
+  bytes out, writes, deletes, denied, anonymous, config changes, silent accounts), a link to the
+  run's Storage sessions on Anomalies, run findings, the Defender, malware and health cards (only
+  when the block has rows), the accounts table, principals and credentials, Activity Log changes,
+  anonymous access and the catalogue coverage. The principals, credentials, anonymous and silent
+  tiles are filters.
+* **Three kinds of caller.** An Entra identity is a principal as in Key Vault. An account key, a
+  SAS or a local user is a credential entity (`stcred:<account>:<type>:<hash8>`, kind `cred`, shown
+  as "SAS 5a5a3c3c on stdatalake01"), and anonymous requests are one entity per account
+  (`stanon:<account>`, kind `anon`). The table's type filter and the session panel's caller line
+  say which: a credential is never called an identity, and the graph's kind filters grow *storage
+  credential* and *anonymous storage* only when the run has them.
+* **Account flags** come from the block and its findings: public (blob public access, a container
+  made public, or anonymous reads), shared key (a key or SAS in use, or Shared Key re-enabled),
+  recovery off, silent, logging disabled, Defender alert, malware. Defender and malware are
+  context: they never change a verdict, and the session section says so.
+* **Small engine additions, for the page only** (none changes a session, a signal or a verdict):
+  - each account's `timeline` (`[[epoch hour, {class: n}]]`, the newest 336 distinct hours, added
+    order-independently by `storage.timeline_add`; what the cap drops is `timeline_dropped`);
+  - each account's `recovery` (the recovery controls a successful Activity Log change turned off:
+    soft delete, container or share soft delete, versioning, change feed, point-in-time restore, and
+    immutability, legal hold or lock removals; `streport.recovery_off`), with the *recovery controls
+    off* flag;
+  - `kind` ("defender" | "malware") on an account's own context list;
+  - the block's `window` (first and last event of the run), so a silent account's timeline runs to
+    the end of the run and shows its empty hours.
+
+  A block without them (an older report) still renders: the page works out recovery from the
+  account's changes (`recoveryOff`), tells malware from a Defender alert by its title, and the drawer
+  says there is no timeline.
+* **The account drawer is built on the page** from the sessions, as the vault drawer is: callers by
+  auth type come from the block; containers and the account's sessions are the union of the
+  sessions' entries (each lists its 20 busiest containers; the drawer says how many were left out).
+  A session's ops are per session, not per account, so the sessions table shows them only for a
+  session on one account. "Show in graph" filters the graph to the exact account (`stAccount`).
+* **Volume against the normal**, not breadth: a caller's objects and bytes read against its
+  baseline's largest burst (`read_max`, `bytes_max`). Without Storage history in the baseline the
+  page says so and never calls a caller new or marks the volume wide, as the engine holds novelty
+  back.
+* **Everywhere else the compact entry is enough**: the Anomalies filter (*with Storage activity*,
+  *with Storage signals*) and STORAGE type, the row indicator (`ST n sig · requests · bytes`), the
+  session section after Key Vault's, the graph's account nodes (rounded squares in `--st-node`, a
+  dark amber that stays apart from the vault purple and the verdict colours in both themes; the
+  *Show: storage* toggle and the *Storage activity* preset), the Threat IPs drawer (the row's own
+  `storage` field when an engine writes one, else the sessions' 16 busiest addresses and the
+  block's anonymous hunting sources), the IP scan line, and the search box (an account, resource
+  group or container name, or an address or range, finds the accounts; IP search also reaches
+  storage-only sessions through their addresses). Every reader is defensive: a missing field is
+  an empty list, never an error.
+
+### Tests
+
+`test/storage.test.mjs` covers the pure logic (callers, tiles, flags and the recovery fallback,
+filters, the timeline with its cap and the run's end, volume with and without history, the
+session view from a compact entry or features alone, IPs, scans, search, and the graph's account
+nodes, filter, counts, preset and Dim mode, and that a run without Storage draws the same graph).
+`demo_site.cjs` drives the demo: the tab, every card, the flags and filters, two drawers, a
+session's section and Defender line, the Anomalies filter and type, the graph preset, the Threat IPs
+drawer, the search box, light and dark at 1440 and 1024 px, a report without Storage (the empty
+state, no filter, no preset), a block from before the page fields and a baseline without Storage
+history. `splunk/docker/page.cjs` checks the tab or its empty state on a real Splunk.

@@ -645,3 +645,48 @@ def test_order_independent_beyond_the_caps():
     assert outs[0] == outs[1]
     st = json.loads(dict(outs[0])["stcred:stprodaudit01:accountkey:aaaa1111"])
     assert st["containers_more"] > 0 and len(st["ips"]) == 16 and st["ip_count"] > 100
+
+
+# ------------------------------------------------------------------ fields the page reads (Storage tab)
+
+def test_block_fields_for_the_page(tenant):
+    """The account rows carry their hourly timeline by class (anchored by the block's window), the recovery
+    controls turned off, and Defender alerts and malware results told apart."""
+    _, _, (_, _, rep) = tenant
+    b = rep["blocks"]["storage"]
+    assert b["window"]["first"] and b["window"]["last"] >= b["window"]["first"]
+    accts = {a["account"]: a for a in b["accounts"]}
+    for a in accts.values():
+        if a["requests"]:
+            hours = [h for h, _ in a["timeline"]]
+            assert hours == sorted(hours) and len(hours) <= 336
+            assert sum(sum(c.values()) for _, c in a["timeline"]) + a["timeline_dropped"] == a["requests"]
+    app = accts["stappdata01"]   # svc-ops-runner turned soft delete and versioning off
+    assert "deleteRetentionPolicy.enabled" in app["recovery"] and "isVersioningEnabled" in app["recovery"]
+    assert "recovery controls off" in app["flags"]
+    assert not accts["stcdnweb01"]["recovery"]
+    kinds = {d["kind"] for d in accts["stdatalake01"]["defender"]}
+    assert kinds == {"defender", "malware"}
+
+
+def test_account_timeline_keeps_the_newest_hours_in_any_order():
+    from entraprint.storage import timeline_add
+    hours = [(h * 7) % 50 for h in range(50) for _ in range(3)]   # 50 hours, 3 requests each, shuffled
+    outs = []
+    for seq in (hours, list(reversed(hours)), sorted(hours)):
+        tl, dropped = {}, 0
+        for h in seq:
+            dropped += timeline_add(tl, h, "read", cap=10)
+        outs.append((sorted(tl.items()), dropped))
+    assert outs[0] == outs[1] == outs[2]
+    assert [h for h, _ in outs[0][0]] == list(range(40, 50)) and outs[0][1] == 120
+
+
+def test_recovery_off():
+    from entraprint.streport import recovery_off
+    assert recovery_off("service_write", ["deleteRetentionPolicy.enabled=False", "cors=x",
+                                          "isVersioningEnabled=false"]) == ["deleteRetentionPolicy.enabled",
+                                                                            "isVersioningEnabled"]
+    assert recovery_off("service_write", ["deleteRetentionPolicy.enabled=True"]) == []
+    assert recovery_off("immutability_removed", []) == ["immutability policy deleted"]
+    assert recovery_off("account_write", ["allowBlobPublicAccess=true"]) == []
