@@ -8,6 +8,7 @@ import { ipSeriesOption } from "../ipcharts.js";
 import { IpMetrics, IpTimelapse } from "../iptl.jsx";
 import { CisaBadge, CisaIp } from "../cisa.jsx";
 import { ContextPanel } from "../escontext.jsx";
+import { IpKeyVault } from "../keyvault.jsx";
 import { campaignsByIp } from "../../app/crosslinks.js";
 import { AGGR_LABEL, BASELINE_LABEL, delta, filterIpRows, fmtSpan, ipRowsCsv, ipsBlock } from "../../app/ips.js";
 
@@ -169,7 +170,7 @@ export function ThreatIpsView() {
 
 /** The drawer of one IP: its metrics, its time lapse, its anomalous sessions, and where to go next. */
 function IpDrawer({ row, block, onClose }) {
-  const { scanIp, graphText, openSession, run } = useContext(Ctx);
+  const { scanIp, graphText, openSession, run, openVault } = useContext(Ctx);
   const ref = useRef(null);
   useEffect(() => {
     ref.current?.querySelector("button")?.focus();
@@ -204,6 +205,7 @@ function IpDrawer({ row, block, onClose }) {
           {row.patterns?.length > 0 && <><dt>Known patterns</dt><dd>{row.patterns.map(([n, k]) => `${n} (${fmtNum(k)})`).join(", ")}{row.patterns_more ? ` +${fmtNum(row.patterns_more)} more` : ""}
             <span class="fp-muted fp-small"> · named by the analyst in the anomalous sessions this IP brought</span></dd></>}
         </dl>}
+        <IpKeyVault run={run} ip={row.ip} row={row} onOpen={openSession} onVault={openVault} />
         <ContextPanel ips={[row.ip]} runScoped title={`Splunk ES context of ${row.ip}`} />
         <h3>Time lapse</h3>
         <IpTimelapse timeline={row.timeline} cols={block.timeline.cols} ip={row.ip} fileName={name} omitted={row.timeline_omitted} />

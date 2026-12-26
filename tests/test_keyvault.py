@@ -725,3 +725,49 @@ def test_identity_profile_caps():
         assert SimpleNamespace  # noqa
     finally:
         K.ID_VAULTS_MAX, K.ID_CRYPTO_KEYS_MAX, K.ID_VOPS_MAX = old
+
+
+def test_keyvault_block_for_the_page(tenant):
+    # what the page's Key Vault tab reads beyond the findings: the catalogue's coverage rows with this run's
+    # hits, each vault's hourly timeline by class, each principal's breadth against its baseline profile
+    _, _, (_, _, rep) = tenant
+    b = rep["blocks"]["keyvault"]
+    cov = {r["id"]: r for r in b["coverage"]}
+    assert len(cov) == 31 and list(cov)[0] == "KV-001" and cov["KV-029"]["status"] == "no"
+    assert cov["KV-004"]["hits"] >= 1 and "kv_bulk_read" in cov["KV-004"]["signals"]
+    assert cov["KV-015"]["hits"] >= 2          # the silence and logging findings count too
+    v = {x["vault"]: x for x in b["vaults"]}
+    tl = v["kv-app-prod"]["timeline"]
+    assert tl and all(isinstance(h, int) for h, _ in tl) and [h for h, _ in tl] == sorted(h for h, _ in tl)
+    assert sum(sum(c.values()) for _, c in tl) == v["kv-app-prod"]["events"]
+    p = {x["display"]: x for x in b["principals"]}
+    assert p["Jane Citizen"]["objects"] == 25 and p["Jane Citizen"]["read_burst"] == 25
+    assert p["mi-app-web"]["baseline"]["breadth"] >= 1 and p["mi-app-web"]["baseline"]["sessions"] >= 1
+
+
+def test_keyvault_timeline_keeps_the_newest_hours():
+    # 60 days of one read a day, then a 500-read burst on the last day: the drawer must show the end
+    from collections import Counter
+    from entraprint.kvreport import timeline_add
+    hours: dict = {}
+    t0 = 1_700_000_000
+    dropped = 0
+    for d in range(60):
+        dropped += timeline_add(hours, t0 + d * 86400, "read", cap=10)
+    for i in range(500):
+        dropped += timeline_add(hours, t0 + 60 * 86400 + i, "read", cap=10)
+    assert len(hours) == 10 and dropped == 51
+    assert max(hours) == int((t0 + 60 * 86400) // 3600) and hours[max(hours)] == Counter(read=500)
+    assert sum(sum(c.values()) for c in hours.values()) + dropped == 560
+
+
+def test_keyvault_coverage_hits_once_per_session_and_row():
+    from entraprint.catalogue import KV_SIGNAL_IDS
+    from entraprint.kvreport import coverage_rows
+    # two kinds of one session that map to the same row count once
+    shared = next((i, [k for k, ids in KV_SIGNAL_IDS.items() if i in ids]) for i in {i for ids in KV_SIGNAL_IDS.values() for i in ids}
+                  if sum(1 for ids in KV_SIGNAL_IDS.values() if i in ids) >= 2)
+    row, kinds = shared
+    rep = {"results": [{"signals": [{"kind": k} for k in kinds]}]}
+    cov = {r["id"]: r for r in coverage_rows(rep, [{"catalogue": [row, row]}])}
+    assert cov[row]["hits"] == 2

@@ -500,6 +500,48 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     await shot("campaigns-remembered");
   }
 
+  {
+    // Azure Key Vault (kvreport.py, views/keyvault.jsx): the tab reads the run's keyvault block. The Docker
+    // data may or may not carry Key Vault records: either the tiles and tables, or the empty state saying what to collect
+    await tab("Key Vault");
+    await page.waitForSelector("[data-testid=kv-view], [data-testid=kv-empty]", { timeout: 60000 });
+    if (await page.locator("[data-testid=kv-view]").count()) {
+      const kt = await page.$$eval("[data-testid=kv-tiles] .fp-tile", (ts) => ts.map((t) => t.querySelector(".label").textContent));
+      const nv = await page.locator("[data-testid=kv-vaults] tbody tr").count();
+      check("Key Vault tab: tiles, vaults, principals and coverage", kt.includes("Vaults seen") && kt.includes("Silent vaults") && nv >= 1
+        && (await page.locator("[data-testid=kv-coverage] tbody tr").count()) >= 1, `${kt.length} tiles, ${nv} vaults`);
+      // without Key Vault history in the baseline no principal may be called new to Key Vault
+      if (await page.locator(".fp-kv-view [data-testid=kv-no-history]").count()) {
+        const brs = await page.$$eval("[data-testid=kv-breadth]", (xs) => xs.map((x) => x.textContent));
+        check("Key Vault tab: no history, no novelty in the principals' breadth", brs.every((t) => !/new to Key Vault/.test(t)), brs.slice(0, 3).join(" | "));
+      }
+      await page.locator("[data-testid=kv-vaults] tbody tr").first().click();
+      await page.waitForSelector("[data-testid=kv-vault-drawer]", { timeout: 10000 });
+      check("Key Vault tab: the vault drawer opens", (await page.locator("[data-testid=kv-vault-drawer] [data-testid=kv-vault-callers]").count()) === 1);
+      await shot("keyvault-drawer");
+      await page.keyboard.press("Escape");
+      await tab("Anomalies");
+      await page.selectOption("[data-testid=kv-filter]", "activity");
+      await page.waitForTimeout(400);
+      const rowsKv = await page.locator(".fp-table tbody tr.clickable").count();
+      check("Anomalies: the Key Vault filter, each row with its indicator", rowsKv === 0 || (await page.locator(".fp-table [data-testid=kv-indicator]").count()) === rowsKv, `${rowsKv} rows`);
+      if (rowsKv) {
+        await page.locator(".fp-table tbody tr.clickable").first().click();
+        await page.waitForSelector("[data-testid=session-keyvault]", { timeout: 20000 });
+        check("session panel: the Key Vault section", /Key Vault/.test(await page.textContent("[data-testid=session-keyvault]")));
+      }
+      await page.selectOption("[data-testid=kv-filter]", "");
+      await tab("Identity graph");
+      await page.locator("[data-preset=keyvault]").click();
+      await page.waitForTimeout(1500);
+      check("graph: the Key Vault activity preset", (await page.getAttribute("[data-preset=keyvault]", "aria-pressed")) === "true");
+      await page.locator("[data-preset=keyvault]").click();
+    } else {
+      check("Key Vault tab: the empty state says what to collect", /No Key Vault records in this run/.test(await page.textContent("main")) && /AuditEvent/.test(await page.textContent("main")));
+    }
+    await shot("keyvault");
+  }
+
   // IP scan: an attacker's address without and with the baseline, then as a run
   await tab("IP scan");
   await page.getByTestId("ipscan-input").fill("192.0.2.140");
