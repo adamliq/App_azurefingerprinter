@@ -121,11 +121,17 @@ class SessionAgg:
     cisa: dict = field(default_factory=dict)  # CISA indicator ids of its sign-ins and audit events (cisa.add)
     # Key Vault requests and Activity Log changes of the session (keyvault.aggregate_kv); {} when none
     kv: dict = field(default_factory=dict)
+    # Azure Storage requests (folded per caller and window) and changes of the session (storage.aggregate_st)
+    st: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         d = asdict(self)
         if not d["kv"]:
             del d["kv"]   # a session without Key Vault events exports exactly as before
+        if not d["st"]:
+            del d["st"]   # ... and without storage events
+        else:
+            d["st"].pop("_rh", None)   # object hashes for cross-session coverage: working state only
         d["v"] = SCHEMA_VERSION
         return d
 
@@ -309,7 +315,7 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
     rank = {"correct": 3, "wrong": 2, "unknown": 1, "": 0}
     # a session of Key Vault events only (a cached token, no sign-in in the window) takes its
     # identity's name and kind from them
-    first = s.events[0] if s.events else s.kv[0]
+    first = s.events[0] if s.events else s.kv[0] if s.kv else s.st[0]
     for e in s.events:
         k = (e.ip, e.app_id, e.resource_id, e.client)
         ed = edges.get(k)
@@ -486,7 +492,15 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         devreg=devreg, dev_tools={k: sorted(v) for k, v in sorted(dev_tools.items())},
         agent_types=sorted(agents), cisa=_cisa_raw(s.events, cfg),
         kv=_kv_agg(s, cfg),
+        st=_st_agg(s, cfg),
     )
+
+
+def _st_agg(s: Session, cfg: Config) -> dict:
+    if not getattr(s, "st", None) or not getattr(cfg, "st", True):
+        return {}
+    from .storage import aggregate_st
+    return aggregate_st(s.st, cfg)
 
 
 def _kv_agg(s: Session, cfg: Config) -> dict:

@@ -19,7 +19,8 @@ from .store import NumpyStore
 from .vectors import SparseStore, load_store, make_store, np, percentile, take
 
 
-def to_aggs(sessions: list[Session], cfg: Config, audits=None, kv=None, kv_store=None) -> list[SessionAgg]:
+def to_aggs(sessions: list[Session], cfg: Config, audits=None, kv=None, kv_store=None,
+            st_store=None) -> list[SessionAgg]:
     """Aggregate sessions; AuditLogs events (parser.read_audits), if given, join the session of
     the identity that made each change. ``kv`` (the run's resolved Key Vault events) links grants
     to their first use (keyvault.link_grants); ``kv_store`` is the baseline's KvStore (which
@@ -32,6 +33,9 @@ def to_aggs(sessions: list[Session], cfg: Config, audits=None, kv=None, kv_store
         from .keyvault import link_grants, mark_fresh
         link_grants(aggs, kv, cfg, kv_store, audits)
         mark_fresh(aggs, kv, cfg)
+    if getattr(cfg, "st", True) and any(a.st for a in aggs):
+        from .storage import link
+        link(aggs, cfg, st_store)   # listKeys then key use, grant then use, public then anonymous reads ...
     aggs = drop_typos(aggs, cfg) if cfg.sources else aggs
     mark_spray(aggs, cfg)
     return aggs
@@ -42,7 +46,7 @@ class Records:
     Log records, any order, in any number of batches) parsed as they arrive, so only the parsed
     sign-ins, audit events and Key Vault events are kept, not the JSON."""
 
-    def __init__(self, cisa=True, kv=True, kv_max=None) -> None:
+    def __init__(self, cisa=True, kv=True, kv_max=None, st=True) -> None:
         self.signins: list = []
         self.audits: list = []
         self.kv: list = []            # parser.KvEvent (keyvault.py); callers resolved by aggs()
@@ -55,6 +59,19 @@ class Records:
         self.kv_on = bool(kv)
         self.kv_max = kv_max
         self.kv_requests = 0          # data-plane requests kept (len of the "kv" source in self.kv)
+        # Azure Storage (storage.py): a Config (its st_* settings) or True to fold storage records as they
+        # arrive (storage.StRun: bounded buckets, never the records; True: the default settings); None or False
+        # skips them unparsed (Config.st off)
+        self.st = None
+        if st:
+            from .storage import StRun
+            self.st = StRun(st if isinstance(st, Config) else None)
+
+    def prime(self, state) -> None:
+        """Before the records, with the baseline they will be detected against (None: nothing): the
+        storage fold keeps the addresses that baseline never saw (storage.StRun.prime)."""
+        if getattr(self, "st", None) is not None and state is not None:
+            self.st.prime(getattr(state.profiles, "st", None))
 
     def add(self, records) -> None:
         from .cisa import matcher
@@ -69,8 +86,22 @@ class Records:
         kv_on, kv_max, st = getattr(self, "kv_on", True), getattr(self, "kv_max", None), self.kv_stats
         if not hasattr(self, "kv_requests"):   # unpickled from before the cap
             self.kv_requests = sum(1 for e in self.kv if e.source == "kv")
+        strun = getattr(self, "st", None)
+        if strun is not None:
+            from .parser import kv_activity_relevant, kv_context_relevant, st_category
         for rec in records:
             self.records += 1
+            # Azure Storage: its resource logs go to the storage fold only; its Activity Log and context
+            # records too, unless Key Vault reads them as well (a parent-scope role assignment, a dismissed
+            # alert): those go on to the Key Vault parser as before, so its counters and block are the same
+            # with Storage on, or off, or without Storage records
+            if strun is not None:
+                sk = st_category(rec)
+                if sk:
+                    strun.add_record(rec, sk)
+                    if sk == "storage" or (sk == "activity" and not kv_activity_relevant(rec)) or \
+                            (sk == "context" and not kv_context_relevant(rec)):
+                        continue
             # a Defender alert of continuous export has no category; an Activity Log record through
             # Event Hubs may carry its real category in properties.eventCategory (parser.kv_category)
             cat = kv_category(rec) if isinstance(rec, dict) else None
@@ -124,6 +155,23 @@ class Records:
         return resolve_all(kv, self.signins, prof.kv if prof is not None else None,
                            prof.identities if prof is not None else ())
 
+    def resolve_st(self, cfg: Config, state=None, kv=()) -> list:
+        """The run's storage buckets and Activity Log changes with their callers resolved (storage.resolve_all),
+        sharing the Key Vault identity map."""
+        run = getattr(self, "st", None)
+        if run is None or not getattr(cfg, "st", True):
+            return []
+        from .storage import resolve_all
+        prof = state.profiles if state is not None else None
+        return resolve_all(run, self.signins, prof.kv if prof is not None else None,
+                           prof.identities if prof is not None else (), kv)
+
+    @property
+    def st_context(self) -> list:
+        """The storage context records (Defender for Storage alerts, malware scanning results, health, policy)."""
+        run = getattr(self, "st", None)
+        return run.context() if run is not None else []
+
     def aggs(self, cfg: Config, prog: Progress | None = None, state=None) -> list[SessionAgg]:
         """``state``: the baseline the sessions will be scored against; its app id map resolves Key
         Vault callers that did not sign in during the run."""
@@ -131,10 +179,12 @@ class Records:
         prog.step("sessionize", f"Cutting {len(self.signins):,} sign-ins into identity sessions")
         audits = sorted(self.audits, key=lambda a: (a.ts, a.id))
         kv = self.resolve_kv(cfg, state)
-        sessions = sessionize(self.signins, cfg, kv)
+        st = self.resolve_st(cfg, state, kv)
+        sessions = sessionize(self.signins, cfg, kv, st)
         prog.step("aggregate", f"Aggregating {len(sessions):,} sessions and joining {len(audits):,} audit events",
                   len(sessions))
-        aggs = to_aggs(sessions, cfg, audits, kv, state.profiles.kv if state is not None else None)
+        aggs = to_aggs(sessions, cfg, audits, kv, state.profiles.kv if state is not None else None,
+                       st_store=getattr(state.profiles, "st", None) if state is not None else None)
         aggs.sort(key=lambda s: (s.start, s.entity))
         prog.note(sessions=len(aggs), identities=len({a.entity for a in aggs}))
         return aggs
@@ -143,7 +193,8 @@ class Records:
 def aggs_from_records(records: list[dict], cfg: Config, state=None) -> list[SessionAgg]:
     """Diagnostic records (sign-ins, AuditLogs and Key Vault, any order) -> session aggregates, as
     the CLI builds them from log files."""
-    r = Records()
+    r = Records(st=cfg if getattr(cfg, "st", True) else None)
+    r.prime(state)
     r.add(records)
     return r.aggs(cfg, state=state)
 
@@ -221,15 +272,16 @@ def _embed_into(store, emb, fps: list[Fingerprint], prog: Progress) -> None:
     """Embed and store in batches, reporting after each (the rows are the same as in one go). A row
     with Key Vault tokens also stores "kvr" (HashingEmbedder.kv_ratio): sessions without Key Vault
     events are scored against it as if it had none (detect, kv_free)."""
-    ratio = getattr(emb, "kv_ratio", None)
+    ratio = getattr(emb, "ratios", None)
     for i in range(0, len(fps), EMBED_BATCH):
         part = fps[i:i + EMBED_BATCH]
         meta = [_meta(fp) for fp in part]
         if ratio is not None:
             for m, fp in zip(meta, part):
-                r = ratio(fp)
-                if r is not None:
-                    m["kvr"] = r
+                m.update(ratio(fp))   # "kvr" with Key Vault tokens; "str" and "axr" with Storage tokens
+        for m, fp in zip(meta, part):
+            if (fp.features.get("storage") or {}).get("storage_only"):
+                m["sto"] = 1   # a storage-only row: not a neighbour of sessions without storage (store.kv_scale)
         store.add(emb.embed(part), meta)
         prog.tick(min(i + EMBED_BATCH, len(fps)))
 
@@ -243,6 +295,7 @@ def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "ha
     prog.step("fingerprint", "Fingerprinting sessions against each identity's history", len(aggs))
     fps = fingerprint_in_order(aggs, profiles, cfg, prog)
     profiles.kv_vectors = profiles.kv.history   # no Key Vault history: live Key Vault stays out of the vectors
+    profiles.st_vectors = profiles.st.history   # ... and the same for Azure Storage
     emb = get_embedder(embedder_name)
     store = make_store(emb.dim)
     prog.step("embed", f"Embedding fingerprints ({emb.dim}-dimension vectors)", len(fps))
@@ -303,8 +356,17 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
     # (meta "kvr", _embed_into): a run whose Key Vault records are missing (not streamed, ingestion
     # lag, over the cap) or an identity's sign-in-only session then scores as it would against a
     # baseline without Key Vault. Hashing embedder only (the text embedders have no tokens).
+    # The same for Azure Storage: each query is scored as if the rows had none of the token families
+    # (Key Vault, Storage) it lacks (store.kv_scale modes).
     from .keyvault import is_kv_token
-    kv_free = [not any(is_kv_token(t) for t in fp.tokens) for fp in fps] \
+    from .storage import is_st_token
+
+    def _mode(fp):
+        kv = any(is_kv_token(t) for t in fp.tokens)
+        st = any(is_st_token(t) for t in fp.tokens)
+        return "ax" if not kv and not st else "kvr" if not kv else "str" if not st else False
+
+    kv_free = [_mode(fp) for fp in fps] \
         if getattr(state.embedder, "kv_ratio", None) is not None else [False] * len(fps)
     # NumPy searches every row at once; the sparse store (Splunk) row by row, so it can report
     batch = not isinstance(V, vectors.SparseRows)
@@ -344,6 +406,12 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
     for fp, r in zip(fps, results):
         if any(s.kind.startswith("kv_") and s.severity >= 3 for s in fp.signals):
             r["types"].append("KEYVAULT")
+    # ---- STORAGE: the same for a strong Azure Storage signal (bulk read, listKeys then key use, protection
+    # removed, mass deletion or overwrite, public access then anonymous reads ...; storage.signals). A
+    # session without storage events never gets an st_ signal.
+    for fp, r in zip(fps, results):
+        if any(s.kind.startswith("st_") and s.severity >= 3 for s in fp.signals):
+            r["types"].append("STORAGE")
 
     # ---- CLUSTER hunt: near-identical sessions from *different* identities.
     # One identity repeating itself is normal (a service principal's nightly

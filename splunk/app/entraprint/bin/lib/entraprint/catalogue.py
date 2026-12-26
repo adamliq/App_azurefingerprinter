@@ -445,7 +445,9 @@ SIGNAL_IDS: dict[str, tuple[str, ...]] = {
 
 
 def signal_ids(kind: str, kind_of_identity: str, refs=()) -> tuple[str, ...]:
-    ids = list(refs) + list(SIGNAL_IDS.get(kind, ()))
+    # an Azure Storage signal names its own rows (storage.signals picks them by credential and change):
+    # ST_SIGNAL_IDS lists every row a kind can cover, which is not what this one covers
+    ids = list(refs) + ([] if kind.startswith("st_") and refs else list(SIGNAL_IDS.get(kind, ())))
     if kind_of_identity == "sp":
         ids = [i for i in ids if not i.startswith("SIN-")]
     else:
@@ -709,7 +711,7 @@ def coverage_markdown() -> str:
         if i in VERIFY:
             how += " (check the activity name in your tenant)"
         out.append(f"| {i} | {TITLES[i]} | {mark[st]} | {how} |")
-    return "\n".join(out) + "\n" + kv_coverage_markdown()
+    return "\n".join(out) + "\n" + kv_coverage_markdown() + st_coverage_markdown()
 
 
 # ------------------------------------------------------------------ Azure Key Vault (KV-001 ... KV-031)
@@ -889,4 +891,229 @@ def kv_coverage_markdown() -> str:
     for i, (title, prio) in KV_TITLES.items():
         st, how = KV_COVERAGE[i]
         out.append(f"| {i} | {title} | {prio} | {mark[st]} | {how} | {('no: ' + KV_NO_SPL[i]) if i in KV_NO_SPL else 'yes'} |")
+    return "\n".join(out) + "\n"
+
+
+# ------------------------------------------------------------------ Azure Storage (ST-001 ... ST-040)
+# docs/Azure-Storage-Attacks-Behaviours-Patterns.md. Not among the 120 scenario ids above: the signals of
+# storage.py and the run-level block of streport.py cover them.
+
+ST_TITLES: dict[str, tuple[str, str]] = {
+    "ST-001": ("Account key listed (credential access)", "High"),
+    "ST-002": ("Listed key then used from a new place", "Critical"),
+    "ST-003": ("Account key regenerated", "High"),
+    "ST-004": ("Account key leaked / used widely", "Critical"),
+    "ST-005": ("One SAS used from many places", "High"),
+    "ST-006": ("SAS first used from a public IP / used for unusual operations", "High"),
+    "ST-007": ("Public container enumeration / blob hunting", "High"),
+    "ST-008": ("Anonymous read of data", "High"),
+    "ST-009": ("Account opened to public blob access", "Critical"),
+    "ST-010": ("Container access level changed to public", "High"),
+    "ST-011": ("Shared Key re-enabled", "High"),
+    "ST-012": ("Authenticated discovery burst", "Medium"),
+    "ST-013": ("Bulk read / exfiltration", "Critical"),
+    "ST-014": ("Low-and-slow read coverage", "High"),
+    "ST-015": ("AzCopy / bulk tool from a new identity", "Medium"),
+    "ST-016": ("Server-side copy to another account", "High"),
+    "ST-017": ("Cross-tenant object replication", "Critical"),
+    "ST-018": ("Mass deletion", "Critical"),
+    "ST-019": ("Account deleted", "Critical"),
+    "ST-020": ("Data protection removed before impact", "Critical"),
+    "ST-021": ("Lifecycle-triggered deletion", "High"),
+    "ST-022": ("Ransom by customer-managed key / encryption scope", "Critical"),
+    "ST-023": ("Mass overwrite / encrypt in place", "Critical"),
+    "ST-024": ("Malware upload / hosting", "High"),
+    "ST-025": ("Static website / phishing hosting", "High"),
+    "ST-026": ("Network controls weakened", "High"),
+    "ST-027": ("Storage logging or Defender disabled", "Critical"),
+    "ST-028": ("Privilege grant then data access", "Critical"),
+    "ST-029": ("New credential on an app then storage access", "High"),
+    "ST-030": ("User delegation key minted", "Medium"),
+    "ST-031": ("SAS issued through ARM / SAS policy violated", "Medium"),
+    "ST-032": ("SFTP / local-user persistence", "High"),
+    "ST-033": ("Denied then successful access (probing)", "Medium"),
+    "ST-034": ("New country / ASN / app / Tor for a credential", "High"),
+    "ST-035": ("Geo-replica read / failover", "Medium"),
+    "ST-036": ("Cloud Shell profile access", "Medium"),
+    "ST-037": ("Code injection via storage triggers", "High"),
+    "ST-038": ("C2 over blob metadata", "Low"),
+    "ST-039": ("Queue / table bulk read or destroy", "Medium"),
+    "ST-040": ("Request flooding / throttling", "Medium"),
+}
+
+ST_COVERAGE: dict[str, tuple[str, str]] = {
+    "ST-001": ("yes", "`st_list_keys` (severity 2 for a caller that never listed keys, 1 when routine; a Start-only "
+                      "record counts)"),
+    "ST-002": ("yes", "`st_key_listed_then_used`: listKeys by one caller, then the account key (`AccountKey`) or a "
+                      "service / account SAS signed with an account key from an address new for that credential and "
+                      "not the lister's own, within `st_listkeys_window`, on both sessions"),
+    "ST-003": ("yes", "`st_regenerate_key` (severity 2 for a caller that never regenerated a key)"),
+    "ST-004": ("partial", "`st_cred_spread`: one key from `st_spread_ips` addresses in a session, or over 24 h across "
+                          "its sessions of the run; countries are not in storage logs (networks by /24)"),
+    "ST-005": ("partial", "`st_cred_spread`: one SAS from `st_sas_networks` public /24 networks in a session, or "
+                          "over 24 h across its sessions of the run (no countries)"),
+    "ST-006": ("yes", "`st_cred_new_network` for a SAS (public address new for the SAS's signing key and the "
+                      "account), with `st_bulk_read` at the first-seen thresholds when it reads in bulk; `st_new_sas` "
+                      "when a credential that always used one SAS presents another"),
+    "ST-007": ("yes", "`st_blob_hunting`: an anonymous source with `st_hunt_paths` distinct paths, most failing"),
+    "ST-008": ("yes", "`st_anonymous`: anonymous success on an account with no anonymous success in the baseline"),
+    "ST-009": ("yes", "`st_public_access` (allowBlobPublicAccess true in the Activity Log), then "
+                      "`st_public_then_read` on the anonymous session within `st_public_window`; a finding in the block"),
+    "ST-010": ("yes", "`st_public_access` (container publicAccess Blob / Container; SetContainerACL by a new caller: "
+                      "the level is not logged), `st_public_then_read`"),
+    "ST-011": ("partial", "`st_shared_key_enabled` and a finding; the first key / SAS use after it is followed by "
+                          "`st_cred_new_network`, not joined"),
+    "ST-012": ("yes", "`st_enum` (`st_enum_lists` list calls or `st_enum_containers` containers within "
+                      "`st_enum_window`, 3x the caller's most), `st_enum_then_read`, `st_cross_account`"),
+    "ST-013": ("yes", "`st_bulk_read`: `st_bulk_objects` distinct objects, `st_bulk_bytes` bytes or "
+                      "`st_bulk_containers` containers within `st_bulk_window`, `st_bulk_factor` x the caller's most; "
+                      "the first-seen thresholds (`st_bulk_new_objects`, `st_bulk_new_bytes`) for a caller or "
+                      "credential new to the account or reading from a new network, once the baseline is past its "
+                      "warm-up (a rotated key inherits its client family's most)"),
+    "ST-014": ("yes", "`st_coverage_growth`: distinct objects read over 24 h (this run and the baseline's last days) "
+                      "`st_coverage_factor` x the caller's most in a day"),
+    "ST-015": ("yes", "`st_new_client` (AzCopy, Storage Explorer, rclone new for the caller: severity 2; scripted "
+                      "clients 1)"),
+    "ST-016": ("partial", "`st_copy_external`: server-side copies to an account outside the run's and the baseline's "
+                          "(`st_copy_min` within `st_copy_window`: severity 3). The destination comes from "
+                          "destinationUri / sourceUri, whose Event Hub names are unconfirmed: without them a copy-source "
+                          "burst out of the account (CopyBlobSource) is severity 2 (destination not named), and its "
+                          "objects count as reads in `st_bulk_read`"),
+    "ST-017": ("yes", "`st_replication`: an object replication policy to an account the baseline never saw, or "
+                      "allowCrossTenantReplication enabled"),
+    "ST-018": ("yes", "`st_delete_burst`: `st_delete_min` objects (above `st_bulk_factor` x the caller's most), "
+                      "`st_delete_containers` containers deleted from (above twice the caller's most), or whole "
+                      "containers / shares / file systems deleted (two or more above the caller's most: high; "
+                      "`st_delete_containers`: critical; one `st_critical` container: high) within "
+                      "`st_delete_window`; `st_snapshot_delete`"),
+    "ST-019": ("yes", "`st_account_deleted` (severity 3 for two or more in a session)"),
+    "ST-020": ("yes", "`st_protection_removed`: soft delete, container soft delete, versioning, change feed or "
+                      "point-in-time restore turned off (a change from on: a re-applied template is not), immutability "
+                      "policy deleted, legal hold cleared, lock deleted; one is high, two or a deletion or overwrite "
+                      "after it in the session critical"),
+    "ST-021": ("yes", "`st_lifecycle_delete`: a changed lifecycle policy (the same policy written again says "
+                      "nothing): an account-wide base-blob delete rule at 0-1 days critical, any delete rule written by "
+                      "a caller that never wrote one or an account-wide one high, prefix and snapshot / version rules of "
+                      "the usual caller medium; tier to Archive (1)"),
+    "ST-022": ("partial", "`st_encryption_change` (keySource to a customer-managed key, encryption scopes); the key's "
+                          "deletion is in the Key Vault records"),
+    "ST-023": ("partial", "`st_overwrite_burst`: objects read and rewritten in place, or read, written again under "
+                          "new names and deleted (encryption by copy), within `st_overwrite_window` (exact while the "
+                          "run's object-hash budget lasts, then a coordinated hash sample, scaled up); `st_tier_min` "
+                          "objects moved to another access tier (SetBlobTier: high). A blind overwrite (no read "
+                          "first) and renames to one extension (RenamePath) are not told from normal writes; the "
+                          "write:read ratio is not followed"),
+    "ST-024": ("partial", "`st_executable_upload` (an executable or archive uploaded by a caller that never did); "
+                          "malware scanning results and Defender alerts as context in the block"),
+    "ST-025": ("partial", "`st_static_website` (static website enabled in the Activity Log, uploads to $web); page "
+                          "content is not seen"),
+    "ST-026": ("yes", "`st_network_weakened`: public network access, firewall default Allow, broad IP rules, "
+                      "resource instance rules, lower TLS"),
+    "ST-027": ("yes", "`st_logging_disabled`: a diagnostic setting deleted, or written so it stops exporting a "
+                      "storage category it exported (StorageRead: critical; StorageWrite / StorageDelete: high; the "
+                      "audit and allLogs groups count as all three) or sends the logs to another destination; "
+                      "Defender for Storage settings changed; and `st_silence` in the block"),
+    "ST-028": ("yes", "`st_access_grant` (storage data roles at the account or, for storage roles, a parent scope), "
+                      "then `st_grant_then_use` within `st_grant_window`"),
+    "ST-029": ("partial", "the existing `changed_then_used` / `novel_credential` signals (AuditLogs and sign-ins) in "
+                          "the same session as the application's storage requests"),
+    "ST-030": ("partial", "`st_sas_issued` for GetUserDelegationKey by a caller that never minted one and the ARM "
+                          "action; requests with a user delegation SAS are a credential of their delegating principal "
+                          "(`skoid`), whose object id is listed with the session, not joined to that principal's own "
+                          "sessions"),
+    "ST-031": ("partial", "`st_sas_issued` (listAccountSas / listServiceSas); SAS policy violations are not in the "
+                          "Event Hub schema"),
+    "ST-032": ("yes", "`st_sftp_local_user` (SFTP / local users enabled, a local user written) and its use by the "
+                      "local user credential afterwards (severity 3)"),
+    "ST-033": ("yes", "`st_denied_then_success` (`st_denied_min` refusals then success within `st_denied_window`)"),
+    "ST-034": ("partial", "`st_cred_new_network` (a network new for the credential or identity and for the account), "
+                          "`st_new_client`; countries, ASNs and Tor need IP enrichment of storage addresses"),
+    "ST-035": ("partial", "`st_failover` (an account failover); reads of the -secondary endpoint are not told apart"),
+    "ST-036": ("no", "needs the Cloud Shell file shares' owners"),
+    "ST-037": ("no", "needs the function and Event Grid trigger containers' inventory"),
+    "ST-038": ("no", "periodic metadata polling is not followed"),
+    "ST-039": ("partial", "queue and table reads and deletes count in `st_bulk_read` and `st_delete_burst` like blobs"),
+    "ST-040": ("yes", "`st_flood`: `st_throttle_min` throttled requests (429 / 503 ServerBusy) in a session"),
+}
+
+ST_SIGNAL_IDS: dict[str, tuple[str, ...]] = {
+    "st_bulk_read": ("ST-013",),
+    "st_enum": ("ST-012",),
+    "st_enum_then_read": ("ST-012", "ST-013"),
+    "st_cross_account": ("ST-012",),
+    "st_new_account": ("ST-034", "ST-013"),
+    "st_new_container": ("ST-013",),
+    # its own catalogue ids depend on the credential (storage.signals: ST-006 for a SAS); ST-002 needs the
+    # listKeys before it (st_key_listed_then_used)
+    "st_cred_new_network": ("ST-034", "ST-006"),
+    "st_cred_spread": ("ST-004", "ST-005"),
+    "st_new_sas": ("ST-006", "ST-031"),
+    "st_new_client": ("ST-015",),
+    "st_anonymous": ("ST-008",),
+    "st_blob_hunting": ("ST-007",),
+    "st_public_then_read": ("ST-009", "ST-010", "ST-008"),
+    "st_list_keys": ("ST-001",),
+    "st_key_listed_then_used": ("ST-002", "ST-001"),
+    "st_regenerate_key": ("ST-003",),
+    "st_sas_issued": ("ST-030", "ST-031"),
+    "st_public_access": ("ST-009", "ST-010"),
+    "st_shared_key_enabled": ("ST-011",),
+    "st_network_weakened": ("ST-026",),
+    "st_protection_removed": ("ST-020",),
+    "st_lifecycle_delete": ("ST-021",),
+    "st_replication": ("ST-017",),
+    "st_sftp_local_user": ("ST-032",),
+    "st_logging_disabled": ("ST-027",),
+    "st_account_deleted": ("ST-019",),
+    "st_encryption_change": ("ST-022",),
+    "st_access_grant": ("ST-028",),
+    "st_grant_then_use": ("ST-028",),
+    "st_delete_burst": ("ST-018",),
+    "st_snapshot_delete": ("ST-018", "ST-020"),
+    "st_overwrite_burst": ("ST-023",),
+    "st_denied_then_success": ("ST-033",),
+    "st_change_denied": ("ST-033",),
+    "st_copy_external": ("ST-016",),
+    "st_static_website": ("ST-025",),
+    "st_executable_upload": ("ST-024",),
+    "st_flood": ("ST-040",),
+    "st_coverage_growth": ("ST-014",),
+    "st_failover": ("ST-035",),
+    # run-level findings (streport.py)
+    "st_silence": ("ST-027",),
+    "st_malware": ("ST-024",),
+}
+SIGNAL_IDS.update({k: v for k, v in ST_SIGNAL_IDS.items()})
+
+
+# Azure Storage behaviours without a Splunk search of their own (spl_st.py has one for every other row), and why.
+ST_NO_SPL: dict[str, str] = {
+    "ST-029": "the AuditLogs credential activity names the application object, not the service principal the "
+              "storage requests name; the engine joins them in the identity's session",
+    "ST-036": "needs the Cloud Shell file shares' owners",
+    "ST-037": "needs the function and Event Grid trigger containers' inventory",
+    "ST-038": "periodic metadata polling is not followed",
+    "ST-039": "queue and table reads and deletes count in the ST-013 and ST-018 searches like blobs",
+}
+
+
+def st_coverage_markdown() -> str:
+    """The Azure Storage coverage table (appended to docs/CATALOGUE.md)."""
+    n = {"yes": 0, "partial": 0, "no": 0}
+    for st, _ in ST_COVERAGE.values():
+        n[st] += 1
+    out = ["", "## Azure Storage (ST)", "",
+           "The 40 behaviours of *Azure Storage: attacks, behaviours and patterns to monitor* "
+           "(docs/Azure-Storage-Attacks-Behaviours-Patterns.md), from Storage resource logs (StorageRead, StorageWrite, "
+           "StorageDelete) and the Azure Activity Log joined to the identities' sign-in sessions, or to the credential "
+           "(account key, SAS, local user) or anonymous caller when there is no identity (README, \"Azure Storage\"). "
+           "They are not among the 120 scenarios above. Every row has a Splunk search of its own (`entraprint spl`, "
+           "spl/ST-0NN.spl, and the app's alerts), except " + ", ".join(ST_NO_SPL) + " (the Search column says why).", "",
+           f"**{n['yes']} covered, {n['partial']} partly covered, {n['no']} not covered.**", "",
+           "| ID | Behaviour | Priority | Covered | How | Search |", "|---|---|---|---|---|---|"]
+    mark = {"yes": "yes", "partial": "partly", "no": "no"}
+    for i, (title, prio) in ST_TITLES.items():
+        st, how = ST_COVERAGE[i]
+        out.append(f"| {i} | {title} | {prio} | {mark[st]} | {how} | "
+                   f"{('no: ' + ST_NO_SPL[i]) if i in ST_NO_SPL else 'yes'} |")
     return "\n".join(out) + "\n"

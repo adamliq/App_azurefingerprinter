@@ -1,0 +1,91 @@
+``` ST-010 Container access level changed to public | T1530 Data from Cloud Storage | severity high | hourly; 30-day look-back in the search ```
+index=azure sourcetype="mscs:azure:eventhub" ((StorageRead OR StorageWrite OR StorageDelete) OR (Administrative (storageaccounts OR roleassignments)) OR ((Policy OR ResourceHealth) storageaccounts) OR ((Security OR SystemAlertId) (storage OR storageaccount OR storageaccounts OR azurestorage OR blobstorage OR "azure files")) OR (Security alerts (dismiss OR resolve)) OR (ServiceHealth (storage OR "azure files")) OR malwarescanningresult) category=Administrative containers earliest=-30d@d latest=now
+| rex field=_raw "\"(?:[^\"]*/objectidentifier|oid)\"\s*:\s*\"(?<caller_oid>[^\"]+)\""
+| rex field=_raw "\"(?:[^\"]*/upn|upn)\"\s*:\s*\"(?<caller_upn>[^\"@]+@[^\"]+)\""
+| rex field=_raw "\"appid\"\s*:\s*\"(?<caller_app>[^\"]+)\""
+| eval rid=lower(coalesce(resourceId, 'identity.authorization.scope')), op=lower(operationName),
+       rt=lower(resultType), corr=lower(correlationId), ua=substr('properties.userAgentHeader', 1, 120),
+       auth=lower(replace('identity.type', "[\s_-]", "")),
+       auth=case(in(auth, "saskey", "sas"), "sas", in(auth, "accountkey", "sharedkey", "key"), "accountkey",
+                 in(auth, "anonymous", "anonymouspreflight"), "anonymous", in(auth, "oauth", "bearer", "aad",
+                 "entra"), "oauth", isnull(auth) OR auth="", null(), true(), auth),
+       tokenhash='identity.tokenHash', url=coalesce('properties.url', 'properties.requestUrl', uri),
+       drid='identity.delegatedResource.resourceId'
+| rex field=rid "/subscriptions/(?<sub>[^/]+)"
+| rex field=rid "/providers/microsoft\.storage/storageaccounts/(?<account>[^/]+)(?:/(?<svc_seg>blob|file|queue|table)services)?"
+``` the signing key (an account key, or the key a SAS is signed with) and the SAS: first 8 hex only ```
+| rex field=tokenhash "(?i)key(?<key_slot>[12])\((?<key_hash>[0-9a-f]{8})"
+| rex field=tokenhash "(?i)sassignature\((?<sas>[0-9a-f]{8})"
+| rex field=url "(?i)[?&]skoid=(?<skoid>[0-9a-f-]{36})"
+| rex field=drid "(?i)^.*/providers/(?<delegated>[^/]+/[^/]+)"
+| eval account=coalesce(account, lower('properties.accountName')), st=lower('properties.serviceType'),
+       service=case(st="files", "file", isnotnull(st), st, true(), svc_seg), delegated=lower(delegated),
+       key_hash=lower(key_hash), sas=lower(sas),
+       status=coalesce(tonumber(statusCode), 0), text=lower(coalesce(statusText, "")),
+       metric=lower(coalesce('properties.metricResponseType', 'identity.properties.metricResponseType', "")),
+       ip=callerIpAddress,
+       ip=case(match(ip, "^\["), replace(ip, "^\[([^]]+)\].*$", "\1"), match(ip, "^[^:]+:[0-9]+$"),
+               replace(ip, ":[0-9]+$", ""), true(), ip),
+       ip=replace(ip, "(?i)^::ffff:([0-9.]+)(:[0-9]{1,5})?$", "\1"),
+       oid=lower('identity.requester.objectId'), upn=lower('identity.requester.upn'),
+       appid=lower('identity.requester.appId'), local_user=lower('identity.requester.userName'),
+       principal=coalesce(oid, if(match(upn, "@"), upn, null()), appid, lower(caller_oid), lower(caller_app)),
+       caller=lower(coalesce(upn, caller_upn, principal)), bytes_in=coalesce(tonumber('properties.requestBodySize'), 0),
+       bytes_out=coalesce(tonumber('properties.responseBodySize'), 0)
+``` IPv6 in the parser's form (lower case, compressed); net: the /24 or /48 (storage.network) ```
+| eval v6=if(match(ip, ":") AND match(ip, "^[0-9A-Fa-f:]+$") AND NOT match(ip, "::.*::|:::"), lower(ip), null()),
+       v6_l=if(match(v6, "::"), replace(v6, "::.*$", ""), v6), v6_r=if(match(v6, "::"), replace(v6, "^.*::", ""), ""),
+       v6_fill=8-if(v6_l="", 0, mvcount(split(v6_l, ":")))-if(v6_r="", 0, mvcount(split(v6_r, ":"))),
+       v6=case(isnull(v6), null(), v6_fill<0 OR (v6_fill>0 AND NOT match(v6, "::")) OR (v6_fill=0 AND match(v6, "::")), null(),
+               true(), mvjoin(mvappend(if(v6_l="", null(), v6_l), if(v6_fill>0, substr("0:0:0:0:0:0:0:0", 1, 2*v6_fill-1), null()), if(v6_r="", null(), v6_r)), ":")),
+       v6=if(match(v6, "^([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$"), replace(v6, "(^|:)0+([0-9a-f])", "\1\2"), null()),
+       v6_n=replace(v6, "^([^:]+:[^:]+:[^:]+):.*$", "\1:0:0:0:0:0"),
+       v6_c_w=":".v6.":", v6_c_w=case(match(v6_c_w, ":(0:){8}"), replace(v6_c_w, "^(.*?):(0:){8}(.*)$", "\1::\3"), match(v6_c_w, ":(0:){7}"), replace(v6_c_w, "^(.*?):(0:){7}(.*)$", "\1::\3"), match(v6_c_w, ":(0:){6}"), replace(v6_c_w, "^(.*?):(0:){6}(.*)$", "\1::\3"), match(v6_c_w, ":(0:){5}"), replace(v6_c_w, "^(.*?):(0:){5}(.*)$", "\1::\3"), match(v6_c_w, ":(0:){4}"), replace(v6_c_w, "^(.*?):(0:){4}(.*)$", "\1::\3"), match(v6_c_w, ":(0:){3}"), replace(v6_c_w, "^(.*?):(0:){3}(.*)$", "\1::\3"), match(v6_c_w, ":(0:){2}"), replace(v6_c_w, "^(.*?):(0:){2}(.*)$", "\1::\3"), true(), v6_c_w),
+       v6_c=replace(replace(v6_c_w, "^:([^:])", "\1"), "([^:]):$", "\1"),
+       v6_nc_w=":".v6_n.":", v6_nc_w=case(match(v6_nc_w, ":(0:){8}"), replace(v6_nc_w, "^(.*?):(0:){8}(.*)$", "\1::\3"), match(v6_nc_w, ":(0:){7}"), replace(v6_nc_w, "^(.*?):(0:){7}(.*)$", "\1::\3"), match(v6_nc_w, ":(0:){6}"), replace(v6_nc_w, "^(.*?):(0:){6}(.*)$", "\1::\3"), match(v6_nc_w, ":(0:){5}"), replace(v6_nc_w, "^(.*?):(0:){5}(.*)$", "\1::\3"), match(v6_nc_w, ":(0:){4}"), replace(v6_nc_w, "^(.*?):(0:){4}(.*)$", "\1::\3"), match(v6_nc_w, ":(0:){3}"), replace(v6_nc_w, "^(.*?):(0:){3}(.*)$", "\1::\3"), match(v6_nc_w, ":(0:){2}"), replace(v6_nc_w, "^(.*?):(0:){2}(.*)$", "\1::\3"), true(), v6_nc_w),
+       v6_nc=replace(replace(v6_nc_w, "^:([^:])", "\1"), "([^:]):$", "\1"),
+       ip=coalesce(v6_c, ip),
+       net=case(match(ip, "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$"), replace(ip, "\.[0-9]+$", ".0/24"), isnotnull(v6_nc), v6_nc."/48")
+``` outcome as parser.st_outcome: statusCode, then the error code (statusText) and metricResponseType ```
+| eval err=text."|".metric,
+       outcome=case(match(err, "throttl|serverbusy") OR in(status, 429, 503), "throttled",
+                    text="authorizationfailure" OR match(err, "networkerror"), "network",
+                    in(status, 401, 403) OR match(err, "authoriz|authenticat|insufficientaccountpermissions|noauthenticationinformation"), "denied",
+                    status=404 OR match(text, "notfound$"), "notfound", status=409, "conflict", status=416, "range",
+                    status>=100 AND status<400, "ok",
+                    status=0 AND (match(metric, "^success") OR in(text, "success", "anonymoussuccess", "sassuccess")), "ok", true(), "failed")
+``` an Activity Log record: its resultType ```
+| eval outcome=if(lower(category)="administrative", case(in(rt, "success", "succeeded"), "ok", in(rt, "start", "started", "accept", "accepted"), "start", true(), "failed"), outcome)
+``` objectKey /<account>/<container>/<path> (the account is optional) ```
+| eval okey=replace('properties.objectKey', "^/+", "")
+| rex field=okey "^(?<k1>[^/]*)(?:/(?<k2>[^/]*))?(?:/(?<k3>.*))?$"
+| rex field=url "^(?:https?://)?[^/]+/(?<url_container>[^/?]+)"
+| eval first_is_account=if(lower(k1)=account, 1, 0),
+       container=coalesce(nullif(if(first_is_account=1, k2, k1), ""), url_container),
+       obj=nullif(if(first_is_account=1, k3, if(isnotnull(k3), k2."/".k3, k2)), ""),
+       objkey=account."/".container.if(isnotnull(obj), "/".obj, ""),
+       client_family=lower(replace(ua, "[/\s(;].*$", "")),
+       cls=case(in(op, "getblob", "getblocklist", "getfile", "getfilerangelist", "getmessage", "getmessages", "getmessagewrite", "getpageranges", "getpagerangesdiff", "peekmessage", "peekmessages", "queryblobcontents", "querycontents", "queryentities", "queryentity", "read", "readfile"), "read", in(op, "findblobsbytags", "listblobs", "listcontainers", "listfileranges", "listfiles", "listfilesystemdir", "listfilesystemfile", "listfilesystems", "listhandles", "listqueues", "listshares", "querydirectory", "querytable", "querytables"), "list", in(op, "getaccountinformation", "getblobmetadata", "getblobproperties", "getblobserviceproperties", "getblobservicestats", "getblobtags", "getcontainermetadata", "getcontainerproperties", "getdirectorymetadata", "getdirectoryproperties", "getfilemetadata", "getfileproperties", "getfileserviceproperties", "getfilesharestats", "getmessageread", "getpathstatus", "getqueuemetadata", "getqueueserviceproperties", "getqueueservicestats", "getsharemetadata", "getshareproperties", "getsharestats", "gettableserviceproperties", "gettableservicestats", "queryinfo"), "meta", in(op, "appendblock", "appendfile", "clearpage", "clearrange", "create", "createcontainer", "createdirectory", "createfile", "createfilesystem", "createpathdir", "createpathfile", "createqueue", "createshare", "createtable", "entitygrouptransaction", "flushfile", "insertentity", "insertormergeentity", "insertorreplaceentity", "mergeentity", "putblob", "putblock", "putblocklist", "putmessage", "putpage", "putrange", "renamedirectory", "renamefile", "renamepathdir", "renamepathfile", "setblobexpiry", "setblobmetadata", "setblobproperties", "setblobtags", "setcontainermetadata", "setdirectorymetadata", "setdirectoryproperties", "setfilemetadata", "setfileproperties", "setinfo", "setqueuemetadata", "setsharemetadata", "updateentity", "updatemessage", "write"), "write", in(op, "setblobserviceproperties", "setfileserviceproperties", "setqueueserviceproperties", "setshareproperties", "settableserviceproperties"), "config", in(op, "getcontaineracl", "getfilepermission", "getpathaccesscontrol", "getqueueacl", "getshareacl", "gettableacl", "putfilepermission", "setcontaineracl", "setpathaccesscontrol", "setpathaccesscontrolrecursive", "setqueueacl", "setshareacl", "settableacl"), "acl", in(op, "abortcopyblob", "abortcopyfile", "appendblockfromurl", "copyblob", "copyblobdestination", "copyblobsource", "copyfile", "copyfiledestination", "copyfilesource", "incrementalcopyblob", "putblobfromurl", "putblockfromurl", "putpagefromurl", "putrangefromurl"), "copy", in(op, "acquirebloblease", "acquirecontainerlease", "acquirefilelease", "acquiresharelease", "breakbloblease", "breakcontainerlease", "breakfilelease", "breaksharelease", "changebloblease", "changecontainerlease", "changefilelease", "changesharelease", "leasefile", "lock", "releasebloblease", "releasecontainerlease", "releasefilelease", "releasesharelease", "renewbloblease", "renewcontainerlease", "renewsharelease"), "lease", in(op, "setblobtier"), "tier", in(op, "createfilesnapshot", "snapshotblob", "snapshotshare"), "snapshot", in(op, "clearmessages", "deleteblob", "deletecontainer", "deletedirectory", "deleteentity", "deletefile", "deletefilesystem", "deletemessage", "deletepath", "deletepathdir", "deletepathfile", "deletequeue", "deleteshare", "deletetable"), "delete", in(op, "restorecontainer", "restoreshare", "undeleteblob", "undeletecontainer", "undeleteshare"), "undelete", in(op, "getencryptionkey", "getuserdelegationkey"), "credential", in(op, "blobpreflightrequest", "cancel", "changenotify", "close", "echo", "filepreflightrequest", "filesessionconnect", "flush", "ioctl", "logoff", "negotiate", "oplockbreak", "queuepreflightrequest", "sessionsetup", "tablepreflightrequest", "treeconnect", "treedisconnect"), "session", match(op, "^list|^query.*s$"), "list", match(op, "^delete"), "delete", match(op, "^copy|fromurl$"), "copy", match(op, "^get.*(propert|metadata|stats)"), "meta", match(op, "^(get|read)"), "read", match(op, "^(put|set|create|append|insert|update|merge|rename)"), "write", true(), "other")
+``` the credential: the principal; else the signing key, a user delegation SAS's principal, the key slot,
+    the client family (storage.caller_key) ```
+| eval credential=case(isnotnull(principal), principal, auth="anonymous", "stanon:".account,
+                       isnotnull(key_hash) AND auth!="oauth", "stcred:".account.":".auth.":".key_hash,
+                       auth="accountkey", "stcred:".account.":accountkey:key".coalesce(key_slot, ""),
+                       isnotnull(skoid), "stcred:".account.":".auth.":".lower(skoid),
+                       isnotnull(local_user), "stcred:".account.":".auth.":".local_user,
+                       true(), "stcred:".account.":".coalesce(auth, "other").":".coalesce(client_family, "-")),
+       internal=if((match(ua, "ObjectReplication/") AND in(auth, "oauth", "kerberos") AND (isnotnull(delegated) OR match(lower(ip), "^(10|127)\.[0-9]+\.[0-9]+\.[0-9]+$|^192\.168\.|^172\.(1[6-9]|2[0-9]|3[01])\.|^169\.254\.|^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|^(f[cd]|fe[89ab])[0-9a-f]*:|^::1$") OR (auth="oauth" AND isnull(oid) AND isnull(upn) AND isnull(appid)))) OR match(delegated, "^microsoft\\.security/datascanners") OR match(delegated, "^microsoft\\.recoveryservices") OR match(delegated, "^microsoft\\.datafactory") OR match(delegated, "^microsoft\\.purview") OR match(delegated, "^microsoft\\.eventgrid") OR match(delegated, "^microsoft\\.insights"), 1, 0)
+| eval body=coalesce('properties.requestbody', 'properties.responseBody')
+``` the request body is on the Start record [unverified]: carry it to the result ```
+| eventstats values(body) as body by corr op rid
+| where NOT in(coalesce(rt, ""), "start", "started", "accept", "accepted") AND match(op, "^microsoft\.storage/storageaccounts/blobservices/containers/write$")
+| eval body=mvindex(body, 0)
+| rex field=body "(?i)\"publicAccess\"\s*:\s*\"?(?<pa>[^]\",}\s]+)"
+| eval pa=lower(pa), container=replace(rid, "^.*/containers/", "")
+| eval scope=rid
+| sort 0 _time
+| streamstats current=f last(pa) as prev_pa by scope
+| eval change=if(in(pa, "blob", "container") AND coalesce(prev_pa, "none")!=pa, "container ".container." access level ".coalesce(prev_pa, "not logged")." -> ".pa, null())
+| where isnotnull(change)
+| where _time>=relative_time(now(), "-65m@m")
+| table _time caller principal ip account rid change

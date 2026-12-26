@@ -1,6 +1,6 @@
 <form version="1.1" theme="light">
   <label>entraprint overview</label>
-  <description>The Entra ID detection catalogue and the Azure Key Vault detections (28) as scheduled alerts. Alerts ship disabled: enable them under Detections. Data: the entraprint_base and entraprint_kv macros.</description>
+  <description>The Entra ID detection catalogue, the Azure Key Vault detections (28) and the Azure Storage detections (35) as scheduled alerts. Alerts ship disabled: enable them under Detections. Data: the entraprint_base, entraprint_kv and entraprint_storage macros.</description>
   <fieldset submitButton="false">
     <input type="time" token="t">
       <label>Fired in</label>
@@ -16,7 +16,7 @@
       <single>
         <title>Detections enabled</title>
         <search><query>| rest /servicesNS/-/entraprint/saved/searches splunk_server=local count=0 | search eai:acl.app=entraprint title="entraprint - *" | where disabled=0 | stats count</query></search>
-        <option name="underLabel">of 148</option>
+        <option name="underLabel">of 183</option>
       </single>
     </panel>
     <panel>
@@ -48,6 +48,13 @@
         <title>Key Vault records in the last hour</title>
         <search><query>`entraprint_kv` earliest=-1h latest=now | stats count</query></search>
         <option name="underLabel">from the entraprint_kv macro (0: Key Vault diagnostic settings or the macro)</option>
+      </single>
+    </panel>
+    <panel>
+      <single>
+        <title>Storage records in the last hour</title>
+        <search><query>`entraprint_storage` earliest=-1h latest=now | stats count</query></search>
+        <option name="underLabel">from the entraprint_storage macro (0: Storage diagnostic settings or the macro)</option>
       </single>
     </panel>
   </row>

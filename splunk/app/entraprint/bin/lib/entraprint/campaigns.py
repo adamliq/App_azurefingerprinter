@@ -69,6 +69,26 @@ grantee's sessions (``kv_grant``), and two sessions of one principal on one vaul
 ``LINK_WINDOW`` link (``kv_vault``). A campaign is keyed by its likely-malicious Key Vault
 principals (``kvp:``) only.
 
+**Azure Storage** (DESIGN.md, "Azure Storage"). A member session's storage aggregate (``SessionAgg.st``:
+its data-plane requests and Activity Log changes; the session of an Entra identity, of a credential -- an
+account key, a SAS's signing key, a local user -- or of an account's anonymous callers) is kill-chain
+evidence of its own (``source`` "storage", or "activity" for the Activity Log; ``ST_SIG_MIN``):
+discovery (enumeration, blob hunting, permission probing) -> reconnaissance (T1619); a key or SAS used
+from a new place -> initial access (T1550.001 / T1078.004); keys listed -> credential access (T1552);
+keys regenerated, SAS or user delegation keys issued, SFTP local users -> persistence (T1098.001); a
+storage role granted -> privilege escalation or persistence (T1098.003); logging, network, Shared Key,
+public access and recovery settings -> defense evasion (T1562.008, T1562.007, T1556, T1098); objects read
+in bulk, read coverage, anonymous reads -> collection (T1530); copies and replication to an outside
+account -> exfiltration (T1537, tactic TA0010, shown in the "Lateral movement / collection" stage: the
+eight stages are shared with the page); deletes, snapshot / version deletes, lifecycle deletes and deleted
+accounts -> impact (T1485 / T1490); overwrites in place and encryption changes -> impact (T1486). They link
+by principal or credential, account and time (an IP is weak): two sessions of one caller on one account
+within ``LINK_WINDOW`` (``st_account``); a session that listed an account's keys (or issued a SAS, or
+created a local user) and the credential session that used it within ``KILLCHAIN_WINDOW`` (``st_key``);
+a storage role grant and the grantee's session (``st_grant``); public access opened and the account's
+anonymous reads (``st_public``); and a storage session of an identity the campaign compromised
+(``st_identity``). A campaign is keyed by its likely-malicious storage callers (``stp:``) too.
+
 Everything is pure Python, bounded and JSON-ready: every cap has a counter.
 """
 from __future__ import annotations
@@ -83,6 +103,7 @@ from .config import HOSTING_ASNS, SENSITIVE_RESOURCES, is_scripted
 from .enrich import step
 from .ipstats import net_of, norm
 from .keyvault import obj_ok
+from .storage import CHANGE_KINDS, _detail_value
 
 CAMPAIGNS_VERSION = 1
 CAND_MAX = 5000              # candidate sessions (riskiest first)
@@ -139,6 +160,12 @@ PATTERN_STAGE = {
     "kv_logging_then_destruction": "impact", "kv_destruction": "impact", "kv_secret_tampering": "impact",
     "kv_signing_abuse": "defense_evasion", "kv_backup_exfiltration": "lateral_movement",
     "kv_protection_weakened": "defense_evasion",
+    # Azure Storage (patterns.py st_*): collection and exfiltration are the "lateral_movement" stage
+    "st_exfil_after_sign_in": "lateral_movement", "st_leaked_credential_download": "initial_access",
+    "st_key_theft_then_use": "credential_access", "st_ransomware": "impact", "st_defenses_weakened": "defense_evasion",
+    "st_public_exposure": "lateral_movement", "st_blob_hunting": "recon", "st_permission_probing": "recon",
+    "st_external_transfer": "lateral_movement", "st_sftp_backdoor": "persistence",
+    "st_grant_then_use": "privilege_escalation", "st_low_and_slow": "lateral_movement",
     "account_enumeration": "recon",
     "mfa_fatigue": "credential_access", "aitm_token_replay": "credential_access",
     "persistence_after_sign_in": "persistence",
@@ -262,6 +289,63 @@ KV_STAGE_TECH = {
     "persistence": "T1098.003 Account Manipulation: Additional Cloud Roles",
 }
 
+# Azure Storage (storage.py signals of severity >= ST_SIG_MIN, and SessionAgg.st)
+ST_SIG_MIN = 2
+_ST_COLLECT = "T1530 Data from Cloud Storage"
+_ST_EXFIL = "T1537 Transfer Data to Cloud Account"
+ST_SIGNAL_STAGE = {
+    "st_enum": "recon", "st_cross_account": "recon", "st_blob_hunting": "recon",
+    "st_denied_then_success": "recon", "st_change_denied": "recon",
+    "st_cred_new_network": "initial_access", "st_cred_spread": "initial_access", "st_new_sas": "initial_access",
+    "st_list_keys": "credential_access", "st_key_listed_then_used": "credential_access",
+    "st_regenerate_key": "persistence", "st_sas_issued": "persistence", "st_sftp_local_user": "persistence",
+    "st_grant_then_use": "privilege_escalation",
+    "st_logging_disabled": "defense_evasion", "st_network_weakened": "defense_evasion",
+    "st_shared_key_enabled": "defense_evasion", "st_public_access": "defense_evasion",
+    "st_protection_removed": "defense_evasion",
+    "st_anonymous": "lateral_movement", "st_public_then_read": "lateral_movement",
+    "st_coverage_growth": "lateral_movement", "st_static_website": "lateral_movement",
+    "st_replication": "lateral_movement",
+    "st_lifecycle_delete": "impact", "st_account_deleted": "impact", "st_encryption_change": "impact",
+    "st_flood": "impact", "st_failover": "impact",
+}
+# the read signals that make a member's object reads evidence (or a compromise from a campaign IP)
+_ST_READ_SIGNALS = ("st_bulk_read", "st_enum_then_read", "st_new_account", "st_new_container", "st_coverage_growth",
+                    "st_cred_new_network", "st_cred_spread", "st_key_listed_then_used", "st_anonymous",
+                    "st_public_then_read", "st_grant_then_use", "st_denied_then_success", "st_sftp_local_user")
+# Activity Log signals: one evidence item per signal (one per account or setting)
+_ST_CHANGE_SIGNALS = ("st_list_keys", "st_regenerate_key", "st_sas_issued", "st_logging_disabled",
+                      "st_network_weakened", "st_shared_key_enabled", "st_public_access", "st_protection_removed",
+                      "st_lifecycle_delete", "st_replication", "st_account_deleted", "st_encryption_change",
+                      "st_static_website", "st_failover")
+# the Activity Log change kinds (storage.CHANGE_KINDS) each change signal is raised for: its kill-chain
+# evidence is dated at the first successful change of those kinds
+_ST_CHANGE_SIGNAL_KINDS = {
+    "st_list_keys": ("list_keys",), "st_regenerate_key": ("regenerate_key",),
+    "st_sas_issued": ("sas_issued", "udk_issued"),
+    "st_logging_disabled": ("diag_write", "diag_delete", "defender_settings"),
+    "st_network_weakened": ("account_write", "private_endpoint"), "st_shared_key_enabled": ("account_write",),
+    "st_public_access": ("account_write", "container_write"),
+    "st_protection_removed": ("service_write", "immutability_removed", "legal_hold_cleared", "lock_removed",
+                              "account_write", "immutability"),
+    "st_lifecycle_delete": ("lifecycle",), "st_replication": ("replication",), "st_account_deleted": ("account_delete",),
+    "st_encryption_change": ("encryption", "account_write"), "st_static_website": ("service_write",),
+    "st_failover": ("failover",)}
+# techniques of a signal in its kill-chain stage, where the stage needs another than analyst's
+ST_SIGNAL_TECH = {"st_cross_account": "T1619 Cloud Storage Object Discovery",
+                  "st_denied_then_success": "T1619 Cloud Storage Object Discovery",
+                  "st_change_denied": "T1580 Cloud Infrastructure Discovery",
+                  "st_list_keys": "T1552 Unsecured Credentials",
+                  "st_key_listed_then_used": "T1552 Unsecured Credentials",
+                  "st_sas_issued": "T1098.001 Account Manipulation: Additional Cloud Credentials",
+                  "st_sftp_local_user": "T1098.001 Account Manipulation: Additional Cloud Credentials",
+                  "st_cred_new_network": "T1550 Use Alternate Authentication Material",
+                  "st_static_website": _ST_COLLECT, "st_replication": _ST_EXFIL,
+                  "st_coverage_growth": _ST_COLLECT, "st_public_access": "T1098 Account Manipulation"}
+# credential entities a change hands out: (change kind, credential types it gives)
+_ST_CRED_CHANGES = {"list_keys": ("accountkey", "sas"), "regenerate_key": ("accountkey", "sas"),
+                    "sas_issued": ("sas",), "udk_issued": ("delegationsas", "sas"), "local_user": ("localuser",)}
+
 WEAK_KINDS = ("net", "hasn", "ua", "pattern", "ident", "cisa")
 _WEAK_PAIRS = tuple((a, b) for i, a in enumerate(WEAK_KINDS) for b in WEAK_KINDS[i + 1:]
                     if {a, b} not in ({"net", "hasn"}, {"ua", "pattern"}))
@@ -272,7 +356,12 @@ LINK_LABEL = {"ip": "same source IP", "cluster": "near-identical sessions (CLUST
               "change": "a change one member made to another",
               "kv_grant": "Key Vault access granted by one member to another",
               "kv_identity": "Key Vault requests of an identity the campaign compromised",
-              "kv_vault": "same principal on the same key vault"}
+              "kv_vault": "same principal on the same key vault",
+              "st_account": "same caller on the same storage account",
+              "st_key": "a storage credential handed out by one member and used by another",
+              "st_grant": "a storage role granted by one member to another",
+              "st_public": "a storage account opened to public access, then read anonymously",
+              "st_identity": "storage requests of an identity the campaign compromised"}
 _VRANK = {"benign": 0, "suspicious": 1, "likely_malicious": 2}
 
 
@@ -476,6 +565,11 @@ def _link(cands: list[_Cand], audits: list[dict], hosting: dict) -> tuple[_UF, i
         for v, x in sorted((kv.get("vaults") or {}).items()):
             if v and x.get("ok"):   # principal + vault + time (an attacker's Key Vault sessions split by idle gaps)
                 key(c, f"kvv:{c.entity}|{v}", ("kv_vault", f"{c.a.get('display') or c.entity} on {v}"))
+        st = getattr(c.g, "st", None) or {}
+        if st and (st.get("outcomes") or {}).get("ok"):
+            for acct in sorted(a for a in st.get("accounts") or () if a):
+                # caller (identity or credential) + account + time: an attacker's storage sessions split by idle gaps
+                key(c, f"sta:{c.entity}|{acct}", ("st_account", f"{c.a.get('display') or c.entity} on {acct}"))
         wk, wcut = _weak_keys(c.weak)
         keys_cut += wcut
         for k1, v1, k2, v2 in wk:
@@ -506,6 +600,7 @@ def _link(cands: list[_Cand], audits: list[dict], hosting: dict) -> tuple[_UF, i
                 if t.entity != ev["actor"] and t.end >= ev["ts"] and t.start <= ev["ts"] + KILLCHAIN_WINDOW:
                     uf.union(actors[-1].i, t.i, ("change", f"{ev['activity']}: {', '.join(ev['targets'][:2])}"))
     _link_kv(cands, by_entity, uf)
+    _link_st(cands, by_entity, uf)
     return uf, keys_cut
 
 
@@ -538,6 +633,47 @@ def _link_kv(cands: list[_Cand], by_entity: dict, uf: _UF) -> None:
         for o in by_entity.get(c.entity, ()):
             if o is not c and getattr(o.g, "kv", None) and comp <= o.start <= comp + KILLCHAIN_WINDOW:
                 uf.union(c.i, o.i, ("kv_identity", f"{name(o)}'s Key Vault requests after its compromise "
+                                                   f"from {min(c.ok_ips, key=c.ok_ips.get)}"))
+
+
+def _link_st(cands: list[_Cand], by_entity: dict, uf: _UF) -> None:
+    """Azure Storage links by principal, credential, account and time (storage.py; an IP is weak): a session
+    that listed an account's keys (or regenerated them, issued a SAS or a user delegation key, created a local
+    user) joins the credential session of that account that was used within KILLCHAIN_WINDOW after it; a
+    storage role grant joins the grantee's storage session; public access opened joins the account's
+    anonymous session that read; and a storage session of an identity the campaign compromised joins that
+    compromise."""
+    def name(c):
+        return c.a.get("display") or c.entity
+    st_c = [c for c in cands if getattr(c.g, "st", None)]
+    for c in st_c:
+        for ch in c.g.st.get("changes") or ():
+            if ch.get("outcome") != "ok" or not ch.get("account"):
+                continue
+            k, acct, ts = ch.get("kind"), ch["account"], ch.get("ts") or 0.0
+            if k in _ST_CRED_CHANGES:
+                pref = tuple(f"stcred:{acct}:{t}:" for t in _ST_CRED_CHANGES[k])
+                for o in st_c:
+                    if o is not c and o.entity.startswith(pref) and o.end >= ts and o.start <= ts + KILLCHAIN_WINDOW:
+                        uf.union(c.i, o.i, ("st_key", f"{CHANGE_KINDS.get(k, k)} on {acct}: {name(c)} -> {name(o)}"))
+            elif k == "role_assignment" and ch.get("target_entity"):
+                for o in by_entity.get(ch["target_entity"], ()):
+                    if o is not c and getattr(o.g, "st", None) and o.end >= ts and o.start <= ts + KILLCHAIN_WINDOW:
+                        uf.union(c.i, o.i, ("st_grant", f"role assignment on {acct}: {name(c)} -> {name(o)}"))
+            elif (k == "account_write" and str(_detail_value(ch.get("detail"), "allowBlobPublicAccess")).lower() == "true") \
+                    or (k == "container_write" and str(_detail_value(ch.get("detail"), "publicAccess") or "none").lower()
+                        not in ("none", "")):   # as storage.link reads them
+                for o in st_c:
+                    if o.entity == f"stanon:{acct}" and o.end >= ts and o.start <= ts + KILLCHAIN_WINDOW:
+                        uf.union(c.i, o.i, ("st_public", f"{acct} opened to public access by {name(c)}, then read "
+                                                         "anonymously"))
+    for c in cands:
+        if c.kind == "probe" or not c.ok_ips:
+            continue
+        comp = min(c.ok_ips.values())
+        for o in by_entity.get(c.entity, ()):
+            if o is not c and getattr(o.g, "st", None) and comp <= o.start <= comp + KILLCHAIN_WINDOW:
+                uf.union(c.i, o.i, ("st_identity", f"{name(o)}'s storage requests after its compromise "
                                                    f"from {min(c.ok_ips, key=c.ok_ips.get)}"))
 
 
@@ -603,6 +739,7 @@ def _evidence_of(c: _Cand, ips: set, names: dict | None = None) -> list[tuple[st
                 "text": f"{who} reached {', '.join(names[:4])}{' ...' if len(names) > 4 else ''} from the campaign's IPs",
                 "technique": techs[0], "techniques": techs}))
         out.extend(_kv_evidence(c, who, names or {}))
+        out.extend(_st_evidence(c, who, names or {}))
         if c.kind in ("sp", "mi") and any(s["kind"] == "changed_then_used" for s in a.get("signals") or ()):
             out.append(("lateral_movement", {
                 "ts": c.t0, "source": "sign-in", "session_id": c.sid, "entity": c.entity,
@@ -725,6 +862,104 @@ def _kv_evidence(c: _Cand, who: str, names: dict) -> list[tuple[str, dict]]:
     return out
 
 
+def _mib(n: float) -> str:
+    return f"{n / 1048576:.0f} MiB" if n >= 1048576 else f"{n / 1024:.0f} KiB"
+
+
+def _st_evidence(c: _Cand, who: str, names: dict) -> list[tuple[str, dict]]:
+    """(stage, evidence) of a member's Azure Storage activity (SessionAgg.st): see the module docstring.
+    Object reads count when a read signal (severity >= ST_SIG_MIN) or a compromise from a campaign IP says
+    they are not the caller's routine; deletes, overwrites and copies out when their signal says so; Activity
+    Log signals one item each. A credential or anonymous session counts too (no sign-in: its own signals)."""
+    st = getattr(c.g, "st", None) or {}
+    if not st:
+        return []
+    sev: dict[str, int] = {}
+    text: dict[str, str] = {}
+    for s in c.a.get("signals") or ():
+        k = s.get("kind", "")
+        if k.startswith("st_") and int(s.get("severity", 1) or 1) > sev.get(k, 0):
+            sev[k], text[k] = int(s.get("severity", 1) or 1), s.get("text", "")
+    strong = {k for k, v in sev.items() if v >= ST_SIG_MIN}
+    base = {"source": "storage", "session_id": c.sid, "entity": c.entity}
+    out: list[tuple[str, dict]] = []
+    accts = [a for a in st.get("accounts") or () if a]
+    t0 = st.get("first") or c.start
+    reads = int(st.get("objects_read", 0) or 0)
+    if reads and (strong & set(_ST_READ_SIGNALS) or c.ok_ips):
+        how = []
+        if st.get("list_then_read"):
+            how.append(f"{st['list_then_read']} right after listing the containers")
+        if st.get("read_burst", 0) >= 50:
+            how.append(f"{st['read_burst']} within minutes")
+        conts = [k for k, v in (st.get("containers") or {}).items() if v.get("read")]
+        out.append(("lateral_movement", {
+            **base, "ts": st.get("read_burst_at") or t0,
+            "text": f"{who} read {reads} distinct object(s), {_mib(st.get('bytes_out', 0) or 0)}, from storage "
+                    f"{_kv_short(conts or accts)}" + (f" ({'; '.join(how)})" if how else ""),
+            "technique": _ST_COLLECT, "accounts": accts[:LIST_MAX], "objects": reads,
+            "bytes_out": st.get("bytes_out", 0)}))
+    out_copies = {k[4:]: n for k, n in (st.get("copies") or {}).items() if str(k).startswith("out:")}
+    if out_copies and "st_copy_external" in strong:
+        out.append(("lateral_movement", {
+            **base, "ts": t0, "text": f"{who} copied {sum(out_copies.values())} object(s) server-side to "
+                                      f"{_kv_short(sorted(out_copies))} (outside the tenant's accounts)",
+            "technique": _ST_EXFIL, "tactic": "TA0010 Exfiltration", "peers": sorted(out_copies)[:LIST_MAX]}))
+    if st.get("objects_deleted") and "st_delete_burst" in strong:
+        out.append(("impact", {**base, "ts": t0,
+                               "text": f"{who} deleted {st['objects_deleted']} object(s) from {_kv_short(accts)}"
+                                       + (f" ({st['delete_burst']} within minutes)" if st.get("delete_burst") else ""),
+                               "technique": "T1485 Data Destruction", "objects": st["objects_deleted"]}))
+    if st.get("snapshot_deletes") and "st_snapshot_delete" in strong:
+        out.append(("impact", {**base, "ts": t0,
+                               "text": f"{who} deleted {st['snapshot_deletes']} snapshot(s) or version(s) on "
+                                       f"{_kv_short(accts)}",
+                               "technique": "T1490 Inhibit System Recovery", "objects": st["snapshot_deletes"]}))
+    if st.get("overwrite_burst") and "st_overwrite_burst" in strong:
+        out.append(("impact", {**base, "ts": t0,
+                               "text": f"{who} read and rewrote {st['overwrite_burst']} object(s) in place on "
+                                       f"{_kv_short(accts)} (encryption for impact)",
+                               "technique": "T1486 Data Encrypted for Impact", "objects": st["overwrite_burst"]}))
+    if "st_access_grant" in strong:
+        for ch in st.get("changes") or ():
+            if ch.get("outcome") != "ok" or ch.get("kind") != "role_assignment":
+                continue
+            ent = ch.get("target_entity") or ""
+            to_self = ent == c.entity
+            stg = "privilege_escalation" if to_self else "persistence"
+            out.append((stg, {**base, "source": "activity", "ts": ch["ts"],
+                              "text": f"{who}: storage role assignment on {ch.get('account') or ch.get('scope') or '?'} "
+                                      f"granted to {'itself' if to_self else names.get(ent, ent or ch.get('target') or '?')}",
+                              "technique": "T1098.003 Account Manipulation: Additional Cloud Roles",
+                              "account": ch.get("account") or ""}))
+    chg_ts = min((ch["ts"] for ch in st.get("changes") or ()), default=t0)
+    ok_chg = [ch for ch in st.get("changes") or () if ch.get("outcome") == "ok" and ch.get("ts") is not None]
+
+    def sig_ts(k: str) -> float:
+        """When the change behind signal k was made: its first successful change of the kinds it is
+        raised for, else the first successful change, else the session's first change."""
+        kinds = _ST_CHANGE_SIGNAL_KINDS.get(k, ())
+        return min((ch["ts"] for ch in ok_chg if ch.get("kind") in kinds),
+                   default=min((ch["ts"] for ch in ok_chg), default=chg_ts))
+    for k in sorted(strong & set(ST_SIGNAL_STAGE)):
+        stg = ST_SIGNAL_STAGE[k]
+        tech = ST_SIGNAL_TECH.get(k) or SIGNAL_TECHNIQUES.get(k, "")
+        extra = {"tactic": "TA0010 Exfiltration"} if tech == _ST_EXFIL else {}
+        if k in _ST_CHANGE_SIGNALS:
+            seen = set()
+            for s in c.a.get("signals") or ():
+                t = s.get("text", "")
+                if s.get("kind") != k or int(s.get("severity", 1) or 1) < ST_SIG_MIN or t in seen:
+                    continue
+                seen.add(t)
+                out.append((stg, {**base, "source": "activity", "ts": sig_ts(k), "text": f"{who}: {t}"[:240],
+                                  "technique": tech, "signal": k, **extra}))
+            continue
+        out.append((stg, {**base, "ts": t0, "text": f"{who}: {text[k]}"[:240], "technique": tech, "signal": k,
+                          **extra}))
+    return out
+
+
 def _chain(evs: dict[str, list[dict]]) -> dict:
     stages = []
     for st, _, tactic in STAGES:
@@ -832,7 +1067,7 @@ def build(report: dict, ctx) -> dict:
         likely = any(c.verdict == "likely_malicious" for c in ms)
         # a Key Vault grant used by its grantee (the document's first implementation priority) is a
         # campaign of two suspicious sessions too
-        granted = len(ms) >= 2 and any(k[0] == "kv_grant" for k in uf.why[root])
+        granted = len(ms) >= 2 and any(k[0] in ("kv_grant", "st_key", "st_grant", "st_public") for k in uf.why[root])
         if not ((len(ms) >= 2 and (likely or granted)) or len(ms) >= 3
                 or (len(ms) == 1 and likely and len(kc["stages"]) >= 2)):
             continue
@@ -979,8 +1214,12 @@ def _campaign(ms: list[_Cand], kc: dict, why: Counter, compromised: dict, hostin
     # identities the campaign compromised)
     kv_keys = {f"kvp:{c.entity}" for c in kvm
                if c.kind != "probe" and c.verdict == "likely_malicious" and c.entity not in compromised}
-    keys = sorted({f"ip:{ip}|{asn_of[ip]}" for ip in ip_n} | {f"comp:{e}" for e in compromised} | kv_keys
-                  | ({f"sess:{ms[0].sid}"} if not ip_n and not compromised and not kv_keys else set()))
+    stm = [c for c in ms if getattr(c.g, "st", None)]
+    # Azure Storage callers (identities and credentials), on the same terms as Key Vault principals
+    st_keys = {f"stp:{c.entity}" for c in stm
+               if c.kind != "probe" and c.verdict == "likely_malicious" and c.entity not in compromised}
+    keys = sorted({f"ip:{ip}|{asn_of[ip]}" for ip in ip_n} | {f"comp:{e}" for e in compromised} | kv_keys | st_keys
+                  | ({f"sess:{ms[0].sid}"} if not ip_n and not compromised and not kv_keys and not st_keys else set()))
     cid = _cid(keys)
     ent_cut = _capped(targeted, 30)
     return {
@@ -1004,6 +1243,7 @@ def _campaign(ms: list[_Cand], kc: dict, why: Counter, compromised: dict, hostin
         "kill_chain": {**kc, "audits_tied": n_tied},
         # only for a campaign with Key Vault members: every other campaign keeps its keys as before
         **({"keyvault": _kv_summary(kvm, kc)} if kvm else {}),
+        **({"storage": _st_summary(stm, kc)} if stm else {}),
         "_keys": keys, "_sids": [c.sid for c in ms],
     }
 
@@ -1033,6 +1273,39 @@ def _kv_summary(kvm: list[_Cand], kc: dict) -> dict:
     return {"sessions": len(kvm), "events": events, "vaults": [v for v, _ in vaults.most_common(LIST_MAX)],
             "vaults_more": max(0, len(vaults) - LIST_MAX), "secrets_read": secrets, "critical": crit,
             "deletes": deletes, "purges": purges, "changes": changes, "stages": stages}
+
+
+def _st_summary(stm: list[_Cand], kc: dict) -> dict:
+    """The campaign's Azure Storage activity: its members' accounts, callers by kind (identities, credentials,
+    anonymous), objects read, bytes out, deletes, overwrites, copies out and Activity Log changes
+    (SessionAgg.st), and the stages it reached."""
+    accts: Counter = Counter()
+    reads = bout = deletes = overwrites = copies = changes = requests = 0
+    creds = set()
+    for c in stm:
+        st = c.g.st
+        requests += st.get("requests", 0)
+        for a, n in (st.get("accounts") or {}).items():
+            if a:
+                accts[a] += n
+        ok_chg = [ch for ch in st.get("changes") or () if ch.get("outcome") == "ok"]
+        for ch in ok_chg:   # accounts known only from the Activity Log
+            if ch.get("account"):
+                accts[ch["account"]] += 0
+        reads += st.get("objects_read", 0)
+        bout += st.get("bytes_out", 0)
+        deletes += st.get("objects_deleted", 0)
+        overwrites += st.get("overwrite_burst", 0)
+        copies += sum(n for k, n in (st.get("copies") or {}).items() if str(k).startswith("out:"))
+        changes += len(ok_chg)
+        if c.kind in ("cred", "anon"):
+            creds.add(c.entity)
+    stages = sorted({s["stage"] for s in kc["stages"] if {"storage", "activity"} & set(s["sources"])},
+                    key=STAGE_ORDER.get)
+    return {"sessions": len(stm), "requests": requests, "accounts": [a for a, _ in accts.most_common(LIST_MAX)],
+            "accounts_more": max(0, len(accts) - LIST_MAX), "credentials": sorted(creds)[:LIST_MAX],
+            "objects_read": reads, "bytes_out": bout, "objects_deleted": deletes, "overwritten": overwrites,
+            "copied_out": copies, "changes": changes, "stages": stages}
 
 
 # ---- across runs (state.ext["campaigns"]) --------------------------------------------------------

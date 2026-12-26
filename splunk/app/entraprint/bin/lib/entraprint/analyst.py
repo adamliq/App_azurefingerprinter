@@ -65,6 +65,21 @@ CONTEXT["CISA"] = (
     "on what corroborates it: new networks, scripted clients, refusals and retries, and changes "
     "made in the session.")
 
+# an anomaly flagged for a strong Azure Storage signal (engine.detect, storage.py)
+CONTEXT["STORAGE"] = (
+    "CONTEXT FOR THIS ANALYSIS: This session was flagged because of its Azure Storage activity "
+    "(StorageRead / StorageWrite / StorageDelete resource logs and Activity Log changes, joined to the "
+    "identity's session, or to an account key, SAS, local user or anonymous caller when there is no "
+    "identity), not only because it is unlike the baseline. Judge whether it is exfiltration, "
+    "destruction (ransomware), credential misuse or defence evasion versus sanctioned workloads (backups, "
+    "ETL, CDN, replication). Interpret carefully: listKeys is the account-key read (anyone holding a key "
+    "has full data access, without an identity in the logs); a SAS or account key request names only the "
+    "key or SAS hash, not who used it; anonymous reads are expected only on deliberately public "
+    "containers; Microsoft trusted services and replication are not callers to judge. Focus on volume and "
+    "breadth against the caller's own history, first use of an account or network, server-side copies to "
+    "unknown accounts, protection or logging removed before deletes or overwrites, and grants or key "
+    "listings followed by use.")
+
 # an anomaly flagged for a strong Key Vault signal (engine.detect, keyvault.py)
 CONTEXT["KEYVAULT"] = (
     "CONTEXT FOR THIS ANALYSIS: This session was flagged because of its Azure Key Vault activity "
@@ -174,9 +189,55 @@ _TECHNIQUES = {
     "kv_private_endpoint_change": "T1599 Network Boundary Bridging",
     "kv_logging_disabled": "T1562.008 Impair Defenses: Disable or Modify Cloud Logs",
     "kv_flood": "T1499.003 Endpoint Denial of Service: Application Exhaustion Flood",
+    # Azure Storage (storage.py; catalogue ST-001 ... ST-040)
+    "st_bulk_read": "T1530 Data from Cloud Storage",
+    "st_enum": "T1619 Cloud Storage Object Discovery",
+    "st_enum_then_read": "T1530 Data from Cloud Storage",
+    "st_cross_account": "T1619 Cloud Storage Object Discovery",
+    "st_new_account": "T1530 Data from Cloud Storage",
+    "st_new_container": "T1530 Data from Cloud Storage",
+    "st_coverage_growth": "T1530 Data from Cloud Storage",
+    "st_cred_new_network": "T1078.004 Valid Accounts: Cloud Accounts",
+    "st_cred_spread": "T1078.004 Valid Accounts: Cloud Accounts",
+    "st_new_sas": "T1078.004 Valid Accounts: Cloud Accounts",
+    "st_new_client": "T1567 Exfiltration Over Web Service",
+    "st_anonymous": "T1530 Data from Cloud Storage",
+    "st_blob_hunting": "T1619 Cloud Storage Object Discovery",
+    "st_public_then_read": "T1530 Data from Cloud Storage",
+    "st_list_keys": "T1552 Unsecured Credentials",
+    "st_key_listed_then_used": "T1078.004 Valid Accounts: Cloud Accounts",
+    "st_regenerate_key": "T1098 Account Manipulation",
+    "st_sas_issued": "T1528 Steal Application Access Token",
+    "st_public_access": "T1562 Impair Defenses",
+    "st_shared_key_enabled": "T1562 Impair Defenses",
+    "st_network_weakened": "T1562.007 Impair Defenses: Disable or Modify Cloud Firewall",
+    "st_protection_removed": "T1490 Inhibit System Recovery",
+    "st_lifecycle_delete": "T1485.001 Data Destruction: Lifecycle-Triggered Deletion",
+    "st_replication": "T1537 Transfer Data to Cloud Account",
+    "st_sftp_local_user": "T1136.003 Create Account: Cloud Account",
+    "st_logging_disabled": "T1562.008 Impair Defenses: Disable or Modify Cloud Logs",
+    "st_account_deleted": "T1485 Data Destruction",
+    "st_encryption_change": "T1486 Data Encrypted for Impact",
+    "st_access_grant": "T1098.003 Account Manipulation: Additional Cloud Roles",
+    "st_grant_then_use": "T1098.003 Account Manipulation: Additional Cloud Roles",
+    "st_delete_burst": "T1485 Data Destruction",
+    "st_snapshot_delete": "T1490 Inhibit System Recovery",
+    "st_overwrite_burst": "T1486 Data Encrypted for Impact",
+    "st_denied_then_success": "T1078.004 Valid Accounts: Cloud Accounts",
+    "st_change_denied": "T1078.004 Valid Accounts: Cloud Accounts",
+    "st_copy_external": "T1537 Transfer Data to Cloud Account",
+    "st_static_website": "T1583.006 Acquire Infrastructure: Web Services",
+    "st_executable_upload": "T1105 Ingress Tool Transfer",
+    "st_flood": "T1499.003 Endpoint Denial of Service: Application Exhaustion Flood",
+    "st_failover": "T1530 Data from Cloud Storage",
 }
-# a second technique for some signals (the same as the Splunk search of their catalogue row, spl_kv.py)
-_TECHNIQUES_MORE = {"kv_purge": ("T1490 Inhibit System Recovery",)}
+# a second technique for some signals (the same as the Splunk search of their catalogue row, spl_kv.py /
+# spl_st.py; tests/test_storage.py checks every Storage signal's techniques against its rows)
+_TECHNIQUES_MORE = {"kv_purge": ("T1490 Inhibit System Recovery",),
+                    "st_cred_new_network": ("T1550 Use Alternate Authentication Material",),
+                    "st_overwrite_burst": ("T1565.001 Data Manipulation: Stored Data Manipulation",),
+                    "st_public_access": ("T1530 Data from Cloud Storage",),
+                    "st_regenerate_key": ("T1531 Account Access Removal",)}
 _CODE_SIGNING = "T1553.002 Subvert Trust Controls: Code Signing"
 
 
@@ -213,6 +274,12 @@ def build_prompt(anomaly: dict, anomaly_type: str) -> str:
         if anomaly_type != "KEYVAULT":
             context += "\n\n" + CONTEXT["KEYVAULT"].replace(
                 "This session was flagged because of its Azure Key Vault activity", "This session includes Azure Key Vault activity", 1)
+    st = st_evidence(anomaly)
+    if st:   # Azure Storage: what the session did in storage (object names hashed with Config.st_hash_names)
+        evidence["storage"] = st
+        if anomaly_type != "STORAGE":
+            context += "\n\n" + CONTEXT["STORAGE"].replace(
+                "This session was flagged because of its Azure Storage activity", "This session includes Azure Storage activity", 1)
     return (f"{context}\n\nSESSION EVIDENCE (JSON):\n"
             f"{json.dumps(evidence, indent=1, default=str)}\n\n"
             "Return your assessment in the required JSON format.")
@@ -241,6 +308,35 @@ def kv_evidence(anomaly: dict) -> dict | None:
         out["ips"] = list(kv["ips"])[:8]
     sigs = [{k: s.get(k) for k in ("kind", "severity", "text", "catalogue")} for s in anomaly.get("signals") or ()
             if str(s.get("kind", "")).startswith("kv_")]
+    if sigs:
+        out["signals"] = sigs
+    return out
+
+
+def st_evidence(anomaly: dict) -> dict | None:
+    """The session's Azure Storage evidence for the prompt: the aggregate streport.py attaches (``storage``)
+    or, before that step ran, the fingerprint's storage features; and the st_* signals. Bounded; never a key,
+    SAS or token (the parser keeps an 8-hex hash)."""
+    st = anomaly.get("storage") or ((anomaly.get("features") or {}).get("storage"))
+    if not isinstance(st, dict) or not st:
+        return None
+    out = {k: st[k] for k in ("requests", "activity", "accounts", "services", "auth", "ops", "outcomes", "bytes_in",
+                              "bytes_out", "objects_read", "objects_written", "objects_deleted", "read_burst",
+                              "bytes_burst", "list_then_read", "delete_burst", "overwrite_burst", "copies", "denied",
+                              "denied_then_success", "exe_uploads", "clients", "keys", "tokens", "hunt", "linked")
+           if k in st and st[k] not in (None, [], {}, 0)}
+    if isinstance(st.get("containers"), dict):
+        out["containers"] = dict(list(st["containers"].items())[:10])
+    if isinstance(st.get("samples"), list):
+        out["samples"] = st["samples"][:10]
+    if isinstance(st.get("changes"), list) and st["changes"]:
+        out["changes"] = st["changes"][:10]
+    if isinstance(st.get("ips"), dict):
+        out["ips"] = dict(list(st["ips"].items())[:8])
+    elif st.get("ips"):
+        out["ips"] = list(st["ips"])[:8]
+    sigs = [{k: s.get(k) for k in ("kind", "severity", "text", "catalogue")} for s in anomaly.get("signals") or ()
+            if str(s.get("kind", "")).startswith("st_")]
     if sigs:
         out["signals"] = sigs
     return out
@@ -449,6 +545,46 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
         acts.extend(_cisa.actions(a))
     if any(k.startswith("kv_") for k in kinds):
         acts.extend(_kv_actions(kinds, a))
+    if any(k.startswith("st_") for k in kinds):
+        acts.extend(_st_actions(kinds, a))
+    return acts
+
+
+def _st_actions(kinds: set[str], a: dict) -> list[str]:
+    """Azure Storage response (storage.py signals): specific, never a key or SAS value."""
+    st = a.get("storage") or (a.get("features") or {}).get("storage") or {}
+    accts = ", ".join(list(st.get("accounts") or ())[:3]) or "the accounts listed"
+    acts = []
+    cred = a.get("kind") in ("cred", "anon") or str(a.get("entity", "")).startswith(("stcred:", "stanon:"))
+    if kinds & {"st_bulk_read", "st_enum_then_read", "st_new_account", "st_coverage_growth", "st_copy_external",
+                "st_cross_account", "st_public_then_read", "st_replication"}:
+        acts.append(f"Treat the data read from {accts} as exposed: list the containers and objects (the session's "
+                    "storage samples and containers) and their owners, and check the destinations of any copies or "
+                    "replication policies")
+    if cred or kinds & {"st_cred_new_network", "st_cred_spread", "st_new_sas", "st_key_listed_then_used", "st_list_keys"}:
+        acts.append(f"Rotate the account keys of {accts} (regenerate key1 and key2 in turn) and revoke SAS tokens "
+                    "(rotate the key that signed them, or delete the stored access policy; for a user delegation "
+                    "SAS revoke the delegation keys); then disable Shared Key authorization where workloads allow")
+    if kinds & {"st_anonymous", "st_blob_hunting", "st_public_access", "st_public_then_read"}:
+        acts.append("Turn off anonymous access: allowBlobPublicAccess false on the account (Azure Policy can deny it), "
+                    "container access level Private, and review what the public paths exposed")
+    if kinds & {"st_delete_burst", "st_overwrite_burst", "st_snapshot_delete", "st_protection_removed",
+                "st_lifecycle_delete", "st_account_deleted", "st_encryption_change"}:
+        acts.append("Stop the impact: revoke the caller's sessions and keys, restore soft delete, versioning and "
+                    "point-in-time restore, remove destructive lifecycle rules, then recover deleted and overwritten "
+                    "blobs from soft delete, versions or snapshots (and a deleted account within 14 days)")
+    if kinds & {"st_logging_disabled", "st_network_weakened", "st_shared_key_enabled"}:
+        acts.append("Revert the configuration change from the Activity Log (diagnostic setting, firewall, public "
+                    "network access, Shared Key) and treat the time it was weak as unmonitored")
+    if kinds & {"st_access_grant", "st_grant_then_use", "st_sftp_local_user", "st_sas_issued", "st_regenerate_key"}:
+        acts.append("Review who granted the role, local user or SAS and why; remove it unless a change request "
+                    "covers it")
+    if kinds & {"st_executable_upload", "st_static_website"}:
+        acts.append("Check the uploaded files with Defender for Storage malware scanning and remove them if "
+                    "malicious; disable the static website unless it is sanctioned")
+    if "st_flood" in kinds:
+        acts.append("Block the source addresses with the account's firewall and check the workloads that were "
+                    "throttled")
     return acts
 
 

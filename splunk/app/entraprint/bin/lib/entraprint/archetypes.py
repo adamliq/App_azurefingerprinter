@@ -105,16 +105,26 @@ ACTIVE_OF_PEAK = 0.25    # an hour bin is "active" for an archetype at this shar
 TRIM_FACTOR = 4          # running feature counters are trimmed back to 2x their cap when they reach this x the cap
 
 KIND_LABELS = {"user": "user", "sp": "service principal", "mi": "managed identity",
-               "probe": "sign-in attempts from a network"}
+               "probe": "sign-in attempts from a network", "cred": "storage credential",
+               "anon": "anonymous storage access"}
 CLIENT_LABELS = {"clientSecret": "client secret", "clientAssertion": "certificate",
                  "managedIdentity": "managed identity token", "federatedIdentityCredential": "federated credential"}
 AUTH_LABELS = {"multiFactorAuthentication": "MFA", "singleFactorAuthentication": "single factor"}
 _WORDS = {"ip": "IP", "ca": "CA", "mfa": "MFA", "ioc": "IOC", "cisa": "CISA", "ropc": "ROPC", "asn": "ASN"}
 # the order of a label's parts after the identity kind
 _ORDER = ("guest", "external", "agent", "sig", "proto", "client", "net", "asn", "app", "res", "kvop", "kvvault",
-          "os", "auth", "err", "failed", "country")
+          "stauth", "stop", "stacct", "os", "auth", "err", "failed", "country")
 KV_OPS_MAX = 2      # Key Vault operation classes and vaults per session's readable features
 KV_VAULTS_MAX = 2
+ST_OPS_MAX = 2      # Azure Storage operation classes, accounts and authentication types per session
+ST_ACCOUNTS_MAX = 2
+ST_AUTH_MAX = 1
+# feature categories that name an archetype only when every member has them (so the label of an archetype
+# with members without Key Vault or storage events is what it was without them)
+_ALL_MEMBERS = ("kvop", "kvvault", "stop", "stacct", "stauth")
+ST_AUTH_LABELS = {"oauth": "Entra ID token", "accountkey": "account key", "sas": "SAS", "delegationsas":
+                  "user delegation SAS", "anonymous": "anonymous", "localuser": "SFTP / local user",
+                  "kerberos": "Kerberos"}
 
 
 def thresholds(cfg: Config) -> dict:
@@ -168,6 +178,16 @@ def session_features(fp, cfg: Config | None = None) -> list[str]:
         out += [f"kvvault:{v}" for v in list(kv.get("vaults") or ())[:KV_VAULTS_MAX]]
         if kv.get("changes"):
             out.append("kvop:change")
+    # Azure Storage (storage.features): only for a session with storage events, likewise
+    st = f.get("storage")
+    if st:
+        ops = sorted((st.get("ops") or {}).items(), key=lambda t: (-t[1], t[0]))
+        out += [f"stop:{c}" for c, _ in ops[:ST_OPS_MAX]]
+        out += [f"stacct:{a}" for a in list(st.get("accounts") or ())[:ST_ACCOUNTS_MAX] if a]
+        auth = sorted((st.get("auth") or {}).items(), key=lambda t: (-t[1], t[0]))
+        out += [f"stauth:{a}" for a, _ in auth[:ST_AUTH_MAX]]
+        if st.get("changes"):
+            out.append("stop:change")
     return list(dict.fromkeys(out))
 
 
@@ -203,6 +223,12 @@ def feature_label(key: str) -> str:
         return "Key Vault change (Activity Log)" if v == "change" else f"Key Vault {v}"
     if cat == "kvvault":
         return f"vault {v}"
+    if cat == "stop":
+        return "storage change (Activity Log)" if v == "change" else f"storage {v}"
+    if cat == "stacct":
+        return f"storage account {v}"
+    if cat == "stauth":
+        return f"storage by {ST_AUTH_LABELS.get(v, v)}"
     if cat == "proto":
         return {"ropc": "ROPC", "deviceCode": "device code"}.get(v, v)
     if key == "guest":
@@ -220,7 +246,7 @@ def _cat(key: str) -> str:
 
 def make_label(feats: dict, size: int, kinds: dict, gdf: dict, gn: int) -> tuple[str, list[str]]:
     """(label, the feature keys it names): the main identity kind, then up to LABEL_FEATURES
-    features held by at least half of the members (Key Vault operations and vaults: by all of them),
+    features held by at least half of the members (Key Vault and storage features: by all of them),
     most distinctive first (df/size x
     log(1 + baseline sessions / baseline df)), shown in a fixed category order."""
     size = max(1, size)
@@ -234,7 +260,7 @@ def make_label(feats: dict, size: int, kinds: dict, gdf: dict, gn: int) -> tuple
             continue
         # Key Vault operations and vaults name an archetype only when every member has them, so
         # the label of an archetype with members without Key Vault is what it was without it
-        if _cat(k) in ("kvop", "kvvault") and df < size:
+        if _cat(k) in _ALL_MEMBERS and df < size:
             continue
         idf = math.log(1 + max(gn, size) / max(1, gdf.get(k, df)))
         scored.append((-(df / size) * idf, k))
@@ -479,7 +505,7 @@ def _patterns_for(model: dict, aggs_by_id: dict, fps_by_id: dict, state) -> None
     if not aggs_by_id:
         return
     try:
-        from .patterns import Matcher, build_view, kv_profile, load_library
+        from .patterns import Matcher, build_view, kv_profile, load_library, st_profile
         defs = load_library(state.cfg)
     except Exception:  # a broken pattern file must not lose the baseline
         return
@@ -495,7 +521,8 @@ def _patterns_for(model: dict, aggs_by_id: dict, fps_by_id: dict, state) -> None
             sigs = [{"kind": s.kind, "severity": s.severity} for s in fp.signals]
             prof = profiles.get(agg.entity) if profiles is not None else None
             ms = m.match(build_view(agg, state.cfg, prof, sigs, bool(agg.audits),
-                                    kv_prof=kv_profile(state, agg.entity) if getattr(agg, "kv", None) else None))
+                                    kv_prof=kv_profile(state, agg.entity) if getattr(agg, "kv", None) else None,
+                                    st_prof=st_profile(state, agg.entity) if getattr(agg, "st", None) else None))
             if ms:
                 v = votes.setdefault(ms[0].id, [ms[0], 0, 0.0])
                 v[1] += 1

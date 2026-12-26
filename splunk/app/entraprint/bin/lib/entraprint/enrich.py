@@ -38,6 +38,7 @@ STEP_MODULES: tuple[str, ...] = (
     "cisa_report",
     "ipstats",
     "kvreport",        # Azure Key Vault: per vault / principal, silence, probing, Activity Log changes (POST)
+    "streport",        # Azure Storage: per account / credential, silence, anonymous access, changes (POST)
     "lookup",
     "escontext",
     "campaigns",       # campaigns and the audit-log kill chain (POST: reads the verdicts)
@@ -61,6 +62,7 @@ class Context:
     data: dict = field(default_factory=dict)      # scratch space shared between steps
     kv: list = field(default_factory=list)        # parser.KvEvent of the analysed records (callers resolved)
     kv_stats: dict = field(default_factory=dict)  # Key Vault parse counters (engine.Records.kv_stats)
+    st: Any = None                 # storage.StRun of the analysed records (engine.Records.st), or None
 
     @property
     def kv_context(self) -> list:

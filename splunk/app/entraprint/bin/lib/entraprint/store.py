@@ -34,10 +34,17 @@ class NumpyStore:
             return [[] for _ in range(len(q))]
         sims = q @ self.vectors.T
         if kv_free is not None and any(kv_free):
-            sc = kv_scale(self.meta)
-            if sc is not None:
-                m = np.asarray(kv_free, dtype=bool)
-                sims[m] = np.minimum(sims[m] * np.asarray(sc, dtype=np.float32), np.float32(1.0))
+            for mode in dict.fromkeys(x for x in kv_free if x):
+                sc = kv_scale(self.meta, mode)
+                if sc is not None:
+                    m = np.asarray([x == mode and bool(x) for x in kv_free], dtype=bool)
+                    sims[m] = np.minimum(sims[m] * np.asarray(sc, dtype=np.float32), np.float32(1.0))
+            gone = storage_only_rows(self.meta)
+            if gone:
+                cols = np.asarray(gone, dtype=np.int64)
+                for n, x in enumerate(kv_free):
+                    if x in ST_FREE_MODES:
+                        sims[n, cols] = -np.inf
         if exclude_entity or only_entity:
             ents = np.array([m["entity"] for m in self.meta])
             if exclude_entity:
@@ -63,11 +70,33 @@ class NumpyStore:
         return st
 
 
-def kv_scale(meta: list[dict]):
-    """Each row's Key Vault ratio (meta "kvr", engine._embed_into; 1.0 without), None when no row has one."""
-    if not any("kvr" in m for m in meta):
+SCALE_KEYS = {True: ("kvr",), "kvr": ("kvr",), "str": ("str",), "ax": ("axr", "kvr")}
+ST_FREE_MODES = ("str", "ax")   # query modes without Azure Storage tokens
+
+
+def storage_only_rows(meta: list[dict]) -> list[int]:
+    """Rows of storage-only sessions (engine._embed_into meta "sto"): never a neighbour of a query
+    without Azure Storage tokens (a session without storage events then scores exactly as it would against
+    a baseline built without the storage records, where those rows do not exist)."""
+    return [i for i, m in enumerate(meta) if m.get("sto")]
+
+
+def kv_scale(meta: list[dict], mode=True):
+    """Each row's ratio for a query ``mode`` (engine.detect: True / "kvr" for a query without Key Vault
+    tokens, "str" without Azure Storage tokens, "ax" without either; engine._embed_into stores "kvr",
+    "str", "axr"; 1.0 for a row without them), None when no row has one."""
+    keys = SCALE_KEYS.get(mode, ("kvr",))
+    if not any(k in m for m in meta for k in keys):
         return None
-    return [float(m.get("kvr", 1.0)) for m in meta]
+    out = []
+    for m in meta:
+        v = 1.0
+        for k in keys:
+            if k in m:
+                v = m[k]
+                break
+        out.append(float(v))
+    return out
 
 
 class MilvusStore:  # pragma: no cover - needs a Milvus server

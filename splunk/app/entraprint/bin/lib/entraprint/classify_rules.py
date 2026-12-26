@@ -16,7 +16,10 @@ order):
   sign-in interrupted), ``succeeded`` (a token was issued, or a Key Vault request succeeded with a
   cached one) and ``acted`` (it succeeded and then made changes that AuditLogs recorded, or used
   Key Vault: secrets read, keys used, objects written, deleted or purged, access or vault settings
-  changed in the Activity Log).
+  changed in the Activity Log; or used Azure Storage: objects read, written, deleted or copied out,
+  storage settings changed in the Activity Log). A storage credential (an account key, a SAS, a local
+  user) or an anonymous caller has no sign-in: its storage requests alone say how far it got
+  (``o_st_*`` rules; Azure Storage refusing every request is ``blocked``).
 
 A rule::
 
@@ -42,7 +45,7 @@ A predicate ``{"what": w, "arg": a, "op": ">=", "value": 1}`` (op one of ``>= <=
 """
 from __future__ import annotations
 
-RULES_VERSION = 3
+RULES_VERSION = 4
 
 INTENTS = (("attack", "Attack"), ("abuse", "Abuse"), ("automation", "Automation"),
            ("benign_unusual", "Benign, unusual"), ("benign", "Benign"))
@@ -71,7 +74,18 @@ CLASS_FEATURES = (
                       # or deleted, restores, recoveries, successful purges, Activity Log changes
     "kv_refused",     # Key Vault requests refused: 403 denied and firewall refusals
     "kv_destructive", # Key Vault objects deleted or purged (any outcome for a purge), vaults deleted
+    "st_acted",       # Azure Storage actions that succeeded: distinct objects read (exposed), written,
+                      # deleted or copied to another account, Activity Log changes (classify._st_acts)
+    "st_refused",     # Azure Storage requests refused: 403 (authorization, network rules)
+    "st_destructive", # objects deleted, snapshots / versions deleted, objects rewritten in place,
+                      # accounts deleted and recovery switched off (ST_DESTRUCTIVE_CHANGES)
 )
+# Azure Storage Activity Log changes (storage.CHANGE_KINDS) that destroy data or its recovery
+ST_DESTRUCTIVE_CHANGES = ("account_delete", "container_delete", "immutability_removed", "legal_hold_cleared",
+                          "lock_removed")
+# the storage signals that say a session destroyed data or its recovery beyond the caller's usual
+ST_DESTRUCTIVE_SIGNALS = ("st_delete_burst", "st_snapshot_delete", "st_overwrite_burst", "st_account_deleted",
+                          "st_protection_removed")
 # Key Vault operation classes (config.KV_OP_CLASSES) counted as actions besides secret reads, which
 # count too (a read secret is exposed: "succeeded and acted"); lists and metadata gets do not
 KV_ACT_CLASSES = ("crypto", "write", "backup", "restore", "delete", "purge", "recover")
@@ -93,11 +107,14 @@ BLOCK_CODES = LOCKOUT_CODES + DISABLED_CODES + CA_CODES + MFA_DENIED_CODES
 # Signals that say a credential, token or session is in someone else's hands.
 COMPROMISE_SIGNALS = ("session_multi_network", "impossible_travel", "novel_credential", "device_code_lineage",
                       "ca_evasion", "mfa_fatigue", "threat_intel_ip", "risky_sign_in", "changed_then_used",
-                      "external_app", "cisa_ioc")
+                      "external_app", "cisa_ioc",
+                      # Azure Storage: a key or SAS used from where it never came from, or right after
+                      # someone listed the keys
+                      "st_cred_new_network", "st_cred_spread", "st_key_listed_then_used")
 # Signals of an attack being attempted (probing, spraying, guessing), which prove nothing was taken.
 ATTEMPT_SIGNALS = ("hosting_network", "ca_probing", "auth_cycling", "client_switch", "credential_validation",
                    "distributed_spray", "user_enumeration", "client_id_spoofing", "failure_burst",
-                   "kv_access_probing", "kv_firewall_denied")
+                   "kv_access_probing", "kv_firewall_denied", "st_blob_hunting")
 # What rules an insider's abuse out: a stolen credential, or attack activity. A hosting network
 # alone does not (an insider on a cloud VM or a VPN).
 NOT_INSIDER_SIGNALS = COMPROMISE_SIGNALS + tuple(s for s in ATTEMPT_SIGNALS if s != "hosting_network")
@@ -106,15 +123,22 @@ ABUSE_SIGNALS = ("bulk_change", "config_weakening", "break_glass_use", "dormant_
                  "ca_gap_client", "trusted_location_mfa_skip",
                  # Key Vault: destructive or grant actions an insider can make with their own access
                  "kv_delete_burst", "kv_purge", "kv_access_grant", "kv_logging_disabled", "kv_network_weakened",
-                 "kv_rbac_model_change", "kv_recover_ctrl")
+                 "kv_rbac_model_change", "kv_recover_ctrl",
+                 # Azure Storage: what an insider can do with their own storage access
+                 "st_bulk_read", "st_copy_external", "st_replication", "st_delete_burst", "st_logging_disabled",
+                 "st_network_weakened", "st_protection_removed", "st_public_access", "st_shared_key_enabled",
+                 "st_access_grant", "st_lifecycle_delete", "st_list_keys", "st_sas_issued")
 # Something new for the identity, with nothing that says attack.
 NOVELTY_SIGNALS = ("novel_country", "novel_network", "novel_ip", "novel_app", "novel_resource", "novel_client",
                    "novel_platform", "rare_network", "rare_app", "unusual_hour", "novel_access_path",
                    "device_registration", "new_device_prt", "dev_tool_client", "volume_spike", "risky_change",
-                   "kv_new_vault", "kv_new_object", "kv_from_new_ip", "kv_new_client")
+                   "kv_new_vault", "kv_new_object", "kv_from_new_ip", "kv_new_client",
+                   "st_new_account", "st_new_container", "st_new_client", "st_new_sas")
 BENIGN_UNUSUAL_PATTERNS = ("traveller", "new_device_or_tool")
 # Key Vault automation (patterns.py benign Key Vault patterns)
 KV_AUTOMATION_PATTERNS = ("kv_workload_own_secrets", "kv_rotation_job", "kv_pipeline_burst", "kv_iac_reapply")
+# Azure Storage automation (patterns.py benign storage patterns of workloads and credentials)
+ST_AUTOMATION_PATTERNS = ("st_workload_own_blobs", "st_backup_job", "st_analytics_bulk_read", "st_partner_sas_upload")
 
 
 def _p(what: str, arg: str, op: str = ">=", value: float = 1) -> dict:
@@ -178,9 +202,17 @@ RULES: tuple[dict, ...] = (
     _r("i_kv_automation", "intent", "automation", "high",
        "{benign_pattern}: Key Vault automation doing what it does every run",
        all_=(_p("pattern", ",".join(KV_AUTOMATION_PATTERNS), ">=", 0.5), _p("kind", "sp,mi")), none=(_p("type", "any"),)),
+    _r("i_st_automation", "intent", "automation", "high",
+       "{benign_pattern}: storage automation doing what it does every run",
+       all_=(_p("pattern", ",".join(ST_AUTOMATION_PATTERNS), ">=", 0.5), _p("kind", "sp,mi,cred")),
+       none=(_p("type", "any"),)),
     _r("i_workload", "intent", "automation", "medium",
        "A workload identity ({kind}): an application or managed identity, not a person",
        all_=(_p("kind", "sp,mi"),)),
+    _r("i_st_credential", "intent", "automation", "medium",
+       "A {kind}: software holding a key, SAS or password, not a person",
+       all_=(_p("kind", "cred"),),
+       none=(_p("type", "any"), _p("verdict", "likely_malicious,suspicious"), _p("family", "attack", ">=", 0.75))),
     _r("i_unflagged_attack", "intent", "attack", "low",
        "Not flagged, but it matches the attack pattern {attack_pattern} strongly",
        all_=(_p("verdict", "none,benign"), _p("family", "attack", ">=", 0.75)), none=(_p("type", "any"),)),
@@ -205,9 +237,23 @@ RULES: tuple[dict, ...] = (
     _r("o_acted", "outcome", "acted", "high",
        "{successes} successful sign-in(s), then {audits} change(s) in AuditLogs: {acts}",
        all_=(_f("successes", ">=", 1), _f("audits_ok", ">=", 1))),
+    # a successful Activity Log change is an action on its own: an ARM token is cached like any other
+    # (a workload, a script), so a session of changes alone may have no sign-in and no data-plane request
     _r("o_kv_acted", "outcome", "acted", "high",
        "{kv_token}, then used Key Vault: {kv_acts}",
-       any_=(_f("successes", ">=", 1), _f("kv_ok", ">=", 1)), all_=(_f("kv_acted", ">=", 1),)),
+       any_=(_f("successes", ">=", 1), _f("kv_ok", ">=", 1), _f("kv_changes", ">=", 1)),
+       all_=(_f("kv_acted", ">=", 1),)),
+    # destructive (deletes, snapshot deletes, rewrites in place, recovery removed) with a destruction signal
+    # (beyond the caller's own most); a routine job's retention deletes, a single delete, are o_st_acted
+    _r("o_st_destroyed", "outcome", "acted", "high",
+       "{st_token}, then destroyed data or its recovery in Azure Storage ({st_destructive} object(s) or "
+       "setting(s)): {st_acts}",
+       any_=(_f("successes", ">=", 1), _f("st_ok", ">=", 1), _f("st_changes", ">=", 1)),
+       all_=(_f("st_acted", ">=", 1), _f("st_destructive", ">=", 1), _sig(ST_DESTRUCTIVE_SIGNALS, 2))),
+    _r("o_st_acted", "outcome", "acted", "high",
+       "{st_token}, then used Azure Storage: {st_acts}",
+       any_=(_f("successes", ">=", 1), _f("st_ok", ">=", 1), _f("st_changes", ">=", 1)),
+       all_=(_f("st_acted", ">=", 1),)),
     _r("o_succeeded_denied", "outcome", "succeeded", "high",
        "{successes} successful sign-in(s); its {denied} change(s) in AuditLogs failed: {denied_acts}",
        all_=(_f("successes", ">=", 1), _f("audits_failed", ">=", 1))),
@@ -220,6 +266,9 @@ RULES: tuple[dict, ...] = (
     _r("o_kv_succeeded", "outcome", "succeeded", "high",
        "{kv_ok} Key Vault request(s) succeeded with a cached token (no sign-in in the session): {kv_looks}",
        all_=(_f("kv_ok", ">=", 1),)),
+    _r("o_st_succeeded", "outcome", "succeeded", "high",
+       "{st_token} succeeded, looks only: {st_looks}",
+       all_=(_f("st_ok", ">=", 1),)),
     # a probe that confirmed a password and was then stopped by Conditional Access or MFA: the
     # password is known to the attacker, so this is partial (DESIGN: "the engine's passwords_confirmed"),
     # not a defensive win
@@ -238,9 +287,15 @@ RULES: tuple[dict, ...] = (
     _r("o_kv_blocked", "outcome", "blocked", "high",
        "Key Vault refused every request ({kv_refusals})",
        all_=(_f("kv_refused", ">=", 1), _f("kv_ok", "<=", 0), _f("successes", "<=", 0))),
+    _r("o_st_blocked", "outcome", "blocked", "high",
+       "Azure Storage refused every request ({st_refusals})",
+       all_=(_f("st_refused", ">=", 1), _f("st_ok", "<=", 0), _f("successes", "<=", 0), _f("kv_ok", "<=", 0))),
     _r("o_attempted", "outcome", "attempted", "high",
        "{failures} failed sign-in(s), none succeeded ({fails})",
        all_=(_f("failures", ">=", 1),)),
+    _r("o_st_attempted", "outcome", "attempted", "high",
+       "{st_requests} storage request(s), none succeeded ({st_refusals})",
+       all_=(_f("st_requests", ">=", 1), _f("st_ok", "<=", 0))),
     _r("o_none", "outcome", "attempted", "low",
        "No successful sign-in"),
 )
