@@ -221,6 +221,12 @@ count) for dashboards and `| spath input=json`.
 
 ![The identity graph with the Key Vault activity preset: vaults as purple squares joined to the sessions that called them](entraprint_graph_keyvault.png)
 
+![The Storage tab: tiles, the run's findings (malware scanning, logging deleted, public access), Defender for Storage alerts and malware scanning results](entraprint_storage.png)
+
+![A storage account drawer: its requests, callers by authentication, Defender context and requests per hour by class](entraprint_storage_account.png)
+
+![The identity graph with the Storage activity preset: storage accounts as amber squares joined to the sessions and credentials that called them](entraprint_graph_storage.png)
+
 **Progress.** While Search Splunk, Build baseline, Append, Analyse, Re-score or Auto-tune run,
 the panel at the bottom right (also for an IP scan) shows the engine's own step (reading records, cutting sessions,
 fingerprinting, embedding, nearest neighbours, clusters, tuning, triage, saving), how far it is
