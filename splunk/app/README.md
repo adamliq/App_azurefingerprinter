@@ -14,7 +14,7 @@ entraprint splunk-app --out splunk/app        # options as for `entraprint spl`:
 | 120 alerts, and 28 Azure Key Vault alerts (`KV-0NN`, severities up to critical), named `entraprint - <ID> <title>` | `default/savedsearches.conf` |
 | The data the searches read | macro `entraprint_base`, by default `index=azure sourcetype="mscs:azure:eventhub"` (`--index`, `--sourcetype`) |
 | The Azure Key Vault records (AuditEvent, Key Vault relevant Activity Log) | macro `entraprint_kv`: `entraprint_base`'s index and sourcetype by default (`--kv-index`, `--kv-sourcetype`), and the raw terms `(AuditEvent OR Administrative) (keyvault OR roleassignments)` |
-| What the engine and the page read | macro `entraprint_data` = `` (`entraprint_base`) OR (`entraprint_kv`) ``; set it to `` `entraprint_base` `` to stop reading Key Vault |
+| What the engine and the page read | macro `entraprint_data` = `` (`entraprint_base`) OR (`entraprint_kv`) ``; with everything in one index and sourcetype `entraprint_base` already returns the Key Vault records, so the off switch is `\| entraprintstate action=set kv=f`; with Key Vault in an index of its own, also set this macro to `` `entraprint_base` `` |
 | The entraprint page (the app's home page): fortiprint's UI on the engine's commands | `default/data/ui/views/entraprint.xml`, `appserver/static/pages/entraprint.js` (built from [`../ui/`](../ui/README.md)); `entraprint_classic.xml` and `appserver/static/classic_boot.js` for Splunk before 10.4; `THIRD-PARTY-NOTICES.txt` |
 | Overview dashboard: detections enabled, alerts fired over time and by detection, the engine's anomalous sessions, the detection list | `default/data/ui/views/entraprint_overview.xml` |
 | The anomaly detection engine: `entraprintbaseline`, `entraprintdetect`, `entraprintcollect`, `entraprintstate` and `entraprintipscan` | `bin/`, `default/commands.conf`, `default/searchbnf.conf`; the engine's modules and the Splunk SDK's search command library in `bin/lib/` |
@@ -149,7 +149,7 @@ the demo's 129 sessions `output=ui` is about 2.2 MB, in under a second.
 | `session` | one baseline session (`session_id=`) with its fingerprint |
 | `tune` | the suggested outlier threshold (`outlier_pct=`, `margin=`) and the leave-one-out and cross-identity histograms |
 | `query` | the `k=` nearest baseline sessions to `session_id=` or `vector=<col:value,...>`; `entity=` with `scope=only\|exclude`, `min_score=`, `after=`, `before=` |
-| `set` | writes `outlier_threshold=` and/or `cluster_threshold=` into the baseline; needs `admin_all_objects`. The scheduled alert then uses them. `cisa=t\|f` turns CISA matching on or off; `kv=t\|f` reading Azure Key Vault records (a Build keeps it) |
+| `set` | writes `outlier_threshold=` and/or `cluster_threshold=` into the baseline; needs `admin_all_objects`. The scheduled alert then uses them. `cisa=t\|f` turns CISA matching on or off; `kv=t\|f` reading Azure Key Vault records (off: detect, ipscan, collect and Build skip them unparsed; a Build keeps it) |
 | `set cisa=t\|f` | turns CISA ARTEX indicator matching (rule 261455) on or off for the baseline; `info` returns `cisa`: whether it is on and the compiled table (tag, digest, provenance, counts) |
 | `dataset` | one row per purpose (`baseline`, `live`) the user has collected with `entraprintcollect`: records, sessions, identities, Key Vault counts, span, warnings |
 | `build` | builds the baseline from the user's collected `baseline` set: `mode=replace` (tuned, unless `autotune=f`) or `mode=append` |
@@ -162,7 +162,8 @@ the demo's 129 sessions `output=ui` is about 2.2 MB, in under a second.
 **Collected data.** Search Splunk runs `` `entraprint_data` | fields _raw | entraprintcollect
 purpose=baseline|live ``. The command parses the records and keeps the parsed sign-ins, audit
 events and Azure Key Vault events (its row and progress lines count them: `kv_events` Key Vault
-requests, `kv_changes` Activity Log changes; the summary also `kv_vaults` and the parse counters)
+requests, `kv_changes` Activity Log changes, `kv_dropped` requests over `kv_max_events` (200,000 per
+run) counted but not kept; the summary also `kv_vaults` and the parse counters)
 on the search head for the Splunk user who ran it, in
 `$SPLUNK_HOME/var/lib/entraprint/.datasets/<user>/`, one set per purpose; a new search replaces the
 user's previous one. Build baseline, Append, Analyse and Re-score read that set, so they do not

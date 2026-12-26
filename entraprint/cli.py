@@ -304,7 +304,7 @@ def cmd_ipscan(a):
         sys.exit(f"entraprint ipscan: --ip: {e}")
     state = State.load(Path(a.state)) if a.state else None
     cfg = state.cfg if state is not None else Config()
-    recs = Records(cfg.cisa)
+    recs = Records(cfg.cisa, kv=cfg.kv, kv_max=cfg.kv_max_events)
     recs.add(iter_records(_expand(a.logs)))
     out = scan(recs.aggs(cfg, state=state), recs.signins, target, state, cfg, audits=recs.audits)["scan"]
     p = out["profile"]
@@ -362,7 +362,7 @@ def cmd_detect(a):
         # record count and the enrich steps' sign-ins and audit events are the same as in Splunk
         from .engine import Records
         from .parser import iter_records
-        parsed = Records(cfg.cisa)
+        parsed = Records(cfg.cisa, kv=cfg.kv, kv_max=cfg.kv_max_events)
         parsed.add(iter_records(_expand(a.logs)))
         aggs = parsed.aggs(cfg, state=state)
         recs = {"signins": parsed.signins, "audits": parsed.audits, "kv": parsed.kv, "kv_stats": parsed.kv_stats}

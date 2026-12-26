@@ -88,12 +88,7 @@ def records_from_events(events) -> tuple[list[dict], int]:
     return out, skipped
 
 
-def kv_counts(records) -> dict:
-    """Key Vault counts for the progress lines and result rows: data-plane requests (AuditEvent) and
-    Activity Log changes parsed so far (the parse counters: O(1) per chunk)."""
-    st = getattr(records, "kv_stats", None) or {}
-    return {"kv_events": int(st.get("kv_events", 0)) - int(st.get("kv_duplicates", 0)),
-            "kv_changes": int(st.get("activity_events", 0))}
+kv_counts = datasets.kv_counts   # Key Vault counts for progress lines and rows (datasets.py)
 
 
 def save_state(state: State, d: Path) -> None:
@@ -244,7 +239,10 @@ class _Collecting(ReportingCommand):
 
     def reduce(self, events):
         if getattr(self, "_ep_records", None) is None:
-            self._ep_records, self._ep_skipped = Records(self.match_cisa()), 0
+            kc = self.kv_cfg()
+            self._ep_records = Records(self.match_cisa(), kv=getattr(kc, "kv", True),
+                                       kv_max=getattr(kc, "kv_max_events", None))
+            self._ep_skipped = 0
             # progress lines on stderr: Splunk copies them into the job's search.log as they come
             self.prog = progress_to_log(self.progress_op)
             self.prog.step("read", "Reading and parsing the search's Entra ID and Key Vault records")
@@ -265,6 +263,12 @@ class _Collecting(ReportingCommand):
         """Match the CISA table while parsing (about 4x the parse time). On, except where the
         command reads a saved baseline that turned matching off (entraprintstate cisa=f)."""
         return True
+
+    def kv_cfg(self) -> Config:
+        """The settings that decide whether Key Vault records are kept while parsing (Config.kv,
+        Config.kv_max_events): a new baseline's defaults here; the named baseline's where the
+        command reads or rebuilds one (entraprintstate action=set kv=f then skips them unparsed)."""
+        return Config()
 
     def work(self, records: Records, skipped: int):  # pragma: no cover - overridden
         raise NotImplementedError
@@ -355,6 +359,12 @@ class EntraprintDetectCommand(_Collecting):
         except Exception:  # a missing or unreadable baseline: work() reports it
             return True
 
+    def kv_cfg(self) -> Config:
+        try:
+            return _baseline_cfg(self.baseline)
+        except Exception:  # a missing or unreadable baseline: work() reports it
+            return Config()
+
     def work(self, records, skipped):
         d = state_dir(self.baseline)
         if not (d / "config.json").exists():
@@ -416,6 +426,10 @@ class EntraprintCollectCommand(_Collecting):
     purpose = Option(require=True, validate=validators.Set(*datasets.PURPOSES))
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
 
+    # live data is scored with the baseline's settings, and a page Build keeps its kv setting: both
+    # purposes skip Key Vault records when the baseline has kv off
+    kv_cfg = EntraprintDetectCommand.kv_cfg
+
     def work(self, records, skipped):
         si = self.metadata.searchinfo
         source = {"kind": "splunk", "sid": getattr(si, "sid", None), "user": _user(self),
@@ -430,6 +444,7 @@ class EntraprintCollectCommand(_Collecting):
         _summary_path(p).write_text(json.dumps(summ))
         yield {"_time": source["at"], "purpose": self.purpose, "records": summ["records"], "sessions": summ["sessions"],
                "identities": summ["identities"], "kv_events": summ["kv_events"], "kv_changes": summ["kv_changes"],
+               "kv_dropped": summ["kv_dropped"],
                "json": json.dumps(summ)}
 
 
@@ -472,6 +487,7 @@ class EntraprintIpscanCommand(_Collecting):
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
 
     match_cisa = EntraprintDetectCommand.match_cisa
+    kv_cfg = EntraprintDetectCommand.kv_cfg
 
     def work(self, records, skipped):
         target = _target(self.ip)

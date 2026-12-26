@@ -17,10 +17,15 @@ Conventions (as spl.py's, plus)
 * Activity Log request bodies (``properties.requestbody``, a JSON string) are on the ``Start``
   record [unverified: Microsoft's documented schema, no sample was supplied]; the searches carry
   them to the result record with the same correlation id, operation and resource, and keep only
-  results.
+  results. Body values are read with rex by key name in any letter case (``body_rex``), as the
+  parser lower-cases body keys: camelCase and PascalCase bodies read the same.
+* Config transitions (KV-012, KV-013, KV-026) compare a vault write with the vault's previous write
+  in the look-back and report only changes from a known value: ARM PUTs carry every property, so a
+  redeploy or a new vault restates settings without changing them.
 * Look-backs: novelty ("first time in 30 days") reads the look-back in the search, like spl.py.
-  Key Vault logs are high volume: those searches pre-filter on operation-name terms where they can;
-  the ones that cannot (KV-002, KV-006, KV-031) say so in a TUNE comment.
+  Key Vault logs are high volume: those searches pre-filter on operation-name terms (``op_terms``)
+  and say what they still read in a TUNE comment (KV-002, KV-005 without whole-word critical names,
+  KV-006, KV-010, KV-011, KV-018, KV-019, KV-028, KV-031).
 * Nothing user-supplied reaches a search unescaped: Config.kv_critical and Config.kv_approved go
   through ``lit`` (an SPL string literal) and ``glob_regex``.
 """
@@ -65,20 +70,52 @@ def glob_regex(p: str) -> str | None:
     return "^" + rx + "$"
 
 
+# Splunk's minor breakers (segmenters.conf): a name like "codesigning-key" is indexed as the tokens
+# "codesigning" and "key" (and the whole), never "signing", so a raw term must be a whole token
+MINOR = "/:=@.-$#%\\_"
+
+
 def critical_terms(patterns) -> list[str]:
-    """Raw search terms that every object matching one of the patterns contains, or [] when one
-    pattern has none (a regex, or a wildcard inside the name): then no pre-filter is possible."""
+    """Raw search terms (one group per pattern, ORed) that every object matching one of the patterns
+    contains as whole indexed tokens, or [] when one pattern has none: then no pre-filter is
+    possible. A piece of the name next to a ``*`` may be part of a longer token ("*signing*" matches
+    "codesigning-key"), so only pieces bounded by the name's own edges or by minor breakers count."""
     out = []
     for p in patterns or ():
         p = str(p)
         if p.startswith("re:"):
             return []
-        core = p.rsplit("/", 1)[-1].strip("*")
-        if not core or any(c in core for c in "*?[]"):
+        name = p.rsplit("/", 1)[-1]
+        # split at wildcards: the parts between are literal runs; a run touching a wildcard is open there
+        runs = re.split(r"[*?]", name)
+        whole = []
+        for i, run in enumerate(runs):
+            if any(c in run for c in "[]"):
+                return []
+            pieces = re.split("[" + re.escape(MINOR) + "]", run)
+            for j, piece in enumerate(pieces):
+                open_left = j == 0 and i > 0          # a wildcard right before this piece
+                open_right = j == len(pieces) - 1 and i < len(runs) - 1
+                if piece and not open_left and not open_right:
+                    whole.append(piece.lower())
+        if not whole:
             return []
-        out.append(core)
+        out.append(" ".join(lit(t) for t in sorted(set(whole))))
     return sorted(set(out))
 
+
+def op_terms(*classes: str) -> str:
+    """Raw terms for the operations of these classes (config.KV_OP_CLASSES): an operationName value
+    is a whole indexed token, so the lexicon selects them cheaply."""
+    return "(" + " OR ".join(sorted(o for o, c in KV_OP_CLASSES.items() if c in classes)) + ")"
+
+
+def body_rex(key: str, out: str, multi: bool = False) -> str:
+    """A value of an Activity Log request body (``body``, a JSON string) by key name, in any letter
+    case (the parser lower-cases body keys: properties.principalId and Properties.PrincipalId are
+    the same), at any depth. Values are strings, numbers or booleans."""
+    return (f"| rex field=body{' max_match=0' if multi else ''} "
+            f'"(?i)\\"{key}\\"\\s*:\\s*\\"?(?<{out}>[^]\\",}}\\s]+)"')
 
 def _op_class_expr() -> str:
     """eval case() of the operation class, from config.KV_OP_CLASSES and parser.kv_op_class's suffixes."""
@@ -215,8 +252,12 @@ class KvBuilder:
                  "\"Add user\" OR \"Add managed identity\")) OR "
                  f"({self.base} (category=ServicePrincipalSignInLogs OR category=ManagedIdentitySignInLogs))"
                  if created else "")
-        return (f"(({self.kv} category=Administrative {ops_terms}) OR ({self.kv} category=AuditEvent){audit}) "
-                f"earliest={PRIOR} latest=now\n"
+        return (f"(({self.kv} category=Administrative {ops_terms}) OR ({self.kv} category=AuditEvent "
+                f"{op_terms('read', 'backup', 'crypto')}){audit}) earliest={PRIOR} latest=now\n"
+                f"``` TUNE: {PRIOR.strip('-').split('d')[0]} days of the Key Vault reads, backups and crypto operations "
+                "(the grantee's prior use)" + (", AuditLogs principal creations and service principal and managed "
+                                               "identity sign-ins (a new principal's id by its name)" if created else "")
+                + "; on busy vaults keep first-use dates in a summary index ```\n"
                 + self.fields() + "\n"
                 '| eval src=case(category="AuditEvent", "kv", category="Administrative", "act", '
                 'category="AuditLogs", "audit", true(), "sp"),\n'
@@ -224,9 +265,10 @@ class KvBuilder:
                 "| eventstats values(body) as body by corr op rid\n"
                 f'| where src!="act" OR (in(rt, "success", "succeeded") AND {op_cond})\n'
                 "| eval body=mvindex(body, 0)\n"
-                "| spath input=body path=properties.principalId output=ra_oid\n"
-                "| spath input=body path=properties.roleDefinitionId output=ra_role\n"
-                "| spath input=body path=properties.accessPolicies{}.objectId output=ap_oid\n"
+                "``` body keys in any letter case (camelCase or PascalCase), as the parser reads them ```\n"
+                + body_rex("principalId", "ra_oid") + "\n"
+                + body_rex("roleDefinitionId", "ra_role") + "\n"
+                + body_rex("objectId", "ap_oid", multi=True) + "\n"
                 '| eval role_id=lower(replace(ra_role, "^.*/", "")), granted=coalesce(ra_oid, ap_oid)\n'
                 "``` a role at a parent scope counts when it grants Key Vault access ```\n"
                 f'| where src!="act" OR isnotnull(vault) OR in(role_id, {roles})\n'
@@ -265,18 +307,28 @@ class KvBuilder:
                 "| table who grants grant_time first_use minutes_after vaults_used src_ips "
                 + ("created " if created else "") + "catalogue")
 
-    def config_change(self, spaths: list[tuple[str, str]], evals: str, change: str) -> str:
+    def config_change(self, keys: list[tuple[str, str]], evals: str, change: str) -> str:
         """Vault writes whose request body changes a setting against the vault's previous write in
-        the look-back (``prev_<field>``; unknown when the look-back has none)."""
+        the look-back (``prev_<field>``). ``keys``: (body key, field); the key "ipRules" reads the
+        rules' values. ``change`` reports transitions from a known previous value only: ARM PUTs
+        carry the full properties, so the first logged write of a vault (a redeploy, a new vault)
+        states its settings without changing them."""
+        reads = []
+        for k, o in keys:
+            if k == "ipRules":
+                reads.append('| rex field=body "(?i)\\"ipRules\\"\\s*:\\s*\\[(?<rules_raw>[^]]*)\\]"\n'
+                             f'| rex field=rules_raw max_match=0 "(?i)\\"value\\"\\s*:\\s*\\"(?<{o}>[^\\"]+)\\""')
+            else:
+                reads.append(body_rex(k, o))
         return (self.activity('"MICROSOFT.KEYVAULT/VAULTS/WRITE"', 'op="microsoft.keyvault/vaults/write"', LOOKBACK)
-                + "\n" + "\n".join(f"| spath input=body path={p} output={o}" for p, o in spaths) + "\n"
+                + "\n" + "\n".join(reads) + "\n"
                 + evals + "\n"
                 "| sort 0 _time\n"
-                "| streamstats current=f " + " ".join(f"last({o}) as prev_{o}" for _, o in spaths) + " by vault\n"
+                "| streamstats current=f " + " ".join(f"last({o}) as prev_{o}" for _, o in keys) + " by vault\n"
                 f"| eval change={change}\n"
                 "| where isnotnull(change)\n" + self.window("_time") + "\n"
                 "| table _time caller principal ip vault change " + " ".join(
-                    f"{o} prev_{o}" for _, o in spaths))
+                    f"{o} prev_{o}" for _, o in keys))
 
 
 def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspicious: str) -> list[tuple]:
@@ -305,6 +357,15 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         "       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',\n"
         "       risk_events=mvjoin('properties.riskEventTypes_v2{}', \",\")\n"
         + suspicious + "\n"
+        "``` workloads: Azure-hosted service principals and managed identities sign in from hosting networks all\n"
+        "    the time; for them only risk, or a hosting network new for the workload in the look-back, counts ```\n"
+        '| eval workload=if(src="signin" AND in(category, "ServicePrincipalSignInLogs", "ManagedIdentitySignInLogs"), 1, '
+        "0),\n"
+        '       wl_t=if(workload=1, _time, null())\n'
+        "| eventstats min(wl_t) as wl_first by who\n"
+        "| eventstats min(wl_t) as asn_first by who asn\n"
+        '| eval suspicious=if(workload=1, if(in(risk, "medium", "high") OR in(risk_agg, "medium", "high") OR '
+        "(hosting=1 AND asn_first>wl_first+3600), 1, 0), suspicious)\n"
         "``` correlate by principal object id and address: IP alone is weak (shared NAT) ```\n"
         '| eval bad=if(src="signin" AND suspicious=1, _time, null()),\n'
         f'       used=if(src="kv" AND outcome="ok" AND _time>=relative_time(now(), {RECENT}), _time, null())\n'
@@ -318,13 +379,13 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         "| convert ctime(suspicious_signin) ctime(first_kv)\n"
         "| table who caller sip suspicious_signin signin_asns first_kv kv_requests vaults operations",
         "hourly, last 26 hours", "A person on a flagged network (travel, a VPN in a hosting range) using Key Vault "
-        "tools as usual.",
+        "tools as usual; a workload moved to a new hosting network.",
         "Revoke the identity's sessions and refresh tokens; list what was read (objects) and rotate it; the "
         "sign-in's red flags say why it was suspicious.")
     add("KV-002", "critical", "T1078.004 Valid Accounts: Cloud Accounts; " + T1555,
-        f"(({kv} category=AuditEvent) OR ({base} category=ManagedIdentitySignInLogs)) earliest={LOOKBACK} "
-        "latest=now\n"
-        "``` TUNE: 30 days of Key Vault requests; on busy vaults shorten the look-back or keep it in a "
+        f"(({kv} category=AuditEvent {op_terms('read', 'list', 'crypto', 'backup')}) OR "
+        f"({base} category=ManagedIdentitySignInLogs)) earliest={LOOKBACK} latest=now\n"
+        "``` TUNE: 30 days of Key Vault reads, lists, crypto and backups; on busy vaults shorten the look-back or keep it in a "
         "summary index ```\n"
         + b.fields() + "\n"
         '| eval src=if(category="AuditEvent", "kv", "mi"),\n'
@@ -363,10 +424,13 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         "Compare with the principal's usual breadth (the engine's kv_bulk_read does); rotate every secret read.")
     crit = critical_terms(cfg.kv_critical)
     add("KV-005", "critical", T1555,
-        b.data("SecretGet" + (" (" + " OR ".join(lit(t) for t in crit) + ")" if crit else ""),
+        b.data("SecretGet" + (" (" + " OR ".join(f"({t})" for t in crit) + ")" if crit else ""),
                f"-{int(cfg.kv_first_critical_days)}d@d") + "\n"
         f"``` critical objects: entraprint kv_critical ({len(cfg.kv_critical)} patterns, TUNE) ```\n"
-        f'| where cls="read" AND obj_kind="secrets" AND outcome="ok" AND isnotnull(principal) AND {b.critical_cond()}\n'
+        + ("" if crit else "``` TUNE: no raw-term pre-filter (a pattern like *signing* matches inside longer index "
+           "tokens): every SecretGet of the look-back is read; name critical objects exactly, or by whole words "
+           "between - . _ /, to let the search pre-filter ```\n")
+        + f'| where cls="read" AND obj_kind="secrets" AND outcome="ok" AND isnotnull(principal) AND {b.critical_cond()}\n'
         + b.new_for("principal objkey", "values(op) as operations"),
         f"hourly; {int(cfg.kv_first_critical_days)}-day look-back in the search",
         "A new engineer or a new service reading a production credential for the first time.",
@@ -407,7 +471,10 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         "authenticates is not probing ```\n"
         "| eventstats sum(authenticated) as ip_authenticated by ip\n"
         "| sort 0 _time\n"
-        f"| streamstats time_window={int(cfg.kv_denied_window)}s sum(denied) as denied_before by who vault\n"
+        "``` the success must be on what was denied (the object, else the vault and operation): a workload denied on\n"
+        "    one secret and allowed on others is not getting in ```\n"
+        '| eval target=coalesce(objkey, vault."/".op)\n'
+        f"| streamstats time_window={int(cfg.kv_denied_window)}s sum(denied) as denied_before by who target\n"
         f'| eval got_in=if(outcome="ok" AND isnotnull(principal) AND denied_before>={cfg.kv_denied_min}, _time, null())\n'
         "| stats sum(denied) as denied sum(unauth) as unauthenticated min(got_in) as success_after_denied "
         "max(ip_authenticated) as ip_authenticated\n"
@@ -423,19 +490,30 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         "retrying; scanners on a public vault endpoint.",
         "Denied then success: was a permission granted in between (KV-010, KV-011)? Probing: block the address "
         "at the vault firewall.")
+    fw_terms = "(" + " OR ".join(lit(x) for x in _FIREWALL) + ")"
     add("KV-009", "medium", "T1580 Cloud Infrastructure Discovery",
-        b.data("", "-65m@m") + "\n"
-        '| eval who=coalesce(principal, "ip:".ip), fw=if(outcome="firewall", 1, 0), '
-        'fw_t=if(outcome="firewall", _time, null()), ok_t=if(outcome="ok", _time, null())\n'
-        "| stats sum(fw) as firewall_denials min(fw_t) as first_denied max(ok_t) as last_ok "
-        "values(eval(if(fw=1, ip, null()))) as denied_ips\n"
-        '        values(eval(if(outcome="ok", ip, null()))) as ok_ips values(caller) as caller by who vault\n'
-        "| where firewall_denials>0\n"
-        '| eval then_succeeded=if(last_ok>first_denied, "yes", "no")\n'
-        "| convert ctime(first_denied) ctime(last_ok)",
-        fp="Callers whose address changed (a new NAT, a laptop off the VPN).",
-        inv="Who is the caller, and is the address one of yours? Success from another address right after is "
-            "the stronger sign.")
+        b.data(fw_terms, PRIOR) + "\n"
+        '| where outcome="firewall"\n'
+        '| eval who=coalesce(principal, "ip:".ip)\n'
+        "| stats min(_time) as first_denied max(_time) as last_denied count as firewall_denials values(caller) as caller "
+        "by who ip vault\n"
+        "``` new: no firewall denial of this caller from this address on this vault in the look-back before the last\n"
+        "    hour, so a misconfigured client denied every few minutes is reported once ```\n"
+        + b.window("first_denied") + "\n"
+        f"| join type=left who vault [search {kv} category=AuditEvent earliest=-65m@m latest=now\n"
+        + "\n".join("    " + x for x in b.fields().splitlines()) + "\n"
+        '    | where outcome="ok" AND isnotnull(vault)\n'
+        '    | eval who=coalesce(principal, "ip:".ip)\n'
+        "    | stats values(ip) as ok_ips max(_time) as last_ok by who vault]\n"
+        "| eval succeeded_from=mvmap(ok_ips, if(ok_ips!=ip, ok_ips, null()))\n"
+        '| eval then_succeeded=case(isnotnull(succeeded_from) AND last_ok>first_denied, "yes, from another address",\n'
+        '                          last_ok>first_denied, "yes", true(), "no")\n'
+        "| convert ctime(first_denied) ctime(last_denied) ctime(last_ok)\n"
+        "| table who caller ip vault firewall_denials first_denied last_denied then_succeeded succeeded_from",
+        f"hourly; {PRIOR.strip('-').split('d')[0]}-day look-back in the search",
+        "Callers whose address changed (a new NAT, a laptop off the VPN).",
+        "Who is the caller, and is the address one of yours? Success from another address right after is "
+        "the stronger sign.")
     # ------------------------------------------------------------------ access control
     pol_terms = '(accesspolicies OR "MICROSOFT.KEYVAULT/VAULTS/WRITE")'
     pol_cond = '(match(op, "^microsoft\\.keyvault/vaults/accesspolicies/") OR op="microsoft.keyvault/vaults/write")'
@@ -450,27 +528,27 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         "Access policies added for a new workload that starts at once.",
         "Which permissions (get, list, decrypt, sign, backup, purge)? Remove the policy if unexpected.")
     add("KV-012", "critical", "T1098 Account Manipulation",
-        b.config_change([("properties.enableRbacAuthorization", "rbac")],
+        b.config_change([("enableRbacAuthorization", "rbac")],
                         "| eval rbac=lower(rbac)",
-                        'if(isnotnull(rbac) AND rbac!=coalesce(prev_rbac, ""), "enableRbacAuthorization "'
-                        '.coalesce(prev_rbac, "unknown")." -> ".rbac, null())'),
+                        'if(isnotnull(rbac) AND isnotnull(prev_rbac) AND rbac!=prev_rbac, "enableRbacAuthorization "'
+                        '.prev_rbac." -> ".rbac, null())'),
         LB, "A planned migration from access policies to Azure RBAC.",
         "Evaluate the effective permissions after the change: the other model's grants stop or start applying.")
     add("KV-013", "high", "T1562.007 Impair Defenses: Disable or Modify Cloud Firewall",
-        b.config_change([("properties.publicNetworkAccess", "pna"), ("properties.networkAcls.defaultAction", "acl"),
-                         ("properties.networkAcls.ipRules{}.value", "rules"), ("properties.networkAcls.bypass", "bypass")],
+        b.config_change([("publicNetworkAccess", "pna"), ("defaultAction", "acl"), ("ipRules", "rules"),
+                         ("bypass", "bypass")],
                         '| eval pna=lower(pna), acl=lower(acl), bypass=lower(bypass), '
                         'broad=mvfilter(match(rules, "^0\\.0\\.0\\.0|/([0-9]|1[0-5])$")), rules=mvjoin(mvsort(rules), ",")',
-                        'mvappend(if(pna="enabled" AND coalesce(prev_pna, "")!="enabled", "public network access '
-                        'enabled (was ".coalesce(prev_pna, "unknown").")", null()),\n'
-                        '                   if(acl="allow" AND coalesce(prev_acl, "")!="allow", "firewall default '
-                        'action Allow (was ".coalesce(prev_acl, "unknown").")", null()),\n'
-                        '                   if(isnotnull(broad) AND rules!=coalesce(prev_rules, ""), "broad IP rule: "'
-                        '.mvjoin(broad, ", "), null()),\n'
+                        'mvappend(if(pna="enabled" AND isnotnull(prev_pna) AND prev_pna!="enabled", "public network '
+                        'access enabled (was ".prev_pna.")", null()),\n'
+                        '                   if(acl="allow" AND isnotnull(prev_acl) AND prev_acl!="allow", "firewall default '
+                        'action Allow (was ".prev_acl.")", null()),\n'
+                        '                   if(isnotnull(broad) AND isnotnull(prev_rules) AND rules!=prev_rules, "broad IP '
+                        'rule: ".mvjoin(broad, ", "), null()),\n'
                         '                   if(isnotnull(prev_bypass) AND bypass!=prev_bypass, "bypass ".prev_bypass.'
                         '" -> ".bypass, null()))'),
-        LB, "A vault opened on purpose for a partner; Azure's default (public access Enabled) on a vault's first "
-        "logged write reads as \"was unknown\".",
+        LB, "A vault opened on purpose for a partner. A vault's first logged write in the look-back has no previous "
+        "value and is not reported (the engine's baseline keeps each vault's settings).",
         "Who changed it, from where? Restore the restriction, then look for access from new addresses.")
     add("KV-014", "high", "T1562.007 Impair Defenses: Disable or Modify Cloud Firewall",
         b.activity("privateendpointconnections", 'match(op, "privateendpointconnections")', "-70m@m") + "\n"
@@ -481,20 +559,29 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         inv="Is the private endpoint's network (subscription, virtual network) one of yours?")
     add("KV-015", "critical", "T1562.008 Impair Defenses: Disable or Modify Cloud Logs",
         b.activity("diagnosticsettings", 'match(op, "^microsoft\\.insights/diagnosticsettings/") AND isnotnull(vault)',
-                   "-70m@m") + "\n"
-        + b.window("_time") + "\n"
-        "| spath input=body path=properties.logs{} output=logs\n"
-        '| eval setting=replace(rid, "^.*/diagnosticsettings/", ""),\n'
+                   LOOKBACK) + "\n"
+        "``` each setting against its own previous write (a vault can have several settings, e.g. one for metrics) ```\n"
+        '| rex field=body "(?i)\\"logs\\"\\s*:\\s*\\[(?<logs_raw>[^]]*)\\]"\n'
+        '| rex field=logs_raw max_match=0 "(?<logs>\\{[^{}]*(?:\\{[^{}]*\\}[^{}]*)*\\})"\n'
+        '| eval setting=rid,\n'
+        '       audit_logs=mvfilter(match(logs, "(?i)\\"(category|categoryGroup)\\"\\s*:\\s*\\"(AuditEvent|audit|allLogs)\\"")),\n'
         '       audit_on=mvfilter(match(logs, "(?i)\\"(category|categoryGroup)\\"\\s*:\\s*\\"(AuditEvent|audit|allLogs)\\"") '
-        'AND match(logs, "(?i)\\"enabled\\"\\s*:\\s*true"))\n'
+        'AND match(logs, "(?i)\\"enabled\\"\\s*:\\s*true")),\n'
+        '       exported=case(match(op, "/delete$"), 0, isnull(body), null(), isnotnull(audit_on), 1, true(), 0)\n'
+        "| sort 0 _time\n"
+        "| streamstats current=f last(exported) as prev_exported by setting\n"
+        + b.window("_time") + "\n"
         '| eval change=case(match(op, "/delete$"), "diagnostic setting deleted",\n'
         '                   isnull(body), "diagnostic setting changed (request body not logged)",\n'
-        '                   isnull(audit_on), "AuditEvent no longer exported")\n'
+        '                   exported=0 AND prev_exported=1, "AuditEvent no longer exported by this setting",\n'
+        '                   exported=0 AND isnotnull(audit_logs) AND isnull(prev_exported), '
+        '"AuditEvent export turned off in this setting")\n'
         "| where isnotnull(change)\n"
+        '| eval setting=replace(setting, "^.*/diagnosticsettings/", "")\n'
         "| table _time caller principal ip vault setting change outcome",
-        fp="A destination being replaced (a new workspace or Event Hub) by the platform team.",
-        inv="Restore the setting; the vault's activity since the change was not logged there: check the other "
-            "destinations, and Key Vault silence in the engine (kv_silence).")
+        LB, "A destination being replaced (a new workspace or Event Hub) by the platform team.",
+        "Restore the setting; the vault's activity since the change was not logged there: check the other "
+        "destinations, and Key Vault silence in the engine (kv_silence).")
     # ------------------------------------------------------------------ tampering
     sec_w = ["SecretSet", "SecretUpdate", "SecretRestore"]
     key_w = ["KeyCreate", "KeyImport", "KeyUpdate", "KeyRotate", "KeyRestore", "KeyRotationPolicySet"]
@@ -505,6 +592,7 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         "Which secrets got new versions? Is the application now reading a value the attacker chose?")
     add("KV-018", "critical", T1555 + "; T1553.002 Subvert Trust Controls: Code Signing",
         b.data("(KeyDecrypt OR KeyUnwrap OR KeySign)", LOOKBACK) + "\n"
+        "``` TUNE: 30 days of decrypt, unwrap and sign requests; on busy keys keep hourly counts in a summary index ```\n"
         '| where in(op, "keydecrypt", "keyunwrap", "keysign") AND outcome="ok" AND isnotnull(principal)\n'
         "| eval hour=floor(_time/3600)*3600\n"
         "| stats count as n max(_time) as last values(op) as operations values(caller) as caller values(ip) as src_ips "
@@ -520,6 +608,7 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         "The key never leaves the vault: what was decrypted or signed with it? Check the caller's other activity.")
     add("KV-019", "critical", "T1553.002 Subvert Trust Controls: Code Signing",
         b.data("(KeySign OR " + " OR ".join(key_w) + ")", LOOKBACK) + "\n"
+        "``` TUNE: 30 days of KeySign and key management; on busy signing keys keep who manages keys in a lookup ```\n"
         '| where outcome="ok" AND isnotnull(principal)\n'
         '| eval app=lower(caller_app), manages=if(cls="write" OR cls="restore", 1, 0)\n'
         "| eventstats max(manages) as managed_by_principal by principal\n"
@@ -588,17 +677,17 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         inv="Any purge attempt, successful or denied, is reported: who, and was it after a delete burst? A denied "
             "purge is an attempt to destroy.")
     add("KV-026", "high", "T1490 Inhibit System Recovery",
-        b.config_change([("properties.enableSoftDelete", "soft"), ("properties.enablePurgeProtection", "purge"),
-                         ("properties.softDeleteRetentionInDays", "days")],
+        b.config_change([("enableSoftDelete", "soft"), ("enablePurgeProtection", "purge"),
+                         ("softDeleteRetentionInDays", "days")],
                         "| eval soft=lower(soft), purge=lower(purge), days=tonumber(days)",
-                        'mvappend(if(soft="false" AND coalesce(prev_soft, "")!="false", "soft delete off (was "'
-                        '.coalesce(prev_soft, "unknown").")", null()),\n'
-                        '                   if(purge="false" AND coalesce(prev_purge, "")!="false", "purge protection '
-                        'off or missing (was ".coalesce(prev_purge, "unknown")."; once on it cannot be turned off)", '
-                        'null()),\n'
-                        '                   if(isnotnull(days) AND days<coalesce(prev_days, 91), "soft-delete retention '
-                        '".coalesce(prev_days, "unknown")." -> ".days." days", null()))'),
-        LB, "New development vaults created without purge protection on purpose.",
+                        'mvappend(if(soft="false" AND isnotnull(prev_soft) AND prev_soft!="false", "soft delete off '
+                        '(was ".prev_soft.")", null()),\n'
+                        '                   if(purge="false" AND prev_purge="true", "attempt to turn purge protection off '
+                        '(".outcome."; once on it cannot be turned off)", null()),\n'
+                        '                   if(isnotnull(days) AND isnotnull(prev_days) AND days<prev_days, "soft-delete '
+                        'retention ".prev_days." -> ".days." days", null()))'),
+        LB, "Planned changes to development vaults. A vault's first logged write in the look-back has no previous "
+        "value and is not reported (the engine's baseline keeps each vault's settings).",
         "Production vaults should have purge protection; enable it (it cannot be turned off again).")
     add("KV-028", "critical", "T1136.003 Create Account: Cloud Account; T1098.003 Account Manipulation: Additional "
         "Cloud Roles",

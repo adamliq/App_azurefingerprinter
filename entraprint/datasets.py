@@ -66,6 +66,18 @@ def load(p: Path) -> tuple[Records, int, dict]:
     return r, body["skipped"], {**body["source"], "saved": body["saved"]}
 
 
+def kv_counts(records) -> dict:
+    """Key Vault counts for the progress lines and result rows, as datasets.summary counts them:
+    data-plane requests (AuditEvent) and Activity Log changes kept (duplicates are not kept), and
+    requests over Config.kv_max_events counted but not kept."""
+    kv = getattr(records, "kv", None) or []
+    n = getattr(records, "kv_requests", None)
+    if n is None:
+        n = sum(1 for e in kv if e.source == "kv")
+    st = getattr(records, "kv_stats", None) or {}
+    return {"kv_events": int(n), "kv_changes": len(kv) - int(n), "kv_dropped": int(st.get("kv_dropped", 0))}
+
+
 def summary(purpose: str, records: Records, skipped: int, source: dict, cfg: Config | None = None,
             prog=None) -> dict:
     """What the page shows under "Loaded": sessions, identities, span, warnings."""
@@ -84,6 +96,13 @@ def summary(purpose: str, records: Records, skipped: int, source: dict, cfg: Con
     kv = getattr(records, "kv", None) or []
     kv_stats = getattr(records, "kv_stats", None) or {}
     n_kv = sum(1 for e in kv if e.source == "kv")
+    dropped = int(kv_stats.get("kv_dropped", 0))
+    if dropped:
+        warnings.append(f"{dropped:,} Azure Key Vault requests over the cap of {n_kv:,} (kv_max_events) were counted "
+                        "but not kept: shorten the time range, or raise kv_max_events")
+    if kv_stats.get("kv_skipped_off"):
+        warnings.append(f"{kv_stats['kv_skipped_off']:,} Azure Key Vault records were skipped: the baseline does not "
+                        "read Key Vault (| entraprintstate action=set kv=t turns it on)")
     if kv and not getattr(cfg or Config(), "kv", True):
         warnings.append(f"{len(kv)} Azure Key Vault records were collected, but the baseline does not read Key Vault "
                         "(| entraprintstate action=set kv=t turns it on)")
@@ -91,7 +110,7 @@ def summary(purpose: str, records: Records, skipped: int, source: dict, cfg: Con
         "purpose": purpose, "records": records.records, "skipped": skipped, "signins": len(records.signins),
         "audits": len(records.audits),
         # Azure Key Vault (keyvault.py): data-plane requests, Activity Log changes, vaults, parse counters
-        "kv_events": n_kv, "kv_changes": len(kv) - n_kv, "kv_vaults": len({e.vault for e in kv if e.vault}),
+        "kv_events": n_kv, "kv_changes": len(kv) - n_kv, "kv_dropped": dropped, "kv_vaults": len({e.vault for e in kv if e.vault}),
         "kv_parse": {k: v for k, v in sorted(kv_stats.items()) if not k.startswith("_")},
         "sessions": len(aggs), "identities": len({a.entity for a in aggs}),
         "kinds": dict(sorted(kinds.items())),

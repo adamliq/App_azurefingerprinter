@@ -2155,11 +2155,16 @@ class KvEvent:            # parser.py; source "kv" (AuditEvent) or "activity" (A
   and `report["blocks"]["keyvault"]`; `Context.kv` has every event, callers resolved.
 * **Splunk**: `Records` parses Key Vault records collected by `entraprintcollect` (datasets keep
   `kv` and `kv_stats`; older datasets load with none). The engine's searches and the page read
-  `entraprint_data` = (`entraprint_base`) OR (`entraprint_kv`): the Entra ID search is unchanged
-  and Key Vault adds one raw-term lookup, so a deployment with everything in one index pays almost
-  nothing; `entraprint_kv` can point at an index of its own. Progress lines and `entraprintcollect`
-  report `kv_events` / `kv_changes` (from `kv_stats`, O(1)). `entraprintstate action=set kv=f`
-  stores `Config.kv`; Build keeps it. The SPL detections are `spl_kv.py` (`KvBuilder`): claims by
+  `entraprint_data` = (`entraprint_base`) OR (`entraprint_kv`). `entraprint_base` is index and
+  sourcetype only, so with everything in one index it already returns the Key Vault records (the
+  raw terms then help only the alerts); `entraprint_kv` can point at an index of its own, which
+  `entraprint_data` adds. Memory is bounded: `Records` keeps at most `Config.kv_max_events` data-plane
+  requests (the rest counted as `kv_stats["kv_dropped"]`, with a summary warning; Activity Log
+  changes, few, are always kept), and with `Config.kv` off (`entraprintstate action=set kv=f`,
+  read from the named baseline by detect, ipscan and collect; Build keeps it) skips Key Vault
+  records unparsed (`kv_skipped_off`). Progress lines and `entraprintcollect` report `kv_events` /
+  `kv_changes` / `kv_dropped` (`datasets.kv_counts`: what `Records` kept, per source, duplicates
+  never kept, the same numbers as the dataset summary). The SPL detections are `spl_kv.py` (`KvBuilder`): claims by
   `rex` on `_raw` (claim key names vary), outcome and class `case()`s generated from `parser` and
   `config.KV_OP_CLASSES`, so the searches and the engine agree; config values only reach the
   search through `lit()` (quotes and backslashes escaped) or as numbers. Ids SPL cannot express

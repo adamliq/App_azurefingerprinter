@@ -929,17 +929,27 @@ Splunk Add-on for Microsoft Cloud Services indexes them with an *Azure Event Hub
 Administrative) (keyvault OR roleassignments)`: raw terms that the index's lexicon answers before a
 record is read (`keyvault` is a segment of `MICROSOFT.KEYVAULT` in every Key Vault resource id and
 operation; `roleassignments` keeps role assignments made at a parent scope, which may hold a Key
-Vault role). Other Activity Log records are not read at all. The engine (`entraprintbaseline`,
-`entraprintdetect`, `entraprintcollect`, `entraprintipscan` and the page's Search Splunk) reads
-`entraprint_data` = `` (`entraprint_base`) OR (`entraprint_kv`) ``, so with Key Vault in the
-Entra ID index the sign-in part of the search is unchanged and the Key Vault part is one more
-lexicon lookup. The engine keeps only Key Vault relevant Activity Log records and counts the rest;
-the progress lines (search.log, the page) and `entraprintcollect`'s row and summary show the Key
-Vault requests and Activity Log changes parsed (`kv_events`, `kv_changes`, `kv_vaults`).
+Vault role). Other Activity Log records are not read by the Key Vault alerts. The engine
+(`entraprintbaseline`, `entraprintdetect`, `entraprintcollect`, `entraprintipscan` and the page's
+Search Splunk) reads `entraprint_data` = `` (`entraprint_base`) OR (`entraprint_kv`) ``. Note that
+`entraprint_base` is the index and sourcetype only: with Key Vault and the Activity Log in the
+Entra ID index and sourcetype, it already returns those records, so `entraprint_data` reads the same
+records as before and the raw terms help the alerts, not the engine's searches. With Key Vault in
+an index of its own, `entraprint_data` adds that index's Key Vault records through the raw terms.
+The engine keeps only Key Vault relevant Activity Log records and counts the rest, and keeps at
+most `kv_max_events` (200,000) Key Vault requests per run, about 1 KB each once parsed: the rest
+are counted (`kv_dropped`) with a warning, so shorten the time range of a busy tenant's baseline.
+The progress lines (search.log, the page) and `entraprintcollect`'s row and summary show the Key
+Vault requests and Activity Log changes kept (`kv_events`, `kv_changes`, `kv_vaults`,
+`kv_dropped`).
 
-**Turning it off.** Set `entraprint_data` to `` `entraprint_base` `` (no Key Vault records read)
-and run `| entraprintstate action=set kv=f` (a baseline ignores Key Vault records; a rebuild with
-the page's Build keeps the setting); `kv=t` turns it back on.
+**Turning it off.** Run `| entraprintstate action=set kv=f`: the baseline's commands
+(`entraprintdetect`, `entraprintipscan`, `entraprintcollect` and the page's Build) then skip Key
+Vault records without parsing them (counted as `kv_skipped_off`), and a rebuild with the page's
+Build keeps the setting; `kv=t` turns it back on. With Key Vault in an index of its own, also set
+`entraprint_data` to `` `entraprint_base` `` so the search does not return those records at all;
+with everything in one index and sourcetype that edit changes nothing (`entraprint_base` already
+returns them), and `kv=f` is the off switch.
 
 **The searches.** `entraprint spl` and the app add a search for each Key Vault behaviour that SPL
 can express (28 of the 31; KV-017, KV-027 and KV-029 need what Splunk alone does not have, and
@@ -955,8 +965,11 @@ generated, as are `kv_critical` (as one case-insensitive regex) and `kv_approved
 escaped. Searches that judge "new" look back 30 days (8 for grant-then-use); the others look at the
 last 80 minutes and report what reached the threshold in the last hour. See
 [splunk/DETECTIONS.md](splunk/DETECTIONS.md) for each search, its false positives and triage.
-They have not yet been run on a real tenant's records: the Splunk Docker test checks that KV-004,
-KV-008, KV-011, KV-015, KV-024 and KV-025 find what the demo tenant planted.
+They have not yet been run on a real tenant's records, nor in Splunk: `splunk/docker/test_app.py
+--demo` has checks that KV-001, KV-004, KV-008, KV-011, KV-015, KV-024 and KV-025 find what the demo
+tenant planted (and that KV-001 reports no routine workload), but those checks have not been run
+yet. Config transitions (KV-012, KV-013, KV-026) are reported against the vault's previous write
+in the search's look-back only: a vault's first logged write there is not reported.
 
 ## Tests
 

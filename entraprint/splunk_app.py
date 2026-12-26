@@ -318,9 +318,11 @@ iseval = 0
 
 # Azure Key Vault: data-plane AuditEvent records of key vaults and the Key Vault relevant Azure
 # Activity Log records (Administrative: vault writes and deletes, access policies, role assignments,
-# private endpoints, diagnostic settings), selected by raw terms so the search stays cheap. Point it
-# at another index or sourcetype if Key Vault logs go there; to stop reading Key Vault, set
-# {DATA_MACRO} to `{MACRO}` (and | entraprintstate action=set kv=f for a baseline).
+# private endpoints, diagnostic settings), selected by raw terms so the alerts stay cheap. Point it
+# at another index or sourcetype if Key Vault logs go there. To stop reading Key Vault, run
+# | entraprintstate action=set kv=f (the engine then skips Key Vault records unparsed); with Key
+# Vault in an index of its own, also set {DATA_MACRO} to `{MACRO}` ({MACRO} is the index and
+# sourcetype only, so with everything in one index it returns the Key Vault records too).
 [{KV_MACRO}]
 definition = {kv_base(kv_index or index, kv_sourcetype or sourcetype)}
 description = Azure Key Vault AuditEvent and Key Vault relevant Activity Log records (Event Hub) for the entraprint searches
@@ -698,11 +700,13 @@ Activity Log (category Administrative), to the Event Hub the add-on's input read
 input, with its own index if Key Vault volume calls for it). The `entraprint_kv` macro selects
 them with raw terms (AuditEvent or Administrative, and keyvault or roleassignments), so it stays
 cheap on a busy index; `entraprint_data` = (`entraprint_base`) OR (`entraprint_kv`) is what the
-engine's searches and the page read. Key Vault requests join the caller's sessions (tokens are
-cached, so they often come with no sign-in in the window). To stop reading Key Vault, set
-`entraprint_data` to `entraprint_base` and run | entraprintstate action=set kv=f. Search Splunk
-and the engine's progress report the Key Vault requests and Activity Log changes they parsed
-(kv_events, kv_changes).
+engine's searches and the page read (with everything in one index and sourcetype, `entraprint_base`
+alone already returns the Key Vault records). Key Vault requests join the caller's sessions (tokens
+are cached, so they often come with no sign-in in the window); at most kv_max_events (200,000) are
+kept per run, the rest counted (kv_dropped). To stop reading Key Vault, run | entraprintstate
+action=set kv=f: the engine then skips Key Vault records unparsed. With Key Vault in an index of its
+own, also set `entraprint_data` to `entraprint_base`. Search Splunk and the engine's progress report
+the Key Vault requests and Activity Log changes kept (kv_events, kv_changes, kv_dropped).
 
 By hand:
     `entraprint_data` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline

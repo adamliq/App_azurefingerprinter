@@ -56,7 +56,10 @@ def kv_expected(records, cfg=None) -> dict[str, set[str]]:
     cfg = cfg or Config()
     ev = kv_from_records(records)
     who = lambda e: (e.oid or e.appid).lower()  # noqa: E731
-    out: dict[str, set[str]] = {k: set() for k in ("KV-004", "KV-008", "KV-011", "KV-015", "KV-024", "KV-025")}
+    out: dict[str, set[str]] = {k: set() for k in ("KV-001", "KV-004", "KV-008", "KV-011", "KV-015", "KV-024",
+                                                   "KV-025")}
+    # KV-001: suspicious sign-in then Key Vault use (people on hosting networks; workloads by risk or a new one)
+    out["KV-001"] = {w for w, _ in kv001_expected(records)}
     kv = [e for e in ev if e.source == "kv"]
     # KV-004: distinct secrets read by one principal in one vault within kv_bulk_window
     reads: dict = {}
@@ -67,10 +70,12 @@ def kv_expected(records, cfg=None) -> dict[str, set[str]]:
         for i, (t, _) in enumerate(xs):
             if len({o for t2, o in xs if t <= t2 <= t + cfg.kv_bulk_window}) >= cfg.kv_bulk_distinct:
                 out["KV-004"].add(p)
-    # KV-008: kv_denied_min denials then success within kv_denied_window; unauthenticated probing per IP
+    # KV-008: kv_denied_min denials then success on what was denied (the object, else the vault and
+    # operation) within kv_denied_window; unauthenticated probing per IP
+    target = lambda e: e.objkey or f"{e.vault}/{e.op.lower()}"  # noqa: E731
     for e in kv:
         if e.outcome == "ok" and who(e):
-            n = sum(1 for d in kv if d.outcome == "denied" and who(d) == who(e) and d.vault == e.vault
+            n = sum(1 for d in kv if d.outcome == "denied" and who(d) == who(e) and target(d) == target(e)
                     and e.ts - cfg.kv_denied_window <= d.ts <= e.ts)
             if n >= cfg.kv_denied_min:
                 out["KV-008"].add(who(e))
@@ -94,13 +99,9 @@ def kv_expected(records, cfg=None) -> dict[str, set[str]]:
                     p = d[7:].split("=", 1)[0]
                     if p in first_use and e.ts <= first_use[p] <= e.ts + cfg.kv_grant_window:
                         out["KV-011"].add(p)
-    # KV-015: a vault's diagnostic setting deleted, or AuditEvent no longer exported
-    for e in ev:
-        if e.source == "activity" and e.outcome == "ok" and e.vault and (
-                e.cls == "diag_delete" or (e.cls == "diag_write" and not any(
-                    d.startswith("logs=") and ("AuditEvent" in d or "audit" in d.lower().split("=")[1].split(","))
-                    for d in e.detail))):
-            out["KV-015"].add(e.vault)
+    # KV-015: a vault's diagnostic setting deleted, or a setting whose AuditEvent export goes off:
+    # exported before (the same setting's previous write), or turned off explicitly in its first write
+    out["KV-015"] = kv_diag_expected(records)
     # KV-024: kv_delete_min distinct objects deleted within kv_delete_window
     dels: dict = {}
     for e in kv:
@@ -111,6 +112,101 @@ def kv_expected(records, cfg=None) -> dict[str, set[str]]:
             out["KV-024"].add(p)
     # KV-025: any purge attempt
     out["KV-025"] = {e.vault for e in kv if e.cls == "purge"}
+    return out
+
+
+USER_CATS = ("SignInLogs", "NonInteractiveUserSignInLogs")
+WL_CATS = ("ServicePrincipalSignInLogs", "ManagedIdentitySignInLogs")
+
+
+def kv001_expected(records, nows=None, workload_rule=True) -> set[tuple[str, str]]:
+    """KV-001's rule (a suspicious sign-in, then Key Vault use by the same object id from the same
+    address), run at each hour of the records' last day (``nows``): {(object id, address)}. Hosting
+    networks and legacy clients flag people only; a workload is flagged by risk, or by a hosting
+    network new for it in the look-back (``workload_rule=False``: the rule before that, for tests)."""
+    from entraprint.config import HOSTING_ASNS, LEGACY_CLIENTS
+    from entraprint.parser import kv_from_records, parse_time
+    from entraprint.spl import HIGH_RISK_RISKS
+    import re
+    hosting = {str(a) for a in HOSTING_ASNS}
+    sis = []
+    for r in records:
+        c = r.get("category")
+        if c not in USER_CATS + WL_CATS:
+            continue
+        p = r.get("properties") or {}
+        who = (p.get("userId") or p.get("servicePrincipalId") or "").lower()
+        if not who or not p.get("ipAddress"):
+            continue
+        sis.append((parse_time(r.get("time") or p.get("createdDateTime")), c, who, p.get("ipAddress"),
+                    str(p.get("autonomousSystemNumber")), p))
+    kv = [e for e in kv_from_records(records) if e.source == "kv" and e.oid and e.outcome == "ok"]
+    if nows is None:
+        last = max(s[0] for s in sis)
+        nows = [last - 3600 * i for i in range(26)]
+    out = set()
+    for now in nows:
+        win = [s for s in sis if now - 26 * 3600 <= s[0] <= now]
+        wl_first, asn_first = {}, {}
+        for t, c, who, ip, asn, p in win:
+            if c in WL_CATS:
+                wl_first[who] = min(wl_first.get(who, t), t)
+                asn_first[(who, asn)] = min(asn_first.get((who, asn), t), t)
+        bad = {}
+        for t, c, who, ip, asn, p in win:
+            risky = p.get("riskLevelDuringSignIn") in ("medium", "high") or p.get("riskLevelAggregated") in ("medium", "high")
+            if c in WL_CATS and workload_rule:
+                s = risky or (asn in hosting and asn_first[(who, asn)] > wl_first[who] + 3600)
+            else:
+                s = (risky or asn in hosting or p.get("clientAppUsed") in LEGACY_CLIENTS
+                     or p.get("authenticationProtocol") in ("deviceCode", "ropc")
+                     or bool(re.search(f"(?i){HIGH_RISK_RISKS}", ",".join(p.get("riskEventTypes_v2") or []))))
+            if s:
+                bad[(who, ip)] = min(bad.get((who, ip), t), t)
+        for e in kv:
+            if now - 3900 <= e.ts <= now and (e.oid.lower(), e.ip) in bad and bad[(e.oid.lower(), e.ip)] <= e.ts:
+                out.add((e.oid.lower(), e.ip))
+    return out
+
+
+def kv_diag_expected(records) -> set[str]:
+    """KV-015's vaults, from the raw Activity Log records (request bodies are on the Start records
+    [unverified]), each diagnostic setting against its own previous write."""
+    import re
+    from datetime import datetime
+
+    def audit(body, enabled):
+        try:
+            logs = {k.lower(): v for k, v in (json.loads(body).get("properties") or {}).items()}.get("logs") or []
+        except (TypeError, ValueError, AttributeError):
+            return False
+        return any(isinstance(x, dict) and str(x.get("category") or x.get("categoryGroup") or "").lower()
+                   in ("auditevent", "audit", "alllogs") and (not enabled or x.get("enabled") in (True, "true"))
+                   for x in logs)
+    adm = [r for r in records if str(r.get("category", "")).lower() == "administrative"
+           and "diagnosticsettings" in str(r.get("operationName", "")).lower()]
+    bodies = {str(r.get("correlationId", "")).lower(): str((r.get("properties") or {}).get("requestbody"))
+              for r in adm if (r.get("properties") or {}).get("requestbody")}
+    t = lambda r: datetime.fromisoformat(str(r.get("time")).replace("Z", "+00:00")).timestamp()  # noqa: E731
+    prev: dict = {}
+    out = set()
+    for r in sorted(adm, key=t):
+        rid = str(r.get("resourceId", "")).lower()
+        m = re.search(r"/vaults/([^/]+)/", rid)
+        if not m or str(r.get("resultType", "")).lower() not in ("success", "succeeded"):
+            continue
+        if str(r.get("operationName", "")).lower().endswith("/delete"):
+            out.add(m.group(1))
+            prev[rid] = 0
+            continue
+        body = bodies.get(str(r.get("correlationId", "")).lower())
+        if body is None:
+            out.add(m.group(1))   # changed, request body not logged
+            continue
+        on = 1 if audit(body, True) else 0
+        if on == 0 and (prev.get(rid) == 1 or (rid not in prev and audit(body, False))):
+            out.add(m.group(1))
+        prev[rid] = on
     return out
 
 
@@ -469,6 +565,10 @@ def main() -> None:
                   f"expected {', '.join(sorted(want)) or 'nothing (the demo plants nothing: check kv_expected)'}; "
                   f"{len(results.get(did, {}).get('rows', []))} rows" + (f", missing {', '.join(sorted(want - got))}"
                                                                          if want - got else ""))
+        k1 = {w for w, _ in kv001_expected(demo_recs)}
+        got1 = {str(r.get("who", "")).lower() for r in results.get("KV-001", {}).get("rows", [])}
+        check("KV-001 reports no routine workload (Azure-hosted sign-ins are not suspicious by themselves)",
+              got1 <= k1, f"{len(got1)} identities" + (f", unexpected {', '.join(sorted(got1 - k1))}" if got1 - k1 else ""))
         coll = sp.call("POST", f"/servicesNS/{a.user}/{APP}/search/jobs",
                        {"search": "search `entraprint_data` earliest=0 latest=+10y | fields _raw | "
                                   "entraprintcollect purpose=live", "exec_mode": "oneshot", "count": 0}).get("results") or [{}]

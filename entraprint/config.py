@@ -290,6 +290,9 @@ class Config:
     kv_silence_min_expected: float = 10.0  # ... that the baseline expected at least this many events in = silence
     kv_silence_active: float = 0.5    #   ... for a vault active in at least this share of its baseline hours
     kv_unauth_min: int = 10           # unauthenticated (401, no identity) requests from one IP = probing
+    # bounded memory: data-plane requests kept per run (about 1 KB each parsed); the rest are counted
+    # (kv_dropped) and reported, not kept. Activity Log changes are few and always kept.
+    kv_max_events: int = 200_000
     # critical secrets, keys and certificates: globs (fnmatch, case-insensitive) on the object name or on
     # "<vault>/<name>"; a pattern starting with "re:" is a regular expression. A first read of one is a strong signal.
     kv_critical: list[str] = field(default_factory=lambda: ["*prod-db*", "*signing*", "*codesign*", "*root-ca*",

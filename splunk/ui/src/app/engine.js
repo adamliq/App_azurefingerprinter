@@ -118,17 +118,22 @@ export const DEFAULT_SETTINGS = {
   baseSearch: "`entraprint_data`",
   baselineEarliest: "-30d@d", baselineLatest: "@d",
   detectEarliest: "-24h@h", detectLatest: "now",
+  prefsVersion: 2,
 };
+const PREFS_VERSION = 2;   // 2: 0.7.0 (base search `entraprint_data`); absent before
 const NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 const q = (v) => `"${String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 const jsonRows = (rows) => rows.map((r) => JSON.parse(r.json));
 
 /** Saved preferences over the defaults. The default base search before Key Vault support (0.7.0) was
- *  `entraprint_base` (Entra ID only); a page that saved it unchanged moves to `entraprint_data`, which
- *  adds the Key Vault records. Any other base search is the user's and is kept. */
+ *  `entraprint_base` (Entra ID only). Preferences saved before 0.7.0 (no prefsVersion) that kept it
+ *  move to `entraprint_data`, which adds the Key Vault records, once: the result carries
+ *  prefsVersion, so a user who picks `entraprint_base` later (to leave Key Vault out) keeps it. Any
+ *  other base search is the user's and is kept. */
 export function migratePrefs(saved) {
-  const p = { ...DEFAULT_SETTINGS, ...(saved || {}) };
-  if (String(p.baseSearch || "").trim() === "`entraprint_base`") p.baseSearch = DEFAULT_SETTINGS.baseSearch;
+  const old = !saved || !saved.prefsVersion;
+  const p = { ...DEFAULT_SETTINGS, ...(saved || {}), prefsVersion: PREFS_VERSION };
+  if (old && String(p.baseSearch || "").trim() === "`entraprint_base`") p.baseSearch = DEFAULT_SETTINGS.baseSearch;
   return p;
 }
 

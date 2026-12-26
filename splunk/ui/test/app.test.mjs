@@ -812,4 +812,8 @@ test("base search: entraprint_data (Entra ID and Key Vault); the old default mov
   assert.equal(migratePrefs({ baseSearch: "index=entra sourcetype=x" }).baseSearch, "index=entra sourcetype=x");
   assert.equal(migratePrefs({}).baseSearch, "`entraprint_data`");
   assert.equal(migratePrefs(null).detectLatest, "now");
+  // once: a page that saved its migrated preferences, then chose `entraprint_base` on purpose, keeps it
+  const once = migratePrefs({ baseSearch: "`entraprint_base`" });
+  assert.equal(once.prefsVersion, 2);
+  assert.equal(migratePrefs({ ...once, baseSearch: "`entraprint_base`" }).baseSearch, "`entraprint_base`");
 });
