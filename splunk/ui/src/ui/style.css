@@ -56,6 +56,8 @@
 .fp-tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 48px, #000 calc(100% - 48px), transparent); mask-image: linear-gradient(to right, transparent, #000 48px, #000 calc(100% - 48px), transparent); }
 .fp-tab { background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 12px; cursor: pointer;
   color: var(--text-secondary); white-space: nowrap; }
+/* fourteen tabs: tighter below 1440 px so every tab fits at 1280 (narrower: they scroll, the fade above shows it) */
+@media (max-width: 1440px) { .fp-tabs { padding: 0 12px; gap: 0; } .fp-tab { padding: 10px 8px; } }
 .fp-tab:hover { color: var(--text-primary); }
 .fp-tab[aria-selected="true"] { color: var(--text-primary); border-bottom-color: var(--accent); font-weight: 600; }
 .fp-tab .count { font-size: 11px; margin-left: 6px; padding: 0 6px; border-radius: 999px; background: var(--surface-3); color: var(--text-secondary); }

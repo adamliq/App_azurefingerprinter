@@ -88,6 +88,7 @@ PEERS_MAX = 5_000
 CONFIG_MAX = 5_000
 FAMILIES_MAX = 20_000
 
+CONTAINER_DELETES = {"deletecontainer", "deleteshare", "deletefilesystem", "deletetable", "deletequeue"}
 CRED_AUTHS = ("accountkey", "sas", "delegationsas", "kerberos", "localuser")
 READ_LIKE = ("read",)
 CONTENT_WRITES = {"putblob", "putblocklist", "appendblock", "putpage", "flushfile", "putrange", "createfile",
@@ -180,7 +181,8 @@ def is_critical(account: str, container: str, patterns) -> bool:
 
 
 def network(ip: str) -> str:
-    """The /24 (IPv4) or /48 (IPv6) of an address; "" for a private or unparsable one."""
+    """The /24 (IPv4) or /48 (IPv6) of an address, private and link-local ones included (the callers of
+    signals that judge public networks leave them out: ``public_networks``); "" for an unparsable one."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
@@ -188,6 +190,11 @@ def network(ip: str) -> str:
     if a.version == 4:
         return ".".join(ip.split(".")[:3]) + ".0/24"
     return str(ipaddress.ip_network(f"{ip}/48", strict=False))
+
+
+def public_networks(nets) -> list[str]:
+    """The networks (``network``) that are not private, carrier-grade NAT, loopback or link-local."""
+    return [n for n in nets if n and not is_private(n.split("/", 1)[0])]
 
 
 _PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
@@ -204,6 +211,7 @@ def is_private(ip: str) -> bool:
     return any(a.version == n.version and a in n for n in _PRIVATE)
 
 
+ST_LEVEL_MAX = 8   # the widest bucket (StRun._widen): st_bucket * 2**8, about 21 h at 5 minutes
 TIMELINE_HOURS_MAX = 336   # hours of an account's timeline by class (the page's account drawer): two weeks
 # account-hours of timeline the whole run keeps (about 220 bytes each, so about 11 MB): the block shows at most
 # streport.ACCOUNTS_MAX accounts, so the run never holds RUN_ACCOUNTS_MAX two-week timelines; an hour that would
@@ -252,6 +260,16 @@ def _hour(ts: float) -> int:
 
 def _bucket(x: float) -> str:
     return "0" if x <= 0 else str(int(math.log2(x + 1)))
+
+
+AUTH_LABELS = {"accountkey": "account key", "sas": "SAS", "delegationsas": "user delegation SAS",
+               "kerberos": "Kerberos", "localuser": "SFTP local user", "oauth": "Entra ID (OAuth)",
+               "anonymous": "anonymous"}
+
+
+def _n(n: int, word: str) -> str:
+    """"1 container", "3 containers"."""
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
 def _human(n: float) -> str:
@@ -424,7 +442,8 @@ class StBucket:
                  "bout", "rd", "wr", "dl", "ipd", "ips", "nets", "uas", "ua_raw", "lists", "lconts", "den",
                  "den_first", "den_last", "ok_first", "ok_last", "snapdel", "copies", "copy_n", "acl", "cfgops",
                  "web", "exe", "exe_names", "udk", "skoids", "throttled", "tier", "undel", "samples", "anon",
-                 "keys", "tokens", "source", "id", "delegated", "notfound", "proto", "nips", "sas", "sasd", "run")
+                 "keys", "tokens", "source", "id", "delegated", "notfound", "proto", "nips", "sas", "sasd", "run",
+                 "cdel", "cpu", "level")
 
     def __init__(self, key: str, idx: int, ts: float) -> None:
         self.key, self.idx, self.ts, self.last, self.n = key, idx, ts, ts, 0
@@ -469,6 +488,128 @@ class StBucket:
         self.run = None                      # the StRun (its sample level)
         self.delegated: list[str] = []
         self.proto: dict[str, int] = {}
+        self.cdel: list[str] = []            # containers / shares / file systems / tables / queues deleted (the
+        #                                      smallest CONTAINERS_MAX "acct/container"), DeleteContainer and the like
+        self.cpu = 0                         # copies out of this account whose destination the log does not name
+        self.level = 0                       # StRun._widen: the bucket spans st_bucket * 2**level seconds
+
+    def merge(self, o: "StBucket", run=None) -> None:
+        """Fold bucket ``o`` (the same caller, a later or earlier window) into this one (StRun._widen). Every
+        field is merged the way StRun._fold builds it (sums, minima / maxima, bottom-k sets by hash, the
+        earliest names), so a widened bucket is the bucket the same requests would have made at its width,
+        whatever order they came in."""
+        self.ts = min(self.ts, o.ts)
+        self.last = max(self.last, o.last)
+        self.n += o.n
+        for a, b in ((self.cls, o.cls), (self.ok, o.ok), (self.out, o.out), (self.svc, o.svc), (self.accts, o.accts)):
+            for k, v in b.items():
+                a[k] = a.get(k, 0) + v
+        if o.auth and (not self.auth or o.auth < self.auth):
+            self.auth = o.auth
+        for k, v in o.subs.items():
+            if k not in self.subs and len(self.subs) < 16:
+                self.subs[k] = v
+        for k, v in o.conts.items():
+            c, gone = _bk(self.conts, k, v[-1], CONTAINERS_MAX, lambda h: [0, 0, 0, 0, 0, h])
+            if gone is not None:
+                self.conts_more += gone[1][0]
+            if c is None:
+                self.conts_more += v[0]
+            else:
+                for i in range(5):
+                    c[i] += v[i]
+        self.conts_more += o.conts_more
+        self.bin += o.bin
+        self.bout += o.bout
+        self.rd = _union(self.rd, o.rd, run)
+        self.wr = _union(self.wr, o.wr, run)
+        self.dl = _union(self.dl, o.dl, run)
+        self.ipd = _union(self.ipd, o.ipd, None)
+        if o.sasd is not None:
+            self.sasd = _union(self.sasd or Distinct(), o.sasd, None)
+        for ip, (r, k, h) in o.nips.items():
+            x = self.nips.get(ip) or self.ips.get(ip)
+            if x is None:
+                x = _bk(self.nips, ip, h, NEW_IPS_MAX, lambda h: [0, 0, h])[0]
+                if x is None:
+                    x = _bk(self.ips, ip, h, IPS_KEEP, lambda h: [0, 0, h])[0]
+            if x is not None:
+                x[0] += r
+                x[1] += k
+        for ip, (r, k, h) in o.ips.items():
+            x = self.ips.get(ip) or self.nips.get(ip)
+            if x is None:
+                x = _bk(self.ips, ip, h, IPS_KEEP, lambda h: [0, 0, h])[0]
+            if x is not None:
+                x[0] += r
+                x[1] += k
+        for k, v in o.nets.items():
+            _bk(self.nets, k, v[-1], NETS_MAX, lambda h: [h])
+        for k, (m, h) in o.uas.items():
+            u = _bk(self.uas, k, h, CLIENTS_MAX, lambda h: [0, h])[0]
+            if u is not None:
+                u[0] += m
+        for k, v in o.lconts.items():
+            _bk(self.lconts, k, v[-1], CONTAINERS_MAX, lambda h: [h])
+        for ip, (r, f, paths, h) in o.anon.items():
+            a = _bk(self.anon, ip, h, ANON_IPS_MAX, lambda h: [0, 0, [], h])[0]
+            if a is not None:
+                a[0] += r
+                a[1] += f
+                for x in paths:
+                    _small_add(a[2], x, ANON_PATHS_MAX)
+        for src, dst, m in ((o.ua_raw, self.ua_raw, 3), (o.keys, self.keys, 2), (o.tokens, self.tokens, 4),
+                            (o.sas, self.sas, SAS_MAX), (o.skoids, self.skoids, 4), (o.delegated, self.delegated, 4),
+                            (o.cdel, self.cdel, CONTAINERS_MAX)):
+            for x in src:
+                _small_add(dst, x, m)
+        for k, v in o.copies.items():
+            _cap_add(self.copies, k, v, 16)
+        for k, v in o.proto.items():
+            _cap_add(self.proto, k, v, 4)
+        for k, lst in o.samples.items():
+            t = self.samples.setdefault(k, [])
+            for ts, x in lst:
+                _keep_first(t, ts, x, SAMPLES_MAX)
+        for ts, x in o.exe_names:
+            _keep_first(self.exe_names, ts, x, SAMPLES_MAX)
+        for f in ("lists", "den", "snapdel", "copy_n", "acl", "cfgops", "web", "exe", "udk", "throttled", "tier",
+                  "undel", "notfound", "cpu"):
+            setattr(self, f, getattr(self, f) + getattr(o, f))
+        self.den_first = min(x for x in (self.den_first, o.den_first) if x) if (self.den_first or o.den_first) else 0.0
+        self.ok_first = min(x for x in (self.ok_first, o.ok_first) if x) if (self.ok_first or o.ok_first) else 0.0
+        self.den_last = max(self.den_last, o.den_last)
+        self.ok_last = max(self.ok_last, o.ok_last)
+
+
+def _union(a: "Distinct", b: "Distinct", run) -> "Distinct":
+    """a | b (StBucket.merge): a new set when ``a`` is the shared empty one. With a run, the hashes the union
+    no longer holds twice are given back to its budget (StRun.kept)."""
+    if b is NO_OBJECTS or (not b.exact and b.hll is None):
+        return a
+    if a is NO_OBJECTS:
+        a = Distinct()
+        if run is not None:
+            run._distincts.append(a)
+    before = len(a.exact) + len(b.exact)
+    if a.hll is not None or b.hll is not None:
+        if a.hll is None:
+            a._to_hll()
+        if b.hll is not None:
+            for i, v in enumerate(b.hll):
+                if v > a.hll[i]:
+                    a.hll[i] = v
+        else:
+            for x in b.exact:
+                _hll_add(a.hll, x)
+    a.exact |= b.exact
+    if run is None and a.hll is None and len(a.exact) > EXACT_CAP:
+        a._to_hll()
+    b.exact = set()   # b is gone: nothing of it counts any more
+    b.hll = None
+    if run is not None:
+        run.kept -= before - len(a.exact)
+    return a
 
 
 def caller_key(ev) -> tuple[str, str]:
@@ -520,7 +661,10 @@ def internal(ev, patterns) -> bool:
     Entra identity acting for an Azure resource (identity.delegatedResource) or from a private address
     (Azure's own network). A key, SAS or anonymous request with "ObjectReplication/" in its user agent is
     judged like any other. "app:" (an Entra app id) and "rp:" (the delegatedResource's provider) patterns
-    match properties the caller cannot choose."""
+    match properties the caller cannot choose. An OAuth request with no requester at all (no object id, UPN or
+    app id) is Azure's own: object replication logs its reads that way from public Azure addresses
+    (Azure-Storage-EventHub-Schema.md 10.9), and a client cannot send an OAuth request without a token naming
+    its principal; with a matching user agent it is internal too."""
     if not patterns:
         return False
     ua = ev.ua or ""
@@ -532,7 +676,8 @@ def internal(ev, patterns) -> bool:
         elif p.startswith("rp:"):
             if ev.delegated and ev.delegated.startswith(p[3:].lower()):
                 return True
-        elif p and p in ua and ev.auth in UNFORGED_AUTHS and (ev.delegated or (ev.ip and is_private(ev.ip))):
+        elif p and p in ua and ev.auth in UNFORGED_AUTHS and (ev.delegated or (ev.ip and is_private(ev.ip)) or (
+                ev.auth == "oauth" and not (ev.oid or ev.upn or ev.appid))):
             return True
     return False
 
@@ -570,6 +715,10 @@ class StRun:
         self._seen: set[int] = set()
         self._seen_old: set[int] = set()
         self._ids: dict[str, object] = {}   # Activity Log change id -> its event
+        # widening (_widen): past st_max_buckets, the callers with the most buckets get wider ones
+        self.levels: dict[str, int] = {}    # caller key -> its bucket level (width st_bucket * 2**level)
+        self.idx_of: dict[str, set] = {}    # caller key -> the indexes of its buckets
+        self.per_caller: int | None = None  # the most buckets a caller may hold (None: no limit yet)
 
     # -- de-duplication (Event Hub delivers at least once)
     def _dup(self, rid: str) -> bool:
@@ -695,18 +844,94 @@ class StRun:
         key, auth = caller_key(ev)
         if t is not None:
             _cap_add(t["callers"], key, 1, 200)
-        idx = int(ev.ts // self.bucket)
+        lvl = self.levels.get(key, 0)
+        idx = (int(ev.ts // self.bucket) >> lvl) << lvl
         b = self.buckets.get((key, idx))
         if b is None:
-            if len(self.buckets) >= self.max_buckets:
+            if len(self.buckets) >= self.max_buckets and not self._widen(key) and \
+                    not self._absorb(key, int(ev.ts // self.bucket)):
                 self._bump("st_dropped_buckets")
                 return
+            lvl = self.levels.get(key, 0)
+            idx = (int(ev.ts // self.bucket) >> lvl) << lvl
+            b = self.buckets.get((key, idx))
+        if b is None:
             b = self.buckets[(key, idx)] = StBucket(key, idx, ev.ts)
             b.oid, b.upn, b.appid, b.auth = ev.oid, ev.upn, ev.appid, auth
             b.run = self
+            b.level = lvl
             self._distincts.append(b.rd)
+            mine = self.idx_of.setdefault(key, set())
+            mine.add(idx)
+            if self.per_caller is not None and len(mine) > self.per_caller:
+                self._raise_caller(key)
+                self._compact()
+                lvl = self.levels.get(key, 0)
+                b = self.buckets[(key, (idx >> lvl) << lvl)]
         self.requests += 1
         self._fold(b, ev)
+
+    # -- widening: bounded buckets without dropping a caller (Config.st_max_buckets)
+    def _widen(self, key: str) -> bool:
+        """The run holds st_max_buckets buckets and a request needs a new one. Rather than drop it (first come,
+        first served: the aggregate would depend on the order of the records, and a few always-on callers
+        would use the cap up within hours), lower the most buckets a caller may hold (``per_caller``: 4096,
+        then halved) and widen the buckets of every caller above it, a level at a time (5, 10, 20 ... min,
+        StBucket.merge), until the run fits. Bursty callers keep their 5-minute buckets; always-on ones get
+        wider ones. The levels reached depend only on the records, not on their order (each caller's level is
+        the lowest that keeps it within the final per_caller). False when nothing can be widened any more (a
+        caller per bucket, or every busy caller at ST_LEVEL_MAX): the request is then dropped and counted."""
+        while len(self.buckets) >= self.max_buckets:
+            pc = 4096 if self.per_caller is None else self.per_caller // 2
+            if pc < 1:
+                return False
+            self.per_caller = pc
+            for k in [k for k, ix in self.idx_of.items() if len(ix) > pc]:
+                self._raise_caller(k)
+            self._compact()
+        return True
+
+    def _absorb(self, key: str, i0: int) -> bool:
+        """No room left and nothing to widen: a caller that already has buckets widens its own until the request
+        falls in one of them (up to ST_LEVEL_MAX), rather than lose it. False for a caller with no bucket."""
+        if not self.idx_of.get(key):
+            return False
+        self._raise_caller(key, i0)
+        lvl = self.levels.get(key, 0)
+        return ((i0 >> lvl) << lvl) in self.idx_of[key]
+
+    def _raise_caller(self, key: str, until: int | None = None) -> None:
+        """Widen ``key``'s buckets a level at a time until it holds per_caller buckets (or, with ``until``, a bucket
+        that index falls in) or reaches ST_LEVEL_MAX."""
+        mine = self.idx_of[key]
+
+        def more(lvl: int) -> bool:
+            if until is not None:
+                return ((until >> lvl) << lvl) not in mine
+            return len(mine) > self.per_caller
+        while more(self.levels.get(key, 0)) and self.levels.get(key, 0) < ST_LEVEL_MAX:
+            lvl = self.levels.get(key, 0) + 1
+            self.levels[key] = lvl
+            new: set[int] = set()
+            for i in sorted(mine):
+                b = self.buckets.pop((key, i))
+                j = (i >> lvl) << lvl
+                t = self.buckets.get((key, j))
+                if t is None:
+                    b.idx, b.id, b.level = j, f"{key}|{j}", lvl
+                    self.buckets[(key, j)] = b
+                    new.add(j)
+                else:
+                    t.merge(b, self)
+            self.idx_of[key] = mine = new
+            self._bump("st_widened")
+            self.stats["st_bucket_level_max"] = max(self.stats.get("st_bucket_level_max", 0), lvl)
+        self.stats["st_widened_callers"] = len(self.levels)
+
+    def _compact(self) -> None:
+        """Forget the object sets of merged buckets (StBucket.merge emptied them): the live buckets' sets."""
+        if len(self._distincts) > 3 * len(self.buckets) + 1024:
+            self._distincts = [d for b in self.buckets.values() for d in (b.rd, b.wr, b.dl) if d is not NO_OBJECTS]
 
     def _fold(self, b: StBucket, ev) -> None:
         b.n += 1
@@ -736,7 +961,8 @@ class StRun:
             else:
                 c[0] += 1
                 if ok:
-                    i = {"read": 1, "write": 2, "copy": 2, "delete": 3, "list": 4}.get(cls)
+                    i = 1 if cls == "copy" and ev.peer_dir == "out" else \
+                        {"read": 1, "write": 2, "copy": 2, "delete": 3, "list": 4}.get(cls)
                     if i:
                         c[i] += 1
         objkey = f"{ev.account}/{ev.container}/{ev.obj}" if ev.obj else ""
@@ -752,7 +978,16 @@ class StRun:
             elif cls in ("write", "copy"):
                 b.bin += ev.bytes_in
                 op = ev.op.lower()
-                if objkey and (op in CONTENT_WRITES or cls == "copy" and ev.peer_dir != "out"):
+                if objkey and cls == "copy" and ev.peer_dir == "out":
+                    # the source side of a server-side copy (CopyBlobSource ...): the object leaves the account,
+                    # a read for the bulk-read windows (ST-016 when the destination is not logged)
+                    b.rd.add(h64(objkey), run)
+                    self._sample(b, "read", ev)
+                    if not ev.peer:
+                        b.cpu += 1
+                # a copy out writes in the other account, not this one (or a read then a write of the same
+                # names would look like an overwrite in place)
+                if objkey and (cls == "copy" and ev.peer_dir != "out" or cls == "write" and op in CONTENT_WRITES):
                     if b.wr is NO_OBJECTS:
                         b.wr = Distinct()
                         self._distincts.append(b.wr)
@@ -770,6 +1005,8 @@ class StRun:
                         self._distincts.append(b.dl)
                     b.dl.add(h64(objkey or ck), run)
                     self._sample(b, "delete", ev)
+                if ck and not ev.obj and ev.op.lower() in CONTAINER_DELETES:
+                    _small_add(b.cdel, ck, CONTAINERS_MAX)
                 if "s" in ev.flags:
                     b.snapdel += 1
             elif cls == "list":
@@ -1084,6 +1321,13 @@ def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
     del_conts, _ = _window_max(bs, cfg.st_delete_window,
                                lambda w: len({k for x in w for k, v in x.conts.items() if v[3]}), B)
     ow_burst, _ = _window_max(bs, cfg.st_overwrite_window, lambda w: _overwrites(w, lvl), B)
+    rn_burst, _ = _window_max(bs, cfg.st_overwrite_window, lambda w: _renamed(w, lvl), B)
+    cdel_burst, _ = _window_max(bs, cfg.st_delete_window, lambda w: len({k for x in w for k in x.cdel}), B)
+    cpu_burst, _ = _window_max(bs, cfg.st_copy_window, lambda w: sum(x.cpu for x in w), B)
+    cdel: list[str] = []
+    for b in bs:
+        for x in b.cdel:
+            _small_add(cdel, x, CONTAINERS_MAX)
     copy_burst, _ = _window_max(bs, cfg.st_copy_window, lambda w: sum(x.copy_n for x in w), B)
     # a discovery burst followed by reads: distinct objects read from the burst's start on, within twice
     # the enumeration window
@@ -1138,7 +1382,9 @@ def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
         "read_burst": read_burst, "read_burst_at": read_at, "bytes_burst": bytes_burst, "cont_burst": cont_burst,
         "list_burst": list_burst, "list_containers": lconts_burst, "list_then_read": list_then_read,
         "acct_burst": acct_burst, "delete_burst": del_burst, "delete_containers": del_conts,
-        "overwrite_burst": ow_burst, "copy_burst": copy_burst, "copies": dict(sorted(copies.items())),
+        "overwrite_burst": max(ow_burst, rn_burst), "rewrite_burst": ow_burst, "rename_burst": rn_burst,
+        "container_deletes": cdel, "container_delete_burst": cdel_burst, "copy_unknown_burst": cpu_burst,
+        "copy_burst": copy_burst, "copies": dict(sorted(copies.items())),
         "copy_n": copy_n, "denied": den, "denied_then_success": den_success, "denied_success_at": den_ts,
         "snapshot_deletes": snapdel, "acl_writes": acl, "config_writes": cfgops, "web_writes": web,
         "exe_uploads": exe, "exe_names": [x for _, x in sorted(exe_pairs)], "udk": udk, "throttled": thr, "tier": tier, "undelete": undel,
@@ -1172,6 +1418,28 @@ def _overwrites(w, level: int = 0) -> int:
     return sum(1 for h in both if _sampled(h, level)) << level
 
 
+def _renamed(w, level: int = 0) -> int:
+    """Objects read and then deleted within the window while at least as many new objects were written (read,
+    write under a new name such as <name>.locked, delete the original: encryption by copy), the smaller of the
+    two: exact while every set is complete, else scaled up from the coordinated sample like _overwrites."""
+    r: set[int] = set()
+    wr: set[int] = set()
+    dl: set[int] = set()
+    complete = True
+    for x in w:
+        r |= x.rd.exact
+        wr |= x.wr.exact
+        dl |= x.dl.exact
+        complete = complete and x.rd.hll is None and x.wr.hll is None and x.dl.hll is None
+    if not dl or not wr:
+        return 0
+    gone = r & dl
+    new = wr - r
+    if complete or level == 0:
+        return min(len(gone), len(new))
+    return min(sum(1 for h in gone if _sampled(h, level)), sum(1 for h in new if _sampled(h, level))) << level
+
+
 # ------------------------------------------------------------------ cross-session links
 
 def _in_scope(change: dict, account: str, subs: dict) -> bool:
@@ -1201,6 +1469,18 @@ def link(aggs, cfg: Config, store: "StStore | None" = None) -> None:
             if c["outcome"] == "ok":
                 changes.append((c["ts"], a, c))
     changes.sort(key=lambda x: (x[0], x[1].session_id))
+    # the configuration before each change (the baseline's StStore.config, then the run's earlier changes):
+    # _change_signals judges a change to a weaker value, not the value a re-applied template carries
+    conf: dict[str, dict] = {}
+    for ts, src, c in changes:
+        vals = config_values(c)
+        if not vals or not c["account"]:
+            continue
+        cur = conf.get(c["account"])
+        if cur is None:
+            cur = conf[c["account"]] = dict((store.config.get(c["account"]) or {}) if store is not None else {})
+        c["prev"] = {k: cur.get(k) for k in vals}
+        cur.update(vals)
 
     def add(agg, kind, sev, text, refs=()):
         if not any(x["kind"] == kind and x["text"] == text for x in agg.st["linked"]):
@@ -1209,21 +1489,26 @@ def link(aggs, cfg: Config, store: "StStore | None" = None) -> None:
     for ts, src, c in changes:
         k = c["kind"]
         if k == "list_keys":
+            # every Shared Key credential of the account: the account key itself, and a service / account SAS
+            # signed with it (the usual way AzCopy and Storage Explorer use a listed key); the lister's own
+            # address is not a new place (the portal and Storage Explorer on the admin's workstation)
             for a in st_aggs:
-                if a is src or not a.entity.startswith(f"stcred:{c['account']}:accountkey:"):
+                if a is src or not a.entity.startswith((f"stcred:{c['account']}:accountkey:",
+                                                        f"stcred:{c['account']}:sas:")):
                     continue
                 if not (0 <= a.st["first"] - ts <= cfg.st_listkeys_window or
                         a.start <= ts <= a.end and a.st["last"] >= ts):
                     continue
                 known = set((store.identities.get(a.entity) or {}).get("ips", {})) if store is not None else set()
-                fresh = [ip for ip in ok_ips(a.st) if ip not in known]
+                fresh = [ip for ip in ok_ips(a.st) if ip not in known and ip != c.get("ip")]
                 if fresh:
                     mins = max(0.0, (a.st["first"] - ts) / 60)
+                    what = "Account key" if ":accountkey:" in a.entity else "A SAS signed with an account key"
                     add(a, "st_key_listed_then_used", 3,
-                        f"Account key of {c['account']} used from {', '.join(fresh[:3])} (new for this key) "
+                        f"{what} of {c['account']} used from {', '.join(fresh[:3])} (new for this credential) "
                         f"{mins:.0f} min after {src.display} listed the keys", ("ST-002", "ST-001"))
                     add(src, "st_key_listed_then_used", 3,
-                        f"Listed the keys of {c['account']}; the account key was used from {', '.join(fresh[:3])} "
+                        f"Listed the keys of {c['account']}; {what.lower()} was used from {', '.join(fresh[:3])} "
                         f"{mins:.0f} min later", ("ST-002", "ST-001"))
         elif k == "role_assignment" and c.get("target_entity"):
             role = _detail_value(c["detail"], "role") or ""
@@ -1259,6 +1544,31 @@ def link(aggs, cfg: Config, store: "StStore | None" = None) -> None:
                     add(a, "st_sftp_local_user", 3,
                         f"SFTP / local user access to {c['account']} after {src.display} created or enabled local users",
                         ("ST-032",))
+    # one account key or SAS from many addresses over 24 h, across its sessions (ST-004 / ST-005): a leaked key
+    # used in bursts hours apart is a session each, none of them wide
+    creds: dict[str, list] = {}
+    for a in st_aggs:
+        if a.kind == "cred" and next(iter(a.st["auth"]), "") in ("accountkey", "sas", "delegationsas"):
+            creds.setdefault(a.entity, []).append(a)
+    for ent, xs in creds.items():
+        if len(xs) < 2:
+            continue
+        xs.sort(key=lambda a: (a.start, a.session_id))
+        auth = next(iter(xs[0].st["auth"]), "")
+        for i, a in enumerate(xs):
+            win = [b for b in xs[:i + 1] if a.start - 86400 < b.start]
+            if len(win) < 2:
+                continue
+            ips = {ip for b in win for ip in ok_ips(b.st) if not is_private(ip)}
+            nets = set(public_networks({network(ip) for ip in ips}))
+            if auth == "accountkey" and len(ips) >= cfg.st_spread_ips:
+                add(a, "st_cred_spread", 3, f"One account key used from {len(ips)} addresses over 24 h "
+                    f"({len(win)} sessions)", ("ST-004",))
+            elif auth != "accountkey" and len(nets) >= cfg.st_sas_networks:
+                known = set((store.identities.get(ent) or {}).get("nets", {})) if store is not None else set()
+                if len(nets - known) >= 1 and len(nets) > len(known):
+                    add(a, "st_cred_spread", 2, f"One SAS used from {len(nets)} networks over 24 h ({len(win)} "
+                        "sessions)", ("ST-005",))
     # 24 h read coverage of an identity (low and slow: ST-014)
     if store is None:
         return
@@ -1303,7 +1613,9 @@ PACE_KEYS = (("read_max", "read_burst"), ("bytes_max", "bytes_burst"), ("cont_ma
              ("list_max", "list_burst"), ("lconts_max", "list_containers"), ("acct_max", "acct_burst"),
              ("del_max", "delete_burst"), ("ow_max", "overwrite_burst"), ("copy_max", "copy_burst"),
              ("den_max", "denied"), ("req_max", "requests"), ("snapdel_max", "snapshot_deletes"),
-             ("thr_max", "throttled"))
+             ("thr_max", "throttled"), ("dc_max", "delete_containers"),
+             ("dconts_max", "container_delete_burst"), ("tier_max", "tier"),
+             ("copyu_max", "copy_unknown_burst"))
 ID_SAS_MAX = 32
 
 
@@ -1311,7 +1623,7 @@ def _new_identity() -> dict:
     return {"sessions": 0, "first": 0.0, "last": 0.0, "accounts": {}, "containers": {}, "ops": {}, "auth": {},
             "read_max": 0, "bytes_max": 0, "cont_max": 0, "list_max": 0, "lconts_max": 0, "acct_max": 0,
             "del_max": 0, "ow_max": 0, "copy_max": 0, "den_max": 0, "req_max": 0, "exe": 0, "acl": 0, "udk": 0,
-            "snapdel_max": 0, "thr_max": 0, "ips": {}, "nets": {}, "clients": {}, "hours": [0] * 24, "cov": {},
+            "snapdel_max": 0, "thr_max": 0, "dc_max": 0, "dconts_max": 0, "tier_max": 0, "copyu_max": 0, "ips": {}, "nets": {}, "clients": {}, "hours": [0] * 24, "cov": {},
             "cov_max": 0, "changes": {}, "sas": {}, "sas_max": 0}
 
 
@@ -1472,7 +1784,8 @@ class StStore:
                 for d in c["detail"]:
                     if d.startswith(("destinationAccount=", "sourceAccount=")):
                         _touch(self.peers, d.split("=", 1)[1], c["ts"], PEERS_MAX)
-            if c["kind"] not in ("account_write", "service_write", "container_write"):
+            vals = config_values(c)
+            if not vals:
                 continue
             cf = self.config.get(c["account"])
             if cf is None:
@@ -1480,13 +1793,13 @@ class StStore:
                     self._drop("config")
                     continue
                 cf = self.config[c["account"]] = {}
-            for d in c["detail"]:
-                if "=" in d:
-                    k, v = d.split("=", 1)
-                    if c["kind"] == "container_write":
-                        k = f"{c['container']}.{k}"
-                    if len(cf) < 200 or k in cf:
-                        cf[k] = v
+            # the newest value wins, whatever order the sessions are learnt in ("@ts": when each was set)
+            when = cf.setdefault("@ts", {})
+            for k, v in vals.items():
+                if (len(cf) < 200 or k in cf) and c["ts"] >= when.get(k, 0):
+                    cf[k] = v
+                    if len(when) < 200 or k in when:
+                        when[k] = c["ts"]
             if str(_detail_value(c["detail"], "allowBlobPublicAccess")).lower() == "true" and c["account"] in self.accounts:
                 self.accounts[c["account"]]["public"] = True
 
@@ -1551,10 +1864,99 @@ def _broad_rule(rule: str) -> bool:
     return False
 
 
+CONFIG_KINDS = ("account_write", "service_write", "container_write", "lifecycle", "diag_write", "diag_delete")
+LIFECYCLE_KEYS = ("delete_after_days", "delete_wide_days", "delete_prefix_days", "delete_snapshot_days",
+                  "tier_to_archive_rules", "policy")
+DIAG_KEYS = ("logs", "logs_off", "destination.workspace", "destination.eventhub", "destination.storage",
+             "destination.partner")
+STORAGE_LOGS = ("storageread", "storagewrite", "storagedelete")
+# Activity Log configuration signals that Config.st_iac_callers lowers to severity 1
+IAC_KINDS = ("st_public_access", "st_shared_key_enabled", "st_network_weakened", "st_replication", "st_static_website",
+             "st_protection_removed", "st_lifecycle_delete", "st_logging_disabled", "st_sftp_local_user",
+             "st_encryption_change")
+
+
+def config_values(c: dict) -> dict:
+    """{key: value} of the configuration a successful Activity Log change sets (StStore.config; link() keeps the
+    values before it as c["prev"]). Keys: the detail's field for an account or service write, "<container>.<field>"
+    for a container, "lifecycle.<field>" for the management policy (a field the policy no longer has is ""),
+    "diag:<setting>.<field>" for a diagnostic setting (a deleted one: logs "deleted")."""
+    k = c.get("kind")
+    if k not in CONFIG_KINDS:
+        return {}
+    d = c.get("detail") or ()
+    if k in ("diag_write", "diag_delete"):
+        pre = f"diag:{_detail_value(d, 'setting') or ''}."
+        if k == "diag_delete":
+            return {pre + "logs": "deleted"}
+        out = {pre + f: "" for f in DIAG_KEYS}
+    elif k == "lifecycle":
+        pre = "lifecycle."
+        out = {pre + f: "" for f in LIFECYCLE_KEYS}
+    else:
+        pre = f"{c.get('container')}." if k == "container_write" else ""
+        out = {}
+    for x in d:
+        if "=" not in x:
+            continue
+        f, v = x.split("=", 1)
+        if f in ("from", "setting"):
+            continue
+        out[pre + f] = v
+    return out
+
+
+def _from_response(c: dict) -> bool:
+    return "from=responseBody" in (c.get("detail") or ())
+
+
+def _transition(c: dict, key: str, weak) -> str:
+    """Whether change ``c`` set ``key`` (a config_values key) to a weaker value: "new" (it was something else
+    before), "unknown" (no earlier value known: the baseline and the run never saw this setting), "" (not weak,
+    not set, or the same value as before: a re-applied template)."""
+    v = config_values(c).get(key)
+    if v is None or v == "" or not weak(str(v).lower()):
+        return ""
+    prev = (c.get("prev") or {}).get(key)
+    if prev is None:
+        return "unknown"
+    return "" if str(prev).lower() == str(v).lower() else "new"
+
+
+def _days(v) -> float | None:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _matches(patterns, *names) -> bool:
+    for p in patterns or ():
+        p = str(p).lower()
+        for n in names:
+            if n and fnmatch.fnmatchcase(str(n).lower(), p):
+                return True
+    return False
+
+
 def _change_signals(agg, p, store: StStore, cfg: Config, hist: bool) -> list[tuple]:
+    """The Activity Log changes of a session. A configuration signal fires on a change to the weaker value (the
+    value before: link() from the baseline's StStore.config and the run's earlier changes), not on the value a
+    write carries: a template re-applied every day with the same values says nothing. A weak value whose earlier
+    value is unknown is at most severity 2 (1 when the record carries only the resource's state, its responseBody)."""
     out = []
     routine = p["changes"] if p else {}
     deletes = 0
+    removed = 0
+
+    def adj(sev: int, state: str, c: dict) -> int:
+        if state == "unknown":
+            return min(sev, 1 if _from_response(c) else 2)
+        return sev
+
+    def note(state: str) -> str:
+        return " (its earlier value is unknown)" if state == "unknown" else ""
+
     for c in agg.st["changes"]:
         k, d, acct = c["kind"], c["detail"], c["account"]
         where = acct or f"{c['scope']} {c['rg'] or c['sub']}"
@@ -1564,6 +1966,7 @@ def _change_signals(agg, p, store: StStore, cfg: Config, hist: bool) -> list[tup
                                 f"on {where}", ("ST-033",)))
             continue
         crit = is_critical(acct, c["container"], cfg.st_critical) if acct else False
+        public_ok = bool(acct) and _matches(getattr(cfg, "st_public_accounts", ()), acct)
         if k == "list_keys":
             sev = 1 if routine.get("list_keys") else 2
             out.append(_sig("structure", "st_list_keys", sev + crit, f"Listed the access keys of storage account {acct}"
@@ -1575,62 +1978,112 @@ def _change_signals(agg, p, store: StStore, cfg: Config, hist: bool) -> list[tup
             out.append(_sig("structure", "st_sas_issued", 1 if routine.get(k) else 2 if k == "sas_issued" else 1,
                             f"{CHANGE_KINDS[k].capitalize()} on {acct}", ("ST-031" if k == "sas_issued" else "ST-030",)))
         elif k == "account_write":
-            vals = {x.split("=", 1)[0]: x.split("=", 1)[1] for x in d if "=" in x}
-            if str(vals.get("allowBlobPublicAccess")).lower() == "true":
-                out.append(_sig("structure", "st_public_access", 3, f"Storage account {acct} opened to public blob access "
-                                "(allowBlobPublicAccess true)", ("ST-009",)))
-            if str(vals.get("allowSharedKeyAccess")).lower() == "true":
-                out.append(_sig("structure", "st_shared_key_enabled", 2,
-                                f"Shared Key authorization enabled on {acct} (account keys and SAS work again)", ("ST-011",)))
-            if str(vals.get("allowCrossTenantReplication")).lower() == "true":
-                out.append(_sig("structure", "st_replication", 3, f"Cross-tenant object replication allowed on {acct}",
-                                ("ST-017",)))
-            weak = []
-            if str(vals.get("publicNetworkAccess")).lower() == "enabled":
-                weak.append("public network access enabled")
-            if str(vals.get("networkAcls.defaultAction")).lower() == "allow":
-                weak.append("firewall default action Allow")
+            vals = config_values(c)
+            t = _transition(c, "allowBlobPublicAccess", lambda v: v == "true")
+            if t:
+                # high; critical once anonymous reads follow (link: st_public_then_read)
+                sev = 1 if public_ok else adj(2 + crit, t, c)
+                out.append(_sig("structure", "st_public_access", sev, f"Storage account {acct} opened to public blob "
+                                "access (allowBlobPublicAccess true)" + note(t)
+                                + (" (an account of st_public_accounts)" if public_ok else ""), ("ST-009",)))
+            t = _transition(c, "allowSharedKeyAccess", lambda v: v == "true")
+            if t:
+                out.append(_sig("structure", "st_shared_key_enabled", adj(2, t, c),
+                                f"Shared Key authorization enabled on {acct} (account keys and SAS work again)" + note(t),
+                                ("ST-011",)))
+            t = _transition(c, "allowCrossTenantReplication", lambda v: v == "true")
+            if t:
+                out.append(_sig("structure", "st_replication", adj(3, t, c),
+                                f"Cross-tenant object replication allowed on {acct}" + note(t), ("ST-017",)))
+            weak, states = [], []
+            for key, label, fn in (("publicNetworkAccess", "public network access enabled", lambda v: v == "enabled"),
+                                   ("networkAcls.defaultAction", "firewall default action Allow", lambda v: v == "allow"),
+                                   ("networkAcls.resourceAccessRules", "resource instance rule added", lambda v: True)):
+                t = _transition(c, key, fn)
+                if t:
+                    weak.append(label)
+                    states.append(t)
             rules = [r for r in str(vals.get("networkAcls.ipRules", "")).split(",") if r and _broad_rule(r)]
             if rules:
-                weak.append(f"broad IP rule {', '.join(rules[:2])}")
-            if vals.get("networkAcls.resourceAccessRules"):
-                weak.append("resource instance rule added")
+                prev = (c.get("prev") or {}).get("networkAcls.ipRules")
+                old = set(str(prev or "").split(","))
+                added = [r for r in rules if r not in old]
+                if added:
+                    weak.append(f"broad IP rule {', '.join(added[:2])}")
+                    states.append("unknown" if prev is None else "new")
             if weak:
-                out.append(_sig("structure", "st_network_weakened", 2, f"Network controls of {acct} weakened: "
-                                f"{'; '.join(weak)}", ("ST-026",)))
-            if str(vals.get("isSftpEnabled")).lower() == "true" or str(vals.get("isLocalUserEnabled")).lower() == "true":
-                out.append(_sig("structure", "st_sftp_local_user", 2, f"SFTP / local users enabled on {acct}", ("ST-032",)))
-            if vals.get("encryption.keySource", "").lower() == "microsoft.keyvault" or vals.get("encryption.keyVaultUri"):
-                out.append(_sig("structure", "st_encryption_change", 3,
+                t = "new" if "new" in states else "unknown"
+                out.append(_sig("structure", "st_network_weakened", adj(2, t, c), f"Network controls of {acct} weakened: "
+                                f"{'; '.join(weak)}" + note(t), ("ST-026",)))
+            t = _transition(c, "isSftpEnabled", lambda v: v == "true") or \
+                _transition(c, "isLocalUserEnabled", lambda v: v == "true")
+            if t:
+                out.append(_sig("structure", "st_sftp_local_user", adj(2, t, c), f"SFTP / local users enabled on {acct}"
+                                + note(t), ("ST-032",)))
+            t = _transition(c, "encryption.keySource", lambda v: v == "microsoft.keyvault") or \
+                _transition(c, "encryption.keyVaultUri", lambda v: True)
+            if t:
+                out.append(_sig("structure", "st_encryption_change", adj(3, t, c),
                                 f"Encryption of {acct} moved to a customer-managed key "
-                                f"({vals.get('encryption.keyVaultUri', 'Key Vault')})", ("ST-022",)))
-            if str(vals.get("minimumTlsVersion", "")).upper() in ("TLS1_0", "TLS1_1") or \
-                    str(vals.get("supportsHttpsTrafficOnly")).lower() == "false":
+                                f"({vals.get('encryption.keyVaultUri', 'Key Vault')})" + note(t), ("ST-022",)))
+            t = _transition(c, "minimumTlsVersion", lambda v: v in ("tls1_0", "tls1_1")) or \
+                _transition(c, "supportsHttpsTrafficOnly", lambda v: v == "false")
+            if t:
                 out.append(_sig("structure", "st_network_weakened", 1, f"Transport security of {acct} lowered", ("ST-026",)))
         elif k == "service_write":
-            off = [x.split("=", 1)[0] for x in d if x.endswith("=False") or x.endswith("=false")]
-            prot = [x for x in off if x.split(".")[0] in ("deleteRetentionPolicy", "containerDeleteRetentionPolicy",
-                                                           "shareDeleteRetentionPolicy", "isVersioningEnabled",
-                                                           "changeFeed", "restorePolicy")]
+            prot, unk = [], False
+            for key in config_values(c):
+                if key.split(".")[0] in RECOVERY_FIELDS:
+                    t = _transition(c, key, lambda v: v == "false")
+                    if t:
+                        prot.append(key)
+                        unk = unk or t == "unknown"
             if prot:
-                out.append(_sig("structure", "st_protection_removed", 3,
-                                f"Data protection removed on {acct}: {', '.join(prot)} turned off", ("ST-020",)))
-            if str(_detail_value(d, "staticWebsite.enabled")).lower() == "true":
-                out.append(_sig("structure", "st_static_website", 2, f"Static website enabled on {acct}", ("ST-025",)))
+                removed += 1
+                out.append(_sig("structure", "st_protection_removed", adj(2, "unknown" if unk else "new", c),
+                                f"Data protection removed on {acct}: {', '.join(prot)} turned off" + note(
+                                    "unknown" if unk else ""), ("ST-020",)))
+            t = _transition(c, "staticWebsite.enabled", lambda v: v == "true")
+            if t:
+                out.append(_sig("structure", "st_static_website", 1 if public_ok else adj(2, t, c),
+                                f"Static website enabled on {acct}" + note(t), ("ST-025",)))
         elif k in ("immutability_removed", "legal_hold_cleared", "lock_removed"):
-            out.append(_sig("structure", "st_protection_removed", 3, f"{CHANGE_KINDS[k].capitalize()} on {where}",
+            removed += 1
+            out.append(_sig("structure", "st_protection_removed", 2, f"{CHANGE_KINDS[k].capitalize()} on {where}",
                             ("ST-020",)))
         elif k == "container_write":
-            pa = str(_detail_value(d, "publicAccess") or "").lower()
-            if pa in ("blob", "container"):
-                out.append(_sig("structure", "st_public_access", 2 + crit,
-                                f"Container {acct}/{c['container']} made public ({pa})", ("ST-010",)))
+            t = _transition(c, f"{c['container']}.publicAccess", lambda v: v in ("blob", "container"))
+            if t:
+                pa = str(_detail_value(d, "publicAccess") or "").lower()
+                out.append(_sig("structure", "st_public_access", 1 if public_ok else adj(2 + crit, t, c),
+                                f"Container {acct}/{c['container']} made public ({pa})" + note(t), ("ST-010",)))
         elif k == "lifecycle":
-            days = _detail_value(d, "delete_after_days")
-            if days is not None and float(days) <= 1:
-                out.append(_sig("structure", "st_lifecycle_delete", 3,
-                                f"Lifecycle rule on {acct} deletes data after {days} day(s)", ("ST-021",)))
-            elif _detail_value(d, "tier_to_archive_rules"):
+            vals = config_values(c)
+            prev = c.get("prev") or {}
+            pol = vals.get("lifecycle.policy", "")
+            same = prev.get("lifecycle.policy") is not None and prev.get("lifecycle.policy") == pol and \
+                prev.get("lifecycle.delete_after_days") == vals.get("lifecycle.delete_after_days")
+            wide = _days(vals.get("lifecycle.delete_wide_days"))
+            scoped = _days(vals.get("lifecycle.delete_prefix_days"))
+            snap = _days(vals.get("lifecycle.delete_snapshot_days"))
+            if same:
+                pass   # the same policy written again
+            elif wide is not None and wide <= 1:
+                out.append(_sig("structure", "st_lifecycle_delete", 3, f"Lifecycle rule on {acct} deletes every blob "
+                                f"after {wide:g} day(s)", ("ST-021",)))
+            elif wide is not None or scoped is not None or snap is not None:
+                least = min(x for x in (wide, scoped, snap) if x is not None)
+                what = ("every blob" if wide is not None else "blobs under some prefixes" if scoped is not None
+                        else "snapshots / versions")
+                new_caller = not routine.get("lifecycle")
+                # a caller that never wrote a lifecycle policy: high whatever the days (the catalogue); an
+                # account-wide delete rule: high; prefix and snapshot rules of the usual caller: medium
+                sev = 2 if new_caller or wide is not None else 1
+                out.append(_sig("structure", "st_lifecycle_delete", sev,
+                                f"Lifecycle rule on {acct} deletes {what} after {least:g} day(s)"
+                                + (" (first lifecycle policy written by this caller)" if new_caller else ""),
+                                ("ST-021",)))
+            elif vals.get("lifecycle.tier_to_archive_rules"):
                 out.append(_sig("structure", "st_lifecycle_delete", 1, f"Lifecycle rule on {acct} moves data to Archive",
                                 ("ST-021",)))
         elif k == "replication":
@@ -1643,14 +2096,13 @@ def _change_signals(agg, p, store: StStore, cfg: Config, hist: bool) -> list[tup
         elif k == "local_user":
             out.append(_sig("structure", "st_sftp_local_user", 2,
                             f"SFTP local user {_detail_value(d, 'user') or ''} created or changed on {acct}", ("ST-032",)))
-        elif k in ("diag_delete", "diag_write"):
-            logs = _detail_value(d, "logs")
-            off = k == "diag_delete" or (logs is not None and (logs == "none" or not any(
-                x in logs.lower() for x in ("storageread", "storagewrite", "storagedelete", "audit", "alllogs"))))
-            if off:
-                out.append(_sig("structure", "st_logging_disabled", 3,
-                                f"Storage logging turned off on {where}: {CHANGE_KINDS[k]}"
-                                f" ({_detail_value(d, 'setting') or ''})", ("ST-027",)))
+        elif k == "diag_delete":
+            out.append(_sig("structure", "st_logging_disabled", 3, f"Storage logging turned off on {where}: "
+                            f"{CHANGE_KINDS[k]} ({_detail_value(d, 'setting') or ''})", ("ST-027",)))
+        elif k == "diag_write":
+            sig = _logging_signal(c, where)
+            if sig is not None:
+                out.append(sig)
         elif k == "defender_settings":
             out.append(_sig("structure", "st_logging_disabled", 2, f"Defender for Storage settings changed on {where}",
                             ("ST-027",)))
@@ -1674,7 +2126,55 @@ def _change_signals(agg, p, store: StStore, cfg: Config, hist: bool) -> list[tup
                             ("ST-018",)))
     if deletes >= 2:
         out = [x if x[1] != "st_account_deleted" else (x[0], x[1], 3, *x[3:]) for x in out]
+    if removed >= 2:
+        # two recovery controls removed: critical (one is high; a deletion or overwrite after it, signals())
+        out = [x if x[1] != "st_protection_removed" else (x[0], x[1], 3, *x[3:]) for x in out]
+    if _matches(getattr(cfg, "st_iac_callers", ()), agg.entity, agg.display):
+        out = [x if x[1] not in IAC_KINDS else (x[0], x[1], 1, x[3] + " (a caller of st_iac_callers)", *x[4:])
+               for x in out]
     return out
+
+
+RECOVERY_FIELDS = ("deleteRetentionPolicy", "containerDeleteRetentionPolicy", "shareDeleteRetentionPolicy",
+                   "isVersioningEnabled", "changeFeed", "restorePolicy")
+
+
+def _log_set(v: str | None) -> set[str] | None:
+    """The storage categories a diagnostic setting's "logs" value exports ("audit" and "allLogs", the category
+    groups, include all three); None when unknown."""
+    if v is None:
+        return None
+    xs = {x.strip().lower() for x in str(v).split(",")}
+    if xs & {"alllogs", "audit"}:
+        return set(STORAGE_LOGS)
+    return xs & set(STORAGE_LOGS)
+
+
+def _logging_signal(c: dict, where: str):
+    """ST-027 for a diagnostic setting written: a storage category it stops exporting (StorageRead: critical, it
+    hides a bulk download; StorageWrite / StorageDelete: high), or its destination changed. Compared with the
+    setting's earlier value (link()); a setting never seen before is judged on what it leaves out."""
+    vals = config_values(c)
+    setting = _detail_value(c["detail"], "setting") or ""
+    pre = f"diag:{setting}."
+    prev = c.get("prev") or {}
+    now = _log_set(vals.get(pre + "logs")) or set()
+    before = prev.get(pre + "logs")
+    had = set(STORAGE_LOGS) if before is None or before == "deleted" else (_log_set(before) or set())
+    lost = sorted(had - now)
+    if lost:
+        sev = 3 if "storageread" in lost or not now else 2
+        names = {"storageread": "StorageRead", "storagewrite": "StorageWrite", "storagedelete": "StorageDelete"}
+        return _sig("structure", "st_logging_disabled", sev,
+                    f"Storage logging turned off on {where}: diagnostic setting {setting or '?'} no longer exports "
+                    f"{', '.join(names[x] for x in lost)}" + (" (its earlier value is unknown)" if before is None else ""),
+                    ("ST-027",))
+    moved = [f.split(".", 1)[1] for f in DIAG_KEYS[2:] if prev.get(pre + f) and prev.get(pre + f) != vals.get(pre + f)]
+    if moved:
+        return _sig("structure", "st_logging_disabled", 2,
+                    f"Storage logs of {where} sent elsewhere: diagnostic setting {setting or '?'} changed its "
+                    f"{', '.join(moved)} destination", ("ST-027",))
+    return None
 
 
 def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[str]]:
@@ -1695,6 +2195,10 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
     unknown_principal = not known and prof is None and profiles.established(agg.start, cfg.warmup_days) \
         and store.first is not None and agg.start - store.first >= warm
     lf = 2 if learning and not unknown_principal else 1
+    # without Storage history every caller is "learning": novelty is suppressed, but the catalogue's critical
+    # pace rows (bulk read, mass deletion, overwrite in place) keep their starting thresholds (severity capped
+    # at 2 below, rel_cap), so an old baseline does not double them
+    lfp = 1 if not hist else lf
     if not hist:
         notes.append(NO_HISTORY_NOTE)
     rel_cap = 3 if hist else 2
@@ -1741,14 +2245,14 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
     # ---- pace: bulk read, discovery, cross-account, deletes, overwrites, copies, flooding
     rb, bb, cb = st["read_burst"], st["bytes_burst"], st["cont_burst"]
     f = cfg.st_bulk_factor
-    big = ((rb >= cfg.st_bulk_objects * lf and rb > f * usual("read_max")) or
-           (bb >= cfg.st_bulk_bytes * lf and bb > f * usual("bytes_max")) or
-           (cb >= cfg.st_bulk_containers * lf and cb > f * usual("cont_max") and rb >= cfg.st_bulk_new_objects * lf))
+    big = ((rb >= cfg.st_bulk_objects * lfp and rb > f * usual("read_max")) or
+           (bb >= cfg.st_bulk_bytes * lfp and bb > f * usual("bytes_max")) or
+           (cb >= cfg.st_bulk_containers * lfp and cb > f * usual("cont_max") and rb >= cfg.st_bulk_new_objects * lfp))
     small = not big and first_seen and hist and (not learning or unknown_principal or fam is not None) and \
         (rb >= cfg.st_bulk_new_objects * lf or bb >= cfg.st_bulk_new_bytes * lf) and rb > f * usual("read_max")
     if big or small:
         out.append(_sig("pace", "st_bulk_read", (rel_cap if big else 2),
-                        f"Storage bulk read: {rb} distinct objects, {_human(bb)} returned, {cb} containers within "
+                        f"Storage bulk read: {rb} distinct objects, {_human(bb)} returned, {_n(cb, 'container')} within "
                         f"{cfg.st_bulk_window / 60:.0f} min" + (f" (this caller's most was {usual('read_max')} objects, "
                                                                  f"{_human(usual('bytes_max'))})" if p else
                                                                  f" (its client family's most was {usual('read_max')} "
@@ -1773,19 +2277,37 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
                         f"Storage reads across {ab} accounts within {cfg.st_cross_window / 60:.0f} min "
                         f"({', '.join(accts[:4])})" + rel_note, ("ST-012",)))
     db, dc = st["delete_burst"], st["delete_containers"]
-    if (db >= cfg.st_delete_min * lf and db > f * usual("del_max")) or \
-            (dc >= cfg.st_delete_containers * lf and dc > f * usual("del_max") and dc > 1):
-        out.append(_sig("pace", "st_delete_burst", rel_cap, f"Storage mass deletion: {db} objects from {dc} containers "
-                        f"within {cfg.st_delete_window / 60:.0f} min" + (f" (this caller's most was {usual('del_max')})"
-                                                                         if p else "") + rel_note, ("ST-018",)))
+    cd = st.get("container_delete_burst", 0)
+    cdel = st.get("container_deletes") or []
+    if (db >= cfg.st_delete_min * lfp and db > f * usual("del_max")) or \
+            (dc >= cfg.st_delete_containers * lfp and dc > 2 * usual("dc_max") and db > usual("del_max")):
+        out.append(_sig("pace", "st_delete_burst", rel_cap, f"Storage mass deletion: {db} objects from "
+                        f"{_n(dc, 'container')} within {cfg.st_delete_window / 60:.0f} min"
+                        + (f" (this caller's most was {usual('del_max')} objects from {usual('dc_max')})" if p else "")
+                        + rel_note, ("ST-018",)))
+    elif cd and cd > usual("dconts_max"):
+        # whole containers / shares / file systems deleted (one call each, thousands of blobs): two or more are
+        # high, as many as st_delete_containers critical; one critical container (Config.st_critical) high
+        crit_c = [x for x in cdel if is_critical(*x.split("/", 1), cfg.st_critical)]
+        sev = rel_cap if cd >= cfg.st_delete_containers * lfp else 2 if cd >= 2 or crit_c else 0
+        if sev:
+            out.append(_sig("pace", "st_delete_burst", sev, f"Storage containers deleted: {_n(cd, 'container')} within "
+                            f"{cfg.st_delete_window / 60:.0f} min ({', '.join((crit_c or cdel)[:3])})"
+                            + (f" (this caller's most was {usual('dconts_max')})" if p else "") + rel_note, ("ST-018",)))
     if st["snapshot_deletes"] >= 10 and st["snapshot_deletes"] > f * usual("snapdel_max"):
         out.append(_sig("pace", "st_snapshot_delete", 2, f"{st['snapshot_deletes']} snapshots or versions deleted",
                         ("ST-018", "ST-020")))
     ow = st["overwrite_burst"]
-    if ow >= cfg.st_overwrite_min * lf and ow > f * usual("ow_max"):
-        out.append(_sig("pace", "st_overwrite_burst", rel_cap, f"Storage overwrite in place: {ow} objects read then "
-                        f"rewritten within {cfg.st_overwrite_window / 60:.0f} min (encryption in place?)" + rel_note,
-                        ("ST-023",)))
+    if ow >= cfg.st_overwrite_min * lfp and ow > f * usual("ow_max"):
+        rn = st.get("rename_burst", 0)
+        how = (f"{ow} objects read, written again under new names and deleted" if rn > st.get("rewrite_burst", ow)
+               else f"{ow} objects read then rewritten")
+        out.append(_sig("pace", "st_overwrite_burst", rel_cap, f"Storage overwrite in place: {how} within "
+                        f"{cfg.st_overwrite_window / 60:.0f} min (encryption in place?)" + rel_note, ("ST-023",)))
+    tr = st.get("tier", 0)
+    if tr >= cfg.st_tier_min * lfp and tr > f * usual("tier_max"):
+        out.append(_sig("pace", "st_overwrite_burst", 2, f"Storage access tier changed on {tr} objects (SetBlobTier: "
+                        "moved to Archive, the data is unreadable for hours)" + rel_note, ("ST-023",)))
     ext = {k.split(":", 1)[1]: n for k, n in st["copies"].items() if k.startswith("out:")
            and k.split(":", 1)[1] not in store.accounts and k.split(":", 1)[1] not in store.peers}
     if ext:
@@ -1794,6 +2316,14 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
         out.append(_sig("pace", "st_copy_external", sev if hist else min(sev, 2),
                         f"Server-side copy of {n} objects to {', '.join(sorted(ext)[:3])} (an account the baseline never "
                         "saw)", ("ST-016",)))
+    else:
+        # copies out of the account whose destination the record does not name (CopyBlobSource without
+        # destinationUri: its Event Hub name is unconfirmed): a burst is high, never critical
+        cu = st.get("copy_unknown_burst", 0)
+        if cu >= cfg.st_copy_min * lfp and cu > f * usual("copyu_max"):
+            out.append(_sig("pace", "st_copy_external", 2, f"Server-side copy of {cu} objects out of "
+                            f"{', '.join(accts[:2])} within {cfg.st_copy_window / 60:.0f} min to a destination the log "
+                            "does not name", ("ST-016",)))
     if st["denied_then_success"] >= cfg.st_denied_min:
         out.append(_sig("structure", "st_denied_then_success", 2,
                         f"{st['denied_then_success']} refused storage requests, then success within "
@@ -1837,10 +2367,12 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
             sev = 2 if a0 in ("accountkey", "sas", "delegationsas", "localuser") else 1
             if big or small or st["copy_n"]:
                 sev += 1
+            # ST-006 for a SAS (first use from a public address); ST-002 needs the listKeys before it (link:
+            # st_key_listed_then_used), so a key from a new network is ST-034 only
             out.append(_sig("novelty", "st_cred_new_network", sev,
-                            f"Storage {a0 or 'access'} from a network new for this "
+                            f"Storage {AUTH_LABELS.get(a0, a0) or 'access'} from a network new for this "
                             f"{'credential' if agg.kind == 'cred' else 'caller'}: {', '.join(fresh[:3])}",
-                            ("ST-034", "ST-006" if a0 == "sas" else "ST-002" if a0 == "accountkey" else "ST-034")))
+                            ("ST-034", "ST-006") if a0 in ("sas", "delegationsas") else ("ST-034",)))
         if known and agg.kind == "cred" and p.get("sas") and p.get("sas_max", 0) <= 1 and st.get("sas"):
             # a credential that always used one SAS presents another (a new SAS minted with the same key)
             news = [x for x in st["sas"] if x not in p["sas"]]
@@ -1863,9 +2395,10 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
     a0 = next(iter(st["auth"]), "")
     if agg.kind == "cred" and a0 == "accountkey" and st["ip_count"] >= cfg.st_spread_ips:
         out.append(_sig("pace", "st_cred_spread", 3, f"One account key used from {st['ip_count']} addresses", ("ST-004",)))
-    if agg.kind == "cred" and a0 in ("sas", "delegationsas") and len(st["networks"]) >= cfg.st_sas_networks and \
-            len(st["networks"]) > len((p or {}).get("nets", {})):
-        out.append(_sig("pace", "st_cred_spread", 2, f"One SAS used from {len(st['networks'])} networks", ("ST-005",)))
+    pub = public_networks(st["networks"])
+    if agg.kind == "cred" and a0 in ("sas", "delegationsas") and len(pub) >= cfg.st_sas_networks and \
+            len(pub) > len((p or {}).get("nets", {})):
+        out.append(_sig("pace", "st_cred_spread", 2, f"One SAS used from {len(pub)} networks", ("ST-005",)))
     # ---- data-plane configuration, executable uploads, static website, delegation keys
     if st["acl_writes"] and not usual("acl"):
         out.append(_sig("structure", "st_public_access", 1 if known else 2,
@@ -1886,6 +2419,12 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
     out.extend(_change_signals(agg, p, store, cfg, hist))
     for x in st.get("linked") or ():
         out.append(_sig("structure", x["kind"], x["severity"] if hist else min(x["severity"], 2), x["text"], x["refs"]))
+    # data protection removed and then data destroyed (ST-020 then ST-018 / ST-019 / ST-023): critical
+    if any(s[1] == "st_protection_removed" for s in out) and \
+            any(s[1] in ("st_delete_burst", "st_account_deleted", "st_snapshot_delete", "st_overwrite_burst")
+                and s[2] >= 2 for s in out):
+        out = [s if s[1] != "st_protection_removed" else (s[0], s[1], rel_cap, s[3] + "; data deleted or overwritten "
+                                                          "in the same session", *s[4:]) for s in out]
     # one signal per kind (the strongest)
     best: dict[str, tuple] = {}
     for s in out:

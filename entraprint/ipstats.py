@@ -378,12 +378,13 @@ def build(report: dict, ctx) -> dict:
             no_ip += 1
         elif not target or k == target:
             by_ip[k].append(x)
+    anomalies = {a["session_id"]: a for a in report.get("anomalies", [])}
     if not by_ip:
+        st_only = _st_block(ctx, anomalies, target, [], by_ip)
         return {"version": IPS_VERSION, "available": False, "mode": ctx.mode, "target": target or None,
                 "reason": "no sign-in records with an IP address in this run" if not ctx.signins else
-                "no sign-in from the target IP"}
+                "no sign-in from the target IP", **({"storage": st_only} if st_only else {})}
 
-    anomalies = {a["session_id"]: a for a in report.get("anomalies", [])}
     state = ctx.state
     seen = Seen(state)
     profiles = getattr(state, "profiles", None)
@@ -534,32 +535,7 @@ def build(report: dict, ctx) -> dict:
         }
 
     # ---- Azure Storage requests per IP (the rows' IPs, and the IPs with no sign-in)
-    st_drops: dict[str, int] = {}
-    sti = st_ip_rows(ctx, anomalies, target, st_drops)
-    st_block = None
-    if sti:
-        kept_ips = {r["ip"] for r in kept}
-        for r in kept:
-            e = sti.get(r["ip"])
-            if e is not None:
-                r["storage"] = e
-        only = sorted(({**e, "sign_ins": ip in by_ip} for ip, e in sti.items() if ip not in kept_ips),
-                      key=lambda e: (-e["malicious_bytes_out"], -VERDICT_RANK.get(e["worst_verdict"] or "", 0),
-                                     -(e["denied"] + e["anonymous_failed"]), -e["requests"], e["ip"]))
-        vals = list(sti.values())
-        st_block = {
-            "ips": len(sti), "rows_with_storage": sum(1 for r in kept if "storage" in r),
-            "st_only": only[:ST_ONLY_MAX], "st_only_total": len(only), "st_only_more": max(0, len(only) - ST_ONLY_MAX),
-            "totals": {k: sum(e[k] for e in vals) for k in ("requests", "ok", "denied", "throttled", "anonymous",
-                                                            "anonymous_failed", "bytes_out", "bytes_in",
-                                                            "malicious_reads", "malicious_bytes_out")},
-            "ips_with_malicious_reads": sum(1 for e in vals if e["malicious_reads"]),
-            "ips_anonymous": sum(1 for e in vals if e["anonymous"]),
-            "estimated_ips": sum(1 for e in vals if e["estimated"]),
-            "totals_complete": not st_drops.get("bucket_requests"),
-            "source": "buckets" if getattr(ctx, "st", None) is not None else "sessions",
-            "dropped": {k: n for k, n in sorted(st_drops.items()) if n},
-        }
+    st_block = _st_block(ctx, anomalies, target, kept, by_ip)
 
     # ---- the time lapses, within the points cap, in row order
     points, with_tl, omitted = 0, 0, 0
@@ -699,6 +675,40 @@ def kv_ip_rows(ctx, anomalies: dict, target: str = "", drops: dict | None = None
                      f"secret read as exposed and rotate it") if e["mal"] else None,
         }
     return rows
+
+
+def _st_block(ctx, anomalies: dict, target: str, kept: list, by_ip) -> dict | None:
+    """The block's "storage" part: Azure Storage requests per IP, on the rows' IPs (r["storage"]) and for the IPs
+    with no row (st_only). Also for a run with no sign-in IP at all (a Storage-only index or window): those callers
+    are what the tab then shows."""
+    st_drops: dict[str, int] = {}
+    sti = st_ip_rows(ctx, anomalies, target, st_drops)
+    st_block = None
+    if sti:
+        kept_ips = {r["ip"] for r in kept}
+        for r in kept:
+            e = sti.get(r["ip"])
+            if e is not None:
+                r["storage"] = e
+        only = sorted(({**e, "sign_ins": ip in by_ip} for ip, e in sti.items() if ip not in kept_ips),
+                      key=lambda e: (-e["malicious_bytes_out"], -VERDICT_RANK.get(e["worst_verdict"] or "", 0),
+                                     -(e["denied"] + e["anonymous_failed"]), -e["requests"], e["ip"]))
+        vals = list(sti.values())
+        st_block = {
+            "ips": len(sti), "rows_with_storage": sum(1 for r in kept if "storage" in r),
+            "st_only": only[:ST_ONLY_MAX], "st_only_total": len(only), "st_only_more": max(0, len(only) - ST_ONLY_MAX),
+            "totals": {k: sum(e[k] for e in vals) for k in ("requests", "ok", "denied", "throttled", "anonymous",
+                                                            "anonymous_failed", "bytes_out", "bytes_in",
+                                                            "malicious_reads", "malicious_bytes_out")},
+            "ips_with_malicious_reads": sum(1 for e in vals if e["malicious_reads"]),
+            "ips_anonymous": sum(1 for e in vals if e["anonymous"]),
+            "estimated_ips": sum(1 for e in vals if e["estimated"]),
+            "totals_complete": not st_drops.get("bucket_requests"),
+            "source": "buckets" if getattr(ctx, "st", None) is not None else "sessions",
+            "dropped": {k: n for k, n in sorted(st_drops.items()) if n},
+        }
+
+    return st_block
 
 
 def st_ip_rows(ctx, anomalies: dict, target: str = "", drops: dict | None = None) -> dict[str, dict]:

@@ -339,7 +339,7 @@ ST_SIGNAL_TECH = {"st_cross_account": "T1619 Cloud Storage Object Discovery",
                   "st_key_listed_then_used": "T1552 Unsecured Credentials",
                   "st_sas_issued": "T1098.001 Account Manipulation: Additional Cloud Credentials",
                   "st_sftp_local_user": "T1098.001 Account Manipulation: Additional Cloud Credentials",
-                  "st_cred_new_network": "T1550.001 Use Alternate Authentication Material: Application Access Token",
+                  "st_cred_new_network": "T1550 Use Alternate Authentication Material",
                   "st_static_website": _ST_COLLECT, "st_replication": _ST_EXFIL,
                   "st_coverage_growth": _ST_COLLECT, "st_public_access": "T1098 Account Manipulation"}
 # credential entities a change hands out: (change kind, credential types it gives)

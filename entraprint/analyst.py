@@ -197,22 +197,22 @@ _TECHNIQUES = {
     "st_new_account": "T1530 Data from Cloud Storage",
     "st_new_container": "T1530 Data from Cloud Storage",
     "st_coverage_growth": "T1530 Data from Cloud Storage",
-    "st_cred_new_network": "T1550.001 Use Alternate Authentication Material: Application Access Token",
-    "st_cred_spread": "T1550.001 Use Alternate Authentication Material: Application Access Token",
-    "st_new_sas": "T1550.001 Use Alternate Authentication Material: Application Access Token",
-    "st_new_client": "T1530 Data from Cloud Storage",
+    "st_cred_new_network": "T1078.004 Valid Accounts: Cloud Accounts",
+    "st_cred_spread": "T1078.004 Valid Accounts: Cloud Accounts",
+    "st_new_sas": "T1078.004 Valid Accounts: Cloud Accounts",
+    "st_new_client": "T1567 Exfiltration Over Web Service",
     "st_anonymous": "T1530 Data from Cloud Storage",
     "st_blob_hunting": "T1619 Cloud Storage Object Discovery",
     "st_public_then_read": "T1530 Data from Cloud Storage",
     "st_list_keys": "T1552 Unsecured Credentials",
     "st_key_listed_then_used": "T1078.004 Valid Accounts: Cloud Accounts",
-    "st_regenerate_key": "T1098.001 Account Manipulation: Additional Cloud Credentials",
-    "st_sas_issued": "T1098.001 Account Manipulation: Additional Cloud Credentials",
-    "st_public_access": "T1098 Account Manipulation",
-    "st_shared_key_enabled": "T1556 Modify Authentication Process",
+    "st_regenerate_key": "T1098 Account Manipulation",
+    "st_sas_issued": "T1528 Steal Application Access Token",
+    "st_public_access": "T1562 Impair Defenses",
+    "st_shared_key_enabled": "T1562 Impair Defenses",
     "st_network_weakened": "T1562.007 Impair Defenses: Disable or Modify Cloud Firewall",
     "st_protection_removed": "T1490 Inhibit System Recovery",
-    "st_lifecycle_delete": "T1485 Data Destruction",
+    "st_lifecycle_delete": "T1485.001 Data Destruction: Lifecycle-Triggered Deletion",
     "st_replication": "T1537 Transfer Data to Cloud Account",
     "st_sftp_local_user": "T1136.003 Create Account: Cloud Account",
     "st_logging_disabled": "T1562.008 Impair Defenses: Disable or Modify Cloud Logs",
@@ -229,13 +229,15 @@ _TECHNIQUES = {
     "st_static_website": "T1583.006 Acquire Infrastructure: Web Services",
     "st_executable_upload": "T1105 Ingress Tool Transfer",
     "st_flood": "T1499.003 Endpoint Denial of Service: Application Exhaustion Flood",
-    "st_failover": "T1485 Data Destruction",
+    "st_failover": "T1530 Data from Cloud Storage",
 }
-# a second technique for some signals (the same as the Splunk search of their catalogue row, spl_kv.py)
+# a second technique for some signals (the same as the Splunk search of their catalogue row, spl_kv.py /
+# spl_st.py; tests/test_storage.py checks every Storage signal's techniques against its rows)
 _TECHNIQUES_MORE = {"kv_purge": ("T1490 Inhibit System Recovery",),
-                    "st_cred_new_network": ("T1530 Data from Cloud Storage",),
-                    "st_overwrite_burst": ("T1485 Data Destruction",),
-                    "st_delete_burst": ("T1490 Inhibit System Recovery",)}
+                    "st_cred_new_network": ("T1550 Use Alternate Authentication Material",),
+                    "st_overwrite_burst": ("T1565.001 Data Manipulation: Stored Data Manipulation",),
+                    "st_public_access": ("T1530 Data from Cloud Storage",),
+                    "st_regenerate_key": ("T1531 Account Access Removal",)}
 _CODE_SIGNING = "T1553.002 Subvert Trust Controls: Code Signing"
 
 

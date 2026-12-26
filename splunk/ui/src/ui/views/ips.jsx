@@ -54,7 +54,11 @@ export function ThreatIpsView() {
 
   if (!run) return <Empty title="No detection run yet">Analyse recent sign-ins on <button class="fp-link" type="button" onClick={() => setTab("data")}>Data &amp; baseline</button>.</Empty>;
   if (!block) return <Empty title="This run has no Threat IPs">It was made before the Threat IPs step existed: analyse again on Data &amp; baseline.</Empty>;
-  if (!block.available) return <Empty title="No client IPs in this run">{block.reason}</Empty>;
+  // a Storage-only run (no sign-in IP): the Storage callers are still listed (ipstats.py builds "storage" anyway)
+  if (!block.available) return <>
+    <Empty title="No client IPs in this run">{block.reason}{block.storage?.st_only?.length ? ": the Azure Storage callers of the run are listed below." : ""}</Empty>
+    {block.storage && <div data-testid="ips-st-only-run"><StOnlyCard st={block.storage} /></div>}
+  </>;
 
   const t = block.totals;
   const cmp = block.compare;
@@ -276,7 +280,7 @@ function StOnlyCard({ st }) {
         <tbody>{shown.map((e) => (
           <tr key={e.ip}>
             <td><span class="fp-mono">{e.ip}</span>{e.flag && <div class="fp-warntext" title={e.flag}><b>{fmtNum(e.malicious_reads)} read{e.malicious_reads === 1 ? "" : "s"} in likely-malicious sessions</b></div>}</td>
-            <td class="num">{fmtNum(e.requests)}{e.estimated ? <span class="fp-muted" title="shared out from the callers' 5-minute buckets"> ~</span> : ""}</td>
+            <td class="num">{fmtNum(e.requests)}{e.estimated ? <span class="fp-muted" title="shared out from the callers' buckets (5 minutes, wider for the busiest callers)"> ~</span> : ""}</td>
             <td class="num">{fmtNum(e.ok)}</td>
             <td class="num">{fmtNum((e.denied || 0) + (e.anonymous_failed || 0))}</td>
             <td class="num">{fmtNum(e.anonymous)}</td>

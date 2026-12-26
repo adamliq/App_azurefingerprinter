@@ -445,7 +445,9 @@ SIGNAL_IDS: dict[str, tuple[str, ...]] = {
 
 
 def signal_ids(kind: str, kind_of_identity: str, refs=()) -> tuple[str, ...]:
-    ids = list(refs) + list(SIGNAL_IDS.get(kind, ()))
+    # an Azure Storage signal names its own rows (storage.signals picks them by credential and change):
+    # ST_SIGNAL_IDS lists every row a kind can cover, which is not what this one covers
+    ids = list(refs) + ([] if kind.startswith("st_") and refs else list(SIGNAL_IDS.get(kind, ())))
     if kind_of_identity == "sp":
         ids = [i for i in ids if not i.startswith("SIN-")]
     else:
@@ -942,12 +944,14 @@ ST_TITLES: dict[str, tuple[str, str]] = {
 ST_COVERAGE: dict[str, tuple[str, str]] = {
     "ST-001": ("yes", "`st_list_keys` (severity 2 for a caller that never listed keys, 1 when routine; a Start-only "
                       "record counts)"),
-    "ST-002": ("yes", "`st_key_listed_then_used`: listKeys by one caller, then the account key (`AccountKey`) from an "
-                      "address new for that key within `st_listkeys_window`, on both sessions; `st_cred_new_network`"),
+    "ST-002": ("yes", "`st_key_listed_then_used`: listKeys by one caller, then the account key (`AccountKey`) or a "
+                      "service / account SAS signed with an account key from an address new for that credential and "
+                      "not the lister's own, within `st_listkeys_window`, on both sessions"),
     "ST-003": ("yes", "`st_regenerate_key` (severity 2 for a caller that never regenerated a key)"),
-    "ST-004": ("partial", "`st_cred_spread`: one key from `st_spread_ips` addresses in a session; countries are not "
-                          "in storage logs (networks by /24)"),
-    "ST-005": ("partial", "`st_cred_spread`: one SAS from `st_sas_networks` /24 networks in a session (no countries)"),
+    "ST-004": ("partial", "`st_cred_spread`: one key from `st_spread_ips` addresses in a session, or over 24 h across "
+                          "its sessions of the run; countries are not in storage logs (networks by /24)"),
+    "ST-005": ("partial", "`st_cred_spread`: one SAS from `st_sas_networks` public /24 networks in a session, or "
+                          "over 24 h across its sessions of the run (no countries)"),
     "ST-006": ("yes", "`st_cred_new_network` for a SAS (public address new for the SAS's signing key and the "
                       "account), with `st_bulk_read` at the first-seen thresholds when it reads in bulk; `st_new_sas` "
                       "when a credential that always used one SAS presents another"),
@@ -970,30 +974,45 @@ ST_COVERAGE: dict[str, tuple[str, str]] = {
                       "`st_coverage_factor` x the caller's most in a day"),
     "ST-015": ("yes", "`st_new_client` (AzCopy, Storage Explorer, rclone new for the caller: severity 2; scripted "
                       "clients 1)"),
-    "ST-016": ("yes", "`st_copy_external`: server-side copies to an account outside the run's and the baseline's "
-                      "(`st_copy_min` within `st_copy_window`: severity 3)"),
+    "ST-016": ("partial", "`st_copy_external`: server-side copies to an account outside the run's and the baseline's "
+                          "(`st_copy_min` within `st_copy_window`: severity 3). The destination comes from "
+                          "destinationUri / sourceUri, whose Event Hub names are unconfirmed: without them a copy-source "
+                          "burst out of the account (CopyBlobSource) is severity 2 (destination not named), and its "
+                          "objects count as reads in `st_bulk_read`"),
     "ST-017": ("yes", "`st_replication`: an object replication policy to an account the baseline never saw, or "
                       "allowCrossTenantReplication enabled"),
-    "ST-018": ("yes", "`st_delete_burst` (`st_delete_min` objects or `st_delete_containers` containers within "
-                      "`st_delete_window`), `st_snapshot_delete`"),
+    "ST-018": ("yes", "`st_delete_burst`: `st_delete_min` objects (above `st_bulk_factor` x the caller's most), "
+                      "`st_delete_containers` containers deleted from (above twice the caller's most), or whole "
+                      "containers / shares / file systems deleted (two or more above the caller's most: high; "
+                      "`st_delete_containers`: critical; one `st_critical` container: high) within "
+                      "`st_delete_window`; `st_snapshot_delete`"),
     "ST-019": ("yes", "`st_account_deleted` (severity 3 for two or more in a session)"),
     "ST-020": ("yes", "`st_protection_removed`: soft delete, container soft delete, versioning, change feed or "
-                      "point-in-time restore off; immutability policy deleted, legal hold cleared, lock deleted"),
-    "ST-021": ("yes", "`st_lifecycle_delete`: a lifecycle rule deleting after 0-1 days (severity 3), tier to Archive "
-                      "(1)"),
+                      "point-in-time restore turned off (a change from on: a re-applied template is not), immutability "
+                      "policy deleted, legal hold cleared, lock deleted; one is high, two or a deletion or overwrite "
+                      "after it in the session critical"),
+    "ST-021": ("yes", "`st_lifecycle_delete`: a changed lifecycle policy (the same policy written again says "
+                      "nothing): an account-wide base-blob delete rule at 0-1 days critical, any delete rule written by "
+                      "a caller that never wrote one or an account-wide one high, prefix and snapshot / version rules of "
+                      "the usual caller medium; tier to Archive (1)"),
     "ST-022": ("partial", "`st_encryption_change` (keySource to a customer-managed key, encryption scopes); the key's "
                           "deletion is in the Key Vault records"),
-    "ST-023": ("yes", "`st_overwrite_burst`: objects read and rewritten in place within `st_overwrite_window` "
-                      "(exact while the run's object-hash budget lasts, then a coordinated hash sample of the reads "
-                      "and writes, scaled up); renames to one extension are not counted"),
+    "ST-023": ("partial", "`st_overwrite_burst`: objects read and rewritten in place, or read, written again under "
+                          "new names and deleted (encryption by copy), within `st_overwrite_window` (exact while the "
+                          "run's object-hash budget lasts, then a coordinated hash sample, scaled up); `st_tier_min` "
+                          "objects moved to another access tier (SetBlobTier: high). A blind overwrite (no read "
+                          "first) and renames to one extension (RenamePath) are not told from normal writes; the "
+                          "write:read ratio is not followed"),
     "ST-024": ("partial", "`st_executable_upload` (an executable or archive uploaded by a caller that never did); "
                           "malware scanning results and Defender alerts as context in the block"),
     "ST-025": ("partial", "`st_static_website` (static website enabled in the Activity Log, uploads to $web); page "
                           "content is not seen"),
     "ST-026": ("yes", "`st_network_weakened`: public network access, firewall default Allow, broad IP rules, "
                       "resource instance rules, lower TLS"),
-    "ST-027": ("yes", "`st_logging_disabled` (diagnostic setting deleted or written without storage categories, "
-                      "Defender for Storage settings changed) and `st_silence` in the block"),
+    "ST-027": ("yes", "`st_logging_disabled`: a diagnostic setting deleted, or written so it stops exporting a "
+                      "storage category it exported (StorageRead: critical; StorageWrite / StorageDelete: high; the "
+                      "audit and allLogs groups count as all three) or sends the logs to another destination; "
+                      "Defender for Storage settings changed; and `st_silence` in the block"),
     "ST-028": ("yes", "`st_access_grant` (storage data roles at the account or, for storage roles, a parent scope), "
                       "then `st_grant_then_use` within `st_grant_window`"),
     "ST-029": ("partial", "the existing `changed_then_used` / `novel_credential` signals (AuditLogs and sign-ins) in "
@@ -1024,7 +1043,9 @@ ST_SIGNAL_IDS: dict[str, tuple[str, ...]] = {
     "st_cross_account": ("ST-012",),
     "st_new_account": ("ST-034", "ST-013"),
     "st_new_container": ("ST-013",),
-    "st_cred_new_network": ("ST-034", "ST-006", "ST-002"),
+    # its own catalogue ids depend on the credential (storage.signals: ST-006 for a SAS); ST-002 needs the
+    # listKeys before it (st_key_listed_then_used)
+    "st_cred_new_network": ("ST-034", "ST-006"),
     "st_cred_spread": ("ST-004", "ST-005"),
     "st_new_sas": ("ST-006", "ST-031"),
     "st_new_client": ("ST-015",),

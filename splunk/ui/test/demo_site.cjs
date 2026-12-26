@@ -9,8 +9,10 @@ const URL = process.env.URL || "http://localhost:8765/";
 const OUT = process.env.OUT || "demo-shots";
 fs.mkdirSync(OUT, { recursive: true });
 const checks = [];
-// the demo tenant's sizes (entraprint/synth.py, synth_kv.py): live sessions and baseline sessions. The Key Vault
-// context workload (mi-func-reports, synth_kv.reports_day) added one live and ten baseline sessions (149, 835 before)
+// the demo tenant's sizes (entraprint/synth.py, synth_kv.py, synth_st.py): live sessions and baseline sessions. The
+// Key Vault context workload (mi-func-reports, synth_kv.reports_day) added one live and ten baseline sessions (149,
+// 835 before); the Azure Storage workloads and attacks (synth_st.py) the rest: 18 live and 91 baseline sessions of
+// keys, SAS, local users and anonymous callers with no sign-in (150, 845 before)
 const LIVE_N = 168, BASE_N = 936;
 const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` - ${detail}` : ""}`); };
 
@@ -1707,6 +1709,12 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("'/' with the Threat IPs drawer open keeps the focus in the drawer", await page.evaluate(() => !!document.activeElement?.closest(".fp-drawer")));
     await page.keyboard.press("Escape");
 
+    // at 1280 px every tab fits the tab bar (fourteen tabs with Storage): nothing behind the scroll
+    await page.setViewportSize({ width: 1280, height: 900 });
+    const nav1280 = await page.evaluate(() => { const t = document.querySelector(".fp-tabs"); const r = t.getBoundingClientRect();
+      return { fits: t.scrollWidth <= t.clientWidth + 1, hidden: [...t.querySelectorAll('[role="tab"]')].filter((b) => b.getBoundingClientRect().right > r.right + 1).map((b) => b.textContent) }; });
+    check("1280 px: every tab fits the tab bar", nav1280.fits, nav1280.hidden.join(", "));
+    await shot("tabs-1280");
     // at 1024 px the header keeps one line and the sticky tab bar sits under it, not behind it
     await page.setViewportSize({ width: 1024, height: 800 });
     await tab("Anomalies");

@@ -110,8 +110,11 @@ def internal_expr(patterns) -> str:
         elif p.startswith("rp:"):
             conds.append(f"match(delegated, {lit('^' + re.escape(p[3:].lower()))})")
         elif p:
+            # an OAuth request with no requester at all is Azure's own (object replication from public Azure
+            # addresses): a client cannot send one without a token naming its principal
             conds.append(f'(match(ua, {lit(re.escape(p))}) AND in(auth, "oauth", "kerberos") AND '
-                         f"(isnotnull(delegated) OR {PRIVATE}))")
+                         f'(isnotnull(delegated) OR {PRIVATE} OR (auth="oauth" AND isnull(oid) AND isnull(upn) AND '
+                         "isnull(appid))))")
     return "if(" + (" OR ".join(conds) or "false()") + ", 1, 0)"
 
 
@@ -278,19 +281,22 @@ class StBuilder:
         return (f'| eval ck=if({recent}, "r:".md5(_raw), "o:".{k})\n'
                 f"| stats min(_time) as _time count as events {fields} by ck")
 
-    def usual(self, bucket: float, by: str = "credential", objects: str = "objkey", carry=()) -> str:
+    def usual(self, bucket: float, by: str = "credential", objects: str = "objkey", carry=(), extra=()) -> str:
         """The credential's most distinct objects and bytes in a ``bucket``-second slot of the look-back before
         the last 80 minutes (``usual_objects``, ``usual_bytes``; null for a credential new in the look-back),
         then the last 80 minutes' requests (one row each, with ``carry``). The look-back is first reduced to
         one row per credential and slot with stats (no eventstats over days of requests)."""
         b = int(bucket)
         fields = " ".join(f'values(eval(if(recent=1, {f}, null()))) as {f}' for f in dict.fromkeys([objects, *carry]))
+        # ``extra``: (field, name) pairs: the credential's most distinct values of field in a slot, as usual_<name>
+        xs = "".join(f" dc({f}) as slot_{n}" for f, n in extra)
+        xu = "".join(f" max(eval(if(recent=0, slot_{n}, null()))) as usual_{n}" for f, n in extra)
         return ('| eval recent=if(_time>=relative_time(now(), "-80m@m"), 1, 0), slot=floor(_time/' + str(b) + ")\n"
                 f'| eval ck=if(recent=1, "r:".md5(_raw), "o:".{by}."|".slot)\n'
                 f"| stats min(_time) as _time dc({objects}) as slot_objects sum(bytes_out) as bytes_out values({by}) as {by} "
-                f"max(recent) as recent {fields} by ck\n"
+                f"max(recent) as recent{xs} {fields} by ck\n"
                 "| eventstats max(eval(if(recent=0, slot_objects, null()))) as usual_objects "
-                f"max(eval(if(recent=0, bytes_out, null()))) as usual_bytes by {by}\n"
+                f"max(eval(if(recent=0, bytes_out, null()))) as usual_bytes{xu} by {by}\n"
                 "| where recent=1")
 
     def change(self, terms: str, op_cond: str, reads: str, evals: str, change: str, scope: str = "account",
@@ -387,13 +393,14 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         "account-key requests from new addresses (ST-002) and rotate the key if unexpected.")
     add("ST-002", "T1078.004 Valid Accounts: Cloud Accounts; T1530 Data from Cloud Storage",
         f"(({st} category=Administrative listkeys) OR ({st} (category=StorageRead OR category=StorageWrite OR "
-        f"category=StorageDelete) {AUTH_TERMS['accountkey']})) earliest={PRIOR} latest=now\n"
+        f"category=StorageDelete) ({AUTH_TERMS['accountkey']} OR {AUTH_TERMS['sas']}))) earliest={PRIOR} latest=now\n"
         "``` TUNE: reads 8 days of account-key requests (each key's known addresses), reduced on the indexers to one "
         "row per key and address; on busy accounts keep them in a lookup ```\n"
         + b.fields() + "\n"
         '| eval src=if(category="Administrative", "act", "data")\n'
         '| where (src="act" AND op="microsoft.storage/storageaccounts/listkeys/action" AND NOT in(coalesce(rt, ""), '
-        '"failure", "failed")) OR (src="data" AND internal=0 AND auth="accountkey" AND outcome="ok")\n'
+        '"failure", "failed")) OR (src="data" AND internal=0 AND in(auth, "accountkey", "sas") AND outcome="ok")\n'
+        "``` the account key, or a service / account SAS signed with it (a user delegation SAS is not) ```\n"
         '| eval list_t=if(src="act", _time, null()), lister=if(src="act", caller, null()), lister_ip=if(src="act", ip, '
         "null())\n"
         "``` requests before the last hour: one row per key, address and account (an address's first use) ```\n"
@@ -708,17 +715,24 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         b.data("", PRIOR, ("StorageDelete",)) + "\n"
         "``` TUNE: 8 days of deletes (each credential's usual 10 minutes) ```\n"
         '| where outcome="ok" AND cls="delete"\n'
-        '| eval version=if(match(lower(url), "[?&](snapshot|versionid)=|deletetype=permanent"), objkey, null())\n'
-        + b.usual(cfg.st_delete_window, carry=("container", "version", "account", "ip", "client_family")) + "\n"
-        + b.burst("dc(objkey) as deleted dc(container) as containers dc(version) as versions", "credential",
-                  cfg.st_delete_window) + "\n"
-        f"| where (deleted>={cfg.st_delete_min} OR containers>={cfg.st_delete_containers}) AND deleted>="
-        f"{cfg.st_bulk_factor:g}*coalesce(usual_objects, 0)\n"
-        "| stats max(deleted) as deleted max(containers) as containers max(versions) as versions_or_snapshots "
+        '| eval version=if(match(lower(url), "[?&](snapshot|versionid)=|deletetype=permanent"), objkey, null()),\n'
+        '       cdel=if(match(lower(op), "^delete(container|share|filesystem|table|queue)$"), account."/".container, '
+        "null())\n"
+        "``` each credential's usual: objects, containers deleted from, and whole containers deleted per slot ```\n"
+        + b.usual(cfg.st_delete_window, carry=("container", "version", "account", "ip", "client_family", "cdel"),
+                  extra=(("container", "containers"), ("cdel", "cdel"))) + "\n"
+        + b.burst("dc(objkey) as deleted dc(container) as containers dc(version) as versions dc(cdel) as cdeleted",
+                  "credential", cfg.st_delete_window) + "\n"
+        f"| where (deleted>={cfg.st_delete_min} AND deleted>{cfg.st_bulk_factor:g}*coalesce(usual_objects, 0)) OR "
+        f"(containers>={cfg.st_delete_containers} AND containers>2*coalesce(usual_containers, 0) AND "
+        "deleted>coalesce(usual_objects, 0)) OR (cdeleted>=2 AND cdeleted>coalesce(usual_cdel, 0))\n"
+        "| stats max(deleted) as deleted max(containers) as containers max(cdeleted) as containers_deleted "
+        "max(versions) as versions_or_snapshots "
         "min(_time) as first max(_time) as last max(usual_objects) as usual_deleted values(account) as storage_accounts "
         "values(ip) as src_ips values(client_family) as clients by credential\n"
-        f"``` entraprint st_delete_min={cfg.st_delete_min} or st_delete_containers={cfg.st_delete_containers} within "
-        f"st_delete_window={int(cfg.st_delete_window)} s, st_bulk_factor={cfg.st_bulk_factor:g} x usual ```\n"
+        f"``` entraprint st_delete_min={cfg.st_delete_min} objects above st_bulk_factor={cfg.st_bulk_factor:g} x usual, "
+        f"or st_delete_containers={cfg.st_delete_containers} containers deleted from (2 x usual), or two whole "
+        f"containers deleted (above usual), within st_delete_window={int(cfg.st_delete_window)} s ```\n"
         + b.window("last") + "\n| convert ctime(first) ctime(last)",
         P8, "Cache and staging clean-up, CI retention, azcopy sync --delete-destination.",
         "Recover from soft delete or versions while they last; was protection turned off first (ST-020)?")
@@ -898,10 +912,23 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         'StorageDelete|audit|allLogs)\\"")),\n'
         '       st_on=mvfilter(match(logs, "(?i)\\"(category|categoryGroup)\\"\\s*:\\s*\\"(StorageRead|StorageWrite|'
         'StorageDelete|audit|allLogs)\\"") AND match(logs, "(?i)\\"enabled\\"\\s*:\\s*true")),\n'
+        "``` each storage category on its own (the audit and allLogs groups hold all three): turning StorageRead off\n"
+        "    alone hides a bulk download ```\n"
+        + "".join(f'       {v}=mvfilter(match(logs, "(?i)\\"(category|categoryGroup)\\"\\s*:\\s*\\"({c}|audit|allLogs)\\"") '
+                  'AND match(logs, "(?i)\\"enabled\\"\\s*:\\s*true")),\n'
+                  for v, c in (("on_r", "StorageRead"), ("on_w", "StorageWrite"), ("on_d", "StorageDelete"))) +
         '       exported=case(defender=1, null(), match(op, "/delete$"), 0, isnull(body), null(), isnotnull(st_on), 1, '
-        "true(), 0)\n"
+        "true(), 0),\n"
+        '       lost=if(defender=1 OR isnull(body) OR match(op, "/delete$"), null(), '
+        'trim(if(isnull(on_r), "StorageRead ", "").if(isnull(on_w), "StorageWrite ", "").if(isnull(on_d), '
+        '"StorageDelete", "")))\n'
+        + body_rex("workspaceId", "dest_ws") + "\n" + body_rex("eventHubAuthorizationRuleId", "dest_eh") + "\n"
+        + body_rex("storageAccountId", "dest_sa") + "\n"
+        '| eval dest=lower(coalesce(dest_ws, "")."|".coalesce(dest_eh, "")."|".coalesce(dest_sa, "")), '
+        'dest=if(dest="||", null(), dest)\n'
         "| sort 0 _time\n"
-        "| streamstats current=f last(exported) as prev_exported by setting\n"
+        "| streamstats current=f last(exported) as prev_exported last(lost) as prev_lost last(dest) as prev_dest "
+        "by setting\n"
         + b.window("_time") + "\n"
         '| eval change=case(defender=1 AND (match(op, "/delete$") OR lower(defender_on)="false"), "Defender for Storage '
         'turned off",\n'
@@ -910,7 +937,10 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         '                   isnull(body), "diagnostic setting changed (request body not logged)",\n'
         '                   exported=0 AND prev_exported=1, "storage logs no longer exported by this setting",\n'
         '                   exported=0 AND isnotnull(st_logs) AND isnull(prev_exported), "storage log export turned off '
-        'in this setting")\n'
+        'in this setting",\n'
+        '                   lost!="" AND ((isnull(prev_lost) AND isnotnull(st_logs)) OR len(lost)>len(prev_lost)), '
+        '"no longer exported: ".lost,\n'
+        '                   isnotnull(prev_dest) AND dest!=prev_dest, "storage logs sent to another destination")\n'
         "| where isnotnull(change)\n"
         '| eval setting=replace(setting, "^.*/(diagnosticsettings|providers)/", "")\n'
         "| table _time caller principal ip account setting change outcome",

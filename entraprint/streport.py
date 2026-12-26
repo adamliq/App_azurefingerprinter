@@ -27,7 +27,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 
 from .enrich import step
-from .storage import CHANGE_KINDS, NO_HISTORY_NOTE, _human, history
+from .storage import CHANGE_KINDS, NO_HISTORY_NOTE, _human, _logging_signal, _matches, _transition, history
 
 # Activity Log details that turn a recovery control off (storage._change_signals, st_protection_removed): the
 # account row's "recovery" list for the page
@@ -46,6 +46,8 @@ def recovery_off(kind: str, detail: list) -> list[str]:
     return [x.split("=", 1)[0] for x in detail
             if x.lower().endswith("=false") and x.split("=", 1)[0].split(".")[0] in RECOVERY_KEYS]
 
+# a Defender for Storage alert's or malware result's own severity -> the run finding's (display only)
+DEFENDER_SEV = {"high": 3, "critical": 3, "medium": 2, "low": 1, "informational": 1}
 STREPORT_VERSION = 1
 ACCOUNTS_MAX = 200
 PRINCIPALS_MAX = 300
@@ -66,8 +68,12 @@ NOT_COVERED = [
     "with it, the SAS signatures counted as its attribute), a user delegation SAS by its delegating principal "
     "(skoid), else by account, type and client",
     "Countries of storage callers: storage logs carry an address only; networks are compared by /24 (or /48)",
-    "Data plane requests over the caps (Config.st_max_events, st_max_buckets) are counted, not folded; past the "
-    "run's object-hash budget, distinct objects are estimated and overlaps (read then overwrite) are sampled",
+    "Data plane requests over Config.st_max_events are counted, not folded; past st_max_buckets the busiest "
+    "callers get wider buckets (their bursts measured over 10 minutes to about 21 hours), and only a new caller "
+    "when every caller holds one bucket is counted, not folded; past the run's object-hash budget, distinct "
+    "objects are estimated and overlaps (read then overwrite) are sampled",
+    "An overwrite without a read first (a blind PutBlob over an existing name): the log does not say whether a "
+    "write replaced an object",
     "Microsoft internal and trusted-service callers (Config.st_internal_agents) are counted per account, never judged",
     "Defender for Storage alerts and malware scanning results are context (no verdict); alerts that reach only "
     "Defender XDR or Sentinel are not seen",
@@ -264,27 +270,37 @@ def build(report: dict, ctx) -> dict | None:
                     if w not in r["recovery"]:
                         r["recovery"].append(w)
             d = " ".join(c["detail"]).lower()
-            if c["kind"] == "diag_delete" or (c["kind"] == "diag_write" and "logs=none" in d):
-                findings.append({"kind": "st_logging_disabled", "severity": 3, "account": c["account"], "ts": c["ts"],
-                                 "session_id": a.session_id, "catalogue": ["ST-027"],
-                                 "text": f"Storage logging {'deleted' if c['kind'] == 'diag_delete' else 'turned off'} on "
-                                         f"{c['account']} ({c['scope']}) by {a.display}"})
+            # findings on a change to the weaker value (storage._transition: the value before the change), as the
+            # sessions' signals; the account's flags follow the state
+            if c["kind"] == "diag_delete" or (c["kind"] == "diag_write" and _logging_signal(c, c["account"]) is not None):
+                lost = _logging_signal(c, c["account"]) if c["kind"] == "diag_write" else None
+                findings.append({"kind": "st_logging_disabled", "severity": lost[2] if lost else 3,
+                                 "account": c["account"], "ts": c["ts"], "session_id": a.session_id,
+                                 "catalogue": ["ST-027"],
+                                 "text": (f"Storage logging deleted on {c['account']} ({c['scope']}) by {a.display}"
+                                          if lost is None else f"{lost[3]} (by {a.display})")})
             if c["kind"] == "account_write" and "allowblobpublicaccess=true" in d:
                 if r is not None:
                     r["public"] = True
-                findings.append({"kind": "st_public_access", "severity": 3, "account": c["account"], "ts": c["ts"],
-                                 "session_id": a.session_id, "catalogue": ["ST-009"],
-                                 "text": f"{c['account']} opened to public blob access by {a.display}"})
-            if c["kind"] == "container_write" and any(x in d for x in ("publicaccess=container", "publicaccess=blob")):
+                t = _transition(c, "allowBlobPublicAccess", lambda v: v == "true")
+                if t and not _matches(getattr(cfg, "st_public_accounts", ()), c["account"]):
+                    findings.append({"kind": "st_public_access", "severity": 2, "account": c["account"], "ts": c["ts"],
+                                     "session_id": a.session_id, "catalogue": ["ST-009"],
+                                     "text": f"{c['account']} opened to public blob access by {a.display}"
+                                             + (" (its earlier value is unknown)" if t == "unknown" else "")})
+            if c["kind"] == "container_write" and \
+                    _transition(c, f"{c['container']}.publicAccess", lambda v: v in ("blob", "container")) and \
+                    not _matches(getattr(cfg, "st_public_accounts", ()), c["account"]):
                 findings.append({"kind": "st_public_access", "severity": 2, "account": c["account"], "ts": c["ts"],
                                  "session_id": a.session_id, "catalogue": ["ST-010"],
                                  "text": f"Container {c['account']}/{c['container']} made public by {a.display}"})
             if c["kind"] == "account_write" and "allowsharedkeyaccess=true" in d:
                 if r is not None:
                     r["shared_key"] = True
-                findings.append({"kind": "st_shared_key_enabled", "severity": 2, "account": c["account"],
-                                 "ts": c["ts"], "session_id": a.session_id, "catalogue": ["ST-011"],
-                                 "text": f"Shared Key authorization enabled on {c['account']} by {a.display}"})
+                if _transition(c, "allowSharedKeyAccess", lambda v: v == "true"):
+                    findings.append({"kind": "st_shared_key_enabled", "severity": 2, "account": c["account"],
+                                     "ts": c["ts"], "session_id": a.session_id, "catalogue": ["ST-011"],
+                                     "text": f"Shared Key authorization enabled on {c['account']} by {a.display}"})
     chg_rows.sort(key=lambda r: (r["ts"], r["account"], r["kind"]))
 
     # ---- anonymous access per account
@@ -336,7 +352,9 @@ def build(report: dict, ctx) -> dict | None:
                 accounts[c.vault]["defender"].append({"ts": c.ts, "title": c.title, "severity": c.severity,
                                                       "status": c.status, "kind": "defender"})
             if not c.dismissed:
-                findings.append({"kind": "st_defender_alert", "severity": 1, "account": c.vault, "ts": c.ts,
+                # context: the alert's own severity on the chip (display only, never a verdict)
+                findings.append({"kind": "st_defender_alert", "severity": DEFENDER_SEV.get((c.severity or "").lower(), 1),
+                                 "context": True, "account": c.vault, "ts": c.ts,
                                  "catalogue": [], "text": f"Defender for Storage: {c.title} on {c.vault or '?'} "
                                                           f"({c.severity or '?'})"})
         elif c.kind == "malware":
@@ -359,8 +377,11 @@ def build(report: dict, ctx) -> dict | None:
             if c.vault in accounts and len(accounts[c.vault]["defender"]) < 5:
                 accounts[c.vault]["defender"].append({"ts": c.ts, "title": c.title, "severity": c.severity,
                                                       "status": c.status, "kind": "malware"})
-            findings.append({"kind": "st_malware", "severity": 2, "account": c.vault, "ts": c.ts, "catalogue": ["ST-024"],
-                             "text": f"Malware scanning: {c.status} {c.text}"})
+            if (c.status or "").lower() == "malicious" and not c.dismissed:
+                # a scan error or a blob not scanned is not malware evidence: context only (the malware list)
+                findings.append({"kind": "st_malware", "severity": DEFENDER_SEV.get((c.severity or "").lower(), 2),
+                                 "context": True, "account": c.vault, "ts": c.ts, "catalogue": ["ST-024"],
+                                 "text": f"Malware scanning: {c.status} {c.text}"})
         elif c.kind in ("service_health", "resource_health"):
             if len(health) < CONTEXT_ROWS_MAX:
                 health.append(d)
@@ -470,7 +491,10 @@ def coverage_rows(report: dict, findings: list) -> list[dict]:
         ids = set()
         for s in r.get("signals", []):
             if isinstance(s, dict) and s.get("kind", "").startswith("st_"):
-                ids |= set(ST_SIGNAL_IDS.get(s["kind"], ())) | {c for c in s.get("catalogue", ()) if c.startswith("ST-")}
+                # the rows the signal names (a key from a new network is not ST-002 'listed then used'); the
+                # kind's whole list only for a signal without catalogue ids
+                cat = s.get("catalogue")
+                ids |= {c for c in cat if c.startswith("ST-")} if cat else set(ST_SIGNAL_IDS.get(s["kind"], ()))
         hits.update(ids)
     for f in findings:
         hits.update(set(f.get("catalogue", ())))

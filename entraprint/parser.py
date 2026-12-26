@@ -2282,10 +2282,18 @@ def st_change_details(kind: str, rid: str, body: dict, stats=None) -> tuple:
     elif kind == "lifecycle":
         pol = p.get("policy") if isinstance(p.get("policy"), dict) else {}
         days = []
+        wide, scoped, snap = [], [], []   # base blobs of the whole account, of some prefixes; snapshots / versions
         archive = 0
-        for r in (pol.get("rules") or [])[:50]:
-            acts = (((r or {}).get("definition") or {}).get("actions") or {}) if isinstance(r, dict) else {}
-            for tgt in acts.values() if isinstance(acts, dict) else ():
+        rules = [r for r in (pol.get("rules") or [])[:50] if isinstance(r, dict)]
+        for r in rules:
+            if str(r.get("enabled", True)).strip().lower() == "false":
+                continue
+            dfn = r.get("definition") if isinstance(r.get("definition"), dict) else {}
+            acts = dfn.get("actions") if isinstance(dfn.get("actions"), dict) else {}
+            flt = dfn.get("filters") if isinstance(dfn.get("filters"), dict) else {}
+            prefixed = bool([x for x in (flt.get("prefixmatch") or []) if str(x).strip("/")]) or \
+                bool(flt.get("blobindexmatch"))
+            for tname, tgt in acts.items():
                 if not isinstance(tgt, dict):
                     continue
                 d = tgt.get("delete")
@@ -2293,12 +2301,20 @@ def st_change_details(kind: str, rid: str, body: dict, stats=None) -> tuple:
                     for k, v in d.items():
                         if k.startswith("days") and _float(v) is not None:
                             days.append(_float(v))
+                            (snap if tname in ("snapshot", "version") else scoped if prefixed else wide).append(_float(v))
                 if isinstance(tgt.get("tiertoarchive"), dict):
                     archive += 1
         if days:
             detail.append(f"delete_after_days={min(days):g}")
+        for label, xs in (("delete_wide_days", wide), ("delete_prefix_days", scoped), ("delete_snapshot_days", snap)):
+            if xs:
+                detail.append(f"{label}={min(xs):g}")
         if archive:
             detail.append(f"tier_to_archive_rules={archive}")
+        if rules:
+            # the policy as a whole (rules and their filters), to tell a re-applied policy from a changed one
+            detail.append("policy=" + hashlib.blake2b(json.dumps(rules, sort_keys=True, default=str).encode(),
+                                                      digest_size=4).hexdigest())
     elif kind == "replication":
         for key, label in (("sourceaccount", "sourceAccount"), ("destinationaccount", "destinationAccount")):
             v = _str(p.get(key))
@@ -2331,6 +2347,11 @@ def st_change_details(kind: str, rid: str, body: dict, stats=None) -> tuple:
             detail.append(f"logs={','.join(on) or 'none'}")
             if off:
                 detail.append(f"logs_off={','.join(off)}")
+        for key, label in (("workspaceid", "workspace"), ("eventhubauthorizationruleid", "eventhub"),
+                           ("storageaccountid", "storage"), ("marketplacepartnerid", "partner")):
+            v = _str(p.get(key))
+            if v:
+                detail.append(f"destination.{label}={v.rstrip('/').rsplit('/', 1)[-1].lower()[:64]}")
     elif kind == "regenerate_key":
         if b.get("keyname"):
             detail.append(f"keyName={b['keyname']}")
@@ -2396,10 +2417,17 @@ def record_to_st_change(rec: dict, stats: dict | None = None) -> StEvent | None:
     if not rb and corr and stats is not None:
         rb = stats.get(_ST_PENDING, {}).pop(_pending_key(corr, op, rid), None)
     body = _lower_keys(_json_value(rb)) if rb else {}
+    from_response = False
     if not body:
         body = _record_body({"responseBody": _ci(props, "responseBody", "responsebody")})
         rb = rb or (body or None)
+        from_response = bool(body)
     target, target_type, role, detail = st_change_details(kind, rid, body, stats)
+    if from_response and detail and kind in ("account_write", "service_write", "container_write", "lifecycle",
+                                             "diag_write"):
+        # the resource's state after the call, not the fields the call changed (storage._change_signals compares
+        # it with the previous values instead of reading it as a change)
+        detail.insert(0, "from=responseBody")
     if kind in ROLE_KINDS and not acct:
         from .config import ST_GENERIC_ROLES, ST_ROLES
         if role and (role not in ST_ROLES or role in ST_GENERIC_ROLES):
@@ -2675,6 +2703,10 @@ def _malware_context(rec: dict, stats) -> KvContext | None:
     if not res or res.lower().replace(" ", "") in ("nothreatsfound", "clean"):
         _bump(stats, "context_malware_clean")
         return None
+    if res.lower() != "malicious":
+        # Error, Not Scanned (too large, password-protected, timed out ...): routine, not malware; kept as
+        # context (the blob was not checked), never a finding (streport)
+        _bump(stats, "context_malware_scan_failed")
     ts = parse_time(_str(_ci(data, "scanFinishedTimeUtc", "ScanFinishedTimeUtc"))) or \
         parse_time(_str(_ci(rec, "eventTime", "EventTime", "time")))
     if ts is None:

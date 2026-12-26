@@ -2576,15 +2576,30 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
    routine traffic has spent the budget; the raise is counted (`st_exact_budget_exhausted`,
    `st_sample_level`, the block's caps). The final level is the smallest at which the sample fits, so
    it does not depend on record order. Redeliveries are dropped by request id (two generations of
-   262,144 hashes). `st_max_events` (2,000,000 folded requests) and `st_max_buckets` (40,000: a bucket
-   is about 6 KB, so about 250 MB; a session aggregate about 10 KB more) cap the run, counted
-   (`st_dropped`, `st_dropped_buckets`); each account's tallies still see every request. The kept
+   262,144 hashes). `st_max_events` (2,000,000 folded requests) caps the run, counted (`st_dropped`).
+   `st_max_buckets` (40,000) is not first come, first served: when a new bucket would pass it,
+   `StRun._widen` sets a per-caller allowance (4,096, then halved) and every caller holding more
+   buckets than that is raised a **level** (`StRun.levels`, `_raise_caller`): its buckets are merged in
+   pairs (`StBucket.merge`, `_union` for the distinct sets, which returns the merged set's hashes to the
+   budget), so its bucket index becomes `(ts // st_bucket >> level) << level` (10, 20 ... 1,280 minutes
+   at `ST_LEVEL_MAX` 8). Always-on callers (a job active all day, a 30-day baseline) widen, bursty
+   callers keep their 5-minute buckets and nothing is lost; the levels are a function of how many
+   buckets each caller would hold, so the aggregate is the same in any record order (tests: 300
+   callers over 24 h both ways, and 30 days). A caller with buckets that still cannot fit widens its own
+   until the request lands in one (`_absorb`); only a new caller when every caller holds one bucket is
+   dropped (`st_dropped_buckets`). A widened caller's bursts are measured over its wider buckets
+   (`st_widened_callers`, `st_bucket_level_max` in the stats and the block's caps). **Memory**, measured
+   with the cap filled by single-bucket callers: about 6 KB a bucket folded, about 16 KB with its
+   session (`Records.aggs`) and about 60 KB through detection (`detect(detail=True)`), so about 650 MB
+   and 2.5 GB at 40,000 (tests check the cost per bucket at a smaller cap). Each account's tallies still
+   see every request. The kept
    sets past their caps are **bottom-k by hash** (addresses: 64 per bucket and 256 per session, the 16
    busiest shown; networks, containers, listed containers, client families, anonymous sources and
    their paths), and the small lists (user agents, keys, token and SAS hashes, skoids) keep their
    smallest values: the kept members are a function of the set and their counts are complete, so the
    aggregate is order independent (tests reverse the records with more than 16 addresses and 64
-   containers per bucket). Samples (the first names read, written, deleted) are the earliest by time.
+   containers per bucket, and with callers widened past `st_max_buckets`; a set past the exact budget
+   is the coordinated sample and its HyperLogLog, both functions of the set). Samples (the first names read, written, deleted) are the earliest by time.
    With the baseline loaded (`Records.prime(state)`, `StRun.prime`: the CLI's detect, ipscan and the
    demo), each bucket also keeps up to 16 addresses outside every address and network of the
    baseline's Storage history, which no known address can displace; novelty (`st_cred_new_network`,
@@ -2610,8 +2625,9 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
    (a parent-scope role assignment with a role both care about) still goes to the Key Vault parser, so
    the Key Vault block and counters are identical with storage on, off, or absent (tests). A baseline
    without storage history (`profiles.json` without `st`): novelty is suppressed, pace capped at 2,
-   storage tokens stay out of the vectors until a rebuild, and each storage session carries
-   `storage.NO_HISTORY_NOTE`.
+   the pace rows keep their starting thresholds (`lfp` is 1 without history: the doubled thresholds
+   of a learning caller would hide a SAS deleting 150 blobs), storage tokens stay out of the vectors
+   until a rebuild, and each storage session carries `storage.NO_HISTORY_NOTE`.
 5. **Baselines** per identity or credential (`StStore.identities`: sessions, accounts, containers,
    operation mix, auth types, the maxima of each windowed burst, addresses, /24 networks, clients,
    hours, the last days' read coverage, the change kinds made) and per account (`StStore.accounts`:
@@ -2635,11 +2651,49 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
    run's storage records span `st_silence_gap` and all three categories are read, never for an account
    whose services the configuration leaves out; an account absent from the run is silent for the
    run's whole storage span. `st_internal_agents` user agent patterns exempt a request only with an
-   Entra identity acting for an Azure resource (`delegatedResource`) or from a private address: a key,
-   SAS or anonymous caller choosing the user agent "ObjectReplication/" is judged. Defender for Storage alerts and malware
+   Entra identity acting for an Azure resource (`delegatedResource`), from a private address, or an
+   OAuth request with no requester at all (object replication's reads, from public Azure addresses:
+   the schema's sample 10.9; a client cannot present a token naming no principal): a key, SAS or
+   anonymous caller, or an OAuth one naming a principal, choosing the user agent "ObjectReplication/"
+   is judged. Defender for Storage alerts and malware
    scanning results are display-only: listed in the block and on the sessions they name (`st_defender`:
    a Defender alert by principal or by an address the session used on that account, within two hours; a
-   malware result by the blob the session uploaded).
+   malware result by the blob the session uploaded). The block's findings for them carry the alert's
+   own severity (`streport.DEFENDER_SEV`: High 3, Medium 2, Low and Informational 1) and `context`
+   (the page marks them); a malware finding is made only for a Malicious result, and a scan that
+   failed or was not scanned is a context row, counted (`context_malware_scan_failed`).
+
+   **Configuration changes are transitions** (as Key Vault's): `storage.config_values` flattens a
+   change's details into keys (account fields, `<container>.<field>`, `lifecycle.<field>`,
+   `diag:<setting>.<field>`); `link` gives each change `prev`, the value before it (the baseline's
+   last known configuration of the account, `StStore.config`, newest value per key, then the run's
+   earlier changes in time order), and `_transition` says "new" (a known weaker value became weak),
+   "unknown" (no earlier value: at most severity 2, at most 1 when the value comes from the record's
+   response body, which carries the whole resource on any write) or nothing. Public access is 2
+   (critical accounts 3); `st_public_accounts` and `st_iac_callers` lower to 1. Protection removed is
+   2 for one control, 3 for two or when the session also deletes, overwrites or deletes the account.
+   Lifecycle (ST-021): the parser records the policy's hash and the shortest delete age of its
+   account-wide base-blob, prefix-scoped and snapshot / version rules (disabled rules skipped); a
+   re-applied policy says nothing, an account-wide base-blob delete at 0-1 days is 3, a caller that
+   never wrote a lifecycle policy or an account-wide rule 2, the rest 1. Logging
+   (`_logging_signal`): a diagnostic setting that stops StorageRead, or all three, is 3; StorageWrite or
+   StorageDelete 2; the destination (workspace, event hub, storage account, partner) changed 2; the
+   `audit` and `allLogs` groups count as all three categories. The block's findings use the same
+   transitions; the account flags still show the current state.
+
+   **Deletion, copies and encryption by copy.** `DeleteContainer` (and shares, file systems, tables,
+   queues) is counted per container (`container_deletes`, `container_delete_burst`) with its own pace
+   (`dconts_max`): reaching `st_delete_containers` is critical, two or a critical container high.
+   Objects deleted across containers need twice the caller's usual containers and more objects than
+   its usual deletes. A copy source row with no destination counts as a read and as a copy out to an
+   unknown peer (`copy_unknown_burst`, `st_copy_external` 2). `rename_burst` (objects read, written
+   under another name and the originals deleted: min(read and deleted, written not read)) joins
+   `rewrite_burst` in `overwrite_burst`; a mass SetBlobTier (`st_tier_min`) is `st_overwrite_burst`
+   2. An overwrite without a read first is not seen (the log does not say whether a write replaced
+   an object): ST-023 is partial. listKeys then use (ST-002) joins the account key and SAS signed with
+   that key, and leaves out the lister's own address; `st_cred_spread` also runs over 24 h across a
+   credential's sessions (an account key from `st_spread_ips` addresses 3, a SAS from
+   `st_sas_networks` public networks 2).
 8. **Report.** `streport.py` is a POST enrich step after `kvreport` (`enrich.STEP_MODULES`); it writes
    `report["blocks"]["storage"]` when the run has storage records or the baseline has storage history,
    never otherwise, and a compact `storage` entry on each storage session's row. The catalogue's
@@ -2769,7 +2823,8 @@ has no `ips.storage` block and no `st_*` search caps.
   `stop:change` with Activity Log changes), `stacct:<account>` (top 2), `stauth:<type>` (the main
   authentication type), only for a session with storage; like Key Vault's they name an archetype
   only when every member has them. Kinds `cred` and `anon` read "storage credential" and
-  "anonymous storage access".
+  "anonymous storage access" in a label (the graph's kind filter lists them as "storage credentials"
+  and "anonymous storage").
 * **Search** (`lookup.py`, `lookup.js`): `st_accounts`, `st_containers` ("account/container"),
   `st_objects` (SAMPLE paths only, hashed with `st_hash_names`: the objects read, written or deleted
   beyond the samples are counted in `st_objects_more`, so a search for another object reports the

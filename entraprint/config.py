@@ -328,6 +328,7 @@ class Config:
     st_delete_window: float = 600.0   #   deletion (ST-018)
     st_overwrite_min: int = 50        # distinct objects read then rewritten within st_overwrite_window (ST-023)
     st_overwrite_window: float = 900.0
+    st_tier_min: int = 100            # objects moved to another access tier (SetBlobTier) in a session (ST-023)
     st_copy_min: int = 50             # server-side copies to an account outside the run's and baseline's within
     st_copy_window: float = 900.0     #   st_copy_window = copy out (ST-016); fewer: high
     st_denied_min: int = 10           # authorization / authentication failures then a success within st_denied_window
@@ -346,11 +347,19 @@ class Config:
     st_silence_active: float = 0.5    #   ... for an account active in at least this share of its baseline hours
     # bounded memory: requests folded per run, and caller buckets kept; the rest are counted (st_dropped)
     st_max_events: int = 2_000_000
-    st_max_buckets: int = 40_000     # a bucket is about 6 KB: about 250 MB at the cap
+    # a bucket is about 6 KB, and at the cap the sessions built from them about as much again: see README
+    # ("Bounded memory") for the measured peak. Past the cap the busiest callers get wider buckets (storage.StRun)
+    st_max_buckets: int = 40_000
     st_session_objects: int = 2000    # object hashes kept exactly per session (beyond: an estimate, counted)
     # critical accounts and containers: globs (or "re:" regexes) on "<account>" or "<account>/<container>"
     st_critical: list[str] = field(default_factory=list)
     st_hash_names: bool = False       # keep blob / file names only as short hashes
+    # accounts meant to be public (static websites, public downloads: globs on the account name): opening them to
+    # public access or a static website is severity 1
+    st_public_accounts: list[str] = field(default_factory=list)
+    # deployment pipelines (globs on the caller's entity or display name): their Activity Log configuration
+    # changes (public access, Shared Key, network, protection, lifecycle, logging ...) are severity 1
+    st_iac_callers: list[str] = field(default_factory=list)
     # callers counted but not judged (Microsoft internal and trusted services): substrings of the user agent,
     # or "app:<appid>", "rp:<resource provider of identity.delegatedResource>"
     st_internal_agents: list[str] = field(default_factory=lambda: [

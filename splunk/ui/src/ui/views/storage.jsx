@@ -196,7 +196,7 @@ export function StorageView() {
 
 function FindingBody({ f, onAccount, onOpen }) {
   return <>
-    <span class="fp-badge">{sevWord(f.severity)}</span> <b>{((l) => l.charAt(0).toUpperCase() + l.slice(1))(sigLabel(f.kind))}</b>
+    <span class="fp-badge">{sevWord(f.severity)}</span>{f.context ? <> <span class="fp-badge fp-muted" title="Defender for Storage context: shown with the alert's own severity, never a verdict">context</span></> : null} <b>{((l) => l.charAt(0).toUpperCase() + l.slice(1))(sigLabel(f.kind))}</b>
     {f.account && <> · {onAccount ? <button class="fp-link" type="button" onClick={() => onAccount(f.account)}>{f.account}</button> : f.account}</>}: {f.text}
     <span class="fp-muted fp-small">{f.catalogue?.length ? ` · ${f.catalogue.join(", ")}` : ""}</span>
     {f.session_id && onOpen ? <> <button class="fp-link fp-small" type="button" onClick={() => onOpen(f.session_id)}>open session</button></> : null}

@@ -572,8 +572,8 @@ by shared evidence, and builds each campaign's **kill chain** from its sign-ins 
   with their times, then each stage's evidence), its member sessions (a row opens the session
   panel), its IPs (to the Threat IPs drawer or the IP scan), identities and link reasons, and
   **Show in graph** filters the identity graph to its members. The session panel names a
-  session's campaign. The static demo shows 17 campaigns; the AiTM replay has five stages, two
-  of them from AuditLogs.
+  session's campaign. The static demo shows a few dozen campaigns (Key Vault and Storage ones
+  included); the AiTM replay has five stages, two of them from AuditLogs.
 
 ### Search box and IP scan over ranges
 
@@ -1202,9 +1202,11 @@ tracked per IP inside it). Credential and anonymous callers have their own sessi
 and `anon`) and baselines. Microsoft internal callers (object replication, Defender's malware
 scanner, trusted Azure services: `st_internal_agents`) are counted per account, never judged. The
 user agent is the client's choice, so a user agent pattern alone exempts nothing: it also needs an
-Entra identity acting for an Azure resource (`identity.delegatedResource`) or a private source
-address; `rp:` patterns match the delegated resource's provider and `app:` an Entra app id. A key,
-SAS or anonymous request is always judged.
+Entra identity acting for an Azure resource (`identity.delegatedResource`), a private source
+address, or an OAuth request with no requester at all (object replication logs its reads that way
+from public Azure addresses; a client cannot send an OAuth request whose token names no principal);
+`rp:` patterns match the delegated resource's provider and `app:` an Entra app id. A key, SAS or
+anonymous request, or an OAuth one naming a principal, is always judged.
 
 Storage logs are 10 to 1000 times the sign-in volume, so the records are never kept: each request
 is folded as it is read into a 5-minute bucket per caller (counters, bytes, distinct objects,
@@ -1216,9 +1218,19 @@ per-bucket caps are kept by smallest hash, so the aggregate does not depend on t
 records (Splunk returns the newest first), and with the baseline loaded (`detect`) every address
 the baseline never saw is kept on top, so a new network cannot hide behind a workload spread over
 many addresses. Memory stays bounded whatever the volume (500,000 records, a SAS minted per request,
-in under 256 MiB in the tests). A bucket takes about 6 KB, so `st_max_buckets` (40,000 caller x
-5-minute windows, about 250 MB) and `st_max_events` cap a run; what goes over is counted, not
-folded, and the run says so. Event Hub redeliveries are dropped by request id.
+in under 256 MiB in the tests). `st_max_buckets` (40,000) and `st_max_events` cap a run. Past
+`st_max_buckets` nothing is dropped first come, first served: the callers holding the most buckets
+get wider ones (10, 20, 40 ... minutes, up to about 21 h), a level at a time, until the run fits,
+so 300 callers active all day, or a 30-day baseline, keep every request (tests), bursty callers keep
+their 5-minute buckets, and the levels depend on the records, not their order. A widened caller's
+bursts are measured over its wider buckets (the run's `st_widened_callers` and
+`st_bucket_level_max` say how far). Only when every caller holds a single bucket (tens of thousands
+of distinct callers) is a new caller's request dropped, counted (`st_dropped_buckets`) and noted on
+the run. **Bounded memory, measured:** about 6 KB a bucket folded, about 16 KB with the sessions
+built from them (`Records.aggs`), and about 60 KB a session through detection (as for any session):
+at the cap with 40,000 single-bucket callers that is about 650 MB before detection and about 2.5 GB
+with it (tests check the cost per bucket with the cap filled); lower `st_max_buckets` on a small
+search head. Event Hub redeliveries are dropped by request id.
 
 Sessions without storage events are fingerprinted and judged as before (tests pin it: the same
 fingerprint, signals, vector, types and verdict, the same Key Vault block, and the same nearest
@@ -1229,8 +1241,9 @@ never with a storage-only baseline session (one with no sign-in, audit or Key Va
 did not exist before. The auto-tuned outlier threshold is computed over the whole baseline, storage
 sessions included, so it can move slightly when storage records are added. With a baseline built before Storage
 support, storage novelty (new account, container, network, anonymous access) is suppressed, pace is
-capped at 2 and each storage session says "the baseline has no Azure Storage history: rebuild it
-with the Storage records".
+capped at 2 (the critical pace rows, bulk read, mass deletion and overwrite, keep their starting
+thresholds rather than the doubled ones of a caller still learning) and each storage session says
+"the baseline has no Azure Storage history: rebuild it with the Storage records".
 
 **What to collect.** Send these to the event hub entraprint reads (or the same Splunk index):
 
@@ -1259,13 +1272,18 @@ the coverage table is in [docs/CATALOGUE.md](docs/CATALOGUE.md)):
 * volume and breadth against the caller's own history: `st_bulk_read` (objects, bytes or containers
   in `st_bulk_window`), `st_enum` / `st_enum_then_read`, `st_cross_account`, `st_coverage_growth`
   (low and slow over 24 h), `st_copy_external` (server-side copies to an account outside the run
-  and the baseline), `st_delete_burst`, `st_snapshot_delete`, `st_overwrite_burst` (read then
-  rewritten in place: ransomware), `st_denied_then_success`, `st_flood`;
+  and the baseline; a burst of copies out whose destination the record does not name, severity 2,
+  its objects counted as reads), `st_delete_burst` (objects, containers deleted from, or whole
+  containers / shares deleted), `st_snapshot_delete`, `st_overwrite_burst` (read then rewritten in
+  place, or read, written under a new name and deleted: ransomware; also a mass SetBlobTier),
+  `st_denied_then_success`, `st_flood`;
 * credentials: `st_cred_new_network` (a key or SAS from a network new for it and for the account),
   `st_cred_spread`, `st_new_sas` (a credential that always used one SAS presents another),
   `st_new_client` (AzCopy, Storage Explorer, rclone, scripts), `st_new_account`,
   `st_new_container`; linked across sessions: `st_key_listed_then_used` (listKeys, then the account
-  key from a new address within `st_listkeys_window`, on both sessions), `st_grant_then_use`,
+  key, or a SAS signed with it, from an address new for it and not the lister's own within
+  `st_listkeys_window`, on both sessions), `st_cred_spread` over 24 h across a key's or SAS's
+  sessions, `st_grant_then_use`,
   `st_public_then_read`, `st_sftp_local_user` (a local user created, then used);
 * anonymous access: `st_anonymous` (anonymous reads of an account with none in the baseline),
   `st_blob_hunting` (many guessed paths, mostly 404);
@@ -1273,7 +1291,21 @@ the coverage table is in [docs/CATALOGUE.md](docs/CATALOGUE.md)):
   `st_public_access`, `st_shared_key_enabled`, `st_network_weakened`, `st_protection_removed`,
   `st_lifecycle_delete`, `st_replication`, `st_encryption_change`, `st_logging_disabled`,
   `st_account_deleted`, `st_access_grant`, `st_failover`, `st_change_denied`, and on the data plane
-  `st_executable_upload`, `st_static_website`.
+  `st_executable_upload`, `st_static_website`. A configuration signal fires on a **change** to the
+  weaker value: each field is compared with its value before (the baseline's last known
+  configuration of the account, then the run's earlier changes), so a template re-applied every day,
+  or a tags-only write whose record carries the whole resource in its response body, says nothing; a
+  weak value whose earlier value is unknown is at most severity 2 (1 for a response body).
+  `st_public_accounts` (accounts meant to be public) and `st_iac_callers` (deployment pipelines) lower
+  those signals to severity 1. Logging (`st_logging_disabled`) is judged per storage category: a
+  setting that stops exporting StorageRead is critical (it hides a bulk download), StorageWrite or
+  StorageDelete high, and logs sent to another destination high (the audit and allLogs category
+  groups hold all three). Lifecycle rules: an account-wide base-blob delete rule at 0-1 days is
+  critical, any delete rule written by a caller that never wrote one (or an account-wide one) high,
+  the usual caller's prefix and snapshot rules medium, the same policy written again nothing. One
+  data protection control removed is high; two, or a deletion or overwrite after it in the session,
+  critical. Each signal names its own catalogue rows (a key or SAS from a new network is ST-034,
+  and ST-006 for a SAS; ST-002 needs the listKeys before it).
 
 A severity-3 storage signal makes the session a `STORAGE` anomaly (as `KEYVAULT`). Thresholds come
 from the catalogue and are in `Config` (`st_bulk_objects` 200, `st_bulk_bytes` 1 GB,

@@ -301,6 +301,16 @@ def test_planted_attacks_are_anomalies(tenant, who, sig):
     assert any(c.startswith("ST-") for c in a["analysis"]["catalogue"])
 
 
+def test_copy_out_is_not_an_overwrite_in_place(tenant):
+    """svc-lake-analytics copies 80 objects out to another account: they leave (reads), nothing is written in
+    its own account, so the copy is not read-then-rewritten (ST-023)."""
+    _, _, (_, aggs, rep) = tenant
+    r, a = _find(rep, "svc-lake-analytics", "st_copy_external")
+    assert not any(s["kind"] == "st_overwrite_burst" for s in r["signals"])
+    st, = [x.st for x in aggs if x.session_id == r["session_id"]]
+    assert st["objects_read"] == 80 and st["objects_written"] == 0 and st["overwrite_burst"] == 0
+
+
 def test_low_and_slow_probing_and_hunting(tenant):
     _, _, (_, _, rep) = tenant
     r, a = _find(rep, "svc-fin-reports", "st_denied_then_success")
@@ -333,6 +343,11 @@ def test_storage_block(tenant):
     assert {"st_logging_disabled", "st_public_access", "st_malware", "st_defender_alert"} <= kinds
     assert len(b["coverage"]) == 40 and sum(1 for c in b["coverage"] if c["hits"]) >= 15
     assert b["defender"] and b["defender"][0]["sessions"]   # the alert names the leaked SAS's address
+    from entraprint.streport import DEFENDER_SEV
+    for f in b["findings"]:
+        if f["kind"] == "st_defender_alert":   # the alert's own severity, marked as context
+            sev = next(d["severity"] for d in b["defender"] if d["title"] in f["text"])
+            assert f["context"] and f["severity"] == DEFENDER_SEV.get(sev.lower(), 1)
     assert b["malware"] and b["changes"] and b["anonymous"]
     assert any(p["entity"].startswith("stcred:") for p in b["principals"])
     # per-session compact entries, and the Defender alert on the matching session
