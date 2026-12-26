@@ -19,6 +19,7 @@ their sign-in id.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import ipaddress
 import json
@@ -1804,3 +1805,851 @@ def kv_from_records(records: Iterable[dict], stats: dict | None = None, max_requ
     out = apply_activity_bodies(out, stats)
     out.sort(key=lambda e: (e.ts, e.id))
     return out
+
+
+# ------------------------------------------------------------------ Azure Storage
+# Storage resource logs (StorageRead / StorageWrite / StorageDelete of the blob, file, queue and table
+# services) and the Storage relevant Azure Activity Log (docs/Azure-Storage-EventHub-Schema.md). A data-plane
+# request is parsed into a compact StEvent and folded at once into its caller's bucket (storage.StRun):
+# storage logs are 10-1000x the sign-in volume, so no record and no StEvent of the data plane is kept. The
+# few Activity Log changes are kept as StEvents (source "activity").
+
+_ST_TOKEN_KEY = re.compile(r"key([12])\(([0-9a-f]{8,})", re.I)
+_ST_TOKEN_SAS = re.compile(r"sassignature\(([0-9a-f]{8,})", re.I)
+_ST_HOST = re.compile(r"^(?:https?://)?([a-z0-9]{3,24})(?:-secondary)?\.(blob|file|queue|table|dfs|web)\.core\.", re.I)
+_ST_SERVICE_SEG = {"blobservices": "blob", "fileservices": "file", "queueservices": "queue", "tableservices": "table"}
+ST_AUTH_TYPES = ("oauth", "sas", "accountkey", "anonymous", "kerberos", "delegationsas", "localuser", "other")
+ST_EXECUTABLE = (".exe", ".dll", ".js", ".hta", ".iso", ".zip", ".lnk", ".msi", ".ps1", ".vbs", ".scr", ".bat",
+                 ".cmd", ".img", ".jar")
+
+
+@dataclass(slots=True)
+class StEvent:
+    """One Azure Storage data-plane request (source "st") or one Storage relevant Azure Activity Log
+    change (source "activity"). Never stored: request URLs and their query strings (only flags read
+    from them), SAS signatures and token hashes beyond their first 8 hex characters, object contents."""
+    ts: float
+    id: str                # de-duplication key (correlationId; Event Hub delivers at least once)
+    source: str            # "st" | "activity"
+    op: str                # operationName (st: as logged; activity: lower case)
+    cls: str               # st: operation class (config.ST_OP_CLASSES); activity: change kind (storage.CHANGE_KINDS)
+    outcome: str           # ok | denied | network | notfound | conflict | range | throttled | failed
+    status: int
+    account: str           # storage account name, lower case ("" for a parent scope)
+    service: str = ""      # blob | file | queue | table
+    sub: str = ""
+    rg: str = ""
+    container: str = ""    # container / share / queue / table ("" for an account-level request)
+    obj: str = ""          # blob / file path inside the container ("" when none)
+    ip: str = ""           # callerIpAddress without its port
+    auth: str = ""         # normalised identity.type: oauth | sas | accountkey | anonymous | kerberos | ...
+    key: str = ""          # account key slot ("key1" / "key2") from identity.tokenHash
+    token: str = ""        # first 8 hex characters of the SAS signature hash (else of the key hash)
+    oid: str = ""          # OAuth requester.objectId (activity: the caller's object id claim)
+    upn: str = ""
+    appid: str = ""
+    tenant: str = ""
+    idtyp: str = ""        # activity: idtyp claim
+    sid: str = ""          # Kerberos requester.smbPrimarySID (8-hex hash, never the SID)
+    delegated: str = ""    # identity.delegatedResource: the acting resource's provider type (lower case)
+    ua: str = ""           # userAgentHeader (at most 120 characters)
+    bytes_in: int = 0      # requestBodySize
+    bytes_out: int = 0     # responseBodySize (bytes returned, not the object's size)
+    flags: str = ""        # from the URL: "s" snapshot / version addressed, "d" delegation SAS (skoid)
+    skoid: str = ""        # user delegation SAS: the delegating principal's object id (uri skoid)
+    peer: str = ""         # copy: the other account (from sourceUri / destinationUri / copyDestinationArmId)
+    peer_dir: str = ""     # "out" (this account is the copy's source) | "in"
+    protocol: str = ""
+    # Activity Log only
+    scope: str = ""        # account | resource_group | subscription | management_group | container | service
+    detail: tuple = ()     # what changed: ("allowBlobPublicAccess=True", "publicAccess=Container", ...)
+    target: str = ""       # a role grant's principal object id
+    target_type: str = ""
+    pending: str = ""      # "<scope>|<pending key>": request body not seen yet
+    # filled in by storage.resolve
+    target_entity: str = ""
+    entity: str = ""
+    kind: str = ""
+    display: str = ""
+
+
+def st_time(rec: dict) -> float | None:
+    """time / TimeGenerated / eventTimestamp; the classic '2018/11/08 21:09:36.6900118' form too."""
+    s = _str(_ci(rec, "time", "TimeGenerated", "eventTimestamp"))
+    t = parse_time(s)
+    if t is None and "/" in s[:10]:
+        t = parse_time(s[:10].replace("/", "-") + "T" + s[11:].strip() if len(s) > 11 else s.replace("/", "-"))
+    return t
+
+
+def st_rid_parts(rid: str) -> tuple[str, str, str, str, str]:
+    """resourceId -> (subscription, resource group, account, service, rest after the account), lower case.
+    The account and service are found by name, not position (Microsoft's own sample has a typo'd path)."""
+    low = (rid or "").lower()
+    m = _RID.search(low)
+    sub, rg = (m.group(1) or "", m.group(2) or "") if m else ("", "")
+    i = low.find("/providers/microsoft.storage/storageaccounts/")
+    if i < 0:
+        return sub, rg, "", "", ""
+    rest = low[i + len("/providers/microsoft.storage/storageaccounts/"):]
+    acct, _, rest = rest.partition("/")
+    svc = ""
+    for seg in rest.split("/")[:2]:
+        if seg in _ST_SERVICE_SEG:
+            svc = _ST_SERVICE_SEG[seg]
+            break
+    return sub, rg, acct, svc, rest
+
+
+def st_auth(t) -> str:
+    """identity.type normalised: 'SAS Key' / 'SAS' -> sas, 'Account Key' -> accountkey, ..."""
+    a = re.sub(r"[\s_-]", "", _str(t).lower())
+    if a in ("saskey", "sas"):
+        return "sas"
+    if a in ("accountkey", "sharedkey", "key"):
+        return "accountkey"
+    if a in ("anonymous", "anonymouspreflight"):
+        return "anonymous"
+    if a in ("oauth", "bearer", "aad", "entra"):
+        return "oauth"
+    if a in ("kerberos", "delegationsas", "localuser"):
+        return a
+    return a[:20] or "other"
+
+
+def st_outcome(status: int, text: str, metric: str) -> str:
+    t = (text or "").lower()
+    m = (metric or "").lower()
+    if "throttl" in t or "serverbusy" in t or "throttl" in m or "serverbusy" in m or status in (429, 503):
+        return "throttled"
+    if t in ("authorizationfailure",) or "networkerror" in m or "networkerror" in t:
+        return "network"   # a network rule refused the request [unconfirmed code]
+    if status in (401, 403) or "authoriz" in t or "authenticat" in t or "authoriz" in m or "authenticat" in m \
+            or "insufficientaccountpermissions" in t or "noauthenticationinformation" in t:
+        return "denied"
+    if status == 404 or t.endswith("notfound"):
+        return "notfound"
+    if status == 409:
+        return "conflict"
+    if status == 416:
+        return "range"
+    if 100 <= status < 400:
+        return "ok"
+    if not status and (m.startswith("success") or t in ("success", "anonymoussuccess", "sassuccess")):
+        return "ok"   # statusCode "Unknown" or 0 (SMB): the normalised outcome decides
+    return "failed"
+
+
+def _st_host_account(url: str) -> str:
+    m = _ST_HOST.match((url or "").strip())
+    if m:
+        return m.group(1).lower()
+    if "/providers/microsoft.storage/storageaccounts/" in (url or "").lower():
+        return st_rid_parts(url)[2]
+    return ""
+
+
+def _st_object(key: str, account: str) -> tuple[str, str]:
+    """properties.objectKey '/account/container/blob/path' (leading slash optional) -> (container, path)."""
+    parts = (key or "").strip("/").split("/", 2)
+    if parts and parts[0].lower() == account:
+        parts = parts[1:]
+    elif len(parts) > 2:   # an objectKey without the account (not documented): keep it as is
+        parts = (key or "").strip("/").split("/", 1)
+    cont = parts[0] if parts else ""
+    return cont[:128], ("/".join(parts[1:]) if len(parts) > 1 else "")[:1024]
+
+
+def st_category(rec: dict) -> str:
+    """'storage' (a storage resource log record), 'activity' (a Storage relevant Activity Log change),
+    'context' (a Defender for Storage alert, a storage health or policy record, a malware scan result)
+    or '' for anything else. Cheap: one category lookup for most records."""
+    if not isinstance(rec, dict):
+        return ""
+    from .config import ACTIVITY_CATEGORIES, KV_CONTEXT_CATEGORIES, ST_CATEGORIES
+    cat = _str(_ci(rec, "category", "Category")).lower()
+    if cat in ST_CATEGORIES:
+        return "storage"
+    if not cat:
+        if _malware_result(rec):
+            return "context"
+        return "context" if _alert_object(rec) and st_context_relevant(rec) else ""
+    real = kv_category(rec)
+    if real in KV_CONTEXT_CATEGORIES:
+        return "context" if st_context_relevant(rec) else ""
+    if cat in ACTIVITY_CATEGORIES and st_activity_relevant(rec):
+        return "activity"
+    return ""
+
+
+def _low(d) -> dict:
+    """A dict's string keys lower-cased ({} for anything else)."""
+    if not isinstance(d, dict):
+        return {}
+    return {k.lower() if isinstance(k, str) else k: v for k, v in d.items()}
+
+
+def record_to_st(rec: dict, stats: dict | None = None, categories=None, services=None) -> StEvent | None:
+    """A StorageRead / StorageWrite / StorageDelete record -> StEvent (source "st"); None (counted in
+    ``stats``) for anything else, or a category / service the configuration leaves out. Every field is
+    optional except time, resourceId (or properties.accountName) and operationName; keys are read
+    case-insensitively where cheap; numbers may be strings."""
+    R = _low(rec)   # each dict's keys lower-cased once (a missing optional key costs one lookup)
+    cat = _str(R.get("category")).lower()
+    if categories is not None and cat not in categories:
+        _bump(stats, "st_skipped_category")
+        return None
+    rid = _str(R.get("resourceid"))
+    sub, rg, acct, svc, _rest = st_rid_parts(rid)
+    props = R.get("properties")
+    if isinstance(props, str):
+        props = _json_value(props)
+    P = _low(props)
+    ident = R.get("identity")
+    I = _low(ident)
+    IP = _low(I.get("properties"))   # Microsoft's sample nests metricResponseType / objectKey here too
+    acct = acct or _str(P.get("accountname")).lower()
+    if not acct:
+        _bump(stats, "st_rejected_resource")
+        return None
+    ts = st_time(rec)
+    if ts is None:
+        _bump(stats, "st_bad_time")
+        return None
+    st = _str(P.get("servicetype")).lower()
+    svc = {"files": "file", "blob": "blob", "file": "file", "queue": "queue", "table": "table"}.get(st, svc or st)
+    if services is not None and svc and svc not in services:
+        _bump(stats, "st_skipped_service")
+        return None
+    op = _str(R.get("operationname"))
+    from .storage import op_class
+    cls = op_class(op)
+    code = R.get("statuscode")
+    status = _int(code) if str(code).strip().lstrip("-").isdigit() else 0
+    text = _str(R.get("statustext"))
+    metric = _str(P.get("metricresponsetype")) or _str(IP.get("metricresponsetype"))
+    outcome = st_outcome(status, text, metric)
+    okey = _str(P.get("objectkey")) or _str(IP.get("objectkey"))
+    cont, obj = _st_object(okey, acct)
+    ip = _str(R.get("calleripaddress"))
+    if ip.startswith("["):   # [v6]:port
+        ip = ip[1:].split("]", 1)[0]
+    elif ip.count(":") == 1:   # v4:port
+        ip = ip.split(":", 1)[0]
+    auth = st_auth(I.get("type"))
+    th = _str(I.get("tokenhash"))
+    key = token = ""
+    if th and auth != "oauth":
+        k = _ST_TOKEN_KEY.search(th)
+        s = _ST_TOKEN_SAS.search(th)
+        if k:
+            key, token = f"key{k.group(1)}", k.group(2)[:8].lower()
+        if s:
+            token = s.group(1)[:8].lower()
+    Q = _low(I.get("requester"))
+    oid = _str(Q.get("objectid") or Q.get("oid")).lower()
+    upn = _str(Q.get("upn") or Q.get("uniquename")).lower()
+    if upn and "@" not in upn:
+        upn = ""
+    appid = _str(Q.get("appid")).lower()
+    tenant = _str(Q.get("tenantid")).lower()
+    sid = _str(Q.get("smbprimarysid"))
+    if sid:
+        sid = hashlib.blake2b(sid.encode(), digest_size=4).hexdigest()
+    if not token and auth not in ("oauth", "anonymous", "accountkey", "sas"):
+        un = _str(Q.get("username"))   # SFTP local user [unverified]
+        if un:
+            token = hashlib.blake2b(un.lower().encode(), digest_size=4).hexdigest()
+    dr = I.get("delegatedresource")
+    delegated = ""
+    if isinstance(dr, dict):
+        drid = _str(_ci(dr, "resourceId", "ResourceId")).lower()
+        i = drid.rfind("/providers/")
+        if i >= 0:
+            delegated = "/".join(drid[i + 11:].split("/")[:2])
+    ua = _str(P.get("useragentheader")).strip().strip('"')[:120]
+    url = _str(P.get("url") or P.get("requesturl")) or _str(R.get("uri"))
+    q = url.split("?", 1)[1].lower() if "?" in url else ""
+    flags, skoid = "", ""
+    if "snapshot=" in q or "versionid=" in q or "deletetype=permanent" in q:
+        flags += "s"
+    m = re.search(r"(?:^|&)skoid=([0-9a-f-]{36})", q)
+    if m:
+        skoid, flags = m.group(1), flags + "d"
+    if not (cont or obj) and url:   # an account-level objectKey: the URL's path names the container
+        path = url.split("://", 1)[-1].split("?", 1)[0].split("/")
+        if len(path) > 1 and path[1]:
+            cont = path[1][:128]
+    peer = peer_dir = ""
+    dst = _str(P.get("destinationuri") or P.get("copydestinationarmid"))
+    src = _str(P.get("sourceuri") or P.get("copysource"))
+    if dst:
+        peer, peer_dir = _st_host_account(dst), "out"
+    elif src:
+        peer, peer_dir = _st_host_account(src), "in"
+    elif cls == "copy" and op.lower().endswith("source"):
+        peer_dir = "out"
+    if peer == acct:
+        peer = ""
+    corr = _str(R.get("correlationid"))
+    eid = corr or f"{_str(R.get('time'))}|{op}|{okey}|{ip}|{_str(P.get('clientrequestid'))}"
+    _bump(stats, "st_events")
+    return StEvent(ts=ts, id=f"{eid}|{op}" if corr else eid, source="st", op=op, cls=cls, outcome=outcome,
+                   status=status, account=acct, service=svc, sub=sub, rg=rg, container=cont, obj=obj, ip=ip,
+                   auth=auth, key=key, token=token, oid=oid, upn=upn, appid=appid, tenant=tenant, sid=sid,
+                   delegated=delegated, ua=ua, bytes_in=_int(P.get("requestbodysize")),
+                   bytes_out=_int(P.get("responsebodysize")), flags=flags, skoid=skoid, peer=peer,
+                   peer_dir=peer_dir, protocol=_str(R.get("protocol")).upper()[:8])
+
+
+# --- Storage relevant Activity Log (control plane)
+
+def st_change_kind(op: str, rest: str, acct: str, rkind: str) -> str | None:
+    """Activity Log operationName (lower case) -> storage change kind (storage.CHANGE_KINDS), None when not
+    Storage relevant. ``rest``: the resource id after the account; ``rkind``: _rid_parts' parent-scope kind."""
+    if op.startswith("microsoft.storage/storageaccounts/"):
+        o = op[len("microsoft.storage/storageaccounts/"):]
+        table = (("listkeys/action", "list_keys"), ("regeneratekey/action", "regenerate_key"),
+                 ("listaccountsas/action", "sas_issued"), ("listservicesas/action", "sas_issued"),
+                 ("revokeuserdelegationkeys/action", "udk_revoked"), ("failover/action", "failover"),
+                 ("restoreblobranges/action", "restore"), ("blobservices/generateuserdelegationkey/action", "udk_issued"),
+                 ("blobservices/containers/immutabilitypolicies/delete", "immutability_removed"),
+                 ("blobservices/containers/clearlegalhold/action", "legal_hold_cleared"),
+                 ("blobservices/containers/immutabilitypolicies/", "immutability"),
+                 ("blobservices/containers/setlegalhold/action", "immutability"),
+                 ("blobservices/containers/write", "container_write"), ("blobservices/containers/delete", "container_delete"),
+                 ("fileservices/shares/delete", "container_delete"), ("fileservices/shares/write", "container_write"),
+                 ("blobservices/write", "service_write"), ("fileservices/write", "service_write"),
+                 ("queueservices/write", "service_write"), ("tableservices/write", "service_write"),
+                 ("managementpolicies/", "lifecycle"), ("inventorypolicies/", "inventory"),
+                 ("objectreplicationpolicies/delete", "replication_removed"),
+                 ("objectreplicationpolicies/", "replication"), ("localusers/", "local_user"),
+                 ("encryptionscopes/", "encryption"), ("privateendpointconnection", "private_endpoint"),
+                 ("delete", "account_delete"), ("write", "account_write"))
+        for suffix, kind in table:
+            if o == suffix or (suffix.endswith("/") and o.startswith(suffix)) or \
+                    (suffix == "privateendpointconnection" and suffix in o):
+                return kind
+        return "account_other"
+    if op.startswith("microsoft.insights/diagnosticsettings/") and acct:
+        return "diag_delete" if op.endswith("/delete") else "diag_write"
+    if op.startswith("microsoft.authorization/roleassignments/") and (acct or rkind in PARENT_SCOPES):
+        return "role_assignment" if op.endswith("/write") else "role_removal" if op.endswith("/delete") else None
+    if op.startswith("microsoft.authorization/locks/") and op.endswith("/delete") and acct:
+        return "lock_removed"
+    if op.startswith("microsoft.security/") and acct and ("defenderforstoragesettings" in op or "advancedthreatprotection" in op):
+        return "defender_settings"
+    return None
+
+
+def _st_rid(rec: dict) -> str:
+    rid = _str(_ci(rec, "resourceId", "ResourceId"))
+    if not rid:
+        ident = _ci(rec, "identity")
+        auth = _ci(ident, "authorization") if isinstance(ident, dict) else None
+        rid = _str(_ci(auth, "scope")) if isinstance(auth, dict) else ""
+    return rid
+
+
+def _st_role(body: dict) -> tuple[str, str, str]:
+    p = body.get("properties") if isinstance(body.get("properties"), dict) else body
+    return (_str(p.get("principalid")).lower(), _str(p.get("principaltype")),
+            _str(p.get("roledefinitionid")).rsplit("/", 1)[-1].lower())
+
+
+def st_activity_relevant(rec: dict) -> bool:
+    """A Storage relevant Activity Log record (any result type, Start included): Microsoft.Storage operations,
+    diagnostic settings, role assignments and lock removals on a storage account, Defender for Storage
+    settings, and parent-scope role assignments with a role that reaches storage data (config.ST_ROLES; a
+    parent-scope record without a body is kept: its Start record may name the role)."""
+    op = _str(_ci(rec, "operationName", "OperationName")).lower()
+    if not op:
+        return False
+    rid = _st_rid(rec)
+    acct = st_rid_parts(rid)[2]
+    rkind = _rid_parts(rid)[3] if not acct else ""
+    kind = st_change_kind(op, "", acct, rkind)
+    if kind in ROLE_KINDS and not acct:
+        from .config import ST_GENERIC_ROLES, ST_ROLES
+        props = _ci(rec, "properties", "Properties")
+        body = _record_body(props if isinstance(props, dict) else {})
+        if body:
+            r = _st_role(body)[2]
+            return r in ST_ROLES and r not in ST_GENERIC_ROLES
+        return True   # no body: its Start record may name a storage role (record_to_st_change decides)
+    return kind is not None
+
+
+def _st_bool(v) -> str:
+    return str(v).strip().lower() if isinstance(v, (bool, str, int)) else ""
+
+
+def st_change_details(kind: str, rid: str, body: dict, stats=None) -> tuple:
+    """(target, target_type, role, detail) of a storage change from its body (a JSON object, keys lower
+    case). Property changes hide in account / service writes as fields of the body: a PATCH carries only
+    the changed ones."""
+    target = target_type = role = ""
+    detail: list[str] = []
+    b = body if isinstance(body, dict) else {}
+    p = b.get("properties") if isinstance(b.get("properties"), dict) else b
+    if kind in ROLE_KINDS:
+        target, target_type, role = _st_role(b)
+        from .config import ST_ROLES
+        if role:
+            detail.append(f"role={ST_ROLES.get(role, role)}")
+        if kind == "role_removal":
+            target = target_type = ""
+    elif kind == "account_write":
+        for key, label in (("allowblobpublicaccess", "allowBlobPublicAccess"), ("allowsharedkeyaccess", "allowSharedKeyAccess"),
+                           ("allowcrosstenantreplication", "allowCrossTenantReplication"),
+                           ("publicnetworkaccess", "publicNetworkAccess"), ("minimumtlsversion", "minimumTlsVersion"),
+                           ("supportshttpstrafficonly", "supportsHttpsTrafficOnly"), ("issftpenabled", "isSftpEnabled"),
+                           ("islocaluserenabled", "isLocalUserEnabled"), ("allowedcopyscope", "allowedCopyScope"),
+                           ("defaulttooauthauthentication", "defaultToOAuthAuthentication")):
+            if key in p:
+                detail.append(f"{label}={p[key]}")
+        acls = p.get("networkacls") if isinstance(p.get("networkacls"), dict) else {}
+        if "defaultaction" in acls:
+            detail.append(f"networkAcls.defaultAction={acls['defaultaction']}")
+        if "bypass" in acls:
+            detail.append(f"networkAcls.bypass={acls['bypass']}")
+        rules = [str((r or {}).get("value", "")) for r in (acls.get("iprules") or []) if isinstance(r, dict)]
+        if rules:
+            detail.append(f"networkAcls.ipRules={','.join(rules[:8])}")
+        if acls.get("resourceaccessrules"):
+            detail.append("networkAcls.resourceAccessRules=added")
+        enc = p.get("encryption") if isinstance(p.get("encryption"), dict) else {}
+        if enc.get("keysource"):
+            detail.append(f"encryption.keySource={enc['keysource']}")
+        kvp = enc.get("keyvaultproperties") if isinstance(enc.get("keyvaultproperties"), dict) else {}
+        if kvp.get("keyvaulturi"):
+            detail.append(f"encryption.keyVaultUri={_str(kvp['keyvaulturi'])[:120]}")
+    elif kind == "service_write":
+        for key, label in (("deleteretentionpolicy", "deleteRetentionPolicy"),
+                           ("containerdeleteretentionpolicy", "containerDeleteRetentionPolicy"),
+                           ("sharedeleteretentionpolicy", "shareDeleteRetentionPolicy"),
+                           ("changefeed", "changeFeed"), ("restorepolicy", "restorePolicy")):
+            v = p.get(key)
+            if isinstance(v, dict) and "enabled" in v:
+                detail.append(f"{label}.enabled={v['enabled']}")
+        if "isversioningenabled" in p:
+            detail.append(f"isVersioningEnabled={p['isversioningenabled']}")
+        sw = p.get("staticwebsite") if isinstance(p.get("staticwebsite"), dict) else {}
+        if "enabled" in sw:
+            detail.append(f"staticWebsite.enabled={sw['enabled']}")
+    elif kind == "container_write":
+        if "publicaccess" in p:
+            detail.append(f"publicAccess={p['publicaccess']}")
+    elif kind == "lifecycle":
+        pol = p.get("policy") if isinstance(p.get("policy"), dict) else {}
+        days = []
+        archive = 0
+        for r in (pol.get("rules") or [])[:50]:
+            acts = (((r or {}).get("definition") or {}).get("actions") or {}) if isinstance(r, dict) else {}
+            for tgt in acts.values() if isinstance(acts, dict) else ():
+                if not isinstance(tgt, dict):
+                    continue
+                d = tgt.get("delete")
+                if isinstance(d, dict):
+                    for k, v in d.items():
+                        if k.startswith("days") and _float(v) is not None:
+                            days.append(_float(v))
+                if isinstance(tgt.get("tiertoarchive"), dict):
+                    archive += 1
+        if days:
+            detail.append(f"delete_after_days={min(days):g}")
+        if archive:
+            detail.append(f"tier_to_archive_rules={archive}")
+    elif kind == "replication":
+        for key, label in (("sourceaccount", "sourceAccount"), ("destinationaccount", "destinationAccount")):
+            v = _str(p.get(key))
+            if v:
+                detail.append(f"{label}={(_st_host_account(v) or v.rsplit('/', 1)[-1]).lower()}")
+                if "/subscriptions/" in v.lower():
+                    detail.append(f"{label}.subscription={st_rid_parts(v)[0]}")
+    elif kind == "local_user":
+        for key, label in (("hassshpassword", "hasSshPassword"), ("hassshkey", "hasSshKey"),
+                           ("hassharedkey", "hasSharedKey")):
+            if key in p:
+                detail.append(f"{label}={p[key]}")
+        scopes = [f"{_str((s or {}).get('resourcename'))}:{_str((s or {}).get('permissions'))}"
+                  for s in (p.get("permissionscopes") or [])[:4] if isinstance(s, dict)]
+        if scopes:
+            detail.append(f"permissionScopes={','.join(scopes)}")
+    elif kind == "encryption":
+        if p.get("source"):
+            detail.append(f"source={p['source']}")
+        kvp = p.get("keyvaultproperties") if isinstance(p.get("keyvaultproperties"), dict) else {}
+        if kvp.get("keyuri"):
+            detail.append(f"keyUri={_str(kvp['keyuri'])[:120]}")
+    elif kind == "diag_write":
+        logs = p.get("logs")
+        if isinstance(logs, list):
+            on = sorted({_str(x.get("category") or x.get("categorygroup")) for x in logs
+                         if isinstance(x, dict) and str(x.get("enabled")).strip().lower() == "true"} - {""})
+            off = sorted({_str(x.get("category") or x.get("categorygroup")) for x in logs
+                          if isinstance(x, dict) and str(x.get("enabled")).strip().lower() != "true"} - {""})
+            detail.append(f"logs={','.join(on) or 'none'}")
+            if off:
+                detail.append(f"logs_off={','.join(off)}")
+    elif kind == "regenerate_key":
+        if b.get("keyname"):
+            detail.append(f"keyName={b['keyname']}")
+    elif kind == "sas_issued":
+        for key in ("signedpermission", "signedexpiry", "signedservices", "signedresourcetypes"):
+            if key in b:
+                detail.append(f"{key}={_str(b[key])[:40]}")
+    if kind in ("diag_write", "diag_delete"):
+        name = rid.rstrip("/").rsplit("/", 1)[-1].lower()
+        if name:
+            detail.insert(0, f"setting={name}")
+    return target, target_type, role, detail
+
+
+_ST_PENDING = "_st_activity_bodies"
+
+
+def record_to_st_change(rec: dict, stats: dict | None = None) -> StEvent | None:
+    """A Storage relevant Activity Log record -> StEvent (source "activity"). The Start record's request
+    body is held (bounded) for its result record, as for Key Vault (parser._pending_key); a result record
+    read before its Start record is marked ``pending`` (apply_st_bodies). A parent-scope role assignment
+    whose role gives no storage access is dropped (``st_activity_rejected_role``)."""
+    op = _str(_ci(rec, "operationName", "OperationName")).lower()
+    rid = _st_rid(rec)
+    sub, rg, acct, svc, rest = st_rid_parts(rid)
+    rkind = ""
+    if not acct:
+        sub, rg, _v, rkind = _rid_parts(rid)
+    kind = st_change_kind(op, rest, acct, rkind) if op else None
+    if kind is None:
+        _bump(stats, "st_activity_rejected_operation")
+        return None
+    props = _props_of(rec)
+    rt = _str(_ci(rec, "resultType", "ResultType"))
+    corr = _str(_ci(rec, "correlationId", "CorrelationId"))
+    start = rt.lower() in ("start", "started", "accept", "accepted", "begin", "inprogress")
+    if start and kind == "list_keys":
+        # listKeys may be logged as its Start record only (Azure-Storage-EventHub-Schema.md 11.1): the Start
+        # record is the event; its result record, when there is one, is the same event (one id per call)
+        pass
+    elif start:
+        _bump(stats, "st_activity_intermediate")
+        rb = _ci(props, "requestbody", "requestBody")
+        if rb and corr and stats is not None:
+            pend = stats.setdefault(_ST_PENDING, {})
+            if len(pend) >= PENDING_MAX:
+                pend.pop(next(iter(pend)))
+                _bump(stats, "st_activity_body_evicted")
+            pend[_pending_key(corr, op, rid)] = rb
+        return None
+    ts = st_time(rec)
+    if ts is None:
+        _bump(stats, "st_activity_bad_time")
+        return None
+    sig = _str(_ci(rec, "resultSignature", "ResultSignature"))
+    status = _status(_ci(props, "statusCode", "httpStatusCode"), sig, rt)
+    outcome = "ok" if rt.lower() in ("success", "succeeded") or (200 <= status < 300) else \
+        _outcome(status, _str(_ci(props, "statusMessage", "message")), rt, "")
+    if outcome == "ok" and rt.lower() in ("failure", "failed"):
+        outcome = "failed"
+    oid, upn, appid, idtyp = _claims(rec)
+    rb = _ci(props, "requestbody", "requestBody")
+    if not rb and corr and stats is not None:
+        rb = stats.get(_ST_PENDING, {}).pop(_pending_key(corr, op, rid), None)
+    body = _lower_keys(_json_value(rb)) if rb else {}
+    if not body:
+        body = _record_body({"responseBody": _ci(props, "responseBody", "responsebody")})
+        rb = rb or (body or None)
+    target, target_type, role, detail = st_change_details(kind, rid, body, stats)
+    if kind in ROLE_KINDS and not acct:
+        from .config import ST_GENERIC_ROLES, ST_ROLES
+        if role and (role not in ST_ROLES or role in ST_GENERIC_ROLES):
+            _bump(stats, "st_activity_rejected_role")
+            return None
+        if not role and (body or not corr):
+            _bump(stats, "st_activity_rejected_unknown_role")
+            return None
+    cont = ""
+    for marker in ("/containers/", "/shares/"):
+        i = rest.find(marker)
+        if i >= 0:
+            cont = rest[i + len(marker):].split("/", 1)[0]
+    if acct:
+        scope = "container" if cont else "service" if svc else "account"
+    else:
+        scope = rkind
+    if kind in ("local_user",):
+        i = rest.find("localusers/")
+        if i >= 0:
+            detail.insert(0, f"user={rest[i + 11:].split('/', 1)[0]}")
+    eid = f"act|{corr}|{op}|{rid.lower()}" if kind == "list_keys" and corr else \
+        f"act|{_str(_ci(rec, 'time'))}|{corr}|{op}|{rid.lower()}|{rt.lower()}"
+    if start:
+        outcome = "ok"
+    ev = StEvent(ts=ts, id=eid, source="activity",
+                 op=op, cls=kind, outcome=outcome, status=status, account=acct, service=svc, sub=sub, rg=rg,
+                 container=cont, ip=_str(_ci(rec, "callerIpAddress", "CallerIPAddress")), oid=oid, upn=upn,
+                 appid=appid, idtyp=idtyp, scope=scope, detail=tuple(detail[:12]), target=target,
+                 target_type=target_type)
+    if not rb and corr and not start and kind != "list_keys":
+        ev.pending = f"{rkind or scope}|{_pending_key(corr, op, rid)}"
+    _bump(stats, "st_activity_events")
+    return ev
+
+
+def apply_st_bodies(events: list, stats: dict | None) -> list:
+    """Request bodies of Start records read after their result record: fill in the change's details; drop a
+    parent-scope role assignment whose role gives no storage access. Returns the events kept."""
+    pend = (stats or {}).get(_ST_PENDING) or {}
+    out = []
+    for e in events:
+        if e.pending:
+            scope, key = e.pending.split("|", 1)
+            rid = key.split("|", 2)[2]
+            e.pending = ""
+            rb = pend.pop(key, None)
+            if rb:
+                t, tt, role, d = st_change_details(e.cls, rid, _lower_keys(_json_value(rb)))
+                keep = [x for x in e.detail if x.startswith("user=")]   # from the resource id (local users)
+                e.target, e.target_type, e.detail = t, tt, tuple((keep + d)[:12])
+                from .config import ST_GENERIC_ROLES, ST_ROLES
+                if e.cls in ROLE_KINDS and not e.account and (role not in ST_ROLES or role in ST_GENERIC_ROLES):
+                    _bump(stats, "st_activity_rejected_role")
+                    _bump(stats, "st_activity_events", -1)
+                    continue
+            elif e.cls in ROLE_KINDS and not e.account:
+                _bump(stats, "st_activity_rejected_unknown_role")
+                _bump(stats, "st_activity_events", -1)
+                continue
+        out.append(e)
+    return out
+
+
+# --- Storage context: Defender for Storage alerts, malware scanning results, health, policy
+# Display-only, as Key Vault's (parser.KvContext, the same machinery and caps): kept in the storage parse
+# counters under CONTEXT_KEY, never an identity's activity, never a signal or a verdict. ``vault`` holds the
+# storage account's name on these records.
+
+_ST_ALERT_PREFIX = ("storage.", "storage_")
+_ST_RESOURCE_TYPES = ("storage", "storageaccount", "storageaccounts", "microsoft.storage/storageaccounts",
+                      "azurestorage", "blobstorage")
+_STORAGE_NAMED = re.compile(r"(?<![a-z0-9])(?:azure\s+)?(?:storage(?:\s+accounts?)?|blob\s+storage|azure\s+files)"
+                            r"(?![a-z0-9])", re.I)
+_ST_ACCOUNT_NAME = re.compile(r"[a-z0-9]{3,24}")
+
+
+def _malware_result(rec: dict) -> bool:
+    t = _str(_ci(rec, "eventType", "EventType", "type")).lower()
+    return t == "microsoft.security.malwarescanningresult"
+
+
+def _st_alert_fields(rec: dict) -> tuple[dict, str, str, list[str], str]:
+    """(alert fields, alert type, attacked resource type, resource ids named, title + text) of a Defender alert."""
+    props = _props_of(rec)
+    a, _shape = _defender_body(rec, props)
+    atype = _str(_ci(a, "alertType", "AlertType"))
+    attacked = re.sub(r"[\s_-]", "", _str(_ci(a, "attackedResourceType", "AttackedResourceType", "resourceType",
+                                             "ResourceType")).lower())
+    ents = _resolve_refs(_as_obj(_ci(a, "entities", "Entities")))
+    rids = [_str(_ci(rec, "resourceId", "ResourceId")), _str(_ci(a, "azureResourceId", "AzureResourceId", "resourceId",
+                                                                  "ResourceId"))]
+    rids += [_str(_ci(r, "azureResourceId", "AzureResourceId")) for r in
+             (_as_obj(_ci(a, "resourceIdentifiers", "ResourceIdentifiers")) or []) if isinstance(r, dict)]
+    rids += [_str(_ci(e, "resourceId", "ResourceId")) for e in ents if _str(_ci(e, "type", "Type")).lower() == "azure-resource"]
+    text = " ".join([_str(_ci(a, "alertDisplayName", "AlertDisplayName", "displayName", "eventName", "alertName")),
+                     _str(_ci(rec, "eventName", "EventName")), _str(_ci(a, "description", "Description")),
+                     _str(_ci(rec, "resultDescription", "ResultDescription"))])
+    return a, atype, attacked, [r for r in rids if r], text
+
+
+def st_context_relevant(rec: dict) -> bool:
+    """A Defender for Storage alert (a Storage.* alert type, an attacked resource type of Storage, a storage
+    account resource id, or, naming no other resource type, a title naming Azure Storage), a Resource Health
+    or Policy record of a storage account, a Service Health event naming Storage (and not Key Vault), or a
+    Defender malware scanning result (Event Grid)."""
+    if not isinstance(rec, dict):
+        return False
+    if _malware_result(rec):
+        return True
+    kind = kv_context_kind(rec) if _str(_ci(rec, "category", "Category")) else ("defender" if _alert_object(rec) else None)
+    if kind is None:
+        return False
+    if kind == "defender":
+        op = _str(_ci(rec, "operationName", "OperationName")).lower()
+        if op.startswith(_ALERT_OP) and op[len(_ALERT_OP):].split("/", 1)[0] in ("dismiss", "resolve"):
+            return True   # names the alert id only: kept for both Key Vault and Storage alerts
+        a, atype, attacked, rids, text = _st_alert_fields(rec)
+        if atype.lower().startswith(_ST_ALERT_PREFIX) or attacked in _ST_RESOURCE_TYPES \
+                or attacked.startswith("microsoft.storage/"):
+            return True
+        if any(st_rid_parts(r)[2] for r in rids):
+            return True
+        return not atype and not attacked and bool(_STORAGE_NAMED.search(text)) and not _KEYVAULT_NAMED.search(text)
+    props = _props_of(rec)
+    if kind == "service_health":
+        names = " ".join([_str(_ci(props, "service", "serviceName")), _str(_ci(props, "title", "defaultLanguageTitle")),
+                          _str(_ci(props, "impactedServices", "ImpactedServices"))])
+        return bool(_STORAGE_NAMED.search(names)) and not _KEYVAULT_NAMED.search(names)
+    rid = _str(_ci(rec, "resourceId", "ResourceId")) or _str(_ci(props, "resourceId", "resourceUri"))
+    return bool(st_rid_parts(rid)[2])
+
+
+def record_to_st_context(rec: dict, stats: dict | None = None) -> KvContext | None:
+    """A storage context record -> KvContext (its ``vault`` is the storage account), with the Key Vault
+    machinery's shapes, alert ids, dismiss / resolve lifecycle and caps (kept with add_kv_context in the
+    storage parse counters). Kinds: defender, malware, service_health, resource_health, policy."""
+    if not isinstance(rec, dict):
+        return None
+    if _malware_result(rec):
+        return _malware_context(rec, stats)
+    kind = kv_context_kind(rec) if _str(_ci(rec, "category", "Category")) else ("defender" if _alert_object(rec) else None)
+    if kind is None:
+        return None
+    props = _props_of(rec)
+    op = _str(_ci(rec, "operationName", "OperationName")).lower()
+    rt = _str(_ci(rec, "resultType", "ResultType"))
+    level = _str(_ci(rec, "level", "Level"))
+    rid = _str(_ci(rec, "resourceId", "ResourceId")) or _str(_ci(props, "resourceId", "resourceUri"))
+    sub, rg, acct, _svc, _rest = st_rid_parts(rid)
+    c = KvContext(ts=0.0, id="", kind=kind, op=op, sub=sub, rg=rg, severity=level)
+    ts_alt = None
+    if kind == "defender":
+        a, atype, attacked, rids, _text = _st_alert_fields(rec)
+        aid = _alert_id(rec, a, props)
+        verb = op[len(_ALERT_OP):].split("/", 1)[0] if op.startswith(_ALERT_OP) else ""
+        if verb in ("dismiss", "resolve") and aid and stats is not None:
+            ts = st_time(rec)
+            if ts is not None:
+                _defender_status(stats, f"ctx|defender|{aid}", ts, "Dismissed" if verb == "dismiss" else "Resolved")
+                _bump(stats, "context_defender_status")
+            return None
+        if not st_context_relevant(rec):
+            _bump(stats, "context_rejected_defender")
+            return None
+        named = ""
+        for r in rids:
+            p = st_rid_parts(r)
+            if p[2]:
+                named, c.sub, c.rg = p[2], p[0] or c.sub, p[1] or c.rg
+                break
+        comp = _str(_ci(a, "compromisedEntity", "CompromisedEntity"))
+        if not named:
+            named = _st_host_account(comp) or (comp.lower() if _ST_ACCOUNT_NAME.fullmatch(comp.lower()) else "")
+        c.vault = named
+        c.sub = c.sub if (c.sub and not rid.lower().count("/microsoft.security/")) else c.sub or \
+            _str(_ci(rec, "subscriptionId", "SubscriptionId")).lower()
+        if not c.rg:
+            c.rg = _str(_ci(rec, "resourceGroupName", "ResourceGroupName")).lower()
+        c.title = (_str(_ci(a, "alertDisplayName", "AlertDisplayName", "displayName", "DisplayName", "eventName",
+                            "alertName", "AlertName", "title")) or _str(_ci(rec, "eventName", "EventName")))[:200]
+        c.alert_type, c.compromised = atype[:120], comp[:200]
+        c.severity = _str(_ci(a, "severity", "Severity")) or level
+        c.status = rt or _str(_ci(a, "status", "Status")) or _str(_ci(rec, "status", "Status"))
+        if not c.status or c.status.lower() in ("succeeded", "success", "updated"):
+            c.status = {"resolve": "Resolved", "dismiss": "Dismissed", "activate": "Active"}.get(verb, c.status)
+        c.start = parse_time(_str(_ci(a, "startTimeUtc", "StartTimeUtc", "startTime", "StartTime"))) or 0.0
+        c.end = parse_time(_str(_ci(a, "endTimeUtc", "EndTimeUtc", "endTime", "EndTime"))) or 0.0
+        c.text = (_str(_ci(a, "description", "Description")) or
+                  _str(_ci(rec, "description", "resultDescription", "ResultDescription")))[:_TEXT_MAX]
+        c.ips, c.principals = _defender_entities(a, _resolve_refs(_as_obj(_ci(a, "entities", "Entities"))))
+        if comp and "@" in comp and comp.lower() not in c.principals:
+            c.principals = (comp.lower(), *c.principals)[:8]
+        c.text_only = not named and not atype.lower().startswith(_ST_ALERT_PREFIX) and attacked not in _ST_RESOURCE_TYPES
+        if aid:
+            c.id = f"ctx|defender|{aid}"
+        if _alert_object(rec) or st_time(rec) is None:
+            ts_alt = parse_time(_str(_ci(a, "timeGeneratedUtc", "TimeGeneratedUtc", "TimeGenerated", "timeGenerated",
+                                         "startTimeUtc", "StartTimeUtc"))) or None
+    elif kind == "resource_health":
+        if not acct:
+            _bump(stats, "context_rejected_resource_health")
+            return None
+        c.vault = acct
+        c.title = _str(_ci(props, "title"))[:200]
+        c.status = _str(_ci(props, "currentHealthStatus", "availabilityState")) or rt
+        c.previous = _str(_ci(props, "previousHealthStatus"))
+        c.text = _str(_ci(props, "details", "summary", "cause"))[:_TEXT_MAX]
+    elif kind == "service_health":
+        if not st_context_relevant(rec):
+            _bump(stats, "context_rejected_service_health")
+            return None
+        _named, regs = _health_services(props)
+        imp = _as_obj(_ci(props, "impactedServices", "ImpactedServices"))
+        sregs = []
+        for s in imp if isinstance(imp, list) else ():
+            if isinstance(s, dict) and _STORAGE_NAMED.search(_str(_ci(s, "ServiceName", "serviceName", "name"))):
+                for r in _ci(s, "ImpactedRegions", "impactedRegions") or []:
+                    sregs.append(region_norm(_ci(r, "RegionName", "regionName", "name") if isinstance(r, dict) else r))
+        c.regions = tuple(dict.fromkeys([r for r in sregs + regs if r]))[:16]
+        c.title = _str(_ci(props, "title", "defaultLanguageTitle"))[:200]
+        c.status = _str(_ci(props, "stage", "status")) or rt
+        c.text = _str(_ci(props, "communication", "defaultLanguageContent"))[:_TEXT_MAX]
+        c.tracking = _str(_ci(props, "trackingId", "TrackingId"))[:64]
+        c.itype = _str(_ci(props, "incidentType", "IncidentType", "eventType", "EventType"))[:40]
+        c.start = parse_time(_str(_ci(props, "impactStartTime"))) or 0.0
+        c.impact_known = bool(c.start)
+        c.end = parse_time(_str(_ci(props, "impactMitigationTime"))) or 0.0
+    else:   # policy
+        if not acct:
+            _bump(stats, "context_rejected_policy")
+            return None
+        name = _str(_ci(props, "policyDefinitionDisplayName", "policyDefinitionName")) or \
+            _str(_ci(props, "policyDefinitionId")).rstrip("/").rsplit("/", 1)[-1]
+        state = _str(_ci(props, "complianceState", "ComplianceState"))
+        if not state:
+            state = "NonCompliant" if op.endswith(("/audit/action", "/deny/action", "/auditifnotexists/action")) else ""
+        if state.lower().replace(" ", "").replace("-", "") != "noncompliant":
+            _bump(stats, "context_policy_compliant")
+            return None
+        c.vault, c.policy, c.title, c.status = acct, name[:200], name[:200], "NonCompliant"
+        c.assignment = _str(_ci(props, "policyAssignmentId", "policyAssignmentName")).rstrip("/").rsplit("/", 1)[-1][:120]
+        c.recovery = bool(re.search(r"soft[\s_-]*delete|versioning|immutab|point[\s_-]*in[\s_-]*time", name, re.I))
+    ts = st_time(rec) or ts_alt
+    if ts is None:
+        _bump(stats, "context_bad_time")
+        return None
+    c.ts = ts
+    c.start = c.start or ts
+    loc = region_norm(_ci(rec, "location", "Location"))
+    if c.vault and not c.regions and loc and kind not in ("defender", "policy"):
+        c.regions = (loc,)
+    if kind == "defender" and c.id:
+        return c
+    if kind == "policy":
+        c.id = f"ctx|policy|{c.vault}|{rid.lower()}|{c.policy.lower()}|{c.assignment.lower()}"
+        return c
+    corr = _str(_ci(rec, "correlationId", "CorrelationId"))
+    c.id = f"ctx|{kind}|{_str(_ci(rec, 'time', 'eventTimestamp'))}|{corr}|{op}|{rid.lower()}|{c.title}|{c.status}"
+    return c
+
+
+def _malware_context(rec: dict, stats) -> KvContext | None:
+    """A Defender for Storage malware scanning result (Event Grid ``Microsoft.Security.MalwareScanningResult``:
+    data.blobUri, data.scanResultType Malicious / No threats found, data.scanResultDetails.malwareNamesFound,
+    data.scanFinishedTimeUtc [shape from Microsoft's documentation, not captured]). Kept as context kind
+    "malware" (bounded with the Defender alerts' cap); a clean result is counted, not kept."""
+    data = _as_obj(_ci(rec, "data", "Data"))
+    data = data if isinstance(data, dict) else {}
+    res = _str(_ci(data, "scanResultType", "ScanResultType"))
+    uri = _str(_ci(data, "blobUri", "BlobUri"))
+    acct = _st_host_account(uri)
+    if not res or res.lower().replace(" ", "") in ("nothreatsfound", "clean"):
+        _bump(stats, "context_malware_clean")
+        return None
+    ts = parse_time(_str(_ci(data, "scanFinishedTimeUtc", "ScanFinishedTimeUtc"))) or \
+        parse_time(_str(_ci(rec, "eventTime", "EventTime", "time")))
+    if ts is None:
+        _bump(stats, "context_bad_time")
+        return None
+    det = _as_obj(_ci(data, "scanResultDetails", "ScanResultDetails"))
+    names = [str(x) for x in ((_ci(det, "malwareNamesFound", "MalwareNamesFound") or []) if isinstance(det, dict) else [])][:4]
+    path = uri.split("://", 1)[-1].split("?", 1)[0].split("/", 1)[-1] if "/" in uri.split("://", 1)[-1] else ""
+    topic = _str(_ci(rec, "topic", "Topic"))
+    sub, rg, _a, _s, _r = st_rid_parts(topic)
+    c = KvContext(ts=ts, id=f"ctx|malware|{_str(_ci(rec, 'id', 'Id')) or uri}|{res}", kind="malware",
+                  op="microsoft.security.malwarescanningresult", vault=acct, sub=sub, rg=rg,
+                  title=f"Malware scanning: {res}", status=res, severity="High" if res.lower() == "malicious" else "",
+                  text=(f"{path[:200]}" + (f": {', '.join(names)}" if names else "")))
+    c.alert_type = "MalwareScanningResult"
+    c.compromised = path[:200]
+    return c

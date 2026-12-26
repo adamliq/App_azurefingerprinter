@@ -11,7 +11,7 @@ fs.mkdirSync(OUT, { recursive: true });
 const checks = [];
 // the demo tenant's sizes (entraprint/synth.py, synth_kv.py): live sessions and baseline sessions. The Key Vault
 // context workload (mi-func-reports, synth_kv.reports_day) added one live and ten baseline sessions (149, 835 before)
-const LIVE_N = 150, BASE_N = 845;
+const LIVE_N = 168, BASE_N = 936;
 const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` - ${detail}` : ""}`); };
 
 (async () => {
@@ -28,7 +28,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.goto(URL);
   await page.waitForSelector(".fp-tiles", { timeout: 60000 });
   const tiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
-  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "80" && tiles["Sessions analysed"] === String(LIVE_N), JSON.stringify(tiles));
+  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "91" && tiles["Sessions analysed"] === String(LIVE_N), JSON.stringify(tiles));
   check("demo pill", /demo\s*synthetic tenant/.test(await page.textContent(".fp-pills")));
   await page.waitForTimeout(1000);
   check("overview charts", (await page.$$("main canvas")).length >= 4);
@@ -60,7 +60,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
 
   // known-pattern library (entraprint/patternrun.py): the anomaly's panel lists its matches
   await tab("Anomalies");
-  await page.locator(".fp-table tbody tr.clickable").first().click();
+  // the riskiest anomaly with a known-pattern match (storage credential sessions have no pattern in the library)
+  await page.locator(".fp-table tbody tr.clickable").filter({ has: page.locator("[data-testid=anomaly-pattern]") }).first().click();
   await page.waitForSelector("[data-testid=session-patterns]");
   check("anomaly panel shows its known patterns", (await page.locator("[data-testid=session-patterns] .fp-pattern").count()) >= 1
     && /\+|−/.test(await page.evaluate(() => getComputedStyle(document.querySelector(".fp-evidence li"), "::before").content)));
@@ -232,7 +233,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const clines = fs.readFileSync(cfile, "utf8").trim().split("\r\n");
     check("Export CSV has the class column", clines[0].split(",").includes("class") && clines.length - 1 === ch.length && clines.slice(1).every((l) => /,[a-z_]+\/partial,/.test(l)), clines[1]);
     await page.locator("[data-testid=class-filter] button").click();
-    check("clearing the class filter shows every anomaly again", (await anRows().count()) === 80 && /#anomalies$/.test(page.url()));
+    check("clearing the class filter shows every anomaly again", (await anRows().count()) === 91 && /#anomalies$/.test(page.url()));
     // the All sessions matrix: workloads doing their job are automation / succeeded
     await tab("Overview");
     await page.locator(".fp-card", { has: page.locator("[data-testid=class-matrix]") }).locator(".fp-seg button", { hasText: "All sessions" }).click();
@@ -290,7 +291,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await tab("Overview");
     await tab("Anomalies");
     check("the Anomalies tab from the tab bar starts without the class filter", !(await page.locator("[data-testid=class-filter] button").count())
-      && (await anRows().count()) === 80 && /#anomalies$/.test(page.url()), page.url().split("#")[1]);
+      && (await anRows().count()) === 91 && /#anomalies$/.test(page.url()), page.url().split("#")[1]);
   }
 
   await tab("Identity graph");
@@ -513,7 +514,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForSelector("text=hits from");
   check("query by example", new RegExp(`^10 hits from ${BASE_N} vectors`).test((await page.textContent("text=hits from")).trim()));
   await page.getByRole("button", { name: "Run tuning" }).click();
-  check("tuning", /Suggested OUTLIER\s*0\.819\b/.test(await page.textContent("main")), (await page.textContent("main")).match(/Suggested OUTLIER\s*[0-9.]+/)?.[0]);
+  check("tuning", /Suggested OUTLIER\s*0\.8195\b/.test(await page.textContent("main")), (await page.textContent("main")).match(/Suggested OUTLIER\s*[0-9.]+/)?.[0]);
   await shot("vdb");
 
   // ---- Threat IPs: tiles, series, the top-IP table, the drawer with the time lapse, scan and graph
@@ -1061,7 +1062,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.waitForSelector(".fp-tiles");
     const t2 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
     const banner = await page.textContent("[data-testid=import-banner]");
-    check("import a Report JSON: it opens read-only with a banner", t2["Anomalous sessions"] === "80" && t2["Sessions analysed"] === String(LIVE_N)
+    check("import a Report JSON: it opens read-only with a banner", t2["Anomalous sessions"] === "91" && t2["Sessions analysed"] === String(LIVE_N)
       && banner.includes(`Imported report (read-only): ${rep.name}, analysed`) && /baseline\s*default/.test(banner), banner.replace(/\s+/g, " ").slice(0, 140));
     await shot("import-banner");
     await tab("Anomalies");

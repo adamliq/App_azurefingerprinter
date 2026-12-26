@@ -47,7 +47,8 @@ from .sessionize import Session
 
 SEVERITY_WEIGHT = {1: 2.0, 2: 4.0, 3: 6.0}
 _RISK_SEV = {"low": 1, "medium": 2, "high": 3}
-KIND_NAMES = {"user": "User", "sp": "Service principal", "mi": "Managed identity", "probe": "Probe"}
+KIND_NAMES = {"user": "User", "sp": "Service principal", "mi": "Managed identity", "probe": "Probe",
+              "cred": "Storage credential", "anon": "Anonymous storage access"}
 
 
 @dataclass
@@ -613,6 +614,13 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         kv_sigs, kv_notes = keyvault.signals(agg, profiles, cfg, prof)
         signals.extend(Signal(*x) for x in kv_sigs)
         features["keyvault"] = keyvault.features(agg, kv_notes)
+    # ---- Azure Storage (storage.py): the same way, only for a session with storage events
+    st_notes: list[str] = []
+    if agg.st:
+        from . import storage
+        st_sigs, st_notes = storage.signals(agg, profiles, cfg, prof)
+        signals.extend(Signal(*x) for x in st_sigs)
+        features["storage"] = storage.features(agg, st_notes)
     signals.sort(key=lambda x: -x.severity)  # stable: ties keep pillar order
 
     # ------------------------------------------------------------ text
@@ -652,6 +660,19 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
                        f"{agg.end - agg.start:.0f}s with no sign-in in the session (Key Vault activity on a "
                        f"token issued earlier).")
         summary += keyvault.text(agg, kv_notes)
+    if agg.st:
+        from . import storage
+        if not n and not agg.kv:
+            dur = f"{agg.end - agg.start:.0f}s"
+            if agg.kind == "anon":
+                summary = f"{agg.display} from {when} for {dur}."
+            elif agg.kind == "cred":
+                summary = (f"{KIND_NAMES['cred']} {who} active from {when} for {dur} (a key, SAS or local user: "
+                           f"no identity, no sign-in).")
+            else:
+                summary = (f"{KIND_NAMES.get(agg.kind, agg.kind)} {who} active from {when} for {dur} with no "
+                           f"sign-in in the session (Azure Storage activity on a token issued earlier).")
+        summary += storage.text(agg, st_notes)
     text = f"Key Signals: {key}. Session Summary: {summary}"
 
     # ---------------------------------------------------------- tokens
@@ -659,14 +680,17 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     # token-space equivalent of PLoB's "front-loading".
     tokens: dict[str, float] = defaultdict(float)
     kv_vec = bool(agg.kv) and getattr(profiles, "kv_vectors", True)
+    st_vec = bool(agg.st) and getattr(profiles, "st_vectors", True)
     for sig in signals:
         if _weak_cisa(sig):
             continue  # a weak CISA match (a listed address alone) never moves a session on its own
         if agg.kv and not kv_vec and sig.kind.startswith("kv_"):
             continue  # an old baseline has no Key Vault history: Key Vault stays out of the vector
+        if agg.st and not st_vec and sig.kind.startswith("st_"):
+            continue  # ... nor Storage history
         w = SEVERITY_WEIGHT[sig.severity]
         tokens[f"sig:{sig.kind}"] += w
-        if not sig.kind.startswith("kv_"):
+        if not sig.kind.startswith(("kv_", "st_")):
             # a Key Vault signal adds no pillar weight: every Key Vault token is then "sig:kv_*" or
             # "kv*" (keyvault.is_kv_token), so the vector without them is known (engine.kv_ratio)
             tokens[f"pillar:{sig.pillar}"] += w / 2
@@ -713,6 +737,9 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
         # an old baseline (no Key Vault history) has no session with these tokens: they would make
         # every Key Vault session an outlier, so they are left out until the baseline is rebuilt
         keyvault.tokens(agg, tokens)
+    if st_vec:
+        from . import storage
+        storage.tokens(agg, tokens)
 
     return Fingerprint(
         session_id=agg.session_id, entity=agg.entity, display=agg.display, kind=agg.kind,

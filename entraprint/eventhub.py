@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .config import ACTIVITY_CATEGORIES, AUDIT_CATEGORIES, KV_CATEGORIES, KV_CONTEXT_CATEGORIES, SIGNIN_CATEGORIES
-from .parser import kv_activity_relevant, kv_category, kv_context_relevant, parse_time, records_from_body
+from .parser import kv_activity_relevant, kv_category, kv_context_relevant, parse_time, records_from_body, st_category
 
 
 class JsonlSink:
@@ -45,7 +45,8 @@ class JsonlSink:
 
     def __init__(self, out_dir: str | Path,
                  categories: Iterable[str] = (*SIGNIN_CATEGORIES, *AUDIT_CATEGORIES, *KV_CATEGORIES,
-                                              *ACTIVITY_CATEGORIES, *KV_CONTEXT_CATEGORIES)):
+                                              *ACTIVITY_CATEGORIES, *KV_CONTEXT_CATEGORIES),
+                 storage: bool | Iterable[str] = True):
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
         # Key Vault AuditEvent and the Activity Log may share the event hub (README, "Azure Key
@@ -53,6 +54,13 @@ class JsonlSink:
         # relevant changes are kept (parser.kv_activity_relevant), and of its Security, ServiceHealth,
         # ResourceHealth and Policy records those that concern Key Vault (parser.kv_context_relevant)
         self.categories = {str(c).lower() for c in categories}
+        # Azure Storage (storage.py): its resource logs (``storage``: True for Config.st_categories, a list
+        # of categories, or False), the storage relevant Activity Log changes and the Defender for Storage,
+        # malware scanning, health and policy records that concern storage (parser.st_category)
+        if storage is True:
+            from .config import ST_CATEGORIES
+            storage = ST_CATEGORIES
+        self.st_categories = {str(c).lower() for c in storage} if storage else set()
         self.lock = threading.Lock()
         self.stats: Counter[str] = Counter()
 
@@ -77,12 +85,16 @@ class JsonlSink:
                 # parser.kv_category: a continuous-export Defender alert has no category (security); an
                 # Activity Log record may carry its real category in properties.eventCategory
                 cat = kv_category(rec) if isinstance(rec, dict) else ""
-                if cat not in self.categories or (cat in ACTIVITY_CATEGORIES and not kv_activity_relevant(rec)) \
+                sk = st_category(rec) if self.st_categories and isinstance(rec, dict) else ""
+                if sk and (sk != "storage" or cat in self.st_categories):
+                    pass
+                elif cat not in self.categories or (cat in ACTIVITY_CATEGORIES and not kv_activity_relevant(rec)) \
                         or (cat in KV_CONTEXT_CATEGORIES and not kv_context_relevant(rec)):
                     self.stats["skipped_records"] += 1
                     continue
                 by_file.setdefault(self.path_for(rec), []).append(json.dumps(rec, separators=(",", ":")))
-                self.stats[rec.get("category") or rec.get("Category") or cat.capitalize()] += 1
+                self.stats[rec.get("category") or rec.get("Category") or cat.capitalize()
+                           or str(rec.get("eventType") or "StorageContext").rsplit(".", 1)[-1]] += 1
                 kept += 1
         with self.lock:
             for path, lines in by_file.items():

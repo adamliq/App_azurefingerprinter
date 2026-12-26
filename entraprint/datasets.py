@@ -46,7 +46,8 @@ def save(p: Path, records: Records, skipped: int, source: dict) -> None:
     tmp = p.with_name(f".{p.name}.{os.getpid()}")
     body = {"format": FORMAT, "records": records.records, "skipped": skipped, "source": source,
             "signins": records.signins, "audits": records.audits, "saved": time.time(),
-            "kv": getattr(records, "kv", []), "kv_stats": getattr(records, "kv_stats", {})}
+            "kv": getattr(records, "kv", []), "kv_stats": getattr(records, "kv_stats", {}),
+            "st": getattr(records, "st", None)}
     with gzip.open(tmp, "wb", compresslevel=3) as f:
         pickle.dump(body, f, protocol=pickle.HIGHEST_PROTOCOL)
     tmp.replace(p)
@@ -63,6 +64,7 @@ def load(p: Path) -> tuple[Records, int, dict]:
     r = Records()
     r.signins, r.audits, r.records = body["signins"], body["audits"], body["records"]
     r.kv, r.kv_stats = body.get("kv", []), body.get("kv_stats", {})   # datasets from before Key Vault support: none
+    r.st = body.get("st")   # storage.StRun (folded buckets, never the records); before Storage support: none
     return r, body["skipped"], {**body["source"], "saved": body["saved"]}
 
 
@@ -76,6 +78,15 @@ def kv_counts(records) -> dict:
         n = sum(1 for e in kv if e.source == "kv")
     st = getattr(records, "kv_stats", None) or {}
     return {"kv_events": int(n), "kv_changes": len(kv) - int(n), "kv_dropped": int(st.get("kv_dropped", 0))}
+
+
+def st_counts(records) -> dict:
+    """Azure Storage counts: data-plane requests folded, Activity Log changes kept, requests over the caps."""
+    run = getattr(records, "st", None)
+    if run is None:
+        return {"st_requests": 0, "st_changes": 0, "st_dropped": 0}
+    return {"st_requests": int(run.requests), "st_changes": len(run.changes),
+            "st_dropped": int(run.stats.get("st_dropped", 0)) + int(run.stats.get("st_dropped_buckets", 0))}
 
 
 def summary(purpose: str, records: Records, skipped: int, source: dict, cfg: Config | None = None,
@@ -106,7 +117,14 @@ def summary(purpose: str, records: Records, skipped: int, source: dict, cfg: Con
     if kv and not getattr(cfg or Config(), "kv", True):
         warnings.append(f"{len(kv)} Azure Key Vault records were collected, but the baseline does not read Key Vault "
                         "(| entraprintstate action=set kv=t turns it on)")
+    run = getattr(records, "st", None)
+    stc = st_counts(records)
+    if stc["st_dropped"]:
+        warnings.append(f"{stc['st_dropped']:,} Azure Storage requests over the caps (st_max_events, st_max_buckets) "
+                        "were counted but not folded: shorten the time range, or raise the caps")
     return {
+        **({"st_requests": stc["st_requests"], "st_changes": stc["st_changes"], "st_accounts": len(run.accounts),
+            "st_internal": int(run.stats.get("st_internal", 0))} if run is not None and (run.requests or run.changes) else {}),
         "purpose": purpose, "records": records.records, "skipped": skipped, "signins": len(records.signins),
         "audits": len(records.audits),
         # Azure Key Vault (keyvault.py): data-plane requests, Activity Log changes, vaults, parse counters

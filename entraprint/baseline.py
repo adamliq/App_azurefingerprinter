@@ -64,6 +64,9 @@ class ProfileStore:
         # Key Vault tokens in the session vectors (fingerprint.py): on while a baseline is built;
         # off for a built or loaded baseline with no Key Vault history (its vectors have none)
         self.kv_vectors = True
+        from .storage import StStore
+        self.st = StStore()   # Azure Storage history (storage.py)
+        self.st_vectors = True   # as kv_vectors, for Azure Storage tokens
 
     def established(self, ts: float, warmup_days: float) -> bool:
         """True once the store has `warmup_days` of history before `ts`. Until then, an identity or
@@ -77,6 +80,8 @@ class ProfileStore:
             self.kv.learn_ids(agg)
         if getattr(agg, "kv", None):
             self.kv.update(agg)
+        if getattr(agg, "st", None):
+            self.st.update(agg)
         h = self.identities[agg.entity]
         h.sessions += 1
         h.first_seen = h.first_seen or agg.start
@@ -147,6 +152,9 @@ class ProfileStore:
         # keeps vectors without Key Vault, and no usable Key Vault history, until it is rebuilt,
         # however many Key Vault sessions --learn folds into it (keyvault.history)
         data["kv_vectors"] = bool(self.kv_vectors)
+        if not self.st.empty():   # a baseline without storage records saves exactly as before
+            data["st"] = self.st.to_dict()
+            data["st_vectors"] = bool(self.st_vectors)
         path.write_text(json.dumps(data))
 
     @classmethod
@@ -165,4 +173,7 @@ class ProfileStore:
         from .keyvault import KvStore
         ps.kv = KvStore.from_dict(data.get("kv"))  # a baseline from before Key Vault support has none
         ps.kv_vectors = bool(data.get("kv_vectors", ps.kv.history))
+        from .storage import StStore
+        ps.st = StStore.from_dict(data.get("st"))  # a baseline from before Storage support has none
+        ps.st_vectors = bool(data.get("st_vectors", ps.st.history))
         return ps

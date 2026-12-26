@@ -302,6 +302,60 @@ class Config:
     # approved callers per vault (optional inventory): {"<vault>": ["<entity>|<appid>|<object id>", ...]}
     kv_approved: dict[str, list[str]] = field(default_factory=dict)
     kv_hash_names: bool = False       # keep object names only as short hashes in aggregates, baselines and reports
+    # --- Azure Storage (storage.py, streport.py): StorageRead / StorageWrite / StorageDelete + Activity Log
+    # Defaults are the starting thresholds of docs/Azure-Storage-Attacks-Behaviours-Patterns.md ("Detection
+    # measures and initial thresholds"): tune them to your workloads.
+    st: bool = True                   # read Azure Storage resource logs and Storage Activity Log records
+    st_categories: list[str] = field(default_factory=lambda: ["StorageRead", "StorageWrite", "StorageDelete"])
+    st_services: list[str] = field(default_factory=lambda: ["blob", "file", "queue", "table"])
+    st_bucket: float = 300.0          # requests are folded, as they are read, into buckets of this many seconds
+    #                                   per caller (the windows below are measured on these buckets)
+    st_bulk_objects: int = 200        # distinct objects read by one caller within st_bulk_window...
+    st_bulk_bytes: float = 1e9        #   ... or this many bytes returned...
+    st_bulk_containers: int = 3       #   ... or reads from this many containers...
+    st_bulk_window: float = 900.0     #   ... within this window, and st_bulk_factor x its usual = bulk read (ST-013)
+    st_bulk_factor: float = 5.0
+    st_bulk_new_objects: int = 50     # a credential or caller new to the account: this many objects...
+    st_bulk_new_bytes: float = 1e8    #   ... or bytes is already a bulk read (high, not critical)
+    st_enum_lists: int = 20           # list calls within st_enum_window (or st_enum_containers containers listed)...
+    st_enum_containers: int = 5
+    st_enum_window: float = 600.0     #   ... above 3x the caller's usual = discovery burst (ST-012)
+    st_enum_reads: int = 20           # a discovery burst followed by reads of this many objects = enumeration then reads
+    st_cross_accounts: int = 3        # accounts one caller reads or lists within st_cross_window (ST-012)
+    st_cross_window: float = 900.0
+    st_delete_min: int = 100          # distinct objects deleted within st_delete_window (or st_delete_containers
+    st_delete_containers: int = 3     #   containers / shares deleted from), above st_bulk_factor x usual = mass
+    st_delete_window: float = 600.0   #   deletion (ST-018)
+    st_overwrite_min: int = 50        # distinct objects read then rewritten within st_overwrite_window (ST-023)
+    st_overwrite_window: float = 900.0
+    st_copy_min: int = 50             # server-side copies to an account outside the run's and baseline's within
+    st_copy_window: float = 900.0     #   st_copy_window = copy out (ST-016); fewer: high
+    st_denied_min: int = 10           # authorization / authentication failures then a success within st_denied_window
+    st_denied_window: float = 900.0   #   (ST-033)
+    st_listkeys_window: float = 3600.0   # listKeys then the account key from a new address within this (ST-002)
+    st_grant_window: float = 1800.0   # a storage data role granted, then the grantee's first data access (ST-028)
+    st_public_window: float = 86400.0  # public access opened, then anonymous reads within this (ST-009)
+    st_spread_ips: int = 50           # one account key from this many addresses in a session (ST-004)
+    st_sas_networks: int = 3          # one SAS from this many /24 networks in a session (ST-005)
+    st_coverage_factor: float = 10.0  # distinct objects read by an identity over 24 h above this x its usual day...
+    st_coverage_min: int = 100        #   ... and at least this many = low-and-slow coverage (ST-014)
+    st_hunt_paths: int = 10           # anonymous: distinct paths from one IP with more than half failing (ST-007)
+    st_throttle_min: int = 50         # throttled requests (429 / 503 ServerBusy) in one session = flooding (ST-040)
+    st_silence_gap: float = 10800.0   # an account silent for this long at the end of a run...
+    st_silence_min_expected: float = 20.0  # ... where the baseline expected at least this many requests...
+    st_silence_active: float = 0.5    #   ... for an account active in at least this share of its baseline hours
+    # bounded memory: requests folded per run, and caller buckets kept; the rest are counted (st_dropped)
+    st_max_events: int = 2_000_000
+    st_max_buckets: int = 60_000
+    st_session_objects: int = 2000    # object hashes kept exactly per session (beyond: an estimate, counted)
+    # critical accounts and containers: globs (or "re:" regexes) on "<account>" or "<account>/<container>"
+    st_critical: list[str] = field(default_factory=list)
+    st_hash_names: bool = False       # keep blob / file names only as short hashes
+    # callers counted but not judged (Microsoft internal and trusted services): substrings of the user agent,
+    # or "app:<appid>", "rp:<resource provider of identity.delegatedResource>"
+    st_internal_agents: list[str] = field(default_factory=lambda: [
+        "ObjectReplication/", "rp:microsoft.security/datascanners", "rp:microsoft.recoveryservices",
+        "rp:microsoft.datafactory", "rp:microsoft.purview", "rp:microsoft.eventgrid", "rp:microsoft.insights"])
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -423,3 +477,113 @@ KV_DATA_ROLES = {"00482a5a-887f-4fb3-b363-3b7fe8e74483", "4633458b-17de-408a-b87
                  "b86a8fe4-44ce-4948-aee5-eccb2c155cd7", "14b46e9e-c2b7-41b4-b07b-48a6ebf60603",
                  "12338af0-0e69-4776-bea7-57ae8d297424", "e147488a-f6f5-4113-8e2d-b22465e65bf6",
                  "a4417e6f-fecd-4de8-b567-7b0420556985", "db79e9a7-68ee-4b58-9aeb-b90e7c24fcba"}
+
+
+# ----------------------------------------------------------------- Azure Storage reference data
+# Diagnostic categories of Azure Storage resource logs (data plane), lower case. Each service (blob, file,
+# queue, table) has its own diagnostic setting with these three (Azure-Storage-EventHub-Schema.md section 1).
+ST_CATEGORIES = {"storageread", "storagewrite", "storagedelete"}
+# operationName (lower case) -> operation class (Azure-Storage-EventHub-Schema.md section 6, from Microsoft's
+# "Storage Analytics logged operations"). A name not listed falls back on its prefix / suffix (storage.op_class).
+ST_OP_CLASSES: dict[str, str] = {
+    **{k: "read" for k in ("getblob", "querycontents", "queryblobcontents", "getblocklist", "getpageranges",
+                           "getpagerangesdiff", "readfile", "getfile", "read", "getmessage", "getmessages",
+                           "getmessagewrite", "peekmessage", "peekmessages", "queryentity", "queryentities",
+                           "getfilerangelist")},
+    **{k: "list" for k in ("listblobs", "listcontainers", "findblobsbytags", "listfilesystems", "listfilesystemdir",
+                           "listfilesystemfile", "listfiles", "listshares", "listhandles", "listfileranges",
+                           "querydirectory", "listqueues", "querytable", "querytables")},
+    **{k: "meta" for k in ("getblobproperties", "getblobmetadata", "getblobtags", "getcontainerproperties",
+                           "getcontainermetadata", "getaccountinformation", "getblobservicestats", "getpathstatus",
+                           "getfileproperties", "getfilemetadata", "getdirectoryproperties", "getdirectorymetadata",
+                           "getshareproperties", "getsharemetadata", "getsharestats", "queryinfo", "getqueuemetadata",
+                           "getmessageread", "getblobserviceproperties", "getfileserviceproperties",
+                           "getqueueserviceproperties", "gettableserviceproperties", "getqueueservicestats",
+                           "gettableservicestats", "getfilesharestats")},
+    **{k: "write" for k in ("putblob", "putblock", "putblocklist", "appendblock", "putpage", "clearpage",
+                            "createcontainer", "setblobmetadata", "setblobproperties", "setblobtags", "setblobexpiry",
+                            "createfilesystem", "createpathfile", "createpathdir", "appendfile", "flushfile",
+                            "renamepathfile", "renamepathdir", "createfile", "createdirectory", "createshare",
+                            "putrange", "clearrange", "setfilemetadata", "setfileproperties", "create", "write",
+                            "setinfo", "putmessage", "updatemessage", "createqueue", "setqueuemetadata",
+                            "insertentity", "insertormergeentity", "insertorreplaceentity", "updateentity",
+                            "mergeentity", "createtable", "entitygrouptransaction", "setcontainermetadata",
+                            "setdirectorymetadata", "setsharemetadata", "setdirectoryproperties", "renamefile",
+                            "renamedirectory")},
+    **{k: "config" for k in ("setblobserviceproperties", "setfileserviceproperties", "setshareproperties",
+                             "setqueueserviceproperties", "settableserviceproperties")},
+    **{k: "acl" for k in ("getcontaineracl", "setcontaineracl", "setpathaccesscontrol", "getpathaccesscontrol",
+                          "getshareacl", "setshareacl", "putfilepermission", "getfilepermission", "gettableacl",
+                          "settableacl", "getqueueacl", "setqueueacl", "setpathaccesscontrolrecursive")},
+    **{k: "copy" for k in ("copyblob", "copyblobsource", "copyblobdestination", "incrementalcopyblob",
+                           "abortcopyblob", "putblockfromurl", "putblobfromurl", "copyfile", "copyfilesource",
+                           "copyfiledestination", "abortcopyfile", "putrangefromurl", "appendblockfromurl",
+                           "putpagefromurl")},
+    **{k: "lease" for k in ("acquirebloblease", "renewbloblease", "releasebloblease", "breakbloblease",
+                            "changebloblease", "acquirecontainerlease", "renewcontainerlease",
+                            "releasecontainerlease", "breakcontainerlease", "changecontainerlease", "leasefile",
+                            "acquirefilelease", "breakfilelease", "changefilelease", "releasefilelease", "lock",
+                            "acquiresharelease", "releasesharelease", "renewsharelease", "breaksharelease",
+                            "changesharelease")},
+    "setblobtier": "tier",
+    **{k: "snapshot" for k in ("snapshotblob", "snapshotshare", "createfilesnapshot")},
+    **{k: "delete" for k in ("deleteblob", "deletecontainer", "deletefilesystem", "deletefile", "deletedirectory",
+                             "deleteshare", "deletemessage", "clearmessages", "deletequeue", "deleteentity",
+                             "deletetable", "deletepath", "deletepathfile", "deletepathdir")},
+    **{k: "undelete" for k in ("undeleteblob", "undeletecontainer", "restorecontainer", "undeleteshare",
+                               "restoreshare")},
+    **{k: "credential" for k in ("getuserdelegationkey", "getencryptionkey")},
+    **{k: "session" for k in ("blobpreflightrequest", "filepreflightrequest", "queuepreflightrequest",
+                              "tablepreflightrequest", "filesessionconnect", "negotiate", "sessionsetup",
+                              "treeconnect", "treedisconnect", "logoff", "close", "echo", "cancel", "changenotify",
+                              "flush", "ioctl", "oplockbreak")},
+}
+ST_OP_CLASS_ORDER = ("read", "list", "meta", "write", "copy", "delete", "undelete", "snapshot", "tier", "acl",
+                     "config", "lease", "credential", "session", "other")
+ST_CLASS_NOTES = {
+    "read": "object content returned (GetBlob, GetFile, SMB Read, messages, entities): responseBodySize is the bytes "
+            "returned, not the object's size (ranged reads of one object are one object)",
+    "list": "enumeration of containers, blobs, shares, files, queues, tables",
+    "meta": "properties, metadata, tags, service properties and statistics: no content",
+    "write": "uploads, blocks, appends, renames, metadata and tags written, containers / shares / queues / tables created",
+    "copy": "server-side copies (CopyBlob, PutBlockFromURL ...): the data moves between accounts without the client",
+    "delete": "blobs, containers, files, shares, messages, queues, entities and tables deleted",
+    "undelete": "soft-deleted blobs, containers or shares restored",
+    "snapshot": "snapshots taken",
+    "tier": "access tier changed (a mass move to Archive makes data unavailable for hours)",
+    "acl": "container / share / path access control read or written (SetContainerACL can make a container public; "
+           "the value set is not logged)",
+    "config": "service properties written: static website, CORS, soft delete (the values are not logged)",
+    "lease": "leases and locks",
+    "credential": "a user delegation key minted (GetUserDelegationKey): the key that signs user delegation SAS",
+    "session": "SMB session set-up and preflight (CORS) requests",
+    "other": "an operation name not in the table",
+}
+# Azure built-in roles that give access to Azure Storage data (directly, or through listKeys), by role
+# definition id (Azure-Storage-EventHub-Schema.md section 8). Owner and Contributor are Key Vault roles too.
+ST_ROLES = {
+    "b7e6dc6d-f1e8-4753-8033-0f276bb0955b": "Storage Blob Data Owner",
+    "ba92f5b4-2d11-453d-a403-e96b0029c9fe": "Storage Blob Data Contributor",
+    "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1": "Storage Blob Data Reader",
+    "db58b8e5-c6ad-4a2a-8342-4190687cbf4a": "Storage Blob Delegator",
+    "17d1049b-9a84-46fb-8f53-869881c3d3ab": "Storage Account Contributor",
+    "81a9662b-bebf-436f-a333-f67b29880f12": "Storage Account Key Operator Service Role",
+    "c12c1c16-33a1-487b-954d-41c89c60f349": "Reader and Data Access",
+    "1e7ca9b1-60d1-4db8-a914-f2ca1ff27c40": "Defender for Storage Data Scanner",
+    "0c867c2a-1d8c-454a-a3db-ab2ea1bdc8bb": "Storage File Data SMB Share Contributor",
+    "aba4ae5f-2193-4029-9191-0cb91df5e314": "Storage File Data SMB Share Reader",
+    "a7264617-510b-434b-a828-9731dc254ea7": "Storage File Data SMB Share Elevated Contributor",
+    "974c5e8b-45b9-4653-ba55-5f855dd0fb88": "Storage Queue Data Contributor",
+    "19e7f393-937e-4f77-808e-94535e297925": "Storage Queue Data Reader",
+    "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3": "Storage Table Data Contributor",
+    "76199698-9eea-4c19-bc75-cec21354c6b6": "Storage Table Data Reader",
+    "8e3af657-a8ff-443c-a75c-2fe8c4bcb635": "Owner",
+    "b24988ac-6180-42a0-ab88-20f7382dd24c": "Contributor",
+}
+# roles above that can read the account keys (listKeys) and so every object of the account
+ST_KEY_ROLES = {"17d1049b-9a84-46fb-8f53-869881c3d3ab", "81a9662b-bebf-436f-a333-f67b29880f12",
+                "c12c1c16-33a1-487b-954d-41c89c60f349", "8e3af657-a8ff-443c-a75c-2fe8c4bcb635",
+                "b24988ac-6180-42a0-ab88-20f7382dd24c"}
+# generic roles: a storage change only at a storage account's own scope (at a parent scope they are Key
+# Vault's and everything else's; the Key Vault block reports them)
+ST_GENERIC_ROLES = {"8e3af657-a8ff-443c-a75c-2fe8c4bcb635", "b24988ac-6180-42a0-ab88-20f7382dd24c"}

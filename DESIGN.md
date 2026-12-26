@@ -2525,3 +2525,108 @@ an imported report without the block (empty state), one without the context fiel
 or its empty state, the drawer, the filter, the section and the preset in a real Splunk.
 `tests/test_keyvault.py::test_keyvault_block_for_the_page` checks the engine additions.
 
+
+## Azure Storage
+
+Release 0.8.0 adds Azure Storage resource logs (`StorageRead`, `StorageWrite`, `StorageDelete` of the
+blob, file, queue and table services), the storage relevant part of the Azure Activity Log and the
+Defender for Storage context to the engine (`parser.py` Storage section, `storage.py`, `streport.py`,
+`synth_st.py`). The source material is `docs/Azure-Storage-Attacks-Behaviours-Patterns.md` (40
+behaviours, ST-001..ST-040, their priorities and thresholds), `docs/Azure-Storage-EventHub-Schema.md`
+and `docs/Azure-Storage-EventHub-Samples.md`. The architecture is Key Vault's (above), reused where it
+fits: the identity map and resolution order (`keyvault.IdMap`), the Activity Log body handling (Start
+records hold the request body for their result record), the context machinery (`parser.KvContext`:
+Defender alerts, health, policy; never a verdict), the per-session block pattern, the scaling of
+baseline rows for sessions without the source's tokens, and the "no history: rebuild" note.
+
+### Decisions
+
+1. **OAuth requests are activity of their identity.** A request with `identity.requester` (object id,
+   UPN or app id) resolves like a Key Vault caller and its buckets join the identity's sessions
+   (`sessionize(signins, cfg, kv, st)`: one timeline per entity, the same idle-gap rules). Storage-only
+   sessions exist (a token is cached for an hour). An object id nobody knows is `kvcaller:<oid>`, the
+   same entity as in Key Vault, shown as "Azure caller <oid>".
+2. **No principal: the credential is the caller.** `stcred:<account>:<type>:<hash8>`: type from
+   `identity.type` (accountkey, sas, delegationsas, kerberos, localuser), `hash8` the first 8 hex of
+   the key or SAS signature hash in `identity.tokenHash` (only the hash prefix is kept, never a key or
+   a query string); without a token hash, a hash of account, type and client family. **Anonymous** is
+   `stanon:<account>`, one caller per account: an anonymous caller has no identity, the question an
+   analyst asks is who reads this account anonymously, and per-IP entities would make one session per
+   CDN visitor; blob hunting is tracked per IP inside the entity (`hunt`). Credential and anonymous
+   callers are entity kinds `cred` and `anon` with their own sessions and baselines; they count as
+   users for `Config.kinds`.
+3. **Streaming, bounded.** `engine.Records` routes storage records to `storage.StRun` as they are read
+   (`parser.st_category`): each request becomes a slotted `StEvent` and is folded at once into a
+   `StBucket` per (caller, `st_bucket` window of 5 min). Distinct objects are exact sets of 64-bit
+   hashes up to 512 per bucket and kind and 400,000 per run, then 256-register HyperLogLog sketches;
+   redeliveries are dropped by request id (two generations of 262,144 hashes). `st_max_events`
+   (2,000,000 folded requests) and `st_max_buckets` (60,000) cap the run, counted (`st_dropped`,
+   `st_dropped_buckets`); each account's tallies still see every request, so a busy account over the
+   cap is never reported silent. Samples (the first names read, written, deleted) are the earliest by
+   time, whatever order the records arrive in (Splunk returns the newest first): the aggregate is
+   order independent (tests). `st_categories` / `st_services` filter while parsing. 500,000 records:
+   under 256 MiB peak and about 27 s on the pure path (tests).
+4. **Invariance.** A session without storage events gets no storage token, signal or feature: its
+   fingerprint, vector, types and verdict are the same with and without storage records (tests compare
+   the full tenant with the tenant minus its storage records, and `generate(st=False)` is the tenant of
+   0.7.1 byte for byte). Storage-only rows in the baseline do not move other sessions' scores: each row
+   keeps `str` (its norm over its norm without storage tokens) and the store scales per query by mode
+   (`ax`: no Key Vault and no storage tokens, rows scaled by `axr`; `kvr`: storage only; `str`: Key
+   Vault only), as Key Vault's `kvr`. A storage Activity Log or context record that Key Vault also reads
+   (a parent-scope role assignment with a role both care about) still goes to the Key Vault parser, so
+   the Key Vault block and counters are identical with storage on, off, or absent (tests). A baseline
+   without storage history (`profiles.json` without `st`): novelty is suppressed, pace capped at 2,
+   storage tokens stay out of the vectors until a rebuild, and each storage session carries
+   `storage.NO_HISTORY_NOTE`.
+5. **Baselines** per identity or credential (`StStore.identities`: sessions, accounts, containers,
+   operation mix, auth types, the maxima of each windowed burst, addresses, /24 networks, clients,
+   hours, the last days' read coverage, the change kinds made) and per account (`StStore.accounts`:
+   callers, auth types, anonymous successes, Shared Key use, requests per hour for silence, services,
+   public flag), plus peer accounts seen in copies and replication and the last known configuration per
+   account. Persisted in `profiles.json` under `st` (only when non-empty: a baseline without storage
+   records writes the same file as before), updated by `--learn` like the rest. Profiles are capped
+   (oldest evicted).
+6. **Configuration** (`Config.st_*`): on/off, categories, services, the catalogue thresholds,
+   `st_critical`, `st_hash_names`, `st_internal_agents` (object replication, Defender's data scanner,
+   trusted services: counted per account, never a session), and the caps.
+7. **Signals and context.** `st_*` signals (storage.signals) carry ATT&CK techniques
+   (`analyst._TECHNIQUES`) and catalogue ids; a severity-3 signal adds the `STORAGE` anomaly type.
+   Learning sessions (a caller new to the baseline) do not get relative pace or "first anonymous read"
+   signals: the first session of a workload is how it learns. Defender for Storage alerts and malware
+   scanning results are display-only: listed in the block and on the sessions they name (`st_defender`:
+   a Defender alert by principal or by an address the session used on that account, within two hours; a
+   malware result by the blob the session uploaded).
+8. **Report.** `streport.py` is a POST enrich step after `kvreport` (`enrich.STEP_MODULES`); it writes
+   `report["blocks"]["storage"]` when the run has storage records or the baseline has storage history,
+   never otherwise, and a compact `storage` entry on each storage session's row. The catalogue's
+   storage rows (`catalogue.ST_TITLES`, `ST_COVERAGE`, `ST_SIGNAL_IDS`) give the coverage table
+   (docs/CATALOGUE.md) and the block's coverage card. `splunk_app.ENGINE_MODULES` ships `storage` and
+   `streport`.
+
+### Shapes
+
+* `parser.StEvent` (slots): ts, id, source ("st" | "activity"), op, cls (operation class:
+  `config.ST_OP_CLASSES`, `entraprint st ops`), outcome (ok, denied, network, notfound, throttled,
+  conflict, range, failed), status, account, service, sub, rg, container, obj, ip, auth, key (key1 /
+  key2), token (hash8), oid, upn, appid, tenant, sid (hashed), delegated, ua, bytes_in, bytes_out,
+  flags ("s" snapshot or version, "d" delegation SAS), skoid, peer and peer_dir (copies), protocol;
+  for Activity Log changes scope, detail (a few "field=value" strings), target, target_type,
+  pending; resolved: entity, kind, display.
+* `SessionAgg.st` (`storage.aggregate_st`): requests, activity, first, last, accounts, subs,
+  services, auth, ops, ok_ops, outcomes, bytes_in / bytes_out, objects_read / written / deleted
+  (estimates past the exact caps, `objects_exact`), containers (per container: requests, read,
+  write, delete, list), the windowed bursts (read_burst, bytes_burst, cont_burst, list_burst,
+  list_then_read, acct_burst, delete_burst, overwrite_burst, copy_burst), copies (peer accounts),
+  denied, denied_then_success, snapshot_deletes, acl_writes, config_writes, web_writes, exe_uploads and
+  exe_names, udk, throttled, ips, ip_count, networks, clients, keys, tokens, skoids, delegated, hunt,
+  samples, hours, changes (up to 50), linked (cross-session links, set by `storage.link`).
+* `report["blocks"]["storage"]`: version, history, notes, totals, accounts, principals, changes,
+  anonymous, findings, defender, malware, health, policy, coverage, not_covered, parse, caps
+  (`streport.build`).
+
+### Seams for later work
+
+The page has no Storage tab yet (the block and the per-session entries are in `--ui-report` and the
+demo data); Splunk searches for the ST catalogue (`spl_st.py`) and the `entraprint_st` macro are not
+written; the known-pattern library has no storage patterns (storage sessions match none); archetypes
+treat storage sessions like any other (their tests run without the storage workloads).

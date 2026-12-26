@@ -54,7 +54,7 @@ def demo_data(seed: int = 7) -> dict:
         tmp = Path(tmp)
         base_file, live_file = generate(tmp / "logs", seed=seed)
         cfg = Config()
-        base = Records()
+        base = Records(st=cfg)
         base.add(iter_records([base_file]))
         state = build_baseline(base.aggs(cfg), cfg)
         state.cfg.outlier_threshold = tune(state)["suggested_outlier_threshold"]
@@ -62,11 +62,11 @@ def demo_data(seed: int = 7) -> dict:
         state.save(d)
         state = State.load(d)
 
-        live = Records()
+        live = Records(st=state.cfg)
         live.add(iter_records([live_file]))
         aggs = live.aggs(state.cfg, state=state)
         report = finish(detect(aggs, state, detail=True), Context(state.cfg, state, aggs, live.signins, live.audits,
-                                                                  kv=live.kv, kv_stats=live.kv_stats))
+                                                                  kv=live.kv, kv_stats=live.kv_stats, st=live.st))
         rows = [json.loads(r["json"]) for r in ui_rows(report, live, 0, "default")]
         scans = [demo_scan(live, aggs, q, state if compare else None, state.cfg) for q, compare in DEMO_SCANS]
         # and the riskiest Threat IPs rows, so "Scan this IP" works in the demo (without the run rows:
@@ -105,7 +105,7 @@ def demo_scan(live: Records, aggs: list, query: str, state: State | None, cfg: C
     want, rows = rows, []
     if out["report"] is not None and want:
         report = finish(out["report"], Context(state.cfg, state, out["aggs"], live.signins, live.audits, mode="ipscan",
-                                               target={"ip": target.label, "cidrs": list(target.cidrs)}))
+                                               target={"ip": target.label, "cidrs": list(target.cidrs)}, st=live.st))
         rows = [json.loads(r["json"]) for r in ui_rows(report, live, 0, "default", {"source": {"kind": "demo"}, "ip": target.label})]
     return {"query": query, "compare": state is not None, "scan": head, "rows": rows}
 

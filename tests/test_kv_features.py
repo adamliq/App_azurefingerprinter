@@ -27,7 +27,7 @@ OID = "http://schemas.microsoft.com/identity/claims/objectidentifier"
 @pytest.fixture(scope="module")
 def world(tmp_path_factory):
     d = tmp_path_factory.mktemp("kvf")
-    base, live = generate(d, seed=7)
+    base, live = generate(d, seed=7, st=False)   # the Key Vault tenant (storage: tests/test_storage.py)
     cfg = Config()
     b = Records()
     b.add(iter_records([base]))
@@ -545,7 +545,7 @@ def test_sessions_without_key_vault_keep_verdict_class_and_archetype(tenant, wor
 
 def _old_baseline_world(tmp_path_factory):
     d = tmp_path_factory.mktemp("kvold")
-    base, live = generate(d, seed=7)
+    base, live = generate(d, seed=7, st=False)   # the Key Vault tenant (storage: tests/test_storage.py)
     cfg = Config()
     b = Records()
     b.add(_strip_kv(list(iter_records([base]))))

@@ -233,6 +233,10 @@ KV_ATTACKS = {"sp:e8f9a0b1-c2d3-4e45-f607-18293a4b5c6d",   # svc-report-export, 
               "cloud.ops@contoso.com.au"}                  # granted the access policy svc-report-export used
 
 
+# Azure Storage scenarios (synth_st.py): their sessions are checked in tests/test_storage.py
+from entraprint.synth_st import ST_ATTACKS  # noqa: E402
+
+
 def test_end_to_end_detects_planted_scenarios(demo_data):
     _, _, report, _ = demo_data
     by = {a["entity"]: a for a in report["anomalies"]}
@@ -266,7 +270,7 @@ def test_end_to_end_detects_planted_scenarios(demo_data):
     # (source sessions are checked in test_outside_baseline_noise_is_not_flagged)
     assert {e for e in by if not e.startswith("probe:")} <= SPRAYED | OUTSIDE | CA_ATTACKS | CLIENT_ID_SPRAYED | {
         "jane.citizen@contoso.com.au", "ben.nguyen@contoso.com.au", "isla.johnson@contoso.com.au", PAYROLL, RUBY} | (
-        ROUND3_ATTACKS | ROUND3_LOOKALIKES | {EMILY} | KV_ATTACKS)
+        ROUND3_ATTACKS | ROUND3_LOOKALIKES | {EMILY} | KV_ATTACKS | ST_ATTACKS)
 
 
 def test_attacks_from_outside_the_tenant(demo_data):
@@ -342,7 +346,7 @@ def test_quiet_agent_without_legacy_or_ropc_is_still_caught(demo_data):
         body = json.loads(line)
         recs = []
         for r in body["records"]:
-            p = r["properties"]
+            p = r.get("properties") or {}   # a storage malware scanning result has none
             if p.get("ipAddress") == "198.51.100.231":
                 if p["clientAppUsed"] == "Exchange ActiveSync":
                     continue
@@ -418,7 +422,8 @@ def test_cli_end_to_end(demo_data, tmp_path, capsys):
     rep = tmp_path / "r.json"
     assert main(["detect", str(d / "live.jsonl"), "--state", str(st), "--report", str(rep)]) == 2
     report = json.loads(rep.read_text())
-    assert len(report["anomalies"]) == 81  # 71, the CISA ARTEX scenario's two sessions and 8 Key Vault sessions
+    # 71, the CISA ARTEX scenario's two sessions, 8 Key Vault sessions and 11 Azure Storage sessions
+    assert len(report["anomalies"]) == 92
     out = tmp_path / "aggs.json"
     assert main(["export", str(d / "live.jsonl"), "--out", str(out)]) == 0
     capsys.readouterr()
@@ -1154,9 +1159,9 @@ def test_demo_site_in_the_repo_is_current(tmp_path):
     data = json.loads((tmp_path / "demo" / "data.json").read_text())
     run = data["run"][0]
     sess = [r for r in data["run"][1:] if not r["session_id"].startswith("_x:")]  # "_x:" rows: report blocks
-    assert "session_id" not in run and run["sessions"] == len(sess) == 150
-    assert run["anomalies"] == sum(1 for r in sess if r["types"]) == 80
-    assert data["info"]["sessions"] == len(data["sessions"]) == 845 and all(s["text"] for s in data["sessions"])
+    assert "session_id" not in run and run["sessions"] == len(sess) == 168
+    assert run["anomalies"] == sum(1 for r in sess if r["types"]) == 91
+    assert data["info"]["sessions"] == len(data["sessions"]) == 936 and all(s["text"] for s in data["sessions"])
     assert data["tune"]["suggested_outlier_threshold"] == run["thresholds"]["outlier"]
 
 
@@ -1308,7 +1313,7 @@ def test_splunk_commands_match_cli(tmp_path):
     bin_ = root / "bin"
     braw = [json.dumps(r) for r in iter_records([base])][::-1]  # Splunk returns newest first
     out = _chunked(bin_ / "entraprintbaseline.py", ["baseline=t1"], braw, env, chunk=4000)
-    assert len(out) == 1 and out[0]["sessions"] == "845" and out[0]["tuned"] == "1"
+    assert len(out) == 1 and out[0]["sessions"] == "936" and out[0]["tuned"] == "1"
     assert int(out[0]["archetypes"]) >= 5  # archetypes.py: fitted and saved with the baseline
     lraw = [json.dumps(r) for r in iter_records([live])][::-1]
     rows = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1"], lraw, env, chunk=500)
@@ -1384,11 +1389,11 @@ def test_splunk_commands_match_cli(tmp_path):
     st = lambda *a: _chunked(bin_ / "entraprintstate.py", ["baseline=t1", *a], [], env)  # noqa: E731
     assert any(r["baseline"] == "t1" for r in st("action=list"))
     info = json.loads(st("action=info")[0]["json"])
-    assert info["sessions"] == 845 and info["store"]["rows"] == 845
+    assert info["sessions"] == 936 and info["store"]["rows"] == 936
     tune = json.loads(st("action=tune")[0]["json"])
     assert abs(tune["suggested_outlier_threshold"] - float(out[0]["outlier_threshold"])) < 1e-6
     bsess = st("action=sessions")
-    assert len(bsess) == 845
+    assert len(bsess) == 936
     sid = json.loads(bsess[5]["json"])["session_id"]
     hits = json.loads(st("action=query", f"session_id={sid}", "k=3", "scope=exclude")[0]["json"])["hits"]
     assert len(hits) == 3 and all(h["meta"]["session_id"] != sid for h in hits)
@@ -1429,29 +1434,29 @@ def test_splunk_two_step_workflow(tmp_path):
     # step 1: collect the baseline range; step 2: build
     c = collect("baseline", braw + ["not json"])
     summ = json.loads(c[0]["json"])
-    assert c[0]["sessions"] == "845" and summ["skipped"] == 1 and summ["warnings"] and summ["from"] < summ["to"]
+    assert c[0]["sessions"] == "936" and summ["skipped"] == 1 and summ["warnings"] and summ["from"] < summ["to"]
     b = st("action=build")[0]
     one = _chunked(bin_ / "entraprintbaseline.py", ["baseline=one"], braw, env, chunk=4000)[0]
-    assert (b["mode"], b["sessions"], b["added"]) == ("replace", "845", "845")
+    assert (b["mode"], b["sessions"], b["added"]) == ("replace", "936", "936")
     assert b["outlier_threshold"] == one["outlier_threshold"]
 
     # progress: each command reports its steps on stderr (search.log) and returns their timing
     cp, bp = _progress(log[-2]), _progress(log[-1])
     assert {p["op"] for p in cp} == {"collect"} and cp[-1]["step"] == "done"
     assert [s[0] for s in cp[-1]["steps"]] == ["read", "save", "sessionize", "aggregate"]
-    assert cp[-1]["records"] == summ["records"] and cp[-1]["sessions"] == 845
+    assert cp[-1]["records"] == summ["records"] and cp[-1]["sessions"] == 936
     assert summ["timing"]["seconds"] > 0 and [s["step"] for s in summ["timing"]["steps"]] == [s[0] for s in cp[-1]["steps"]]
     steps = [s[0] for s in bp[-1]["steps"]]
     assert {"load", "fingerprint", "embed", "tune", "save"} <= set(steps), steps
     fp = [p for p in bp if p["step"] == "fingerprint"]
-    assert fp[0]["total"] == 845 and all(p["done"] <= p["total"] for p in fp)
+    assert fp[0]["total"] == 936 and all(p["done"] <= p["total"] for p in fp)
     assert "archetypes" in steps and int(b["archetypes"]) >= 5  # archetypes.py: a progress phase of its own
     timing = json.loads(b["timing"])
     assert [s["step"] for s in timing["steps"]] == steps
 
     # append: the same sessions again add nothing; the thresholds stay
     a = st("action=build", "mode=append")[0]
-    assert (a["mode"], a["added"], a["sessions"], a["outlier_threshold"]) == ("append", "0", "845", b["outlier_threshold"])
+    assert (a["mode"], a["added"], a["sessions"], a["outlier_threshold"]) == ("append", "0", "936", b["outlier_threshold"])
 
     # collect the live range, analyse: the same anomalies as entraprintdetect output=ui
     collect("live", lraw)
@@ -1471,12 +1476,12 @@ def test_splunk_two_step_workflow(tmp_path):
     # learn: the clean sessions join the baseline once; the thresholds are not changed
     learned = json.loads(st("action=detect", "learn=t")[0]["json"])["learned"]
     info = json.loads(st("action=info")[0]["json"])
-    assert learned == run["sessions"] - run["anomalies"] and info["sessions"] == 845 + learned
+    assert learned == run["sessions"] - run["anomalies"] and info["sessions"] == 936 + learned
     assert info["cfg"]["outlier_threshold"] == float(b["outlier_threshold"])
     # again: only sessions the grown baseline now finds clean are added, never one twice
     again = json.loads(st("action=detect", "learn=t")[0]["json"])["learned"]
     ids = [json.loads(r["json"])["session_id"] for r in st("action=sessions")]
-    assert again < learned and len(ids) == len(set(ids)) == 845 + learned + again
+    assert again < learned and len(ids) == len(set(ids)) == 936 + learned + again
 
     # another user has collected nothing
     assert st("action=dataset", user="alice") == []
@@ -2512,7 +2517,7 @@ def test_cli_ui_report_is_the_pages_report_json(demo_data, tmp_path):
     doc = load_report(ui)
     assert (doc["format"], doc["version"], doc["engine"], doc["exported_by"]) == ("entraprint-run", 1, __version__, "cli")
     meta, results = doc["run"]["meta"], doc["run"]["results"]
-    assert meta["baseline"] == "state" and meta["sessions"] == len(results) == 150 and meta["engine"] == __version__
+    assert meta["baseline"] == "state" and meta["sessions"] == len(results) == 168 and meta["engine"] == __version__
     assert meta["records"] > 1000 and meta["source"]["files"] == ["live.jsonl"]
     flagged = [r for r in results if r["types"]]
     assert len(flagged) == meta["anomalies"] == len(json.loads(rep.read_text())["anomalies"])
@@ -2536,7 +2541,7 @@ def test_cli_ui_report_is_the_pages_report_json(demo_data, tmp_path):
                 f"const d = parseReport(readFileSync({json.dumps(str(ui))}, 'utf8'), 'run.json');"
                 f"console.log(rowsFromReport(d).length);")
         out = subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, text=True, check=True)
-        assert int(out.stdout.strip()) == 1 + len(doc["run"]["blocks"]) + 150
+        assert int(out.stdout.strip()) == 1 + len(doc["run"]["blocks"]) + 168
     # every block arrives whole, also those uidata.block_rows cut into parts (Threat IPs, patterns)
     assert all(isinstance(v, dict) for v in doc["run"]["blocks"].values()) and {"ips", "patterns", "cisa"} <= set(doc["run"]["blocks"])
     # over the page's limit: the CLI drops vectors (non-anomalous sessions first) so the file still
@@ -2832,9 +2837,10 @@ def test_classify_outcome_needs_successful_changes_and_a_proven_password():
 def _arch_build(tmp_path, cfg=None):
     from entraprint.engine import Records
     from entraprint.parser import iter_records
-    # without the Key Vault workloads: their daily polling identities join the workload archetypes
-    # and their live-day attacks change the slices measured below (Key Vault in archetypes is later work)
-    bfile, lfile = generate(tmp_path / "s", seed=7, kv=False)
+    # without the Key Vault and Storage workloads: their daily polling identities join the workload archetypes
+    # and their live-day attacks change the slices measured below (Key Vault and Storage in archetypes is
+    # later work)
+    bfile, lfile = generate(tmp_path / "s", seed=7, kv=False, st=False)
     base, live = Records(), Records()
     base.add(iter_records([bfile]))
     live.add(iter_records([lfile]))
@@ -3212,7 +3218,7 @@ def test_malformed_ids_do_not_fail_the_ui_report(tmp_path, monkeypatch):
 
 def test_readme_demo_numbers_are_current(tmp_path):
     """README's Quick start and Known patterns quote the demo (seed 7, baseline, tune --apply,
-    detect --ui-report): 150 sessions, 80 flagged; N of the anomalies match an attack or abuse
+    detect --ui-report): 168 sessions, 91 flagged; N of the anomalies match an attack or abuse
     pattern and M of the unflagged sessions a benign one. Keep the text in step with the engine."""
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     base, live = generate(tmp_path, seed=7)
@@ -3414,7 +3420,7 @@ def test_kv_macro_terms_select_what_the_engine_keeps(tmp_path):
     assert _spl_terms_match(KV_TERMS, json.dumps(dismiss))
     assert not _spl_terms_match(KV_TERMS, json.dumps(dict(dismiss, operationName=dismiss["operationName"].replace(
         "dismiss", "activate"))))
-    base, live = generate(tmp_path, seed=7)
+    base, live = generate(tmp_path, seed=7, st=False)   # the Key Vault records (storage: test_storage.py)
     recs.extend(iter_records([live]))
     kept = dropped = ctx_dropped = 0
     for r in recs:
@@ -3656,7 +3662,7 @@ def test_kv_records_bounded_and_off_switch(tmp_path):
     from entraprint.engine import Records
     from entraprint.parser import iter_records
     from entraprint.datasets import kv_counts
-    _, live = generate(tmp_path, seed=7)
+    _, live = generate(tmp_path, seed=7, st=False)
     recs = list(iter_records([live]))
     act = [r for r in recs if str(r.get("category", "")).lower() == "administrative"]
     full = Records()

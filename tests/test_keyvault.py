@@ -261,7 +261,7 @@ def _run(base_recs, live_recs, cfg=None, old_state=False, tmp=None):
 @pytest.fixture(scope="module")
 def tenant(tmp_path_factory):
     d = tmp_path_factory.mktemp("kv")
-    base, live = generate(d, seed=7)
+    base, live = generate(d, seed=7, st=False)   # the Key Vault tenant (storage: tests/test_storage.py)
     return base, live, _run(list(iter_records([base])), list(iter_records([live])))
 
 
@@ -403,8 +403,8 @@ def test_kv_switch_off_equals_no_kv_records(tenant):
 
 
 def test_synth_without_kv_is_the_old_tenant(tmp_path):
-    b0, l0 = generate(tmp_path / "a", seed=3, kv=False)
-    b1, l1 = generate(tmp_path / "b", seed=3)
+    b0, l0 = generate(tmp_path / "a", seed=3, kv=False, st=False)
+    b1, l1 = generate(tmp_path / "b", seed=3, st=False)
     for x, y in ((b0, b1), (l0, l1)):
         old, new = x.read_bytes(), y.read_bytes()
         assert new.startswith(old) and len(new) > len(old)

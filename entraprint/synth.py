@@ -346,10 +346,11 @@ class Writer:
             "location": cc, "properties": props,
         })
 
-    def write(self, path: Path, duplicate: int = 0, extra: "Writer | None" = None) -> None:
+    def write(self, path: Path, duplicate: int = 0, extra=None) -> None:
         """Write Event Hub message bodies (one per line), 1-40 records each, in time order.
-        ``extra`` (the Key Vault writer) appends its own bodies, batched with its own random stream,
-        after these: the records above are byte for byte what they are without it."""
+        ``extra`` (the Key Vault writer, or a list: Key Vault then Azure Storage) appends its own bodies,
+        batched with its own random stream, after these: the records above are byte for byte what they
+        are without it."""
         rng = self.rng
         recs = sorted(self.records, key=lambda r: r["time"])
         bodies, i = [], 0
@@ -360,14 +361,16 @@ class Writer:
         for _ in range(duplicate):  # Event Hub is at-least-once: replay a few messages
             j = rng.randrange(len(bodies))
             bodies.insert(j + 1, bodies[j])
-        if extra is not None and extra.records:
-            xr = sorted(extra.records, key=lambda r: r["time"])
+        for x in (extra if isinstance(extra, (list, tuple)) else [extra]):
+            if x is None or not x.records:
+                continue
+            xr = sorted(x.records, key=lambda r: r["time"])
             i = 0
             while i < len(xr):
-                n = extra.rng.randint(1, 40)
+                n = x.rng.randint(1, 40)
                 bodies.append(json.dumps({"records": xr[i:i + n]}))
                 i += n
-            if duplicate:   # one redelivered Key Vault message, de-duplicated by the reader
+            if duplicate:   # one redelivered message, de-duplicated by the reader
                 bodies.append(bodies[-1])
         path.write_text("\n".join(bodies) + "\n")
 
@@ -1099,9 +1102,10 @@ def artex_indicators(w: Writer, u: User, day: datetime) -> None:
            failure="Invalid username or password or Invalid on-premise username or password.", **agent)
 
 
-def generate(out_dir: Path, seed: int = 7, days: int = 10, kv: bool = True) -> tuple[Path, Path]:
+def generate(out_dir: Path, seed: int = 7, days: int = 10, kv: bool = True, st: bool = True) -> tuple[Path, Path]:
     """``kv``: add the Azure Key Vault workloads and attacks (synth_kv.py; their own random stream,
-    written after the other records, so kv=False writes exactly what it wrote before them)."""
+    written after the other records, so kv=False writes exactly what it wrote before them). ``st``: the
+    same for Azure Storage (synth_st.py), written after Key Vault's."""
     rng = random.Random(seed)
     out_dir.mkdir(parents=True, exist_ok=True)
     users = [User(i, rng) for i in range(len(FIRST))]
@@ -1118,8 +1122,12 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10, kv: bool = True) -> t
     if kv:
         from .synth_kv import generate_kv
         kb, kl = generate_kv(seed, day0, days, by_name, Writer)
+    sb = sl = None
+    if st:
+        from .synth_st import generate_st
+        sb, sl = generate_st(seed, day0, days, by_name, Writer)
     base_path = out_dir / "baseline.jsonl"
-    wb.write(base_path, extra=kb)
+    wb.write(base_path, extra=[kb, sb])
 
     wl = Writer(rng)
     live = day0 + timedelta(days=days)
@@ -1166,5 +1174,5 @@ def generate(out_dir: Path, seed: int = 7, days: int = 10, kv: bool = True) -> t
     artex_indicators(wa, by_name["xavier.mitchell"], live)
     wl.records.extend(wa.records)
     live_path = out_dir / "live.jsonl"
-    wl.write(live_path, duplicate=3, extra=kl)
+    wl.write(live_path, duplicate=3, extra=[kl, sl])
     return base_path, live_path

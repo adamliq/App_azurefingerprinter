@@ -68,7 +68,7 @@ The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly t
 sign-in samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
 The demo's AuditLogs records use the same envelope as the AuditLogs sample there, but simpler
 targets (a real record often has `displayName: null` and names things in `modifiedProperties`).
-Expected result after `tune --apply` (150 live sessions, 80 flagged, no ordinary session
+Expected result after `tune --apply` (168 live sessions, 91 flagged, no ordinary session
 flagged; one line per finding kind, signals trimmed):
 
 ```
@@ -392,7 +392,7 @@ The heuristic analyst names the top attack pattern and adds its ATT&CK technique
 change the risk score. On the demo tenant the planted scenarios get their own pattern (Ruby:
 device-code phishing; Mia and the MeetingMind app: consent phishing; the 12 residential sources:
 spray over residential proxies; Jane's stolen token: Key Vault secret harvesting).
-74 of the 80 anomalies match an attack or abuse pattern, and 67 of the 70 sessions nobody flagged
+76 of the 91 anomalies match an attack or abuse pattern, and 71 of the 77 sessions nobody flagged
 match a benign one. The Key Vault patterns (14, `kv_` ids, citing the KV catalogue) need a session
 with Key Vault requests. The benign ones (a workload reading its own secrets, a rotation job, a
 deployment pipeline's burst, infrastructure as code re-applying a vault) keep routine Key Vault work
@@ -651,8 +651,8 @@ section "Splunk ES context" of DESIGN.md has the design.
 
 The identity graph's filters work in two modes. **Hide** (the default) draws and lays out only
 the matching sessions. **Dim** draws the whole scope and greys what the filter does not match, so
-nothing moves; the status line above the graph says "Highlighting 172 of 318 nodes and 378 of 741
-links · 57 of 132 sessions match" (on the demo with *Likely malicious*). A session matches the
+nothing moves; the status line above the graph says "Highlighting 188 of 354 nodes and 390 of 774
+links · 63 of 149 sessions match" (on the demo with *Likely malicious*). A session matches the
 filter; its identity and the IPs and apps it used light up with it.
 
 Presets set one part of the filter and leave the rest: **Likely malicious** and **Suspicious or
@@ -1181,6 +1181,108 @@ They have not yet been run on a real tenant's records, nor in Splunk: `splunk/do
 tenant planted (and that KV-001 reports no routine workload), but those checks have not been run
 yet. Config transitions (KV-012, KV-013, KV-026) are reported against the vault's previous write
 in the search's look-back only: a vault's first logged write there is not reported.
+
+### Azure Storage
+
+Entraprint reads Azure Storage activity the way it reads Key Vault: a storage request made with an
+Entra identity (OAuth, `identity.requester` object id, UPN or app id) is activity of that identity
+and starts or extends its session under the same idle-gap rules, resolved with the Key Vault
+resolution order and the shared app id map. A request without an identity is activity of its
+**credential**: `stcred:<account>:<type>:<hash8>` (type `accountkey`, `sas`, `delegationsas`,
+`kerberos`, `localuser`; `hash8` the first 8 hex characters of the key's or SAS's hash in
+`identity.tokenHash`, else a hash of account, type and client family), shown as "Account key
+7c1e4a9b on stbackup01", "SAS 5a5a3c3c on stdatalake01". Anonymous requests are one caller per
+account, `stanon:<account>` ("Anonymous access to stappdata01"): an anonymous caller has no
+identity, and the question is who reads this account anonymously (the sources hunting for blobs are
+tracked per IP inside it). Credential and anonymous callers have their own sessions (kinds `cred`
+and `anon`) and baselines. Microsoft internal callers (object replication, Defender's malware
+scanner, trusted Azure services: `st_internal_agents`) are counted per account, never judged.
+
+Storage logs are 10 to 1000 times the sign-in volume, so the records are never kept: each request
+is folded as it is read into a 5-minute bucket per caller (counters, bytes, distinct objects exact
+up to a cap and then estimated, containers, addresses, clients). Memory stays bounded whatever the
+volume (500,000 records in under 256 MiB in the tests); requests over `st_max_events` or
+`st_max_buckets` are counted, not folded, and the run says so. Event Hub redeliveries are dropped
+by request id.
+
+Sessions without storage events are fingerprinted and scored exactly as before (tests pin it: the
+same fingerprint, signals, vector, types and verdict, and the same Key Vault block). Storage tokens
+are in the vectors of storage sessions only, and a session without them compares with the baseline
+rows' storage part discounted (`str`, as Key Vault's `kvr`). With a baseline built before Storage
+support, storage novelty (new account, container, network, anonymous access) is suppressed, pace is
+capped at 2 and each storage session says "the baseline has no Azure Storage history: rebuild it
+with the Storage records".
+
+**What to collect.** Send these to the event hub entraprint reads (or the same Splunk index):
+
+1. **Storage resource logs.** On each storage account, for each service you use (blob, file, queue,
+   table): *Diagnostic settings > Add diagnostic setting*, tick `StorageRead`, `StorageWrite` and
+   `StorageDelete` and *Stream to an event hub* (Azure Policy has built-ins that deploy these per
+   service). `st_categories` and `st_services` limit what is read.
+2. **The Azure Activity Log** (`Administrative`, as for Key Vault): listKeys, key regeneration,
+   SAS issued through ARM, account and service settings (public access, Shared Key, network rules,
+   TLS, SFTP and local users, soft delete, versioning, immutability, lifecycle, object replication,
+   encryption), container access, diagnostic settings and role assignments with a storage role.
+   Tick `Security` for **Defender for Storage** alerts, and route the malware scanning results
+   (Event Grid `Microsoft.Security.MalwareScanningResult`) to the event hub too: both are context
+   in the run's Storage block and on the sessions they name, never a verdict.
+
+`entraprint consume` keeps the storage categories and the storage relevant Activity Log and context
+records (`--no-storage` drops them). `baseline` and `detect` read them from the same files and print
+an "Azure Storage" summary; `--no-storage` (Config `st` false) skips them unparsed.
+`entraprint st ops` lists the operation classes; `entraprint st hash NAME` prints the hash kept for a
+name with `st_hash_names`.
+
+**Signals** (`st_*`, each with its ATT&CK technique and the catalogue ids ST-001..ST-040 of
+[docs/Azure-Storage-Attacks-Behaviours-Patterns.md](docs/Azure-Storage-Attacks-Behaviours-Patterns.md);
+the coverage table is in [docs/CATALOGUE.md](docs/CATALOGUE.md)):
+
+* volume and breadth against the caller's own history: `st_bulk_read` (objects, bytes or containers
+  in `st_bulk_window`), `st_enum` / `st_enum_then_read`, `st_cross_account`, `st_coverage_growth`
+  (low and slow over 24 h), `st_copy_external` (server-side copies to an account outside the run
+  and the baseline), `st_delete_burst`, `st_snapshot_delete`, `st_overwrite_burst` (read then
+  rewritten in place: ransomware), `st_denied_then_success`, `st_flood`;
+* credentials: `st_cred_new_network` (a key or SAS from a network new for it and for the account),
+  `st_cred_spread`, `st_new_client` (AzCopy, Storage Explorer, rclone, scripts), `st_new_account`,
+  `st_new_container`; linked across sessions: `st_key_listed_then_used` (listKeys, then the account
+  key from a new address within `st_listkeys_window`, on both sessions), `st_grant_then_use`,
+  `st_public_then_read`, `st_sftp_local_user` (a local user created, then used);
+* anonymous access: `st_anonymous` (anonymous reads of an account with none in the baseline),
+  `st_blob_hunting` (many guessed paths, mostly 404);
+* configuration (Activity Log): `st_list_keys`, `st_regenerate_key`, `st_sas_issued`,
+  `st_public_access`, `st_shared_key_enabled`, `st_network_weakened`, `st_protection_removed`,
+  `st_lifecycle_delete`, `st_replication`, `st_encryption_change`, `st_logging_disabled`,
+  `st_account_deleted`, `st_access_grant`, `st_failover`, `st_change_denied`, and on the data plane
+  `st_executable_upload`, `st_static_website`.
+
+A severity-3 storage signal makes the session a `STORAGE` anomaly (as `KEYVAULT`). Thresholds come
+from the catalogue and are in `Config` (`st_bulk_objects` 200, `st_bulk_bytes` 1 GB,
+`st_bulk_window` 15 min, `st_bulk_factor` 5, `st_delete_min` 100, `st_overwrite_min` 50,
+`st_copy_min` 50, `st_denied_min` 10, `st_hunt_paths` 10, `st_silence_gap` 3 h ...); `st_critical`
+names critical accounts or containers (globs, or `re:` regexes), `st_hash_names` keeps container
+and blob names as hashes.
+
+**The Storage block** (`report["blocks"]["storage"]`, also in `detect --ui-report` and the demo):
+per account its subscription and resource group, services, callers by authentication type,
+operations by class and outcome, bytes, anomalous sessions, internal traffic, Activity Log changes,
+public-access and Shared Key flags, Defender alerts and malware results, and **silence** (an
+account the baseline saw busy with no request at the end of the run: telemetry loss, ST-027); per
+principal or credential what it did and its worst verdict; the changes of the run with their
+session; anonymous access per account; findings (`st_silence`, `st_logging_disabled`,
+`st_public_access`, `st_shared_key_enabled`, `st_defender_alert`, `st_malware`); the catalogue
+coverage with hits; what the block cannot see; the parse counters and the caps. Each storage
+session's row carries a compact `storage` entry, and `st_defender` when a Defender alert or a
+malware result names it.
+
+The demo tenant (`synth_st.py`) has four accounts with routine workloads that are not flagged
+(a web app's managed identity, nightly backups with an account key, an analytics service, a
+partner's SAS, a public CDN container) and planted attacks: Jane's stolen token enumerating and bulk
+reading; a leaked partner SAS used from a new network; listKeys then the key used from a new
+place; ransomware (logging off, soft delete off, snapshots deleted, mass overwrite and delete); an
+account opened to public access then read anonymously; a server-side copy to an unknown account;
+an object replication policy to an outside account; SFTP enabled and a new local user used; low
+and slow reading with denials then success; blob hunting; a malicious upload (malware scanning)
+and a Defender for Storage alert.
 
 ## Tests
 

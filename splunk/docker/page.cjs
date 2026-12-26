@@ -16,7 +16,7 @@ const path = require("path");
 const BASE = process.env.BASE || "http://localhost:8000";
 const OUT = process.env.OUT || "page-results";
 const CUT = process.env.CUT;
-const BASE_N = Number(process.env.BASE_N || 845);
+const BASE_N = Number(process.env.BASE_N || 936);
 const NAME = `ui${Date.now()}`;
 const EXPECT = process.env.EXPECT_ANOMALIES ? Number(process.env.EXPECT_ANOMALIES) : null;
 if (!CUT) { console.error("set CUT"); process.exit(2); }

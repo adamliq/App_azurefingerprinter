@@ -51,6 +51,8 @@ def _watch_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--threat-ips", metavar="FILE", help="file of threat-intelligence IPs or CIDRs, one per line")
     p.add_argument("--no-cisa", action="store_true",
                    help="do not match CISA rule 261455 (ARTEX) indicators (Config.cisa; on by default)")
+    p.add_argument("--no-storage", action="store_true",
+                   help="do not read Azure Storage resource logs (Config.st; on by default)")
 
 
 def _apply_watch(cfg: Config, a: argparse.Namespace) -> Config:
@@ -61,6 +63,8 @@ def _apply_watch(cfg: Config, a: argparse.Namespace) -> Config:
     if getattr(a, "threat_ips", None):
         lines = Path(a.threat_ips).read_text(encoding="utf-8").splitlines()
         cfg.threat_ips = sorted({x.split("#", 1)[0].strip() for x in lines} - {""})
+    if getattr(a, "no_storage", False):
+        cfg.st = False
     if getattr(a, "no_cisa", False):
         cfg.cisa = False
     return cfg
@@ -124,6 +128,25 @@ def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None, state
             prof = state.profiles if state is not None else None
             resolve_all(kv, signins, prof.kv if prof is not None else None,
                         prof.identities if prof is not None else ())
+        # Azure Storage: resource logs and storage Activity Log / context records folded as they are read
+        # (storage.StRun: bounded buckets, never the records), joined to the identities' sessions or to
+        # their credential / anonymous caller (storage.py)
+        st_items = []
+        if cfg.st:
+            from .parser import iter_records, st_category
+            from .storage import StRun
+            from .storage import resolve_all as st_resolve
+            run = StRun(cfg)
+            for rec in iter_records(raw):
+                k = st_category(rec)
+                if k:
+                    run.add_record(rec, k)
+            if run.requests or run.changes or run.stats:
+                prof = state.profiles if state is not None else None
+                st_items = st_resolve(run, signins, prof.kv if prof is not None else None,
+                                      prof.identities if prof is not None else (), kv)
+                if records is not None:
+                    records["st"] = run
         if records is not None:
             records.setdefault("signins", []).extend(signins)
             records.setdefault("audits", []).extend(audits)
@@ -132,8 +155,9 @@ def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None, state
             # Key Vault context records merge (parser.merge_kv_stats)
             from .parser import merge_kv_stats
             merge_kv_stats(records.setdefault("kv_stats", {}), kv_stats)
-        aggs.extend(to_aggs(sessionize(signins, cfg, kv), cfg, audits, kv,
-                            state.profiles.kv if state is not None else None))
+        aggs.extend(to_aggs(sessionize(signins, cfg, kv, st_items), cfg, audits, kv,
+                            state.profiles.kv if state is not None else None,
+                            st_store=getattr(state.profiles, "st", None) if state is not None else None))
     aggs.sort(key=lambda s: (s.start, s.entity))
     return aggs
 
@@ -155,7 +179,7 @@ def cmd_consume(a):  # pragma: no cover - needs Azure
                          checkpoint_account_url=a.checkpoint_account_url,
                          checkpoint_container=a.checkpoint_container,
                          checkpoint_connection_string=a.checkpoint_connection_string)
-    sink = JsonlSink(a.out)
+    sink = JsonlSink(a.out, storage=not getattr(a, "no_storage", False))
     print(f"Receiving from {a.eventhub} ({a.consumer_group}) into {a.out}; Ctrl-C to stop")
     try:
         stats = consume(client, sink, starting_position=a.start, max_seconds=a.max_seconds)
@@ -218,6 +242,29 @@ def cmd_kv(a):
     return 0
 
 
+def cmd_st(a):
+    """entraprint st ops: the Azure Storage operation classes (storage.py) and the operations in each;
+    entraprint st hash NAME...: the "h:" hash Config.st_hash_names keeps instead of a container or blob name."""
+    from .storage import name_hash, op_classes_table
+    if a.action == "hash":
+        for n in a.names:
+            print(f"{name_hash(n)}  {n}")
+        return 0
+    rows = op_classes_table()
+    if a.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    for r in rows:
+        print(f"{r['class'].upper()}: {r['note']}")
+        ops = r["operations"]
+        for i in range(0, len(ops), 6):
+            print("  " + ", ".join(ops[i:i + 6]))
+        print()
+    print(f"{sum(len(r['operations']) for r in rows)} operations in {len(rows)} classes (matched case-insensitively; "
+          "an unknown operation is classed by its verb: Get/Read read, List list, Put/Set/Create write, Delete delete)")
+    return 0
+
+
 def cmd_classify(a):
     from .classify import rules_doc
     doc = rules_doc()
@@ -247,6 +294,14 @@ def cmd_baseline(a):
     if recs.get("kv"):
         print(f"Key Vault: {len(recs['kv'])} events ({sum(1 for e in recs['kv'] if not e.entity)} without a caller), "
               f"{kv_n} sessions with Key Vault activity")
+    if recs.get("st") is not None:
+        run = recs["st"]
+        st_n = [s for s in aggs if s.st]
+        print(f"Azure Storage: {run.requests:,} requests, {len(run.changes)} Activity Log changes, "
+              f"{len(run.accounts)} accounts, {len(st_n)} sessions with storage activity "
+              f"({sum(1 for s in st_n if s.kind in ('cred', 'anon'))} of credentials or anonymous callers)"
+              + (f"; {run.stats.get('st_internal', 0):,} Microsoft internal requests counted, not judged"
+                 if run.stats.get("st_internal") else ""))
     state = build_baseline(aggs, cfg, a.embedder)
     state.save(Path(a.state))
     print(f"Baseline stored in {a.state} ({len(state.store)} vectors, embedder={a.embedder})")
@@ -310,7 +365,7 @@ def cmd_ipscan(a):
         sys.exit(f"entraprint ipscan: --ip: {e}")
     state = State.load(Path(a.state)) if a.state else None
     cfg = state.cfg if state is not None else Config()
-    recs = Records(cfg.cisa, kv=cfg.kv, kv_max=cfg.kv_max_events)
+    recs = Records(cfg.cisa, kv=cfg.kv, kv_max=cfg.kv_max_events, st=cfg if cfg.st else None)
     recs.add(iter_records(_expand(a.logs)))
     out = scan(recs.aggs(cfg, state=state), recs.signins, target, state, cfg, audits=recs.audits)["scan"]
     p = out["profile"]
@@ -368,10 +423,11 @@ def cmd_detect(a):
         # record count and the enrich steps' sign-ins and audit events are the same as in Splunk
         from .engine import Records
         from .parser import iter_records
-        parsed = Records(cfg.cisa, kv=cfg.kv, kv_max=cfg.kv_max_events)
+        parsed = Records(cfg.cisa, kv=cfg.kv, kv_max=cfg.kv_max_events, st=cfg if cfg.st else None)
         parsed.add(iter_records(_expand(a.logs)))
         aggs = parsed.aggs(cfg, state=state)
-        recs = {"signins": parsed.signins, "audits": parsed.audits, "kv": parsed.kv, "kv_stats": parsed.kv_stats}
+        recs = {"signins": parsed.signins, "audits": parsed.audits, "kv": parsed.kv, "kv_stats": parsed.kv_stats,
+                "st": parsed.st}
     else:
         aggs = _load_aggs(a.logs, cfg, recs, state)
     print("--- Running Anomaly Detection and Classification ---")
@@ -379,7 +435,8 @@ def cmd_detect(a):
           f"against {len(state.store)} baseline sessions...")
     report = detect(aggs, state, learn=a.learn, detail=bool(a.ui_report))
     report = finish(report, Context(cfg, state, aggs, signins=recs.get("signins", []), audits=recs.get("audits", []),
-                                    learn=bool(a.learn), kv=recs.get("kv", []), kv_stats=recs.get("kv_stats", {})),
+                                    learn=bool(a.learn), kv=recs.get("kv", []), kv_stats=recs.get("kv_stats", {}),
+                                    st=recs.get("st")),
                     a.analyst, a.model)
     outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
     clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
@@ -429,6 +486,11 @@ def cmd_detect(a):
     if kvl:
         print("\n--- Azure Key Vault ---")
         print("\n".join(kvl))
+    from .streport import summary_lines as st_lines
+    stl = st_lines(report.get("blocks", {}).get("storage"))
+    if stl:
+        print("\n--- Azure Storage ---")
+        print("\n".join(stl))
     from .archetypes import summary_lines as archetype_lines
     arch = archetype_lines(report.get("blocks", {}).get("archetypes"))
     if arch:
@@ -533,6 +595,8 @@ def main(argv=None) -> int:
     s.add_argument("--checkpoint-connection-string")
     s.add_argument("--checkpoint-container")
     s.add_argument("--max-seconds", type=float, help="stop after this many seconds")
+    s.add_argument("--no-storage", action="store_true",
+                   help="drop Azure Storage resource logs and storage Activity Log / Defender records")
     s.set_defaults(func=cmd_consume)
 
     s = sub.add_parser("baseline", help="build baseline from historical sign-in logs")
@@ -613,6 +677,15 @@ def main(argv=None) -> int:
     s = ks.add_parser("hash", help="the hash kept for an object name when kv_hash_names is on (to search for it)")
     s.add_argument("names", nargs="+", help="secret, key or certificate names")
     s.set_defaults(func=cmd_kv)
+
+    s = sub.add_parser("st", help="Azure Storage reference: the operation classes (st ops)")
+    ss = s.add_subparsers(dest="action", required=True)
+    s = ss.add_parser("ops", help="list the Azure Storage operation classes and the operations in each")
+    s.add_argument("--json", action="store_true", help="the table as JSON")
+    s.set_defaults(func=cmd_st)
+    s = ss.add_parser("hash", help="the hash kept for a container or blob name when st_hash_names is on")
+    s.add_argument("names", nargs="+", help="container or blob names")
+    s.set_defaults(func=cmd_st)
 
     s = sub.add_parser("classify", help="the two-axis classification (intent x outcome)")
     cs = s.add_subparsers(dest="action", required=True)

@@ -265,6 +265,7 @@ ENGINE_MODULES += ("campaigns",)    # campaigns and the audit-log kill chain
 ENGINE_MODULES += ("classify", "classify_rules")  # two-axis classification
 ENGINE_MODULES += ("archetypes",)               # archetypes: emerging / vanished / drift
 ENGINE_MODULES += ("keyvault", "kvreport")      # Azure Key Vault activity
+ENGINE_MODULES += ("storage", "streport")       # Azure Storage activity
 VENDOR = Path(__file__).resolve().parents[1] / "splunk" / "vendor"
 
 

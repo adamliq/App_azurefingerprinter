@@ -241,7 +241,8 @@ class _Collecting(ReportingCommand):
         if getattr(self, "_ep_records", None) is None:
             kc = self.kv_cfg()
             self._ep_records = Records(self.match_cisa(), kv=getattr(kc, "kv", True),
-                                       kv_max=getattr(kc, "kv_max_events", None))
+                                       kv_max=getattr(kc, "kv_max_events", None),
+                                       st=(kc if isinstance(kc, Config) else True) if getattr(kc, "st", True) else None)
             self._ep_skipped = 0
             # progress lines on stderr: Splunk copies them into the job's search.log as they come
             self.prog = progress_to_log(self.progress_op)
@@ -380,7 +381,8 @@ class EntraprintDetectCommand(_Collecting):
         report = detect(aggs, state, detail=self.output == "ui", prog=self.prog)
         self.prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
         report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, self.prog,
-                                        data=feed, kv=records.kv, kv_stats=records.kv_stats))
+                                        data=feed, kv=records.kv, kv_stats=records.kv_stats,
+                                        st=getattr(records, "st", None)))
         if self.output == "ui":
             yield from ui_rows(report, records, skipped, self.baseline)
             return
@@ -521,7 +523,8 @@ class EntraprintIpscanCommand(_Collecting):
             self.prog.step("output", f"Returning {out['report']['sessions']:,} sessions to the page")
             report = finish(out["report"], Context(state.cfg, state, out.get("aggs") or [], records.signins,
                                                    records.audits, self.prog, mode="ipscan",
-                                                   target={"ip": ip, "cidrs": list(target.cidrs)}))
+                                                   target={"ip": ip, "cidrs": list(target.cidrs)},
+                                                   st=getattr(records, "st", None)))
             rows = list(ui_rows(report, records, skipped, self.baseline, {"source": head["source"], "ip": ip}))
         head["timing"] = self.prog.summary()
         first = {"_time": head["at"], "session_id": "_ipscan", "ip": ip, "verdict": head["verdict"],
@@ -807,7 +810,7 @@ class EntraprintStateCommand(GeneratingCommand):
         report = detect(aggs, state, learn=self.learn, detail=True, prog=prog)
         prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
         ctx = Context(state.cfg, state, aggs, records.signins, records.audits, prog, learn=bool(self.learn), data=feed,
-                      kv=records.kv, kv_stats=records.kv_stats)
+                      kv=records.kv, kv_stats=records.kv_stats, st=getattr(records, "st", None))
         report = finish(report, ctx)
         # a learning run also saves when the remembered campaigns changed (campaigns.py), with or without new
         # sessions; a re-scored window that was already folded in changes nothing and saves nothing

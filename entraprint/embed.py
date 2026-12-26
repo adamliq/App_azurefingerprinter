@@ -89,12 +89,38 @@ class HashingEmbedder:
         from .keyvault import is_kv_token
         if not any(is_kv_token(t) for t in fp.tokens):
             return None
+        return self._ratio(fp, is_kv_token)
+
+    def ratios(self, fp: Fingerprint) -> dict:
+        """The per-row ratios stored as baseline row meta (engine._embed_into): "kvr" (without Key Vault
+        tokens, kv_ratio), and for a row with Azure Storage tokens "str" (without them) and "axr" (without
+        either). A query is scored against each row as if the row had none of the token families the query
+        lacks (store.kv_scale)."""
+        from .keyvault import is_kv_token
+        from .storage import is_st_token
+        out = {}
+        kv = any(is_kv_token(t) for t in fp.tokens)
+        st = any(is_st_token(t) for t in fp.tokens)
+        if kv:
+            r = self._ratio(fp, is_kv_token)
+            if r is not None:
+                out["kvr"] = r
+        if st:
+            r = self._ratio(fp, is_st_token)
+            if r is not None:
+                out["str"] = r
+            r = self._ratio(fp, lambda t: is_kv_token(t) or is_st_token(t))
+            if r is not None:
+                out["axr"] = r
+        return out
+
+    def _ratio(self, fp: Fingerprint, drop) -> float | None:
         full: dict[int, float] = {}
         rest: dict[int, float] = {}
         for tok in sorted(fp.tokens):
             j, sign = self._slot(tok)
             full[j] = full.get(j, 0.0) + sign * fp.tokens[tok]
-            if not is_kv_token(tok):
+            if not drop(tok):
                 rest[j] = rest.get(j, 0.0) + sign * fp.tokens[tok]
         nf = sum(v * v for v in full.values()) ** 0.5
         nr = sum(v * v for v in rest.values()) ** 0.5
