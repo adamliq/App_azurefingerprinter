@@ -118,7 +118,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   // the range to analyse by the date and time pickers (the browser's time zone, to the second)
   await det.getByLabel("Range").selectOption("dates");
   const local = (t) => page.evaluate((s) => { const d = new Date(s * 1000), p = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; }, t);
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}${d.getSeconds() ? `:${p(d.getSeconds())}` : ""}`; }, t);   // Chromium keeps "hh:mm" for :00 seconds
   await det.getByLabel("From", { exact: true }).fill(await local(Number(CUT)));
   await det.getByLabel("To", { exact: true }).fill(await local(Number(CUT) + 10 * 365 * 86400));
   const picked = await det.locator("[data-range]").textContent();
