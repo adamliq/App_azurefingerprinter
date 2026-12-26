@@ -717,6 +717,11 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const ipsText = await det.locator("[data-testid=campaign-ips]").textContent();
     check("Campaign detail: the IPs name compromised identities, not entity keys", !/sp:[0-9a-f]{8}-/.test(ipsText) && /Jane Citizen/.test(ipsText), ipsText.slice(0, 200));
     check("Kill chain: collection names the most specific technique (mail first)", /T1114\.002/.test(ktext));
+    // campaigns.py's Key Vault summary (only campaigns with Key Vault members carry one)
+    if (deep.keyvault) {
+      const kvt = await det.locator("[data-testid=campaign-keyvault]").textContent().catch(() => "");
+      check("Campaign detail: the members' Key Vault activity", kvt.includes(`${deep.keyvault.secrets_read} secrets read`) && deep.keyvault.vaults.every((v) => kvt.includes(v)), kvt);
+    } else check("Campaign detail: no Key Vault line without Key Vault members", (await det.locator("[data-testid=campaign-keyvault]").count()) === 0);
     await det.scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(OUT, "campaign-killchain.png"), clip: await det.boundingBox().then((b) => ({ x: b.x - 8, y: Math.max(0, b.y - 8), width: b.width + 16, height: Math.min(b.height + 16, 1400) })) }).catch(() => shot("campaign-killchain"));
     // a member session opens in the session panel, which names its campaign
@@ -944,6 +949,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await page.locator(".fp-ips .fp-table tbody tr.clickable").first().click();
       await page.getByRole("dialog").waitFor();
       check("Threat IPs drawer: Key Vault calls from the IP", /26 authenticated requests/.test(await page.textContent("[data-testid=ip-keyvault]")), await page.textContent("[data-testid=ip-keyvault]"));
+      // ipstats.py's row field: outcomes, distinct secrets read and the malicious-reads flag
+      check("Threat IPs drawer: the row's Key Vault outcomes and malicious-reads flag", /distinct secrets? read/.test(await page.textContent("[data-testid=ip-keyvault-outcomes]").catch(() => ""))
+        && /likely-malicious sessions/.test(await page.textContent("[data-testid=ip-keyvault-flag]").catch(() => "")), await page.textContent("[data-testid=ip-keyvault]"));
       await shot("threat-ips-keyvault");
       await page.keyboard.press("Escape");
     } else check("Threat IPs drawer: Key Vault calls from the IP", false, "192.0.2.77 not listed");

@@ -2340,13 +2340,25 @@ session section, an IP's Key Vault calls, the IP scan line).
   vault nodes "key vault" and their links "used vault" / "changed vault" (requests in the
   Sign-ins column).
 * **Threat IPs and IP scan, read defensively.** `kvForIp` prefers a Threat IPs row's own
-  `keyvault` field ({events, identities, vaults: {name: n}, ops, outcomes, unauthenticated}),
-  should ipstats add one; without it, it derives the calls from the sessions' entries (requests
-  per IP are not split by vault there, so the vaults are those of the sessions that called from
-  the IP) and the block's probing rows. The IP scan shows a Key Vault line when the scan
-  (`scan.keyvault`) or its sessions (`keyvault`) carry one; entraprintipscan adds neither yet.
-* **Search**: `lookup` matches a session on its vaults (`keyvault.vaults`, its changes' vaults,
-  and a lookup index's `vaults` should lookup.py add one) and lists the block's vaults the query
+  `keyvault` field (ipstats.py `kv_ip_rows`: {requests, changes, ok, denied, firewall, unauth,
+  throttled, ops, secrets_read, vaults: [name], callers, malicious_reads, flag}; an older
+  {events, identities, vaults: {name: n}, ops, outcomes, unauthenticated} shape is still read).
+  The drawer shows the requests, the callers, the outcomes, the distinct secrets read and the
+  malicious-reads flag. Without the field, it derives the calls from the sessions' entries
+  (requests per IP are not split by vault there, so the vaults are those of the sessions that
+  called from the IP) and the block's probing rows. The tab's card *Key Vault callers not in the
+  table* lists `blocks.ips.keyvault.kv_only` (no sign-in from the IP, or its row was not kept;
+  `sign_ins` says which), each with a Scan button, and what the tallies' caps dropped
+  (`keyvault.dropped`). The IP scan shows a Key Vault line when the scan (`scan.keyvault`) or its
+  sessions (`keyvault`) carry one; entraprintipscan adds neither yet.
+* **Campaigns**: the campaign detail has a *Key Vault* line from the campaign's `keyvault`
+  summary (campaigns.py `_kv_summary`: member sessions with Key Vault, requests, secrets and
+  critical objects read, deletes, purges, Activity Log changes, the stages reached through Key
+  Vault or the Activity Log), its vaults opening the vault drawer. Campaigns without Key Vault
+  members have no `keyvault` key and no line.
+* **Search**: `lookup` matches a session on its vaults (lookup.py's `kv_vaults`, the session's
+  `keyvault.vaults` and its changes' vaults) and objects (`kv_objects`, `vault/kind/name`, the
+  name an `h:` hash with `kv_hash_names`), and lists the block's vaults the query
   names (`findVaults`: by name, subscription or resource group; for an address or range, the
   vaults called from it). A row opens the vault drawer (`openVault`, `focus.kvVault`).
 * **Timeline**: requests per hour by class, stacked, one validated categorical slot per class in

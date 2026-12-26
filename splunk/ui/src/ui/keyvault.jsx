@@ -129,7 +129,12 @@ export function IpKeyVault({ run, ip, row, onOpen, onVault }) {
         {vaults.length ? <> to {vaults.slice(0, 5).map(([v], i) => <span key={v}>{i ? ", " : ""}{onVault ? <button class="fp-link" type="button" onClick={() => onVault(v)}>{v}</button> : v}</span>)}{vaults.length > 5 ? ` +${vaults.length - 5}` : ""}</> : ""}
         {k.source === "sessions" && <span class="fp-muted"> · from the sessions' Key Vault entries{vaults.length ? " (the vaults of sessions that called from this IP)" : ""}</span>}
       </p>
+      {k.flag && <p class="fp-small fp-warntext" data-testid="ip-keyvault-flag"><b>{k.flag}</b></p>}
       {k.ops && <p class="fp-small fp-muted">{opsText(k.ops)}</p>}
+      {(k.outcomes && Object.keys(k.outcomes).length > 0) || k.secretsRead || k.changes ? <p class="fp-small fp-muted" data-testid="ip-keyvault-outcomes">
+        {[k.outcomes ? Object.entries(k.outcomes).map(([o, n]) => `${outcomeLabel(o)} ${fmtNum(n)}`).join(", ") : "",
+          k.secretsRead ? `${fmtNum(k.secretsRead)} distinct secret${k.secretsRead === 1 ? "" : "s"} read` : "",
+          k.changes ? `${fmtNum(k.changes)} Activity Log change${k.changes === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ")}</p> : null}
       {k.probing && <p class="fp-small fp-warntext">Unauthenticated probing: {fmtNum(k.probing.events)} requests with no identity to {Object.keys(k.probing.vaults || {}).join(", ")}, {fmtNum(k.probing.objects)} object names tried, {fmtTime(k.probing.first)} → {fmtTime(k.probing.last).slice(11)}.</p>}
       {k.sessions.length > 0 && <ul class="fp-kv-changes">{k.sessions.slice(0, 8).map((r) => (
         <li key={r.session_id}><button class="fp-link" type="button" onClick={() => onOpen(r.session_id)}>{r.display || r.entity}</button>

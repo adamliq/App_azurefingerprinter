@@ -276,9 +276,16 @@ export function kvForIp(run, ip, row = null) {
   }
   sessions.sort((a, b) => risk(b) - risk(a));
   if (own) {
-    return { source: "ipstats", events: own.events ?? events, identities: own.identities ?? new Set(sessions.map((r) => r.entity)).size,
-      vaults: own.vaults || vaults, ops: own.ops || null, outcomes: own.outcomes || null, unauth: own.unauthenticated ?? own.unauth ?? probe?.events ?? 0,
-      sessions, probing: probe };
+    // ipstats.kv_ip_rows: {requests, changes, ok, denied, firewall, unauth, throttled, ops, secrets_read, vaults: [name],
+    // vaults_more, callers: [[display, entity, kind, n]], callers_more, malicious_reads, flag, ...}
+    const ownVaults = Array.isArray(own.vaults) ? Object.fromEntries(own.vaults.map((v, i) => [v, own.vaults.length - i])) : own.vaults;
+    const outcomes = own.outcomes || (own.requests !== undefined
+      ? Object.fromEntries(["ok", "denied", "firewall", "unauth", "throttled"].filter((k) => own[k]).map((k) => [k, own[k]])) : null);
+    return { source: "ipstats", events: own.requests ?? own.events ?? events,
+      identities: Array.isArray(own.callers) ? own.callers.length + (own.callers_more || 0) : (own.identities ?? new Set(sessions.map((r) => r.entity)).size),
+      vaults: ownVaults || vaults, vaultsMore: own.vaults_more || 0, ops: own.ops || null, outcomes,
+      unauth: own.unauthenticated ?? own.unauth ?? probe?.events ?? 0, changes: own.changes || 0, secretsRead: own.secrets_read || 0,
+      maliciousReads: own.malicious_reads || 0, flag: own.flag || null, sessions, probing: probe };
   }
   if (!sessions.length && !probe) return null;
   return { source: "sessions", events, identities: new Set(sessions.map((r) => r.entity)).size, vaults, ops: null, outcomes: null,
@@ -330,3 +337,17 @@ export function coverageSummary(block) {
   for (const r of rows) { n[r.status] = (n[r.status] || 0) + 1; if (r.hits) n.hit++; }
   return n;
 }
+
+/** The campaign's Key Vault line (campaigns.py ``_kv_summary``). */
+export function kvCampaignText(k) {
+  if (!k) return "";
+  const p = (n, one, many = `${one}s`) => `${fmtN(n)} ${n === 1 ? one : many}`;
+  const parts = [`${p(k.sessions, "member session")} with ${p(k.events, "request")}`];
+  if (k.secrets_read) parts.push(`${p(k.secrets_read, "secret")} read`);
+  if (k.critical) parts.push(`${p(k.critical, "critical object")} read`);
+  if (k.deletes) parts.push(`${p(k.deletes, "delete")}`);
+  if (k.purges) parts.push(`${p(k.purges, "purge")}`);
+  if (k.changes) parts.push(`${p(k.changes, "Activity Log change")}`);
+  return parts.join(" · ");
+}
+const fmtN = (n) => Number(n || 0).toLocaleString("en-US");

@@ -1,7 +1,7 @@
 // node --test: Azure Key Vault on the page (src/app/keyvault.js) and the graph's vault nodes (src/app/graph.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { breadth, coverageSummary, filterPrincipals, filterVaults, findVaults, hasKv, hasKvSignals, kvFilterMatch, kvForIp, kvForScan, kvIndicator,
+import { breadth, coverageSummary, filterPrincipals, filterVaults, findVaults, hasKv, hasKvSignals, kvFilterMatch, kvCampaignText, kvForIp, kvForScan, kvIndicator,
   kvNoSignalText, kvTiles, noHistoryIn, opsList, outcomesList, sessionKvView, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, vaultChanges } from "../src/app/keyvault.js";
 import { buildGraph, columnsLayout, filterCounts, filterSessions, graphMatch, linkRows, nodeRows, NO_FILTER, presetActive, applyPreset, structFilter, scopeSessions } from "../src/app/graph.js";
 import { checkSearch, lookup } from "../src/app/lookup.js";
@@ -169,6 +169,15 @@ test("Key Vault: calls from an IP, from the Threat IPs row or the sessions, with
   assert.equal(kvForIp(run, "198.51.100.7"), null);
   const own = kvForIp(run, "192.0.2.77", { ip: "192.0.2.77", keyvault: { events: 12, identities: 1, vaults: { "kv-finance": 12 }, ops: { read: 12 }, unauthenticated: 2 } });
   assert.deepEqual([own.source, own.events, own.unauth, own.vaults["kv-finance"]], ["ipstats", 12, 2, 12]);
+  // the shape ipstats.kv_ip_rows writes on a Threat IPs row
+  const ip = kvForIp(run, "192.0.2.77", { ip: "192.0.2.77", keyvault: { requests: 9, changes: 1, ok: 7, denied: 2, firewall: 0, unauth: 0, throttled: 0,
+    ops: { read: 9 }, secrets_read: 6, vaults: ["kv-finance", "kv-hr"], vaults_more: 0, callers: [["Jane", "oid-j", "user", 9]], callers_more: 0,
+    malicious_reads: 6, flag: "6 successful secret read(s) ..." } });
+  assert.deepEqual([ip.source, ip.events, ip.identities, Object.keys(ip.vaults), ip.outcomes, ip.secretsRead, ip.maliciousReads, ip.changes],
+    ["ipstats", 9, 1, ["kv-finance", "kv-hr"], { ok: 7, denied: 2 }, 6, 6, 1]);
+  assert.ok(ip.vaults["kv-finance"] > ip.vaults["kv-hr"]); // the row's order is kept
+  assert.equal(kvCampaignText({ sessions: 2, events: 40, vaults: ["kv-a"], secrets_read: 25, critical: 1, deletes: 0, purges: 1, changes: 2 }),
+    "2 member sessions with 40 requests · 25 secrets read · 1 critical object read · 1 purge · 2 Activity Log changes");
   assert.equal(kvForScan({ sessions: [{ keyvault: { events: 3, vaults: { "kv-a": {} } } }, {}] }).events, 3);
   assert.equal(kvForScan({ sessions: [{}] }), null);
 });

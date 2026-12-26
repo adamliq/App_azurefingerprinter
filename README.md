@@ -862,8 +862,10 @@ Key Vault signals, worst verdict), the Activity Log changes, unauthenticated pro
 catalogue coverage. A run without Key Vault records says what to collect; a baseline without Key
 Vault history says to rebuild it. The session panel has a Key Vault section (after CISA), Anomalies
 a Key Vault filter and a `KV … req` line under the top signal, the identity graph a *Show: vaults*
-toggle and a *Key Vault activity* preset, the Threat IPs drawer the Key Vault calls from the IP,
-and the search box finds vaults by name (and the vaults an address called).
+toggle and a *Key Vault activity* preset, the Threat IPs drawer the Key Vault calls from the IP
+(outcomes, distinct secrets read, the malicious-reads flag) and the tab a card of the Key Vault
+callers without a row (`kv_only`), the campaign detail its members' Key Vault activity, and the
+search box finds vaults and objects by name (and the vaults an address called).
 
 **Upgrading.** A baseline built before Key Vault support (or without the Key Vault records) has
 no Key Vault history. Until it is rebuilt: novelty and silence are suppressed; Key Vault stays out

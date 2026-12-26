@@ -163,8 +163,37 @@ export function ThreatIpsView() {
           </dl>
         </Card>
       </div>
+      <KvOnlyCard kv={block.keyvault} />
       {row && <IpDrawer row={row} block={block} onClose={() => { setOpen(null); opener.current?.focus?.(); }} />}
     </div>
+  );
+}
+
+/** Key Vault IPs with no row in the table (ipstats.py "keyvault": no sign-in from them, or their row was not kept). */
+function KvOnlyCard({ kv }) {
+  const { scanIp } = useContext(Ctx);
+  if (!kv?.kv_only?.length) return null;
+  const dropped = Object.entries(kv.dropped || {}).filter(([, n]) => n).map(([k, n]) => `${fmtNum(n)} ${k}`).join(", ");
+  return (
+    <Card title="Key Vault callers not in the table" sub={`${fmtNum(kv.kv_only_total)} of the ${fmtNum(kv.ips)} IPs that called Key Vault have no row above: no sign-in from them in the window (a token used elsewhere, unauthenticated probing), or their sign-in row was beyond the listed IPs. Key Vault requests never change an IP's verdict.`}>
+      <table class="fp-table fp-small" data-testid="ips-kv-only">
+        <thead><tr><th>IP</th><th class="num">Requests</th><th class="num">Secrets read</th><th class="num">Refused</th><th class="num">Unauth.</th><th>Vaults</th><th>Callers</th><th>Sign-ins</th><th /></tr></thead>
+        <tbody>{kv.kv_only.map((e) => (
+          <tr key={e.ip}>
+            <td><span class="fp-mono">{e.ip}</span>{e.flag && <div class="fp-warntext" title={e.flag}><b>{fmtNum(e.malicious_reads)} read{e.malicious_reads === 1 ? "" : "s"} in likely-malicious sessions</b></div>}</td>
+            <td class="num">{fmtNum(e.requests)}</td>
+            <td class="num">{fmtNum(e.secrets_read)}</td>
+            <td class="num">{fmtNum(e.denied + e.firewall)}</td>
+            <td class="num">{fmtNum(e.unauth)}</td>
+            <td>{e.vaults.join(", ")}{e.vaults_more ? ` +${e.vaults_more}` : ""}</td>
+            <td>{e.callers.map((c) => c[0]).join(", ")}{e.callers_more ? ` +${e.callers_more}` : ""}</td>
+            <td>{e.sign_ins ? "yes (not listed)" : <span class="fp-muted">none</span>}</td>
+            <td><button class="fp-btn sm" type="button" onClick={() => scanIp(e.ip)}>Scan</button></td>
+          </tr>))}</tbody>
+      </table>
+      {kv.kv_only_more > 0 && <p class="fp-small fp-muted">+{fmtNum(kv.kv_only_more)} more IPs</p>}
+      {dropped && <p class="fp-small fp-muted">Over the Key Vault tallies' caps (not counted): {dropped}.</p>}
+    </Card>
   );
 }
 
