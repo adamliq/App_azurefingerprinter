@@ -164,8 +164,10 @@ def test_activity_log_changes():
     assert "_activity_bodies" in stats   # working state, hidden by kv_stats_view
     from entraprint.parser import kv_stats_view
     assert all(not k.startswith("_") for k in kv_stats_view(stats))
-    # other Activity Log categories are cheap rejects
-    assert record_to_kv({"category": "ServiceHealth"}, stats) is None and stats["activity_rejected_category"] == 1
+    # other Activity Log categories are cheap rejects; context categories not about Key Vault too
+    assert record_to_kv({"category": "Autoscale"}, stats) is None and stats["activity_rejected_category"] == 1
+    assert record_to_kv({"category": "ServiceHealth"}, stats) is None and stats["context_rejected_service_health"] == 1
+    assert "_kv_context" not in stats
 
 
 ACTIVITY_SAMPLES = ROOT / "docs" / "Azure-Activity-Log-Samples-EventHubs.md"
@@ -173,8 +175,9 @@ ACTIVITY_SAMPLES = ROOT / "docs" / "Azure-Activity-Log-Samples-EventHubs.md"
 
 @pytest.mark.skipif(not ACTIVITY_SAMPLES.exists(), reason="docs/Azure-Activity-Log-Samples-EventHubs.md not here")
 def test_activity_log_sample_records():
-    """The Activity Log samples (Event Hubs format): Key Vault changes are kept, other resources and
-    categories are cheap rejects."""
+    """The Activity Log samples (Event Hubs format): Key Vault changes are kept, other resources are
+    cheap rejects, and every sample of the context categories (sections 3-5: Service Health, Resource
+    Health, Defender, Policy) is Key Vault context."""
     stats: dict = {}
     got = []
     for b in re.findall(r"```json\n(.*?)```", ACTIVITY_SAMPLES.read_text(), re.S):
@@ -190,7 +193,17 @@ def test_activity_log_sample_records():
     assert kinds == ["role_assignment", "vault_delete", "vault_write", "vault_write", "vault_write"]
     assert all(e.upn and e.oid for e in got)
     assert {e.outcome for e in got} == {"ok", "failed"}
-    assert stats["activity_rejected_category"] == 4 and stats["activity_rejected_operation"] == 1
+    assert "activity_rejected_category" not in stats and stats["activity_rejected_operation"] == 1
+    from entraprint.parser import kv_context, kv_regions
+    ctx = {c.kind: c for c in kv_context(stats)}
+    assert sorted(ctx) == ["defender", "policy", "resource_health", "service_health"] and stats["context_events"] == 4
+    sh, rh, df, po = ctx["service_health"], ctx["resource_health"], ctx["defender"], ctx["policy"]
+    assert sh.regions == ("australiaeast",) and sh.bad and sh.tracking == "KV-AUE-20241112" and not sh.vault
+    assert rh.vault == "mykeyvault" and rh.status == "Available" and rh.recovered and not rh.bad
+    assert df.vault == "mykeyvault" and df.alert_type == "KeyVault.SuspiciousAccess" and df.compromised == "mykeyvault"
+    assert df.regions == ("australiaeast",) and df.severity == "Medium"
+    assert po.vault == "mykeyvault" and po.status == "NonCompliant" and po.recovery and po.assignment == "KeyVault-SoftDelete"
+    assert kv_regions(stats)["mykeyvault"] == "australiaeast"   # from the vault write's location
 
 
 def test_event_hub_wrappers():
@@ -212,7 +225,8 @@ def test_ops_table():
 # ------------------------------------------------------------------ the synthetic tenant, end to end
 
 def _split(path: Path, keep_kv: bool) -> list[dict]:
-    cats = KV_CATEGORIES | ACTIVITY_CATEGORIES
+    from entraprint.config import KV_CONTEXT_CATEGORIES
+    cats = KV_CATEGORIES | ACTIVITY_CATEGORIES | KV_CONTEXT_CATEGORIES
     return [r for r in iter_records([path]) if keep_kv or str(r.get("category", "")).lower() not in cats]
 
 
@@ -456,15 +470,23 @@ def test_event_hub_sink_keeps_key_vault_records(tmp_path):
     nsg = {"time": "2026-12-01T10:00:00Z", "category": "Administrative", "resultType": "Success",
            "operationName": "Microsoft.Network/networkSecurityGroups/write",
            "resourceId": "/subscriptions/1/resourcegroups/rg/providers/microsoft.network/networksecuritygroups/n"}
-    health = {"time": "2026-12-01T10:00:00Z", "category": "ResourceHealth", "resourceId": RID}
-    recs = [_rec(), _rec(op="SecretList")] + _activity("Microsoft.KeyVault/vaults/write", vault, {}) + [nsg, health]
+    health = {"time": "2026-12-01T10:00:00Z", "category": "ResourceHealth", "resourceId": RID,
+              "properties": {"currentHealthStatus": "Unavailable"}}
+    vm_health = {"time": "2026-12-01T10:00:00Z", "category": "ResourceHealth",
+                 "resourceId": "/subscriptions/1/resourcegroups/rg/providers/microsoft.compute/virtualmachines/vm1"}
+    sql_incident = {"time": "2026-12-01T10:00:00Z", "category": "ServiceHealth", "resourceId": "/subscriptions/1",
+                    "properties": {"title": "SQL degraded", "service": "SQL Database", "region": "Australia East"}}
+    recs = [_rec(), _rec(op="SecretList")] + _activity("Microsoft.KeyVault/vaults/write", vault, {}) + \
+        [nsg, health, vm_health, sql_incident]
     sink = JsonlSink(tmp_path)
-    assert sink.write_bodies([json.dumps({"records": recs})]) == 4
-    assert sink.stats["skipped_records"] == 2 and sink.stats["AuditEvent"] == 2 and sink.stats["Administrative"] == 2
+    assert sink.write_bodies([json.dumps({"records": recs})]) == 5
+    assert sink.stats["skipped_records"] == 3 and sink.stats["AuditEvent"] == 2 and sink.stats["Administrative"] == 2
+    assert sink.stats["ResourceHealth"] == 1   # the vault's health is Key Vault context; the VM's is not kept
     kept = list(iter_records(sorted(tmp_path.glob("*.jsonl"))))
     r = Records()
     r.add(kept)
     assert len(r.kv) == 3 and r.kv_stats["activity_intermediate"] == 1
+    assert [c.vault for c in r.kv_context] == ["kv-one"] and r.kv_context[0].bad
 
 
 def test_activity_body_joins_in_any_order():
@@ -1076,3 +1098,215 @@ def test_techniques_for_the_new_mappings():
     assert "T1555.006" in ids({"kind": "kv_crypto_unusual", "text": "decrypt volume"})
     assert "T1580" in ids({"kind": "kv_firewall_denied", "text": ""})
     assert "T1490" in ids({"kind": "kv_purge", "text": ""})
+
+
+# ------------------------------------------------------------------ Key Vault context (Activity Log)
+
+def _no_context(recs: list[dict]) -> list[dict]:
+    from entraprint.config import KV_CONTEXT_CATEGORIES
+    return [r for r in recs if str(r.get("category", "")).lower() not in KV_CONTEXT_CATEGORIES]
+
+
+def test_context_records_parse_in_any_shape():
+    """Keys in any letter case, properties as a JSON string, eventTimestamp instead of time; the
+    context categories not about Key Vault are counted cheap rejects; duplicates are kept once."""
+    from entraprint.parser import kv_context
+    rid = RID
+    shapes = [
+        {"Time": "2026-12-01T10:00:00Z", "Category": "ResourceHealth", "ResourceId": rid,
+         "Properties": json.dumps({"CurrentHealthStatus": "Degraded", "Title": "Degraded"})},
+        {"eventTimestamp": "2026-12-01T10:05:00Z", "category": "ServiceHealth", "resourceId": "/subscriptions/1111",
+         "properties": {"title": "Storage incident", "impactedServices": json.dumps([
+             {"ServiceName": "Key Vault", "ImpactedRegions": [{"RegionName": "West Europe"}, {"RegionName": "North Europe"}]},
+             {"ServiceName": "Storage", "ImpactedRegions": [{"RegionName": "East US"}]}]),
+             "stage": "Active", "impactStartTime": "2026-12-01T09:30:00Z"}},
+        {"time": "2026-12-01T10:10:00Z", "category": "Security", "resourceId": "/subscriptions/1111",
+         "properties": {"alertDisplayName": "Access from a TOR exit node", "alertType": "KV_TORAccess",
+                        "compromisedEntity": "https://kv-two.vault.azure.net/",
+                        "entities": [{"Type": "ip", "Address": "198.51.100.9"},
+                                     {"Type": "account", "Name": "eve", "UPNSuffix": "contoso.com"}]}},
+        {"time": "2026-12-01T10:15:00Z", "category": "Policy", "resourceId": rid,
+         "operationName": "Microsoft.Authorization/policies/deny/action",
+         "properties": {"policies": json.dumps([{"policyDefinitionDisplayName": "Key vaults should have soft delete enabled",
+                                                 "policyAssignmentName": "soft-delete"}])}},
+    ]
+    stats: dict = {}
+    for r in shapes + shapes[:1]:   # one redelivered record
+        assert record_to_kv(r, stats) is None
+    got = {c.kind: c for c in kv_context(stats)}
+    assert stats["context_events"] == 4 and stats["context_duplicates"] == 1
+    assert got["resource_health"].vault == "kv-one" and got["resource_health"].bad
+    sh = got["service_health"]
+    assert sh.regions == ("westeurope", "northeurope") and sh.bad and sh.start < sh.ts   # impactStartTime
+    df = got["defender"]
+    assert df.vault == "kv-two" and df.ips == ("198.51.100.9",) and df.principals == ("eve@contoso.com",)
+    po = got["policy"]
+    assert po.vault == "kv-one" and po.status == "NonCompliant" and po.recovery and po.assignment == "soft-delete"
+    # not Key Vault: cheap rejects, counted
+    for r in ({"time": "2026-12-01T10:00:00Z", "category": "Security", "properties": {"alertType": "VM_Malware",
+                                                                                     "compromisedEntity": "vm1"}},
+              {"time": "2026-12-01T10:00:00Z", "category": "ServiceHealth", "properties": {"service": "Storage"}},
+              {"time": "2026-12-01T10:00:00Z", "category": "Policy",
+               "resourceId": "/subscriptions/1/resourcegroups/rg/providers/microsoft.storage/storageaccounts/s",
+               "properties": {"complianceState": "NonCompliant"}},
+              {"time": "2026-12-01T10:00:00Z", "category": "Policy", "resourceId": rid,
+               "properties": {"complianceState": "Compliant"}}):
+        assert record_to_kv(r, stats) is None
+    assert stats["context_rejected_defender"] == stats["context_rejected_service_health"] == 1
+    assert stats["context_rejected_policy"] == stats["context_policy_compliant"] == 1
+    assert stats["context_events"] == 4
+    # the CLI path merges the counters and the records of several reads (parser.merge_kv_stats)
+    from entraprint.parser import merge_kv_stats
+    merged = merge_kv_stats(merge_kv_stats({}, stats), stats)
+    assert len(kv_context(merged)) == 4 and merged["context_events"] == 8
+
+
+def test_context_records_alone_never_make_sessions_or_anomalies(tenant):
+    """Context records join no session: alone they make none, and with the rest of the live day they
+    change no session's signals, types, verdict or score (Defender alerts are display context)."""
+    base, live, (state, aggs, rep) = tenant
+    ctx_only = [r for r in iter_records([live]) if r not in _no_context([r])]
+    assert {str(r["category"]) for r in ctx_only} == {"ServiceHealth", "ResourceHealth", "Security", "Policy"}
+    r = Records()
+    r.add(ctx_only)
+    assert r.aggs(state.cfg, state=state) == [] and not r.signins and not r.audits and not r.kv
+    assert len(ctx_only) == 7 and len(r.kv_context) == 5   # rejected: an Azure SQL incident, a virtual machine alert
+    live0 = _no_context(list(iter_records([live])))
+    l0 = Records()
+    l0.add(live0)
+    aggs0 = l0.aggs(state.cfg, state=state)
+    rep0 = finish(detect(aggs0, state, detail=True),
+                  Context(state.cfg, state, aggs0, l0.signins, l0.audits, kv=l0.kv, kv_stats=l0.kv_stats))
+    assert [a.session_id for a in aggs0] == [a.session_id for a in aggs]
+    a0 = {a["session_id"]: a for a in rep0["anomalies"]}
+    ak = {a["session_id"]: a for a in rep["anomalies"]}
+    assert set(a0) == set(ak)
+    for sid, a in ak.items():
+        x = a0[sid]
+        assert (a["types"], a["analysis"]["verdict"], a["analysis"]["risk_score"]) == \
+            (x["types"], x["analysis"]["verdict"], x["analysis"]["risk_score"]), sid
+        assert [s["kind"] for s in a["signals"]] == [s["kind"] for s in x["signals"]], sid
+    r0 = {x["session_id"]: x for x in rep0["results"]}
+    for x in rep["results"]:
+        assert x["signals"] == r0[x["session_id"]]["signals"] and x.get("vector") == r0[x["session_id"]].get("vector")
+    assert not any("kv_defender" in x for x in rep0["results"])
+    b0 = rep0["blocks"]["keyvault"]
+    assert b0["defender"] == b0["health"] == b0["policy"] == []
+    assert not any(f["kind"] == "kv_policy_recovery" for f in b0["findings"])
+    # without the health event, kv-reports' silence is raised as before
+    s0 = next(f for f in b0["findings"] if f["kind"] == "kv_silence" and f["vault"] == "kv-reports")
+    assert s0["severity"] == 2 and "health" not in s0
+
+
+def test_health_event_explains_a_planted_silence(tenant):
+    """kv-reports falls silent at 16:30 and Resource Health reports it unavailable two minutes later:
+    the silence is downgraded and names the event; kv-legacy's silence (logging turned off by an
+    attacker, no health event) stays severity 3, and so does its kv_logging_disabled finding."""
+    _, _, (_, _, rep) = tenant
+    b = rep["blocks"]["keyvault"]
+    sil = {f["vault"]: f for f in b["findings"] if f["kind"] == "kv_silence"}
+    rp = sil["kv-reports"]
+    assert rp["severity"] == 1 and rp["health"]["kind"] == "resource_health"
+    assert "Key vault unavailable" in rp["text"] and "downgraded" in rp["text"]
+    assert sil["kv-legacy"]["severity"] == 3 and "health" not in sil["kv-legacy"]
+    assert all(f["severity"] == 3 for f in b["findings"] if f["kind"] == "kv_logging_disabled")
+    v = {x["vault"]: x for x in b["vaults"]}
+    assert v["kv-reports"]["silence"]["health"]["title"] == "Key vault unavailable"
+    assert [h["kind"] for h in v["kv-reports"]["health"]] == ["resource_health"]
+    # the Southeast Asia Key Vault incident names no region of a vault here: listed, explains nothing
+    sea = next(h for h in b["health"] if h["kind"] == "service_health")
+    assert sea["regions"] == ["southeastasia"] and sea["bad"]
+    assert not any(h["kind"] == "service_health" for x in b["vaults"] for h in x["health"])
+
+
+def test_service_health_in_the_vaults_region_explains_silence(tenant):
+    """A Service Health incident for Key Vault explains a silence only in the vault's region: with the
+    region unknown it is named but not used; once a record gives the vault's region, it downgrades."""
+    base, live, (state, _, _) = tenant
+    recs = [r for r in iter_records([live]) if not (r.get("category") == "ResourceHealth")]
+    gap = max(r["time"] for r in recs if r.get("category") == "AuditEvent" and "KV-REPORTS" in r["resourceId"])
+    t = gap[:11] + "08:00:00Z"   # in the gap (16:30 local is 05:30 UTC)
+    incident = {"time": t, "category": "ServiceHealth", "resourceId": "/subscriptions/6b1f3e2a-7c4d-4e5f-9a8b-1c2d3e4f5a6b",
+                "operationName": "Microsoft.ServiceHealth/incident/action", "resultType": "Active",
+                "properties": {"title": "Azure Key Vault - Degraded performance in Australia East", "service": "Key Vault",
+                               "region": "Australia East", "incidentType": "Incident", "trackingId": "KV-AUE-1"}}
+
+    def silence(extra):
+        live_ = Records()
+        live_.add(recs + extra)
+        aggs_ = live_.aggs(state.cfg, state=state)
+        rep_ = finish(detect(aggs_, state, detail=True),
+                      Context(state.cfg, state, aggs_, live_.signins, live_.audits, kv=live_.kv, kv_stats=live_.kv_stats))
+        return next(f for f in rep_["blocks"]["keyvault"]["findings"]
+                    if f["kind"] == "kv_silence" and f["vault"] == "kv-reports")
+
+    unknown = silence([incident])
+    assert unknown["severity"] == 2 and "region is unknown" in unknown["text"] and "health" not in unknown
+    located = {"time": gap[:11] + "00:00:00Z", "category": "ResourceHealth", "location": "australiaeast",
+               "resourceId": "/SUBSCRIPTIONS/6B1F3E2A-7C4D-4E5F-9A8B-1C2D3E4F5A6B/RESOURCEGROUPS/RG-REPORTING/PROVIDERS/MICROSOFT.KEYVAULT/VAULTS/KV-REPORTS",
+               "properties": {"title": "This key vault is available", "currentHealthStatus": "Available",
+                              "previousHealthStatus": "Available"}}
+    known = silence([incident, located])
+    assert known["severity"] == 1 and known["health"]["kind"] == "service_health"
+    assert "Degraded performance in Australia East" in known["text"]
+    elsewhere = json.loads(json.dumps(incident))
+    elsewhere["properties"]["region"] = "West Europe"
+    assert silence([elsewhere, located])["severity"] == 2
+
+
+def test_policy_recovery_finding(tenant):
+    _, _, (_, _, rep) = tenant
+    b = rep["blocks"]["keyvault"]
+    pol = [f for f in b["findings"] if f["kind"] == "kv_policy_recovery"]
+    assert len(pol) == 1 and pol[0]["vault"] == "kv-dev" and pol[0]["severity"] == 1
+    assert pol[0]["catalogue"] == ["KV-026"] and "deletion protection" in pol[0]["text"]
+    assert {p["vault"]: p["recovery"] for p in b["policy"]} == {"kv-dev": True, "kv-deploy": False}
+    v = {x["vault"]: x for x in b["vaults"]}
+    assert v["kv-dev"]["policy"][0]["recovery"] and v["kv-deploy"]["policy"][0]["policy"].startswith("Azure Key Vault should")
+    cov = {c["id"]: c for c in b["coverage"]}
+    assert "kv_policy_recovery" in cov["KV-026"]["signals"] and cov["KV-026"]["hits"] >= 1
+    assert b["totals"]["policy"] == 2
+
+
+def test_defender_alert_on_the_vault_and_matching_sessions(tenant):
+    """The Defender alert on kv-finance during jane's harvest is listed, on the vault, and on her
+    sessions from the alert's address; display context only (her verdict comes from her signals)."""
+    _, _, (_, aggs, rep) = tenant
+    b = rep["blocks"]["keyvault"]
+    assert b["totals"]["defender"] == 1
+    d = b["defender"][0]
+    assert d["vault"] == "kv-finance" and d["alert_type"] == "KeyVault.SuspiciousAccess" and d["ips"] == ["192.0.2.77"]
+    assert d["principals"] == ["jane.citizen@contoso.com.au"] and d["sessions"]
+    v = {x["vault"]: x for x in b["vaults"]}
+    assert v["kv-finance"]["defender"][0]["title"].startswith("Suspicious access") and v["kv-finance"]["region"] == "australiaeast"
+    rows = [x for x in rep["results"] if x.get("kv_defender")]
+    assert rows and {x["display"] for x in rows} == {"Jane Citizen"}
+    assert {x["session_id"] for x in rows} == set(d["sessions"])
+    assert rows[0]["kv_defender"][0]["match"] in ("ip 192.0.2.77", "principal jane.citizen@contoso.com.au")
+    an = {a["session_id"]: a for a in rep["anomalies"]}
+    for x in rows:
+        if x["session_id"] in an:
+            assert an[x["session_id"]]["kv_defender"] == x["kv_defender"]
+    # matching by principal alone: a session of that UPN from another address
+    from entraprint.kvreport import session_match
+    jane = next(a for a in aggs if a.display == "Jane Citizen")
+    assert session_match(jane, set(), {"jane.citizen@contoso.com.au"}).startswith("principal")
+    assert session_match(jane, {"203.0.113.250"}, {"someone@else"}) == ""
+
+
+def test_health_for_windows():
+    from entraprint.kvreport import health_for
+    from entraprint.parser import KvContext
+    rh = KvContext(ts=1000.0, id="a", kind="resource_health", vault="v", status="Unavailable")
+    back = KvContext(ts=5000.0, id="b", kind="resource_health", vault="v", status="Available", previous="Unavailable")
+    old = KvContext(ts=-30000.0, id="c", kind="resource_health", vault="v", status="Unavailable")
+    sh = KvContext(ts=2000.0, id="d", kind="service_health", regions=("australiaeast",), status="Active", sub="s1")
+    done = KvContext(ts=2000.0, id="e", kind="service_health", regions=("australiaeast",), status="Resolved")
+    assert health_for([rh], "v", "", "", 1500.0, 9000.0)[0] is rh            # reported up to an hour before
+    assert health_for([rh], "w", "", "", 1500.0, 9000.0)[0] is None          # another vault
+    assert health_for([back], "v", "", "", 1500.0, 9000.0)[0] is back        # available again after the gap began
+    assert health_for([old], "v", "", "", 1500.0, 9000.0)[0] is None         # too old
+    assert health_for([sh], "v", "s1", "australiaeast", 1500.0, 9000.0)[0] is sh
+    assert health_for([sh], "v", "s2", "australiaeast", 1500.0, 9000.0)[0] is None   # another subscription
+    assert health_for([sh], "v", "s1", "", 1500.0, 9000.0) == (None, sh)       # region unknown: named, not used
+    assert health_for([done], "v", "", "australiaeast", 1500.0, 9000.0)[0] is None   # resolved

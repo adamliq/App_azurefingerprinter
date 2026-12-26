@@ -15,8 +15,15 @@ Vault behaviour is in the sessions' signals (keyvault.py); this block has what n
   address that never made an authenticated Key Vault call in the run or the baseline. The Key
   Vault SDKs send one unauthenticated request before every authenticated one (the bearer
   challenge), so a 401 from a workload's own address is not probing;
-* findings (kv_silence, kv_logging_disabled, kv_unauth_probing, kv_unapproved_caller), coverage
-  notes (what the block cannot see), the parse counters and the caps.
+* findings (kv_silence, kv_logging_disabled, kv_unauth_probing, kv_unapproved_caller,
+  kv_policy_recovery), coverage notes (what the block cannot see), the parse counters and the caps;
+* **context** from the Activity Log (parser.KvContext; never a verdict): Microsoft Defender alerts on
+  a vault (``defender``, also on the vault's row and on every session whose principal or address
+  the alert names: ``kv_defender``), Service Health and Resource Health events (``health``: one
+  that reports Key Vault degraded or unavailable for the vault, or in its region, during a
+  silence downgrades the kv_silence finding and names the event), and Azure Policy non-compliance
+  (``policy``: a recovery-control definition, soft delete or purge protection, is the
+  kv_policy_recovery finding, severity 1).
 
 The block is written when the run has Key Vault events or the baseline has Key Vault history (a
 vault can only fall silent against a history), and never otherwise: a run and baseline without
@@ -29,7 +36,7 @@ from collections import Counter, defaultdict
 from .config import KV_OP_CLASS_ORDER
 from .enrich import step
 from .keyvault import ACTIVITY_KINDS, NO_HISTORY_NOTE, client_family, diag_state, history
-from .parser import LAST_KEY, kv_stats_view
+from .parser import LAST_KEY, kv_context, kv_regions, kv_stats_view
 
 KVREPORT_VERSION = 1
 VAULTS_MAX = 200
@@ -40,6 +47,11 @@ CHALLENGE_S = 10.0             # a 401 then an authenticated request to the same
 LIST_CAP = 8
 SESSION_OBJECTS_MAX = 50       # objects listed in a session's "keyvault" entry
 TIMELINE_HOURS_MAX = 336       # hours of a vault's timeline (the page's vault drawer): two weeks
+CONTEXT_ROWS_MAX = 100         # Defender alerts, health events and policy results listed in the block (each)
+VAULT_CONTEXT_MAX = 5          # of each on a vault's row
+SESSION_DEFENDER_MAX = 5       # Defender alerts on one session's row (kv_defender)
+DEFENDER_SESSIONS_MAX = 50     # sessions listed on one Defender alert
+HEALTH_LOOKBACK_S = 6 * 3600   # a health event this long before a vault's last request can still explain its silence
 
 NOT_COVERED = [
     "Secret use after the read (lateral movement to a database, storage account or another subscription): needs "
@@ -51,7 +63,8 @@ NOT_COVERED = [
     "Certificate exportability, criticality and approved callers: needs an inventory (Config.kv_critical and "
     "Config.kv_approved are its stand-ins)",
     "Effective permissions after an access-model change: needs configuration snapshots",
-    "Microsoft Defender for Key Vault alerts are not read",
+    "Microsoft Defender for Key Vault alerts are read only from the Activity Log's Security category, as context "
+    "(no verdict); alerts that reach only Defender XDR or Sentinel are not seen",
     "Managed HSM local RBAC (role assignments inside the HSM) is read as vault configuration, not judged as a "
     "grant; its operation names are unverified",
 ]
@@ -261,6 +274,14 @@ def build(report: dict, ctx) -> dict | None:
                                                        f"on {e.vault or '?'} by {e.display or e.entity or '?'} "
                                                        f"({', '.join(e.detail[:2])})"})
 
+    # ---- context (parser.KvContext): Defender alerts, health events, policy results; never a verdict
+    ctx_rows = kv_context(ctx.kv_stats)
+    vault_region = kv_regions(ctx.kv_stats)
+    for c in ctx_rows:
+        if c.vault and c.regions and c.kind != "service_health":
+            vault_region.setdefault(c.vault, c.regions[0])
+    health_rows = [c for c in ctx_rows if c.kind in ("service_health", "resource_health")]
+
     # ---- silence: a busy vault with no request at the end of the run
     if hist and run_hi is not None:
         # each vault's newest request, the ones over the cap included (parser.note_last)
@@ -286,16 +307,32 @@ def build(report: dict, ctx) -> dict | None:
             sil = {"since": last, "gap_s": round(gap), "expected": round(expected, 1),
                    "active_share": round(share, 2), "rate_per_active_hour": round(rate, 1),
                    "callers_still_signing_in": still[:LIST_CAP], "logging_changes": len(logchg)}
+            sev = 3 if (still or logchg) else 2
+            text = (f"Key vault {vname} silent for {gap / 3600:.1f} h at the end of the run (the baseline expected "
+                    f"about {expected:.0f} requests)"
+                    + (f" while {len(still)} of its usual callers kept signing in" if still else "")
+                    + (f", after its diagnostic settings were changed" if logchg else ""))
+            h, region_unknown = health_for(health_rows, vname, vp.get("sub", ""), vault_region.get(vname, ""),
+                                           last, run_hi)
+            f = {"kind": "kv_silence", "vault": vname, "ts": last}
+            if h is not None:
+                # Azure itself reported Key Vault degraded or unavailable for this vault (or in its region)
+                # during the gap: the silence is explained, not raised (a logging change keeps it at 2;
+                # its kv_logging_disabled finding is a recorded change and is never downgraded)
+                sev = 2 if logchg else 1
+                sil["health"] = f["health"] = health_ref(h)
+                text += (f": Azure reported {health_label(h)}, so the platform, not telemetry loss, likely explains "
+                         f"it (downgraded)")
+            else:
+                text += ": telemetry loss or logging redirected?"
+                if region_unknown is not None:
+                    text += (f" (Azure reported {health_label(region_unknown)}, but the vault's region is unknown: "
+                             f"not used to explain the silence)")
+            f.update(severity=sev, text=text)
             r = vault_row(vname, vp.get("sub", ""), vp.get("rg", ""))
             if r is not None:
                 r["silence"] = sil
-            findings.append({
-                "kind": "kv_silence", "severity": 3 if (still or logchg) else 2, "vault": vname, "ts": last,
-                "text": f"Key vault {vname} silent for {gap / 3600:.1f} h at the end of the run (the baseline expected "
-                        f"about {expected:.0f} requests)"
-                        + (f" while {len(still)} of its usual callers kept signing in" if still else "")
-                        + (f", after its diagnostic settings were changed" if logchg else "")
-                        + ": telemetry loss or logging redirected?"})
+            findings.append(f)
 
     # ---- unauthenticated probing per IP
     probes = []
@@ -329,6 +366,59 @@ def build(report: dict, ctx) -> dict | None:
             findings.append({"kind": "kv_unapproved_caller", "severity": 2, "vault": vname,
                              "text": f"Callers of {vname} outside its approved inventory: {', '.join(odd[:LIST_CAP])}"})
 
+    # ---- Azure Policy: a vault non-compliant with a recovery-control definition (soft delete, purge protection)
+    seen_pol = set()
+    for c in ctx_rows:
+        if c.kind != "policy" or not c.recovery or not c.vault or (c.vault, c.policy) in seen_pol:
+            continue
+        seen_pol.add((c.vault, c.policy))
+        findings.append({"kind": "kv_policy_recovery", "severity": 1, "vault": c.vault, "ts": c.ts, "policy": c.policy,
+                         "text": f"Azure Policy reports {c.vault} non-compliant with \"{c.policy}\""
+                                 + (f" (assignment {c.assignment})" if c.assignment else "")
+                                 + ": its recovery controls (soft delete, purge protection) are not as required, so a "
+                                   "deleted or purged object may not be recoverable"})
+
+    # ---- Microsoft Defender alerts: the vault, and the sessions whose principal or address the alert names
+    defender = [c for c in ctx_rows if c.kind == "defender"]
+    sess_defender: dict[str, list] = {}
+    def_rows = []
+    for c in defender:
+        row = defender_row(c)
+        if c.ips or c.principals:
+            ips, who = set(c.ips), set(c.principals)
+            for a in ctx.aggs:
+                why = session_match(a, ips, who)
+                if not why:
+                    continue
+                if len(row["sessions"]) < DEFENDER_SESSIONS_MAX:
+                    row["sessions"].append(a.session_id)
+                lst = sess_defender.setdefault(a.session_id, [])
+                if len(lst) < SESSION_DEFENDER_MAX:
+                    lst.append({k: row[k] for k in ("ts", "vault", "title", "alert_type", "severity", "status")}
+                               | {"match": why})
+        if len(def_rows) < CONTEXT_ROWS_MAX:
+            def_rows.append(row)
+        else:
+            caps["defender"] += 1
+    ctx.data["kv_defender_sessions"] = sess_defender
+    for c in ctx_rows:
+        r = vaults.get(c.vault) if c.vault else None
+        if r is not None:
+            lst = r.setdefault("ctx_" + ("health" if c.kind.endswith("health") else c.kind), [])
+            if len(lst) < VAULT_CONTEXT_MAX:
+                lst.append(vault_context_ref(c))
+    for vname, r in vaults.items():   # regional Service Health events in the vault's region
+        reg = vault_region.get(vname)
+        for c in health_rows:
+            if c.kind == "service_health" and reg and reg in c.regions and (not c.sub or not r["subscription"]
+                                                                          or c.sub == r["subscription"]):
+                lst = r.setdefault("ctx_health", [])
+                if len(lst) < VAULT_CONTEXT_MAX:
+                    lst.append(vault_context_ref(c))
+    if (ctx.kv_stats or {}).get("context_dropped"):
+        notes.append(f"{ctx.kv_stats['context_dropped']:,} Key Vault context records (Defender, health, policy) over "
+                     f"the cap were counted, not kept")
+
     from .catalogue import KV_SIGNAL_IDS
     tech = {"kv_silence": "T1562.008 Impair Defenses: Disable or Modify Cloud Logs",
             "kv_logging_disabled": "T1562.008 Impair Defenses: Disable or Modify Cloud Logs",
@@ -353,7 +443,12 @@ def build(report: dict, ctx) -> dict | None:
                       "timeline": [[h, dict(c)] for h, c in sorted(r["hours"].items())],
                       "timeline_dropped": r["timeline_dropped"],
                       "baseline_callers": len(store.vaults[r["vault"]]["callers"]) if hist and r["vault"] in store.vaults else 0,
-                      "new_vault": bool(hist and r["vault"] not in store.vaults)})
+                      "new_vault": bool(hist and r["vault"] not in store.vaults),
+                      # context (parser.KvContext): the vault's region when a record named it, its Defender
+                      # alerts, health events (its own and its region's) and policy non-compliance
+                      "region": vault_region.get(r["vault"], ""),
+                      "defender": r.get("ctx_defender", []), "health": r.get("ctx_health", []),
+                      "policy": r.get("ctx_policy", [])})
     prows = []
     for pr in sorted(principals.values(), key=lambda p: (-_sev_rank(p["worst_verdict"]), -(p["max_risk"] or 0),
                                                         -p["events"], p["entity"])):
@@ -375,14 +470,101 @@ def build(report: dict, ctx) -> dict | None:
                    "bearer_challenges": challenges,
                    "vaults": len(vaults), "principals": len(principals), "kv_sessions": len(aggs),
                    "anomalous_sessions": sum(1 for a in aggs if a.session_id in by_sid),
-                   "findings": len(findings)},
+                   "findings": len(findings),
+                   "defender": len(defender), "health": len(health_rows),
+                   "policy": sum(1 for c in ctx_rows if c.kind == "policy")},
         "findings": findings[:100],
         "vaults": vrows, "principals": prows, "changes": chg_rows, "probing": probes,
+        "defender": def_rows,
+        "health": [c.to_dict() for c in health_rows[-CONTEXT_ROWS_MAX:]],
+        "policy": [c.to_dict() for c in ctx_rows if c.kind == "policy"][:CONTEXT_ROWS_MAX],
         "notes": notes, "not_covered": NOT_COVERED,
         "coverage": coverage_rows(report, findings),
         "parse": kv_stats_view(ctx.kv_stats),
         "caps": dict(caps),
     }
+
+
+def _iso(ts: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def health_label(c) -> str:
+    """'Resource Health: kv-x Unavailable at 2026-...' / 'Service Health: <title> (australiaeast) at ...'."""
+    if c.kind == "resource_health":
+        st = c.status if c.bad else f"{c.previous} until {c.status}"
+        return f"Resource Health \"{c.title or c.vault}\" ({c.vault} {st}) at {_iso(c.ts)}"
+    return f"Service Health \"{c.title}\" ({', '.join(c.regions) or 'no region'}, {c.status}) at {_iso(c.ts)}"
+
+
+def health_ref(c) -> dict:
+    return {"kind": c.kind, "ts": c.ts, "title": c.title, "status": c.status, "regions": list(c.regions),
+            "vault": c.vault, "tracking": c.tracking, "text": health_label(c)}
+
+
+def health_for(rows: list, vault: str, sub: str, region: str, last: float, end: float):
+    """(the health event that explains a vault's silence from ``last`` to ``end``, a regional event that
+    would have if the vault's region were known). Explains: a Resource Health record of that vault
+    reporting it degraded or unavailable (or available again after that) in the gap, or a Service Health
+    event naming Key Vault in the vault's region (and subscription, when both are known) whose impact
+    overlaps the gap. Events reported more than HEALTH_LOOKBACK_S before the last request are too old."""
+    best = unknown = None
+    for c in rows:
+        if c.ts > end or c.ts < last - HEALTH_LOOKBACK_S:
+            continue
+        if c.kind == "resource_health":
+            if c.vault != vault:
+                continue
+            if (c.bad and c.ts >= last - 3600) or (c.recovered and c.ts > last):
+                best = best or c
+        elif c.bad:
+            if c.end and c.end < last:
+                continue
+            if c.start > end:
+                continue
+            if sub and c.sub and c.sub != sub:
+                continue
+            if region and region in c.regions:
+                best = best or c
+            elif not region and c.regions:
+                unknown = unknown or c
+    return best, (None if best is not None else unknown)
+
+
+def defender_row(c) -> dict:
+    d = c.to_dict()
+    d["sessions"] = []
+    return d
+
+
+def vault_context_ref(c) -> dict:
+    d = {"kind": c.kind, "ts": c.ts, "title": c.title, "status": c.status, "severity": c.severity}
+    if c.kind == "defender":
+        d.update(alert_type=c.alert_type, ips=list(c.ips[:4]), principals=list(c.principals[:4]))
+    elif c.kind == "policy":
+        d.update(policy=c.policy, recovery=c.recovery)
+    else:
+        d.update(text=health_label(c), regions=list(c.regions))
+    return d
+
+
+def session_match(a, ips: set, who: set) -> str:
+    """Why a session matches a Defender alert ('ip 192.0.2.7', 'principal x@y'), '' when it does not."""
+    kv = getattr(a, "kv", None) or {}
+    if ips:
+        mine = set(getattr(a, "ip_detail", {}) or {}) | set(kv.get("ips") or {})
+        hit = sorted(ips & mine)
+        if hit:
+            return f"ip {hit[0]}"
+    if who:
+        mine = {str(a.entity).lower(), str(a.display).lower(), *(str(o).lower() for o in kv.get("oids") or ())}
+        if a.entity.startswith(("sp:", "kvcaller:")):
+            mine.add(a.entity.split(":", 1)[1].lower())
+        hit = sorted(who & mine)
+        if hit:
+            return f"principal {hit[0]}"
+    return ""
 
 
 def timeline_add(hours: dict, ts: float, cls: str, cap: int = TIMELINE_HOURS_MAX) -> int:
@@ -437,6 +619,14 @@ def kv_step(report: dict, ctx) -> None:
     block = build(report, ctx)
     if block is not None:
         report["blocks"]["keyvault"] = block
+        # a Defender alert that names a session's principal or address: display context on its row
+        # (no signal, no verdict, no type)
+        hits = ctx.data.pop("kv_defender_sessions", None) or {}
+        if hits:
+            for x in (report.get("anomalies", []), report.get("results", []) or []):
+                for row in x:
+                    if row["session_id"] in hits:
+                        row["kv_defender"] = hits[row["session_id"]]
 
 
 def summary_lines(block: dict | None, n: int = 8) -> list[str]:

@@ -68,7 +68,7 @@ The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly t
 sign-in samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
 The demo's AuditLogs records use the same envelope as the AuditLogs sample there, but simpler
 targets (a real record often has `displayName: null` and names things in `modifiedProperties`).
-Expected result after `tune --apply` (149 live sessions, 80 flagged, no ordinary session
+Expected result after `tune --apply` (150 live sessions, 80 flagged, no ordinary session
 flagged; one line per finding kind, signals trimmed):
 
 ```
@@ -392,7 +392,7 @@ The heuristic analyst names the top attack pattern and adds its ATT&CK technique
 change the risk score. On the demo tenant the planted scenarios get their own pattern (Ruby:
 device-code phishing; Mia and the MeetingMind app: consent phishing; the 12 residential sources:
 spray over residential proxies; Jane's stolen token: Key Vault secret harvesting).
-74 of the 80 anomalies match an attack or abuse pattern, and 66 of the 69 sessions nobody flagged
+74 of the 80 anomalies match an attack or abuse pattern, and 67 of the 70 sessions nobody flagged
 match a benign one. The Key Vault patterns (14, `kv_` ids, citing the KV catalogue) need a session
 with Key Vault requests. The benign ones (a workload reading its own secrets, a rotation job, a
 deployment pipeline's burst, infrastructure as code re-applying a vault) keep routine Key Vault work
@@ -789,6 +789,11 @@ to a session of the same identity.
    one whose role stays unknown (no body on any record of the operation) is dropped
    (`activity_rejected_unknown_role`). The `entraprint consume` sink stores the relevant records
    and keeps body-less parent-scope role records, whose role is only known later.
+
+   Tick `Security`, `ServiceHealth`, `ResourceHealth` and `Policy` too for the **Key Vault
+   context** (below): Defender for Key Vault alerts, Azure health events and Azure Policy results.
+   Only the records that concern Key Vault are kept (the sink too); the rest are counted as cheap
+   rejects (`context_rejected_<kind>`).
 3. **The sign-in logs** as before, including `ServicePrincipalSignInLogs` and
    `ManagedIdentitySignInLogs`: they tell entraprint which service principal or managed identity
    an app id belongs to.
@@ -874,21 +879,55 @@ per vault (subscription and resource group, callers, operations by class and out
 sessions, silence), per principal, the Activity Log changes with their sessions, unauthenticated
 probing per IP, findings (`kv_silence`: a busy vault with no request for `kv_silence_gap` 3 h at
 the end of the run, severity 2, or 3 while its callers keep signing in or after its logging
-changed; the end is the last Key Vault record read, also one over the `kv_max_events` cap, which
-is counted as `kv_dropped` and noted; `kv_logging_disabled`; `kv_unauth_probing`;
-`kv_unapproved_caller`; `kv_logging_disabled` when a diagnostic setting turns the Key Vault logs
-off, not when it changes metrics only or other categories), what is not covered, the catalogue's 31 rows with this run's hits
+changed, downgraded when an Azure health event explains it; the end is the last Key Vault record
+read, also one over the `kv_max_events` cap, which is counted as `kv_dropped` and noted;
+`kv_logging_disabled`; `kv_unauth_probing`; `kv_unapproved_caller`; `kv_logging_disabled` when a
+diagnostic setting turns the Key Vault logs off, not when it changes metrics only or other
+categories; `kv_policy_recovery`), the context (`defender`, `health`, `policy`; on each vault row
+with its `region` when known), what is not covered, the catalogue's 31 rows with this run's hits
 (`coverage`), each vault's hourly timeline by class, each principal's distinct objects and its
 baseline breadth, the parse counters and the caps. Every anomaly with Key Vault events carries its
-compact Key Vault aggregate (`keyvault`). The CLI prints a summary.
+compact Key Vault aggregate (`keyvault`), and every session a Defender alert names its
+`kv_defender`. The CLI prints a summary.
+
+**Key Vault context from the Activity Log.** Four more Activity Log categories are read as
+*context*: they join no session, add no signal, change no vector, type or verdict, and alone never
+make anything anomalous (`parser.KvContext`, kept bounded, at most 2,000, in the parse counters and
+on `enrich.Context.kv_context`). Keys are read in any letter case, `properties` as an object or a
+JSON string, the time from `time` or `eventTimestamp`.
+
+* **Microsoft Defender alerts** (`Security`, `Microsoft.Security/locations/alerts/activate/action`):
+  kept when the resource is a vault, the `alertType` starts with `KeyVault.` or `KV_`
+  **[unverified]**, or `compromisedEntity` names a vault (a resource id or a vault URL). The block
+  lists them (`defender`), each vault row and drawer shows its own, and a session whose principal
+  or address the alert names gets them as `kv_defender` (the session panel's Key Vault section says
+  which). The addresses and principals are read by key name from `properties`,
+  `properties.extendedProperties` and an `entities` list **[unverified]**: Microsoft documents no
+  fixed field names for the export.
+* **Service Health and Resource Health** (`ServiceHealth`: `properties.service` or
+  `impactedServices` naming Key Vault, with its regions **[unverified]** shape; `ResourceHealth` of a
+  vault: `currentHealthStatus`, `previousHealthStatus`). When Azure reports Key Vault degraded or
+  unavailable for that vault, or in the vault's region (and subscription), during a silence, the
+  `kv_silence` finding is downgraded (severity 1, 2 after a logging change) and names the event; a
+  vault's region comes from records that name it (an Activity Log `location` other than `global`, a
+  vault definition's `location`). With the region unknown the event is named but not used.
+  `kv_logging_disabled` is a recorded change and is never downgraded.
+* **Azure Policy** (`Policy`, a vault's `complianceState` `NonCompliant`, or an `audit` / `deny`
+  evaluation **[unverified]** that it means non-compliance; `policyDefinitionName` or the
+  `policies` JSON string **[unverified]**): listed in the block (`policy`) and on the vault; a
+  definition about soft delete, purge (deletion) protection or retention is the run finding
+  `kv_policy_recovery` (severity 1, KV-026). Compliant results are counted, not kept.
 
 **On the page.** The **Key Vault** tab (after Campaigns) has tiles (vaults, principals, reads,
 lists, crypto, denied, firewall-denied, unauthenticated, destructive, configuration changes, silent
 vaults), the run findings, the vaults (flags: silent, logging disabled or changed, new) with a
 drawer per vault (callers, object coverage with critical flags, requests per hour by class,
-Activity Log changes, sessions), the principals (distinct objects against their normal breadth,
-Key Vault signals, worst verdict), the Activity Log changes, unauthenticated probing and the
-catalogue coverage. A run without Key Vault records says what to collect; a baseline without Key
+Activity Log changes, sessions; its Defender alerts, Azure Policy results and health events), the
+Microsoft Defender alerts (with the sessions they name), the Azure Policy findings and the Azure
+health events (each explained silence named), an *Azure context* vault filter, the principals
+(distinct objects against their normal breadth, Key Vault signals, worst verdict), the Activity Log
+changes, unauthenticated probing and the catalogue coverage. A report from before the context has
+none of these fields and renders without them. A run without Key Vault records says what to collect; a baseline without Key
 Vault history says to rebuild it (in the tab and in every session panel). The session panel has a Key Vault section (after CISA), Anomalies
 a Key Vault filter and a `KV … req` line under the top signal, the identity graph a *Show: vaults*
 toggle and a *Key Vault activity* preset (on runs with Key Vault records; a vault drawer's *Show in
@@ -916,7 +955,11 @@ logging it turned off falls silent); a sync account refused six times and then l
 reading the production database password; a key manager signing 60 times; 40 unauthenticated
 requests to three vaults; and a low-and-slow reader. The routine workloads around them (polling,
 rotation, a deployment pipeline's list-and-read burst, code signing with app-id-only claims) are
-not flagged.
+not flagged. The context: Defender raises "Suspicious access to Key Vault" on kv-finance during
+Jane's harvest (shown on the vault and her session, her verdict unchanged); kv-reports falls silent
+while Resource Health reports it unavailable (a low finding naming the event, not a raised one);
+Azure Policy reports kv-dev without deletion protection (`kv_policy_recovery`) and kv-deploy with
+public network access; a Key Vault incident in another region explains nothing.
 
 **In the other features.** Key Vault feeds the rest of the engine; DESIGN.md, "How the features
 use Key Vault", has the details. A session without Key Vault events keeps its scores, signals,
@@ -979,7 +1022,7 @@ Coverage of the 31 behaviours of [the Key Vault catalogue](docs/Azure-Key-Vault-
 | KV-023 | Certificate substitution | High | yes | `kv_tamper` |
 | KV-024 | Destructive deletion | Critical | yes | `kv_delete_burst` |
 | KV-025 | Permanent destruction / purge attempts | Critical | yes | `kv_purge` |
-| KV-026 | Recovery-control changes | High | partly | `kv_recover_ctrl` |
+| KV-026 | Recovery-control changes | High | partly | `kv_recover_ctrl`, `kv_policy_recovery` (block: Azure Policy) |
 | KV-027 | Persistence through identity credentials | Critical | yes | `changed_then_used`, `novel_credential` |
 | KV-028 | New identity granted vault access | Critical | yes | `kv_access_grant`, `kv_grant_then_use`, `new_identity` |
 | KV-029 | Secret used for lateral movement | Critical | no | needs the destinations' authentication logs |
@@ -990,7 +1033,9 @@ Not covered without other sources: a secret's use after the read (KV-029: the de
 authentication logs), application failures after a change (application telemetry), latency and
 service-side metrics (Azure Monitor metrics), certificate exportability, criticality and approved
 callers beyond `kv_critical` / `kv_approved` (an inventory), effective permissions after an
-access-model change (configuration snapshots), and Microsoft Defender for Key Vault alerts.
+access-model change (configuration snapshots), and Microsoft Defender for Key Vault alerts that
+reach only Defender XDR or Sentinel (those in the Activity Log's Security category are read, as
+context).
 
 #### Key Vault in Splunk
 
@@ -1010,11 +1055,15 @@ Splunk Add-on for Microsoft Cloud Services indexes them with an *Azure Event Hub
    plain searches with `entraprint spl --kv-index ...`). By default it is the `entraprint_base`
    index and sourcetype.
 
-**Collection stays cheap.** `entraprint_kv` is `index=... sourcetype=... (AuditEvent OR
-Administrative) (keyvault OR roleassignments)`: raw terms that the index's lexicon answers before a
-record is read (`keyvault` is a segment of `MICROSOFT.KEYVAULT` in every Key Vault resource id and
-operation; `roleassignments` keeps role assignments made at a parent scope, which may hold a Key
-Vault role). Other Activity Log records are not read by the Key Vault alerts. The engine
+**Collection stays cheap.** `entraprint_kv` is `index=... sourcetype=... (((AuditEvent OR
+Administrative) (keyvault OR roleassignments)) OR ((Security OR Policy OR ResourceHealth) keyvault)
+OR (ServiceHealth "Key Vault"))`: raw terms that the index's lexicon answers before a record is read
+(`keyvault` is a segment of `MICROSOFT.KEYVAULT` in every Key Vault resource id and operation, and
+of a Defender for Key Vault `alertType`; `roleassignments` keeps role assignments made at a parent
+scope, which may hold a Key Vault role; a Service Health event names the service "Key Vault"). Each
+context category is ANDed with its own term, so a busy subscription's other Security, Policy and
+health records are not read. Other Activity Log records are not read by the Key Vault alerts, and
+the alerts never read the context records. The engine
 (`entraprintbaseline`, `entraprintdetect`, `entraprintcollect`, `entraprintipscan` and the page's
 Search Splunk) reads `entraprint_data` = `` (`entraprint_base`) OR (`entraprint_kv`) ``. Note that
 `entraprint_base` is the index and sourcetype only: with Key Vault and the Activity Log in the

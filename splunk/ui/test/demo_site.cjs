@@ -9,6 +9,9 @@ const URL = process.env.URL || "http://localhost:8765/";
 const OUT = process.env.OUT || "demo-shots";
 fs.mkdirSync(OUT, { recursive: true });
 const checks = [];
+// the demo tenant's sizes (entraprint/synth.py, synth_kv.py): live sessions and baseline sessions. The Key Vault
+// context workload (mi-func-reports, synth_kv.reports_day) added one live and ten baseline sessions (149, 835 before)
+const LIVE_N = 150, BASE_N = 845;
 const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` - ${detail}` : ""}`); };
 
 (async () => {
@@ -25,7 +28,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.goto(URL);
   await page.waitForSelector(".fp-tiles", { timeout: 60000 });
   const tiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
-  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "80" && tiles["Sessions analysed"] === "149", JSON.stringify(tiles));
+  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "80" && tiles["Sessions analysed"] === String(LIVE_N), JSON.stringify(tiles));
   check("demo pill", /demo\s*synthetic tenant/.test(await page.textContent(".fp-pills")));
   await page.waitForTimeout(1000);
   check("overview charts", (await page.$$("main canvas")).length >= 4);
@@ -152,7 +155,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.waitForTimeout(800);
     const gs = await page.textContent(".fp-gf-status").catch(() => "");
     check("Show in graph narrows the graph to the archetype's sessions", (await page.inputValue("select[aria-label=Archetype]")) === "N1"
-      && new RegExp(`\\b${em.find((r) => /^N1 /.test(r[0]))[2]} of 149 sessions match`).test(gs), gs);
+      && new RegExp(`\\b${em.find((r) => /^N1 /.test(r[0]))[2]} of ${LIVE_N} sessions match`).test(gs), gs);
     await shot("archetypes-graph");
     await tab("Patterns");
   }
@@ -496,8 +499,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await tab("Embedding map");
   await idle();
   // wait for the rendered counts (the layout can start after the first idle), not a fixed sleep
-  const mapReady = await page.waitForFunction(() => /baseline 835 of 835 · live 149 of 149/.test(document.querySelector("main")?.textContent || ""),
-    null, { timeout: 60000 }).then(() => true, () => false);
+  const mapReady = await page.waitForFunction(() => ([b, l]) => new RegExp(`baseline ${b} of ${b} · live ${l} of ${l}`).test(document.querySelector("main")?.textContent || ""),
+    [BASE_N, LIVE_N], { timeout: 60000 }).then(() => true, () => false);
   check("embedding map", mapReady);
   await page.getByRole("button", { name: "UMAP" }).click();
   await idle();
@@ -508,9 +511,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForSelector("text=Non-zeros / vector");
   await page.getByRole("button", { name: "Search", exact: true }).click();
   await page.waitForSelector("text=hits from");
-  check("query by example", /^10 hits from 835 vectors/.test((await page.textContent("text=hits from")).trim()));
+  check("query by example", new RegExp(`^10 hits from ${BASE_N} vectors`).test((await page.textContent("text=hits from")).trim()));
   await page.getByRole("button", { name: "Run tuning" }).click();
-  check("tuning", /Suggested OUTLIER\s*0\.8189/.test(await page.textContent("main")));
+  check("tuning", /Suggested OUTLIER\s*0\.819\b/.test(await page.textContent("main")), (await page.textContent("main")).match(/Suggested OUTLIER\s*[0-9.]+/)?.[0]);
   await shot("vdb");
 
   // ---- Threat IPs: tiles, series, the top-IP table, the drawer with the time lapse, scan and graph
@@ -855,8 +858,41 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.locator(".fp-kv-view .fp-seg button", { hasText: "Not covered" }).click();
     check("Key Vault: coverage filter (not covered: KV-029)", (await page.locator("[data-testid=kv-coverage] tbody tr").count()) === 1 && /KV-029/.test(await page.textContent("[data-testid=kv-coverage]")));
     await page.locator(".fp-kv-view .fp-seg button", { hasText: "All rows" }).click();
+    // the Activity Log context (kvreport.py defender / health / policy): Defender alerts, policy findings, health events
+    check("Key Vault: the Defender alerts card lists every alert with the sessions it names",
+      (kvb.defender || []).length >= 1 && (await page.locator("[data-testid=kv-defender] tbody tr").count()) === kvb.defender.length
+      && /Suspicious access to Key Vault/.test(await page.textContent("[data-testid=kv-defender]"))
+      && (await page.locator("[data-testid=kv-defender] .fp-link", { hasText: "Jane Citizen" }).count()) >= 1, String((kvb.defender || []).length));
+    check("Key Vault: the Azure Policy card lists the non-compliant vaults, the recovery definition tagged",
+      (kvb.policy || []).length >= 2 && (await page.locator("[data-testid=kv-policy] tbody tr").count()) === kvb.policy.length
+      && (await page.locator("[data-testid=kv-policy] .kv-flag-policy").count()) === kvb.policy.filter((p) => p.recovery).length
+      && (await page.locator("[data-testid=kv-findings] li", { hasText: "recovery controls" }).count()) === 1);
+    check("Key Vault: the health events card names the event that explains kv-reports' silence",
+      (await page.locator("[data-testid=kv-health] li").count()) === (kvb.health || []).length && /explains kv-reports/.test(await page.textContent("[data-testid=kv-health]")));
+    const sev = (kvb.findings || []).find((f) => f.kind === "kv_silence" && f.vault === "kv-reports");
+    check("Key Vault: the explained silence is a low finding that names the health event", sev && sev.severity === 1
+      && /Key vault unavailable/.test(await page.locator("[data-testid=kv-findings] li.sev-1", { hasText: "kv-reports" }).first().textContent()));
+    await page.locator(".fp-kv-view .fp-seg button", { hasText: "Azure context" }).click();
+    const ctxVaults = await page.$$eval("[data-testid=kv-vaults] tbody tr td:first-child b", (xs) => xs.map((x) => x.textContent).sort());
+    check("Key Vault: the Azure context filter keeps the vaults with Defender, policy or health context",
+      ["kv-deploy", "kv-dev", "kv-finance", "kv-reports"].every((v) => ctxVaults.includes(v)) && !ctxVaults.includes("kv-signing"), ctxVaults.join(","));
+    await page.locator(".fp-kv-view .fp-seg button", { hasText: /^All$/ }).click();
     await page.evaluate(() => window.scrollTo(0, 0));
     await shot("keyvault");
+    for (const [vault, testid, rx] of [["kv-finance", "kv-vault-defender", /Suspicious access/], ["kv-dev", "kv-vault-policy", /deletion protection/],
+      ["kv-reports", "kv-vault-silence-health", /Explained by Azure: Resource Health "Key vault unavailable"/]]) {
+      await page.locator("[data-testid=kv-vaults] tbody tr", { hasText: vault }).first().click();
+      await page.locator(`[data-testid=kv-vault-drawer][data-vault=${vault}]`).waitFor();
+      const t = (await page.locator(`[data-testid=${testid}]`).count()) ? await page.textContent(`[data-testid=${testid}]`) : "";
+      check(`Key Vault: the ${vault} drawer shows its ${testid.replace("kv-vault-", "")}`, rx.test(t), t.slice(0, 160));
+      if (vault === "kv-reports") {
+        check("Key Vault: the kv-reports drawer lists its health event", (await page.locator("[data-testid=kv-vault-health] li").count()) >= 1);
+        await shot("keyvault-drawer-health");
+      }
+      await page.waitForTimeout(300);
+      await page.keyboard.press("Escape");
+      await page.locator("[data-testid=kv-vault-drawer]").waitFor({ state: "detached" });
+    }
     await page.locator("[data-testid=kv-vaults] tbody tr", { hasText: "kv-app-prod" }).click();
     const dr = page.locator("[data-testid=kv-vault-drawer]");
     await dr.waitFor();
@@ -908,6 +944,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const ks = await page.textContent("[data-testid=session-keyvault]");
     check("session panel: the Key Vault section (classes, vaults, objects, list then read, signals)", /read 25/.test(ks) && /kv-finance/.test(ks)
       && (await page.locator("[data-testid=kv-list-read]").count()) === 1 && (await page.locator("[data-testid=kv-session-signals] li").count()) >= 2, ks.slice(0, 200));
+    const kd = (await page.locator("[data-testid=kv-session-defender]").count()) ? await page.textContent("[data-testid=kv-session-defender]") : "";
+    check("session panel: the Defender alert that names Jane's address, as context", /Suspicious access to Key Vault/.test(kd) && /matches its address 192\.0\.2\.77|matches its principal/.test(kd)
+      && /does not change this session's verdict/.test(kd), kd.slice(0, 200));
     check("session panel: the Key Vault section after CISA and before the campaign and ES context", await page.evaluate(() => {
       const kv = document.querySelector("[data-testid=session-keyvault]");
       const es = document.querySelector("[data-testid=es-ctx-demo]");
@@ -988,15 +1027,15 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const rep = await save("Report JSON");
     const doc = JSON.parse(rep.text);
     check("export the run as Report JSON (versioned, with run.x blocks)", doc.format === "entraprint-run" && doc.version === 1 && /^\d+\.\d+\.\d+/.test(doc.engine)
-      && doc.exported_at && doc.run.results.length === 149 && doc.run.meta.baseline === "default" && ["patterns", "cisa", "ips", "lookup", "escontext", "campaigns", "classes", "archetypes", "keyvault"].every((k) => doc.run.blocks[k]) && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
+      && doc.exported_at && doc.run.results.length === LIVE_N && doc.run.meta.baseline === "default" && ["patterns", "cisa", "ips", "lookup", "escontext", "campaigns", "classes", "archetypes", "keyvault"].every((k) => doc.run.blocks[k]) && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
       && doc.run.meta.engine && doc.run.meta.score_distribution, // the _run row as the engine sent it, not rebuilt
       `${rep.name} ${(rep.text.length / 1048576).toFixed(1)} MB, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
     const jl = await save("Results JSONL");
     const lines = jl.text.trim().split("\n");
-    check("export Results JSONL (one session per line)", lines.length === 149 && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
+    check("export Results JSONL (one session per line)", lines.length === LIVE_N && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
     const csv = await save("CSV");
     const rows = csv.text.trim().split("\r\n");
-    check("export CSV (one row per session, key columns)", rows.length === 150 && rows[0].includes(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
+    check("export CSV (one row per session, key columns)", rows.length === LIVE_N + 1 && rows[0].includes(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
     // the archetype columns (archetypes.py): id, label, emerging 1 / 0 - the planted sprays are emerging N groups
     // (then the Key Vault columns, kvreport.compact: empty for a session without Key Vault requests)
     const emergingRows = rows.filter((r) => /,N\d+,"?[^,]*.*,1,,,,$/.test(r));
@@ -1004,7 +1043,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("export CSV carries the archetype and Key Vault columns", rows[0].endsWith(",archetype,archetype_label,archetype_emerging,kv_ops,kv_vaults,kv_distinct_objects,kv_signals") && emergingRows.length >= 14 && kvRows.length >= 1
       && rows.slice(1).some((r) => /,A\d\d,.*,0,,,,$/.test(r)), `${emergingRows.length} rows of emerging archetypes, ${kvRows.length} Key Vault harvest rows`);
     const bl = JSON.parse((await save("Baseline JSON")).text);
-    check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === 835 && bl.sessions.length === 835, `${bl.sessions.length} sessions`);
+    check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === BASE_N && bl.sessions.length === BASE_N, `${bl.sessions.length} sessions`);
     const cf = await save("Config JSON");
     const cfg = JSON.parse(cf.text);
     check("export the configuration", cfg.format === "entraprint-config" && typeof cfg.cfg.outlier_threshold === "number" && cfg.page.detectEarliest !== undefined, cf.name);
@@ -1022,7 +1061,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.waitForSelector(".fp-tiles");
     const t2 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
     const banner = await page.textContent("[data-testid=import-banner]");
-    check("import a Report JSON: it opens read-only with a banner", t2["Anomalous sessions"] === "80" && t2["Sessions analysed"] === "149"
+    check("import a Report JSON: it opens read-only with a banner", t2["Anomalous sessions"] === "80" && t2["Sessions analysed"] === String(LIVE_N)
       && banner.includes(`Imported report (read-only): ${rep.name}, analysed`) && /baseline\s*default/.test(banner), banner.replace(/\s+/g, " ").slice(0, 140));
     await shot("import-banner");
     await tab("Anomalies");
@@ -1057,7 +1096,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await page.setInputFiles("[data-testid=import-file]", process.env.UI_REPORT);
       await page.waitForFunction(() => /written by the entraprint CLI/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
       const t3 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
-      check("a CLI report (detect --ui-report) opens read-only", t3["Sessions analysed"] === "149", JSON.stringify(t3));
+      check("a CLI report (detect --ui-report) opens read-only", t3["Sessions analysed"] === String(LIVE_N), JSON.stringify(t3));
       await tab("Data & baseline");
     }
 
@@ -1100,6 +1139,41 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await tab("Identity graph");
       await page.waitForSelector("[data-preset=clear]", { timeout: 30000 });
       check("an old report without Key Vault: no Key Vault preset on the graph", !(await page.locator("[data-preset=keyvault]").count()));
+      // a report from before the Activity Log context: no defender / health / policy, no kv_defender, no vault
+      // context: the tab and the session section render without them
+      {
+        const pre = JSON.parse(JSON.stringify(doc));
+        const pb = pre.run.blocks.keyvault;
+        delete pb.defender; delete pb.health; delete pb.policy;
+        pb.findings = pb.findings.filter((f) => f.kind !== "kv_policy_recovery").map((f) => { const g = { ...f }; delete g.health; return g; });
+        for (const v of pb.vaults) { delete v.defender; delete v.health; delete v.policy; delete v.region; if (v.silence) delete v.silence.health; }
+        for (const r of pre.run.results) delete r.kv_defender;
+        for (const a of pre.run.anomalies || []) delete a.kv_defender;
+        const preFile = path.join(OUT, "pre-context-report-kv.json");
+        fs.writeFileSync(preFile, JSON.stringify(pre));
+        await tab("Data & baseline");
+        await page.setInputFiles("[data-testid=import-file]", preFile);
+        await page.waitForFunction(() => /pre-context-report-kv\.json/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
+        await tab("Key Vault");
+        await page.waitForSelector("[data-testid=kv-view]");
+        check("an older report without the Activity Log context: the tab renders, with no Defender, policy or health card",
+          !(await page.locator("[data-testid=kv-defender], [data-testid=kv-policy], [data-testid=kv-health]").count())
+          && (await page.locator("[data-testid=kv-vaults] tbody tr").count()) === pb.vaults.length);
+        await page.locator("[data-testid=kv-vaults] tbody tr", { hasText: "kv-finance" }).first().click();
+        await page.locator("[data-testid=kv-vault-drawer][data-vault=kv-finance]").waitFor();
+        check("an older report without the Activity Log context: a vault drawer opens without context sections", !(await page.locator("[data-testid=kv-vault-defender]").count()));
+        await page.waitForTimeout(300);
+        await page.keyboard.press("Escape");
+        await page.locator("[data-testid=kv-vault-drawer]").waitFor({ state: "detached" });
+        const pj = pb.principals.find((p) => p.display === "Jane Citizen");
+        if (pj) {
+          await page.locator("[data-testid=kv-principals] tbody tr", { hasText: "Jane Citizen" }).first().click();
+          await page.waitForSelector("[data-testid=session-keyvault]", { timeout: 10000 }).catch(() => {});
+          check("an older report without the Activity Log context: the session section has no Defender line",
+            (await page.locator("[data-testid=session-keyvault]").count()) === 1 && !(await page.locator("[data-testid=kv-session-defender]").count()));
+        }
+        await tab("Data & baseline");
+      }
       const nohist = JSON.parse(JSON.stringify(doc));
       nohist.run.blocks.keyvault.history = false;
       nohist.run.blocks.keyvault.notes = ["the baseline has no Key Vault history: rebuild it with the Key Vault records (no vault silence, and no novelty in the sessions' signals)"];

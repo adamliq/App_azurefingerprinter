@@ -810,7 +810,9 @@ KV_COVERAGE: dict[str, tuple[str, str]] = {
     "KV-025": ("yes", "`kv_purge` (any purge attempt, successful or denied, of objects or of a deleted vault "
                       "through the Activity Log; delete then purge)"),
     "KV-026": ("partial", "`kv_recover_ctrl` (soft delete, purge protection, retention in the Activity Log request "
-                          "body); vaults created without protection need an Azure Policy or configuration inventory"),
+                          "body); `kv_policy_recovery` in the run's Key Vault block when the Activity Log's Policy "
+                          "records report a vault non-compliant with a soft delete or purge protection definition; "
+                          "vaults created without protection and no such policy need a configuration inventory"),
     "KV-027": ("yes", "the existing `changed_then_used` / `novel_credential` signals (AuditLogs and sign-ins) in the "
                       "same session as the identity's Key Vault reads"),
     "KV-028": ("yes", "`kv_access_grant` to a principal with little history, then `kv_grant_then_use`; the "
@@ -855,6 +857,7 @@ KV_SIGNAL_IDS: dict[str, tuple[str, ...]] = {
     "kv_silence": ("KV-015",),
     "kv_unauth_probing": ("KV-008", "KV-031"),
     "kv_unapproved_caller": ("KV-007",),
+    "kv_policy_recovery": ("KV-026",),   # Azure Policy: a vault non-compliant with a soft delete / purge protection definition
 }
 SIGNAL_IDS.update({k: v for k, v in KV_SIGNAL_IDS.items()})
 

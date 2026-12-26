@@ -3,7 +3,7 @@
 // is src/app/keyvault.js; the tab is views/keyvault.jsx.
 import { fmtNum, fmtTime } from "./format.js";
 import { sigLabel } from "./signals.js";
-import { changeLabel, classLabel, kvNoSignalText, kvForIp, kvForScan, kvIndicator, noHistoryIn, NO_HISTORY, opsText, outcomeLabel, sessionKvView } from "../app/keyvault.js";
+import { changeLabel, classLabel, defenderMatchText, kvNoSignalText, kvForIp, kvForScan, kvIndicator, noHistoryIn, NO_HISTORY, opsText, outcomeLabel, sessionDefender, sessionKvView } from "../app/keyvault.js";
 
 const MAX_OBJECTS = 12;
 
@@ -39,8 +39,28 @@ export function KvSignal({ s }) {
  * session did per class and outcome, its vaults, its objects (critical first), its sequences (list then
  * read, denied then success), the grants it used, its Activity Log changes and its Key Vault signals.
  */
+/** Microsoft Defender alerts that name the session's principal or address (kvreport ``kv_defender``): context only. */
+function KvDefender({ alerts, onVault }) {
+  if (!alerts.length) return null;
+  return (
+    <div data-testid="kv-session-defender">
+      <div class="fp-small" style={{ fontWeight: 600, marginTop: "6px" }}>Microsoft Defender alert{alerts.length === 1 ? "" : "s"} naming this session</div>
+      <ul class="fp-kv-changes">{alerts.map((d, i) => (
+        <li key={i}><span class="fp-muted">{fmtTime(d.ts).slice(5, 16)}</span> <b>{d.title || d.alert_type}</b>
+          {d.vault ? <> on {onVault ? <button class="fp-link" type="button" onClick={() => onVault(d.vault)}>{d.vault}</button> : d.vault}</> : null}
+          <span class="fp-muted fp-small"> · {d.alert_type}{d.severity ? ` · ${String(d.severity).toLowerCase()}` : ""}{defenderMatchText(d.match) ? ` · matches ${defenderMatchText(d.match)}` : ""}</span></li>))}</ul>
+      <p class="fp-small fp-muted">Context from Defender for Key Vault: it does not change this session's verdict.</p>
+    </div>
+  );
+}
+
 export function KvSection({ doc, onVault, history = null }) {
   const v = sessionKvView(doc);
+  const defender = sessionDefender(doc);
+  if (!v && defender.length) {
+    // a session without Key Vault activity that a Defender alert names (its address or its principal)
+    return <section class="fp-kv-section" data-testid="session-keyvault"><h3><VaultMark /> Key Vault</h3><KvDefender alerts={defender} onVault={onVault} /></section>;
+  }
   if (!v) return null;
   // the run's block decides (history: false); a session's own notes only when there is no block
   const noHist = history === false || noHistoryIn(v.notes);
@@ -53,6 +73,7 @@ export function KvSection({ doc, onVault, history = null }) {
         {v.clients.length > 0 && <span class="fp-muted"> · {v.clients.slice(0, 3).join(", ")}</span>}
       </p>
       {noHist && <p class="fp-small fp-warntext" data-testid="kv-no-history">{NO_HISTORY}</p>}
+      <KvDefender alerts={defender} onVault={onVault} />
       {v.notes.filter((n) => !/no Key Vault history/i.test(n)).map((n) => <p key={n} class="fp-small fp-muted">{n}</p>)}
       <dl class="fp-kv">
         {v.ops.length > 0 && <><dt>By class</dt><dd>{v.ops.map(([c, n]) => <span key={c} class={`fp-tag kv-cls kv-${c}`}>{classLabel(c)} {fmtNum(n)}</span>)}</dd></>}

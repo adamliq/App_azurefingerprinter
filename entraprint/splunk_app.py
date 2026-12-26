@@ -318,7 +318,8 @@ iseval = 0
 
 # Azure Key Vault: data-plane AuditEvent records of key vaults and the Key Vault relevant Azure
 # Activity Log records (Administrative: vault writes and deletes, access policies, role assignments,
-# private endpoints, diagnostic settings), selected by raw terms so the alerts stay cheap. Point it
+# private endpoints, diagnostic settings) and their Key Vault context (Security: Defender alerts,
+# ServiceHealth, ResourceHealth, Policy), selected by raw terms so the alerts stay cheap. Point it
 # at another index or sourcetype if Key Vault logs go there. To stop reading Key Vault, run
 # | entraprintstate action=set kv=f (the engine then skips Key Vault records unparsed); with Key
 # Vault in an index of its own, also set {DATA_MACRO} to `{MACRO}` ({MACRO} is the index and
@@ -696,10 +697,12 @@ engine read Key Vault data-plane AuditEvent records and the Key Vault relevant A
 records (Administrative: vault writes and deletes, access policies, role assignments, private
 endpoints, diagnostic settings). Send them to Event Hub with diagnostic settings: on each key
 vault (category AuditEvent, or the audit category group), and on each subscription for the
-Activity Log (category Administrative), to the Event Hub the add-on's input reads (or a second
-input, with its own index if Key Vault volume calls for it). The `entraprint_kv` macro selects
-them with raw terms (AuditEvent or Administrative, and keyvault or roleassignments), so it stays
-cheap on a busy index; `entraprint_data` = (`entraprint_base`) OR (`entraprint_kv`) is what the
+Activity Log (category Administrative; also Security, ServiceHealth, ResourceHealth and Policy for
+the Key Vault context: Defender alerts, health events that explain a vault's silence, recovery
+policy findings, never a verdict), to the Event Hub the add-on's input reads (or a second input,
+with its own index if Key Vault volume calls for it). The `entraprint_kv` macro selects them with
+raw terms (AuditEvent or Administrative with keyvault or roleassignments; Security, Policy or
+ResourceHealth with keyvault; ServiceHealth with "Key Vault"), so it stays cheap on a busy index; `entraprint_data` = (`entraprint_base`) OR (`entraprint_kv`) is what the
 engine's searches and the page read (with everything in one index and sourcetype, `entraprint_base`
 alone already returns the Key Vault records). Key Vault requests join the caller's sessions (tokens
 are cached, so they often come with no sign-in in the window); at most kv_max_events (200,000) are

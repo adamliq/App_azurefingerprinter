@@ -36,8 +36,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from .config import ACTIVITY_CATEGORIES, AUDIT_CATEGORIES, KV_CATEGORIES, SIGNIN_CATEGORIES
-from .parser import kv_activity_relevant, parse_time, records_from_body
+from .config import ACTIVITY_CATEGORIES, AUDIT_CATEGORIES, KV_CATEGORIES, KV_CONTEXT_CATEGORIES, SIGNIN_CATEGORIES
+from .parser import kv_activity_relevant, kv_context_relevant, parse_time, records_from_body
 
 
 class JsonlSink:
@@ -45,12 +45,13 @@ class JsonlSink:
 
     def __init__(self, out_dir: str | Path,
                  categories: Iterable[str] = (*SIGNIN_CATEGORIES, *AUDIT_CATEGORIES, *KV_CATEGORIES,
-                                              *ACTIVITY_CATEGORIES)):
+                                              *ACTIVITY_CATEGORIES, *KV_CONTEXT_CATEGORIES)):
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
         # Key Vault AuditEvent and the Activity Log may share the event hub (README, "Azure Key
         # Vault"); categories match case-insensitively, and of the Activity Log only the Key Vault
-        # relevant changes are kept (parser.kv_activity_relevant)
+        # relevant changes are kept (parser.kv_activity_relevant), and of its Security, ServiceHealth,
+        # ResourceHealth and Policy records those that concern Key Vault (parser.kv_context_relevant)
         self.categories = {str(c).lower() for c in categories}
         self.lock = threading.Lock()
         self.stats: Counter[str] = Counter()
@@ -73,7 +74,8 @@ class JsonlSink:
                 continue
             for rec in recs:
                 cat = str(rec.get("category") or rec.get("Category") or "").lower() if isinstance(rec, dict) else ""
-                if cat not in self.categories or (cat in ACTIVITY_CATEGORIES and not kv_activity_relevant(rec)):
+                if cat not in self.categories or (cat in ACTIVITY_CATEGORIES and not kv_activity_relevant(rec)) \
+                        or (cat in KV_CONTEXT_CATEGORIES and not kv_context_relevant(rec)):
                     self.stats["skipped_records"] += 1
                     continue
                 by_file.setdefault(self.path_for(rec), []).append(json.dumps(rec, separators=(",", ":")))

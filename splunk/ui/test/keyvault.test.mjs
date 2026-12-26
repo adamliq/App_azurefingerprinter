@@ -1,8 +1,8 @@
 // node --test: Azure Key Vault on the page (src/app/keyvault.js) and the graph's vault nodes (src/app/graph.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { breadth, coverageSummary, filterPrincipals, filterVaults, findVaults, hasKv, hasKvSignals, kvFilterMatch, kvCampaignText, kvForIp, kvForScan, kvIndicator,
-  kvNoSignalText, kvTiles, noHistoryIn, opsList, entityNames, spanText, outcomesList, sessionKvView, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, vaultChanges } from "../src/app/keyvault.js";
+import { breadth, coverageSummary, defenderMatchText, filterPrincipals, filterVaults, findVaults, hasKv, hasKvSignals, healthText, kvContext, kvFilterMatch, kvCampaignText, kvForIp, kvForScan, kvIndicator,
+  kvNoSignalText, kvTiles, sessionDefender, vaultContext, noHistoryIn, opsList, entityNames, spanText, outcomesList, sessionKvView, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, vaultChanges } from "../src/app/keyvault.js";
 import { buildGraph, columnsLayout, filterCounts, filterSessions, graphMatch, linkRows, nodeRows, NO_FILTER, presetActive, applyPreset, structFilter, scopeSessions } from "../src/app/graph.js";
 import { checkSearch, lookup } from "../src/app/lookup.js";
 
@@ -253,4 +253,48 @@ test("Key Vault: objects left out per vault; grant targets by name; a span over 
   const fmt = (t) => new Date(t * 1000).toISOString().replace("T", " ");
   assert.equal(spanText(fmt, 1797253453, 1797257053), "12-14 13:04 → 14:04");
   assert.equal(spanText(fmt, 1797253453, 1797253453 + 86400), "12-14 13:04 → 12-15 13:04");
+});
+
+test("Key Vault context: Defender alerts, health events and policy findings; an older block has none", () => {
+  // an older block (before the Activity Log context): every list empty, no flag, the vault filter keeps nothing
+  const old = kvContext(block);
+  assert.deepEqual([old.defender, old.health, old.policy, old.policyFindings, old.explained], [[], [], [], [], []]);
+  assert.deepEqual(vaultContext(block.vaults[0]), { region: "", defender: [], health: [], policy: [] });
+  const f0 = vaultFlags(block, block.vaults[0]);
+  assert.ok(!f0.defender && !f0.policy && !f0.recovery && !f0.unhealthy && !f0.explained);
+  assert.deepEqual(filterVaults(block, { flag: "context" }), []);
+  assert.deepEqual(sessionDefender(run.results[0]), []);
+  // a block with the context fields (kvreport.py: defender, health, policy; vault rows; kv_defender on sessions)
+  const alert = { kind: "defender", ts: 1797294300, vault: "kv-finance", title: "Suspicious access to Key Vault", alert_type: "KeyVault.SuspiciousAccess", severity: "High",
+    status: "Active", ips: ["192.0.2.77"], principals: ["jane@c"], sessions: ["jane@c@20261214T100000Z"] };
+  const rh = { kind: "resource_health", ts: 1797312720, vault: "kv-legacy", title: "Key vault unavailable", status: "Unavailable", regions: [],
+    text: 'Resource Health "Key vault unavailable" (kv-legacy Unavailable) at 2026-12-15 05:32 UTC' };
+  const pol = { kind: "policy", ts: 1797296400, vault: "kv-app", policy: "Key vaults should have deletion protection enabled", status: "NonCompliant", recovery: true };
+  const b2 = { ...block,
+    findings: [...block.findings.map((f) => (f.kind === "kv_silence" ? { ...f, severity: 1, health: rh } : f)),
+      { kind: "kv_policy_recovery", severity: 1, vault: "kv-app", text: "non-compliant", catalogue: ["KV-026"] }],
+    vaults: block.vaults.map((v) => (v.vault === "kv-legacy" ? { ...v, silence: { ...v.silence, health: rh }, health: [rh] }
+      : v.vault === "kv-finance" ? { ...v, region: "australiaeast", defender: [alert] } : v.vault === "kv-app" ? { ...v, policy: [pol] } : v)),
+    defender: [alert], health: [rh, { kind: "service_health", ts: 1, title: "Key Vault degraded", status: "Active", regions: ["southeastasia"] }], policy: [pol] };
+  const c = kvContext(b2);
+  assert.equal(c.defender.length, 1);
+  assert.equal(c.policyFindings.length, 1);
+  assert.deepEqual(c.explained.map((f) => f.vault), ["kv-legacy"]);
+  const fl = (name) => vaultFlags(b2, b2.vaults.find((v) => v.vault === name));
+  assert.ok(fl("kv-legacy").silent && fl("kv-legacy").explained && fl("kv-legacy").unhealthy);
+  assert.equal(fl("kv-finance").defender, 1);
+  assert.ok(fl("kv-app").recovery && fl("kv-app").policy === 1);
+  assert.deepEqual(filterVaults(b2, { flag: "context" }).map((v) => v.vault), ["kv-legacy", "kv-finance", "kv-app"]);
+  assert.equal(vaultContext(b2.vaults[1]).region, "australiaeast");
+  assert.equal(healthText(rh), rh.text);
+  assert.equal(healthText(b2.health[1]), 'Service Health "Key Vault degraded" (southeastasia): Active');
+  // a session the alert names: display context only (types and verdict come from the engine, untouched here)
+  const jane = { ...run.results[0], kv_defender: [{ ...alert, match: "ip 192.0.2.77" }] };
+  assert.equal(sessionDefender(jane).length, 1);
+  assert.equal(defenderMatchText("ip 192.0.2.77"), "its address 192.0.2.77");
+  assert.equal(defenderMatchText("principal jane@c"), "its principal jane@c");
+  assert.equal(defenderMatchText(undefined), "");
+  assert.deepEqual(jane.types, run.results[0].types);
+  // tiles do not count context: the same tiles with and without it
+  assert.deepEqual(kvTiles(b2), kvTiles({ ...block, findings: b2.findings }));
 });

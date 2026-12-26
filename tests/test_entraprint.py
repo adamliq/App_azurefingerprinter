@@ -1154,9 +1154,9 @@ def test_demo_site_in_the_repo_is_current(tmp_path):
     data = json.loads((tmp_path / "demo" / "data.json").read_text())
     run = data["run"][0]
     sess = [r for r in data["run"][1:] if not r["session_id"].startswith("_x:")]  # "_x:" rows: report blocks
-    assert "session_id" not in run and run["sessions"] == len(sess) == 149
+    assert "session_id" not in run and run["sessions"] == len(sess) == 150
     assert run["anomalies"] == sum(1 for r in sess if r["types"]) == 80
-    assert data["info"]["sessions"] == len(data["sessions"]) == 835 and all(s["text"] for s in data["sessions"])
+    assert data["info"]["sessions"] == len(data["sessions"]) == 845 and all(s["text"] for s in data["sessions"])
     assert data["tune"]["suggested_outlier_threshold"] == run["thresholds"]["outlier"]
 
 
@@ -1308,7 +1308,7 @@ def test_splunk_commands_match_cli(tmp_path):
     bin_ = root / "bin"
     braw = [json.dumps(r) for r in iter_records([base])][::-1]  # Splunk returns newest first
     out = _chunked(bin_ / "entraprintbaseline.py", ["baseline=t1"], braw, env, chunk=4000)
-    assert len(out) == 1 and out[0]["sessions"] == "835" and out[0]["tuned"] == "1"
+    assert len(out) == 1 and out[0]["sessions"] == "845" and out[0]["tuned"] == "1"
     assert int(out[0]["archetypes"]) >= 5  # archetypes.py: fitted and saved with the baseline
     lraw = [json.dumps(r) for r in iter_records([live])][::-1]
     rows = _chunked(bin_ / "entraprintdetect.py", ["baseline=t1"], lraw, env, chunk=500)
@@ -1384,11 +1384,11 @@ def test_splunk_commands_match_cli(tmp_path):
     st = lambda *a: _chunked(bin_ / "entraprintstate.py", ["baseline=t1", *a], [], env)  # noqa: E731
     assert any(r["baseline"] == "t1" for r in st("action=list"))
     info = json.loads(st("action=info")[0]["json"])
-    assert info["sessions"] == 835 and info["store"]["rows"] == 835
+    assert info["sessions"] == 845 and info["store"]["rows"] == 845
     tune = json.loads(st("action=tune")[0]["json"])
     assert abs(tune["suggested_outlier_threshold"] - float(out[0]["outlier_threshold"])) < 1e-6
     bsess = st("action=sessions")
-    assert len(bsess) == 835
+    assert len(bsess) == 845
     sid = json.loads(bsess[5]["json"])["session_id"]
     hits = json.loads(st("action=query", f"session_id={sid}", "k=3", "scope=exclude")[0]["json"])["hits"]
     assert len(hits) == 3 and all(h["meta"]["session_id"] != sid for h in hits)
@@ -1429,29 +1429,29 @@ def test_splunk_two_step_workflow(tmp_path):
     # step 1: collect the baseline range; step 2: build
     c = collect("baseline", braw + ["not json"])
     summ = json.loads(c[0]["json"])
-    assert c[0]["sessions"] == "835" and summ["skipped"] == 1 and summ["warnings"] and summ["from"] < summ["to"]
+    assert c[0]["sessions"] == "845" and summ["skipped"] == 1 and summ["warnings"] and summ["from"] < summ["to"]
     b = st("action=build")[0]
     one = _chunked(bin_ / "entraprintbaseline.py", ["baseline=one"], braw, env, chunk=4000)[0]
-    assert (b["mode"], b["sessions"], b["added"]) == ("replace", "835", "835")
+    assert (b["mode"], b["sessions"], b["added"]) == ("replace", "845", "845")
     assert b["outlier_threshold"] == one["outlier_threshold"]
 
     # progress: each command reports its steps on stderr (search.log) and returns their timing
     cp, bp = _progress(log[-2]), _progress(log[-1])
     assert {p["op"] for p in cp} == {"collect"} and cp[-1]["step"] == "done"
     assert [s[0] for s in cp[-1]["steps"]] == ["read", "save", "sessionize", "aggregate"]
-    assert cp[-1]["records"] == summ["records"] and cp[-1]["sessions"] == 835
+    assert cp[-1]["records"] == summ["records"] and cp[-1]["sessions"] == 845
     assert summ["timing"]["seconds"] > 0 and [s["step"] for s in summ["timing"]["steps"]] == [s[0] for s in cp[-1]["steps"]]
     steps = [s[0] for s in bp[-1]["steps"]]
     assert {"load", "fingerprint", "embed", "tune", "save"} <= set(steps), steps
     fp = [p for p in bp if p["step"] == "fingerprint"]
-    assert fp[0]["total"] == 835 and all(p["done"] <= p["total"] for p in fp)
+    assert fp[0]["total"] == 845 and all(p["done"] <= p["total"] for p in fp)
     assert "archetypes" in steps and int(b["archetypes"]) >= 5  # archetypes.py: a progress phase of its own
     timing = json.loads(b["timing"])
     assert [s["step"] for s in timing["steps"]] == steps
 
     # append: the same sessions again add nothing; the thresholds stay
     a = st("action=build", "mode=append")[0]
-    assert (a["mode"], a["added"], a["sessions"], a["outlier_threshold"]) == ("append", "0", "835", b["outlier_threshold"])
+    assert (a["mode"], a["added"], a["sessions"], a["outlier_threshold"]) == ("append", "0", "845", b["outlier_threshold"])
 
     # collect the live range, analyse: the same anomalies as entraprintdetect output=ui
     collect("live", lraw)
@@ -1471,12 +1471,12 @@ def test_splunk_two_step_workflow(tmp_path):
     # learn: the clean sessions join the baseline once; the thresholds are not changed
     learned = json.loads(st("action=detect", "learn=t")[0]["json"])["learned"]
     info = json.loads(st("action=info")[0]["json"])
-    assert learned == run["sessions"] - run["anomalies"] and info["sessions"] == 835 + learned
+    assert learned == run["sessions"] - run["anomalies"] and info["sessions"] == 845 + learned
     assert info["cfg"]["outlier_threshold"] == float(b["outlier_threshold"])
     # again: only sessions the grown baseline now finds clean are added, never one twice
     again = json.loads(st("action=detect", "learn=t")[0]["json"])["learned"]
     ids = [json.loads(r["json"])["session_id"] for r in st("action=sessions")]
-    assert again < learned and len(ids) == len(set(ids)) == 835 + learned + again
+    assert again < learned and len(ids) == len(set(ids)) == 845 + learned + again
 
     # another user has collected nothing
     assert st("action=dataset", user="alice") == []
@@ -2512,7 +2512,7 @@ def test_cli_ui_report_is_the_pages_report_json(demo_data, tmp_path):
     doc = load_report(ui)
     assert (doc["format"], doc["version"], doc["engine"], doc["exported_by"]) == ("entraprint-run", 1, __version__, "cli")
     meta, results = doc["run"]["meta"], doc["run"]["results"]
-    assert meta["baseline"] == "state" and meta["sessions"] == len(results) == 149 and meta["engine"] == __version__
+    assert meta["baseline"] == "state" and meta["sessions"] == len(results) == 150 and meta["engine"] == __version__
     assert meta["records"] > 1000 and meta["source"]["files"] == ["live.jsonl"]
     flagged = [r for r in results if r["types"]]
     assert len(flagged) == meta["anomalies"] == len(json.loads(rep.read_text())["anomalies"])
@@ -2536,7 +2536,7 @@ def test_cli_ui_report_is_the_pages_report_json(demo_data, tmp_path):
                 f"const d = parseReport(readFileSync({json.dumps(str(ui))}, 'utf8'), 'run.json');"
                 f"console.log(rowsFromReport(d).length);")
         out = subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, text=True, check=True)
-        assert int(out.stdout.strip()) == 1 + len(doc["run"]["blocks"]) + 149
+        assert int(out.stdout.strip()) == 1 + len(doc["run"]["blocks"]) + 150
     # every block arrives whole, also those uidata.block_rows cut into parts (Threat IPs, patterns)
     assert all(isinstance(v, dict) for v in doc["run"]["blocks"].values()) and {"ips", "patterns", "cisa"} <= set(doc["run"]["blocks"])
     # over the page's limit: the CLI drops vectors (non-anomalous sessions first) so the file still
@@ -3212,7 +3212,7 @@ def test_malformed_ids_do_not_fail_the_ui_report(tmp_path, monkeypatch):
 
 def test_readme_demo_numbers_are_current(tmp_path):
     """README's Quick start and Known patterns quote the demo (seed 7, baseline, tune --apply,
-    detect --ui-report): 149 sessions, 80 flagged; N of the anomalies match an attack or abuse
+    detect --ui-report): 150 sessions, 80 flagged; N of the anomalies match an attack or abuse
     pattern and M of the unflagged sessions a benign one. Keep the text in step with the engine."""
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     base, live = generate(tmp_path, seed=7)
@@ -3296,6 +3296,86 @@ def test_kv_spl_escapes_configured_values():
     assert glob_regex("re:(unclosed") is None   # an invalid regular expression is left out, not searched
 
 
+def _spl_terms_match(expr: str, raw: str) -> bool:
+    """Evaluate a raw-term SPL expression (terms, "phrases", OR, implicit AND, parentheses) against an
+    event as Splunk's lexicon sees it: case-insensitive tokens split at the major and minor breakers
+    (a phrase: its tokens in order)."""
+    toks = re.findall(r'\(|\)|"[^"]*"|[^\s()"]+', expr)
+    words = re.findall(r"[a-z0-9]+", raw.lower())
+    seen = set(words)
+    pos = [0]
+
+    def term(t):
+        if t.startswith('"'):
+            ph = re.findall(r"[a-z0-9]+", t.lower())
+            return any(words[i:i + len(ph)] == ph for i in range(len(words)))
+        return t.lower() in seen
+
+    def expr_or():
+        v = expr_and()
+        while pos[0] < len(toks) and toks[pos[0]] == "OR":
+            pos[0] += 1
+            v = expr_and() or v
+        return v
+
+    def expr_and():
+        v = True
+        while pos[0] < len(toks) and toks[pos[0]] not in (")", "OR"):
+            v = atom() and v
+        return v
+
+    def atom():
+        t = toks[pos[0]]
+        pos[0] += 1
+        if t == "(":
+            v = expr_or()
+            pos[0] += 1
+            return v
+        return term(t)
+
+    return expr_or()
+
+
+def test_kv_macro_terms_select_what_the_engine_keeps(tmp_path):
+    """Parity of the `entraprint_kv` raw terms (spl_kv.KV_TERMS) with the parser: every record the
+    engine keeps (Key Vault requests, Activity Log changes, Key Vault context: Defender, Service
+    Health, Resource Health, Policy) has the terms, in the supplied samples and on the demo tenant;
+    the context records about other services do not, nor do the sign-ins."""
+    from entraprint.config import KV_CONTEXT_CATEGORIES
+    from entraprint.parser import CONTEXT_KEY, iter_records, record_to_kv
+    from entraprint.spl_kv import KV_TERMS
+    recs = []
+    for doc in ("Azure-Key-Vault-EventHub-AuditEvent-Samples.md", "Azure-Activity-Log-Samples-EventHubs.md"):
+        for b in re.findall(r"```json\n(.*?)```", (Path(__file__).parent.parent / "docs" / doc).read_text(), re.S):
+            try:
+                rec = json.loads(b)
+            except ValueError:
+                continue
+            recs.extend(records_from_body(rec) if isinstance(rec, (dict, list)) and "records" in str(rec)[:20] else [rec])
+    base, live = generate(tmp_path, seed=7)
+    recs.extend(iter_records([live]))
+    kept = dropped = ctx_dropped = 0
+    for r in recs:
+        st: dict = {}
+        e = record_to_kv(r, st)
+        keep = e is not None or bool(st.get(CONTEXT_KEY))
+        hit = _spl_terms_match(KV_TERMS, json.dumps(r))
+        if keep:
+            assert hit, json.dumps(r)[:300]
+            kept += 1
+        elif str(r.get("category", "")).lower() in KV_CONTEXT_CATEGORIES:
+            assert not hit, json.dumps(r)[:300]   # Azure SQL incident, a virtual machine's alert
+            ctx_dropped += 1
+        elif str(r.get("category", "")).endswith("SignInLogs"):
+            assert not hit
+            dropped += 1
+    assert kept > 500 and ctx_dropped == 2 and dropped > 100
+    # the terms are one group: what a search appends is ANDed with all of it
+    assert KV_TERMS.startswith("(") and KV_TERMS.endswith(")") and _spl_balanced(KV_TERMS) is None
+    assert _spl_terms_match(KV_TERMS + " AuditEvent", '{"category": "AuditEvent", "r": "MICROSOFT.KEYVAULT"}')
+    assert not _spl_terms_match(KV_TERMS + " AuditEvent", '{"category": "ServiceHealth", "service": "Key Vault"}')
+
+
 def test_kv_spl_regexes_match_the_records(tmp_path):
     """The claim, vault and object rex of the Key Vault searches read what the parser reads, on the
     demo tenant's own Key Vault records (as the add-on indexes them: one JSON record per event)."""
@@ -3357,7 +3437,10 @@ def test_splunk_app_kv_macros(tmp_path):
     root, _ = write_app(tmp_path / "app", kv_index="kvidx")
     macros = _read_conf((root / "default" / "macros.conf").read_text())
     assert macros[MACRO]["definition"] == 'index=azure sourcetype="mscs:azure:eventhub"'
-    assert macros[KV_MACRO]["definition"].startswith('index=kvidx sourcetype="mscs:azure:eventhub" (AuditEvent')
+    from entraprint.spl_kv import KV_TERMS
+    assert macros[KV_MACRO]["definition"] == f'index=kvidx sourcetype="mscs:azure:eventhub" {KV_TERMS}'
+    # the macro also selects the Key Vault context of the Activity Log, each category with its own term
+    assert '((Security OR Policy OR ResourceHealth) keyvault)' in KV_TERMS and '(ServiceHealth "Key Vault")' in KV_TERMS
     assert macros[DATA_MACRO]["definition"] == f"(`{MACRO}`) OR (`{KV_MACRO}`)"
     conf = _read_conf((root / "default" / "savedsearches.conf").read_text())
     for name in ("entraprint engine - Anomaly detection", "entraprint engine - Baseline"):

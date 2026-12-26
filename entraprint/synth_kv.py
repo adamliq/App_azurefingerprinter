@@ -45,6 +45,22 @@ Planted on the live day (the user's implementation priorities 1-5 and the critic
   (g) svc-key-admin signs 60 times with release-signing-key (it only ever managed keys)
   (h) unauthenticated probing from 192.0.2.150: 40 requests with no token against 3 vaults
   (i) svc-analytics' low-and-slow coverage reaches 9 new secrets in 7 days
+
+Key Vault context of the Azure Activity Log (records written after everything above, from a random
+stream of their own; shapes from docs/Azure-Activity-Log-Samples-EventHubs.md sections 3-5, the
+[unverified] variants noted where they are written):
+  * mi-func-reports     managed identity polling kv-reports every 15 minutes (routine); on the live
+                        day it stops at 16:30 local and Resource Health reports kv-reports Unavailable
+                        two minutes later: the vault's silence is explained by the platform (kv_silence,
+                        downgraded), not raised
+  * Service Health      a Key Vault incident in Southeast Asia (no vault there: explains nothing) and an
+                        Azure SQL incident (not Key Vault: a cheap reject)
+  * Defender            "Suspicious access to Key Vault" on kv-finance during jane.citizen's harvest (a),
+                        naming 192.0.2.77 and her UPN: shown on the vault and her sessions, no verdict
+                        change; a virtual machine alert (not Key Vault: a cheap reject)
+  * Policy              kv-dev non-compliant with "Key vaults should have deletion protection enabled"
+                        (a recovery-control finding, severity 1) and kv-deploy with a public network
+                        access definition (listed, no finding)
 """
 from __future__ import annotations
 
@@ -59,6 +75,7 @@ API = "7.4"
 VAULTS = {
     "kv-app-prod": "rg-app-prod", "kv-finance": "rg-finance", "kv-payroll": "rg-finance", "kv-deploy": "rg-devops",
     "kv-dev": "rg-dev", "kv-signing": "rg-security", "kv-legacy": "rg-legacy", "kv-crm": "rg-app-prod",
+    "kv-reports": "rg-reporting",
 }
 FIN_SECRETS = [f"fin-{x}" for x in (
     "sftp-password", "bank-api-key", "swift-cert-pass", "erp-db-conn", "erp-api-key", "tax-portal-pass",
@@ -113,6 +130,8 @@ REPORT = _sp("svc-report-export", "e8f9a0b1-c2d3-4e45-f607-18293a4b5c6d", "9b0c1
              ip_last=125, key="0e1f2a3b-4c5d-4e6f-9a7b-9c0d1e2f3a4b")
 POLICY_MI = _sp("mi-policy-diag", "f9a0b1c2-d3e4-4f56-0718-293a4b5c6d7e", "0c1d2e3f-4a5b-4c6d-9e7f-4a3b2c1d0e9f",
                 "managedIdentity", 130)
+REPORTS_MI = _sp("mi-func-reports", "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", "1b2c3d4e-5f6a-4b7c-9d8e-0f1a2b3c4d5e",
+                 "managedIdentity", 135)
 HOSTING = ("192.0.2.215", 31898, "Singapore", "Singapore", "SG", 1.3521, 103.8198)  # Oracle Cloud
 EVIL_JANE = "192.0.2.77"
 PROBE_IP = "192.0.2.150"
@@ -467,6 +486,96 @@ def live_attacks(w, kw: KvWriter, day: datetime, users: dict) -> None:
                     "principalId": CRM["id"], "principalType": "ServicePrincipal"}})
 
 
+# ------------------------------------------------------------------ Key Vault context (Activity Log)
+
+def _context(w, rng, ts: float, category: str, op: str, rid: str, props, *, result: str, level: str,
+             location: str = "global") -> None:
+    from .synth import _iso, _uuid
+    w.records.append({
+        "time": _iso(ts) + "Z", "resourceId": rid, "operationName": op, "category": category,
+        "resultType": result, "resultSignature": result, "durationMs": 0, "callerIpAddress": "",
+        "correlationId": _uuid(rng), "identity": {}, "level": level, "location": location, "properties": props})
+
+
+def reports_day(w, rng, day: datetime, live: bool) -> None:
+    """mi-func-reports polls kv-reports every 15 minutes; on the live day it stops at 16:30 local, and
+    Resource Health reports the vault unavailable two minutes later."""
+    from .synth import R_KV
+    utc0 = day.timestamp()
+    kw = KvWriter(w)
+    kw.rng = rng
+    for h in (0, 8, 16):
+        w.workload(utc0 + h * 3600 + rng.uniform(0, 60), REPORTS_MI, R_KV, _net(REPORTS_MI),
+                   category="ManagedIdentitySignInLogs")
+    stop = utc0 + 86400 if not live else utc0 + 16.5 * 3600
+    t = utc0 + rng.uniform(30, 200)
+    while t < min(stop, utc0 + 86400 - 30):
+        kw.audit(t, "kv-reports", "SecretGet", who=REPORTS_MI, ip=_net(REPORTS_MI)[0],
+                 obj=("secrets", "reports-warehouse-conn"))
+        t += 900 + rng.uniform(-30, 30)
+    if live:
+        _context(w, rng, utc0 + 16.5 * 3600 + 120, "ResourceHealth", "Microsoft.Resourcehealth/healthevent/Activated/action",
+                 _rid("kv-reports"), {
+                     "title": "Key vault unavailable", "details": "We're sorry, your key vault is unavailable. We are "
+                     "working to automatically recover it.", "currentHealthStatus": "Unavailable",
+                     "previousHealthStatus": "Available", "type": "Downtime", "cause": "PlatformInitiated"},
+                 result="Active", level="Critical")
+
+
+def live_context(w, rng, day: datetime, users: dict) -> None:
+    """The live day's Service Health, Defender and Policy records (sections 3-5 of the samples)."""
+    from .synth import _iso
+    utc0 = day.timestamp()
+    sub_rid = f"/subscriptions/{SUB}"
+    # Service Health: a Key Vault incident in another region ([unverified] impactedServices JSON string), and
+    # an incident of another service (a cheap reject)
+    _context(w, rng, utc0 + 6 * 3600, "ServiceHealth", "Microsoft.ServiceHealth/incident/action", sub_rid, {
+        "title": "Azure Key Vault - Degraded performance in Southeast Asia", "service": "Key Vault",
+        "region": "Southeast Asia", "incidentType": "Incident", "trackingId": "KV-SEA-0612", "stage": "Active",
+        "communication": "A subset of customers may experience elevated latency when accessing Key Vault in "
+                         "Southeast Asia.",
+        "impactedServices": json.dumps([{"ServiceName": "Key Vault", "ImpactedRegions": [{"RegionName": "Southeast Asia"}]}]),
+        "impactStartTime": _iso(utc0 + 5.5 * 3600) + "Z"},
+        result="Active", level="Warning")
+    _context(w, rng, utc0 + 7 * 3600, "ServiceHealth", "Microsoft.ServiceHealth/incident/action", sub_rid, {
+        "title": "Azure SQL Database - Connectivity issues in Australia East", "service": "SQL Database",
+        "region": "Australia East", "incidentType": "Incident", "trackingId": "SQL-AUE-0612", "stage": "Active"},
+        result="Active", level="Warning")
+    # Defender for Key Vault during jane.citizen's harvest (a): [unverified] extendedProperties field names
+    jane = users["jane.citizen"]
+    _context(w, rng, (day + timedelta(hours=11, minutes=25)).timestamp(), "Security",
+             "Microsoft.Security/locations/alerts/activate/action", _rid("kv-finance"), {
+                 "alertDisplayName": "Suspicious access to Key Vault from unusual location",
+                 "alertType": "KeyVault.SuspiciousAccess", "severity": "High",
+                 "description": "A principal accessed many secrets from an IP address not previously seen.",
+                 "compromisedEntity": "kv-finance",
+                 "remediationSteps": "Review the caller identity and IP address. Consider enabling firewall or private "
+                                     "endpoints.",
+                 "extendedProperties": json.dumps({"Client IP address": EVIL_JANE, "Client principal name": jane.upn,
+                                                   "Operations count": "26"})},
+             result="Active", level="Warning", location="australiaeast")
+    _context(w, rng, utc0 + 9 * 3600, "Security", "Microsoft.Security/locations/alerts/activate/action",
+             f"/subscriptions/{SUB}/resourceGroups/rg-app-prod/providers/Microsoft.Compute/virtualMachines/vm-web-01", {
+                 "alertDisplayName": "Suspicious PowerShell script", "alertType": "VM_SuspiciousPowerShell",
+                 "severity": "Medium", "compromisedEntity": "vm-web-01"},
+             result="Active", level="Warning", location="australiaeast")
+    # Azure Policy: kv-dev without purge (deletion) protection ([unverified] policies JSON string shape) and
+    # kv-deploy with public network access (the samples' flat shape)
+    _context(w, rng, utc0 + 12 * 3600, "Policy", "Microsoft.Authorization/policies/audit/action", _rid("kv-dev"), {
+        "isComplianceCheck": "True", "resourceLocation": "australiaeast",
+        "policies": json.dumps([{"policyDefinitionName": "0b60c0b2-2dc2-4e1c-b5c9-abbed971de53",
+                                 "policyDefinitionDisplayName": "Key vaults should have deletion protection enabled",
+                                 "policyDefinitionEffect": "Audit", "policyAssignmentName": "kv-recovery"}])},
+        result="Succeeded", level="Warning")
+    _context(w, rng, utc0 + 12 * 3600 + 30, "Policy", "Microsoft.Authorization/policies/audit/action",
+             _rid("kv-deploy"), {
+                 "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/405c5871-3e91-4644-8a63-58e19d68ff5b",
+                 "policyAssignmentId": f"/subscriptions/{SUB}/providers/Microsoft.Authorization/policyAssignments/kv-network",
+                 "policyDefinitionName": "Azure Key Vault should disable public network access",
+                 "complianceState": "NonCompliant", "resourceType": "Microsoft.KeyVault/vaults"},
+             result="Succeeded", level="Information")
+
+
 def generate_kv(seed: int, day0: datetime, days: int, users: dict, wb_cls) -> tuple:
     """(baseline writer, live writer) of the Key Vault records and the sign-ins that go with them."""
     rng = random.Random(seed * 7919 + 4242)
@@ -479,4 +588,13 @@ def generate_kv(seed: int, day0: datetime, days: int, users: dict, wb_cls) -> tu
     live = day0 + timedelta(days=days)
     routine_day(kl_w, kl, live, days, live=True)
     live_attacks(kl_w, kl, live, users)
+    # the Key Vault context workload and records: a random stream and writer of their own, so the
+    # records above keep their draws (only the batching of the bodies changes)
+    for w_, live_ in ((kb_w, False), (kl_w, True)):
+        cx = wb_cls(random.Random(seed * 7919 + (4245 if live_ else 4244)))
+        for d in range(days if not live_ else 1):
+            reports_day(cx, cx.rng, (day0 + timedelta(days=d)) if not live_ else live, live_)
+        if live_:
+            live_context(cx, cx.rng, live, users)
+        w_.records.extend(cx.records)
     return kb_w, kl_w

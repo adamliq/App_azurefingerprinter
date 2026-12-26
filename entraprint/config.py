@@ -318,8 +318,12 @@ class Config:
 KV_CATEGORIES = {"auditevent"}
 # Azure Activity Log categories read for Key Vault relevant control-plane changes. Diagnostic-settings
 # export writes "Administrative"; the legacy log-profile export writes Write / Delete / Action.
-# "Security" and "Policy" records exist but are not read (counted as rejected).
 ACTIVITY_CATEGORIES = {"administrative", "write", "delete", "action"}
+# Azure Activity Log categories read as Key Vault CONTEXT (parser.KvContext): Microsoft Defender alerts
+# (Security), Azure Service Health and Resource Health, and Azure Policy evaluations, kept only when
+# they concern Key Vault. Context never makes a session anomalous: it is shown with the vaults and
+# sessions, explains a vault's silence (health) and reports recovery-control policy findings.
+KV_CONTEXT_CATEGORIES = {"security", "servicehealth", "resourcehealth", "policy"}
 
 # operationName (lower case) -> operation class. The documented AuditEvent operation names; a name
 # not listed falls back on its suffix (keyvault.op_class). Classes:

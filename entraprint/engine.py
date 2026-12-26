@@ -58,12 +58,14 @@ class Records:
 
     def add(self, records) -> None:
         from .cisa import matcher
-        from .config import ACTIVITY_CATEGORIES, KV_CATEGORIES
+        from .config import ACTIVITY_CATEGORIES, KV_CATEGORIES, KV_CONTEXT_CATEGORIES
         from .parser import note_last, record_to_audit, record_to_kv, record_to_signin
         m = matcher(getattr(self, "cisa", True))
         if not hasattr(self, "kv"):   # a Records unpickled from before Key Vault support
             self.kv, self.kv_stats = [], {}
-        kv_cats = KV_CATEGORIES | ACTIVITY_CATEGORIES
+        # Key Vault context (Defender, Service Health, Resource Health, Policy) goes to record_to_kv
+        # too, which keeps it in kv_stats (parser.CONTEXT_KEY); it never reaches the sign-in parsers
+        kv_cats = KV_CATEGORIES | ACTIVITY_CATEGORIES | KV_CONTEXT_CATEGORIES
         kv_on, kv_max, st = getattr(self, "kv_on", True), getattr(self, "kv_max", None), self.kv_stats
         if not hasattr(self, "kv_requests"):   # unpickled from before the cap
             self.kv_requests = sum(1 for e in self.kv if e.source == "kv")
@@ -97,6 +99,13 @@ class Records:
             if a is not None and (not a.id or ("a", a.id) not in self._seen):
                 self._seen.add(("a", a.id))
                 self.audits.append(a)
+
+    @property
+    def kv_context(self) -> list:
+        """The Key Vault context records (parser.KvContext: Defender alerts, Service Health, Resource
+        Health, Policy), in time order; kept in kv_stats."""
+        from .parser import kv_context
+        return kv_context(getattr(self, "kv_stats", None))
 
     def resolve_kv(self, cfg: Config, state=None) -> list:
         """The run's Key Vault events with their callers resolved (keyvault.resolve): from the run's

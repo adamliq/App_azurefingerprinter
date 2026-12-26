@@ -8,7 +8,10 @@ Conventions (as spl.py's, plus)
   select Key Vault records cheaply from the lexicon (no post-filter on every event): data-plane
   ``AuditEvent`` records name ``MICROSOFT.KEYVAULT`` in their resourceId, and the Activity Log
   records entraprint reads are ``Administrative`` ones about Key Vault resources, role assignments
-  or a vault's diagnostic settings. The searches then test ``category``.
+  or a vault's diagnostic settings. The engine also reads the Activity Log's Key Vault context
+  (``Security``, ``Policy``, ``ResourceHealth`` records naming ``keyvault``, and ``ServiceHealth``
+  records naming "Key Vault"), so the macro selects those too; the searches test ``category`` and
+  never read them.
 * Who: ``principal`` is the caller's object id, else its application id (app-id-only claims), lower
   case; ``caller`` adds the UPN for people. The claim keys come in a long form
   (``http://schemas.microsoft.com/identity/claims/objectidentifier``) and a short one (``oid``),
@@ -37,7 +40,12 @@ from .catalogue import KV_COVERAGE, KV_NO_SPL, KV_TITLES
 from .config import KV_OP_CLASSES, KV_ROLES, Config
 from .parser import _FIREWALL, _SIGNATURE_STATUS
 
-KV_TERMS = "(AuditEvent OR Administrative) (keyvault OR roleassignments)"
+# One parenthesised group (the searches append terms to it). The Key Vault context of the Activity Log
+# (Defender alerts, Resource Health, Policy) names Microsoft.KeyVault in its resourceId or KeyVault in
+# its alertType (the token "keyvault"); a Service Health event names the service "Key Vault" (two
+# tokens): each category is ANDed with its own term, so the macro stays a lexicon lookup.
+KV_TERMS = ('(((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR '
+            '((Security OR Policy OR ResourceHealth) keyvault) OR (ServiceHealth "Key Vault"))')
 RECENT = '"-65m@m"'
 LOOKBACK = "-30d@d"
 PRIOR = "-8d@d"   # prior use of a vault before a grant (TUNE: longer for rarely used vaults)

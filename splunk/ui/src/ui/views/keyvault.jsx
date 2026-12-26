@@ -9,8 +9,8 @@ import { Chart, themeVars } from "../charts.jsx";
 import { fmtNum, fmtTime } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { VaultMark } from "../keyvault.jsx";
-import { KV_CHART_CLASSES, KV_COLLECT, NO_HISTORY, breadth, classLabel, coverageSummary, filterPrincipals, filterVaults, kvBlock, kvTiles, opsList, opsText,
-  outcomeLabel, outcomesList, vaultChanges, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, entityNames, spanText } from "../../app/keyvault.js";
+import { KV_CHART_CLASSES, KV_COLLECT, NO_HISTORY, breadth, classLabel, coverageSummary, filterPrincipals, filterVaults, healthText, kvBlock, kvContext, kvTiles, opsList, opsText,
+  outcomeLabel, outcomesList, vaultChanges, vaultContext, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, entityNames, spanText } from "../../app/keyvault.js";
 
 function Tile({ label, value, note, onClick, active, testid }) {
   const body = <><div class="label">{label}</div><div class="value">{value}</div>{note && <div class="note">{note}</div>}</>;
@@ -19,7 +19,7 @@ function Tile({ label, value, note, onClick, active, testid }) {
     : <div class="fp-tile" data-testid={testid}>{body}</div>;
 }
 
-const VFLAGS = [["", "All"], ["anomalous", "With anomalies"], ["silent", "Silent"], ["logging", "Logging changed"], ["new", "New"]];
+const VFLAGS = [["", "All"], ["anomalous", "With anomalies"], ["silent", "Silent"], ["logging", "Logging changed"], ["new", "New"], ["context", "Azure context"]];
 const COVER = [["all", "All rows"], ["yes", "Covered"], ["partial", "Partly"], ["no", "Not covered"], ["hit", "Seen in this run"]];
 const STATUS_TEXT = { yes: "covered", partial: "partly", no: "not covered" };
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -33,6 +33,10 @@ function VaultTags({ f }) {
       {!f.loggingDisabled && f.loggingChanged && <span class="fp-tag kv-flag-logchg" title="a diagnostic setting was written">logging changed</span>}
       {f.newVault && <span class="fp-tag kv-flag-new" title="the baseline never saw this vault">new</span>}
       {f.unapproved && <span class="fp-tag kv-flag-log" title="callers outside Config.kv_approved">unapproved caller</span>}
+      {f.explained && <span class="fp-tag kv-flag-health" title="Azure reported Key Vault degraded or unavailable during the silence">health event</span>}
+      {!f.explained && f.unhealthy && <span class="fp-tag kv-flag-health" title="Azure Service Health or Resource Health reported Key Vault degraded or unavailable">health event</span>}
+      {f.defender > 0 && <span class="fp-tag kv-flag-defender" title="Microsoft Defender alerts on this vault (context, no verdict)">Defender alert{f.defender === 1 ? "" : "s"}</span>}
+      {f.policy > 0 && <span class="fp-tag kv-flag-policy" title="Azure Policy reports this vault non-compliant">{f.recovery ? "recovery policy" : "policy"}</span>}
     </span>
   );
 }
@@ -120,6 +124,7 @@ export function KeyVaultView() {
             <li key={i} class={`sev-${f.severity}`}><KvFindingBody f={f} onVault={setOpen} /></li>))}</ul>
         </Card>
       )}
+      <ContextCards block={block} onVault={setOpen} onOpen={openSession} names={names} />
       <Card title={`Vaults (${fmtNum(vrows.length)})`} sub="Every vault with requests or changes in the run, silent ones first, then those touched by anomalous sessions. Click a row for its callers, objects, timeline, changes and sessions.">
         <div class="fp-row" style={{ marginBottom: "8px" }}>
           <Seg value={vflag} options={VFLAGS} onChange={setVflag} label="Vault flags" />
@@ -165,6 +170,56 @@ export function KeyVaultView() {
       {row && <VaultDrawer row={row} block={block} onClose={() => { setOpen(null); opener.current?.focus?.(); }} />}
     </div>
   );
+}
+
+const sessionWho = (sid, names) => { const e = String(sid).replace(/@\d{8}T\d{6}Z$/, ""); return names?.get(e) || e; };
+const sevWord = (s) => String(s || "").toLowerCase() || "–";
+
+/** Microsoft Defender alerts on a vault (block ``defender`` or a vault row's): time, vault, alert, the sessions it names. */
+function DefenderTable({ rows, onVault, onOpen, names, testid }) {
+  return <table class="fp-table fp-small" data-testid={testid}>
+    <thead><tr><th>Time (UTC)</th>{onVault && <th>Vault</th>}<th>Alert</th><th>Severity</th><th>Names</th>{onOpen && <th>Sessions</th>}</tr></thead>
+    <tbody>{rows.map((d, i) => <tr key={i} data-testid="kv-defender-row">
+      <td>{fmtTime(d.ts).slice(5, 16)}</td>
+      {onVault && <td>{d.vault ? <button class="fp-link" type="button" onClick={() => onVault(d.vault)}>{d.vault}</button> : <span class="fp-muted">–</span>}</td>}
+      <td><b>{d.title || d.alert_type}</b><div class="fp-muted">{d.alert_type}{d.status ? ` · ${d.status}` : ""}</div>{d.text ? <div class="fp-muted" title={d.text}>{String(d.text).slice(0, 140)}</div> : null}</td>
+      <td>{sevWord(d.severity)}</td>
+      <td class="fp-mono" style={{ wordBreak: "break-all" }}>{[...(d.ips || []), ...(d.principals || [])].join(", ") || <span class="fp-muted">–</span>}</td>
+      {onOpen && <td>{(d.sessions || []).length ? d.sessions.slice(0, 4).map((sid, j) => <span key={sid}>{j ? ", " : ""}<button class="fp-link" type="button" onClick={() => onOpen(sid)}>{sessionWho(sid, names)}</button></span>)
+        : <span class="fp-muted">none matched</span>}{(d.sessions || []).length > 4 ? ` +${d.sessions.length - 4}` : ""}</td>}
+    </tr>)}</tbody>
+  </table>;
+}
+
+/** Azure Policy non-compliance of vaults (block ``policy``): recovery-control definitions are the kv_policy_recovery finding. */
+function PolicyTable({ rows, onVault, testid }) {
+  return <table class="fp-table fp-small" data-testid={testid}>
+    <thead><tr><th>Time (UTC)</th>{onVault && <th>Vault</th>}<th>Policy definition</th><th>Assignment</th><th>State</th></tr></thead>
+    <tbody>{rows.map((p, i) => <tr key={i} data-testid="kv-policy-row">
+      <td>{fmtTime(p.ts).slice(5, 16)}</td>
+      {onVault && <td>{p.vault ? <button class="fp-link" type="button" onClick={() => onVault(p.vault)}>{p.vault}</button> : "–"}</td>}
+      <td>{p.policy || p.title}{p.recovery ? <> <span class="fp-tag kv-flag-policy" title="soft delete, purge protection or retention: catalogue KV-026">recovery control</span></> : null}</td>
+      <td class="fp-muted">{p.assignment || "–"}</td><td>{p.status || "NonCompliant"}</td>
+    </tr>)}</tbody>
+  </table>;
+}
+
+/** The Activity Log context cards of the tab: Defender alerts, Azure Policy findings, health events (none for an older block). */
+function ContextCards({ block, onVault, onOpen, names }) {
+  const c = kvContext(block);
+  return <>
+    {c.defender.length > 0 && <Card title={`Microsoft Defender alerts (${fmtNum(c.defender.length)})`} sub="Defender for Key Vault alerts from the Activity Log's Security category: context on the vault and on the sessions whose principal or address the alert names. They change no verdict.">
+      <DefenderTable rows={c.defender} onVault={onVault} onOpen={onOpen} names={names} testid="kv-defender" />
+    </Card>}
+    {c.policy.length > 0 && <Card title={`Azure Policy findings (${fmtNum(c.policy.length)})`} sub="Vaults Azure Policy reports non-compliant. A soft delete or purge protection definition is a recovery-control finding (low severity, KV-026): a deleted or purged object may not be recoverable.">
+      <PolicyTable rows={c.policy} onVault={onVault} testid="kv-policy" />
+    </Card>}
+    {c.health.length > 0 && <Card title={`Azure health events (${fmtNum(c.health.length)})`} sub="Service Health and Resource Health events about Key Vault. One that reports a vault (or its region) degraded or unavailable during a silence explains it: the silence finding is downgraded and names it.">
+      <ul class="fp-kv-changes" data-testid="kv-health">{c.health.map((h, i) => <li key={i}><span class="fp-muted">{fmtTime(h.ts).slice(5, 16)}</span> {healthText(h)}
+        {h.vault ? <> · <button class="fp-link" type="button" onClick={() => onVault(h.vault)}>{h.vault}</button></> : null}
+        {c.explained.some((f) => f.health?.ts === h.ts && f.health?.title === h.title) ? <b> · explains {c.explained.filter((f) => f.health?.ts === h.ts).map((f) => f.vault).join(", ")}'s silence</b> : null}</li>)}</ul>
+    </Card>}
+  </>;
 }
 
 function KvFindingBody({ f, onVault }) {
@@ -238,6 +293,7 @@ function VaultDrawer({ row, block, onClose }) {
   const names = useMemo(() => entityNames(run, block), [block, run]);
   const who = (e) => <span title={e}>{names.get(e) || e}</span>;
   const fs = (block.findings || []).filter((f) => f.vault === row.vault);
+  const ctx = vaultContext(row);
   const showGraph = () => { setFocus((f) => ({ ...f, graphFilter: { vault: row.vault, keyvault: "activity", showVaults: true }, graphScope: "all" })); setTab("graph"); };
   return (
     <div class="fp-drawer-wrap">
@@ -257,9 +313,18 @@ function VaultDrawer({ row, block, onClose }) {
           <dt>Outcomes</dt><dd>{outcomesList(row.outcomes).map(([o, n]) => `${outcomeLabel(o)} ${fmtNum(n)}`).join(" · ") || "–"}</dd>
           <dt>Clients</dt><dd>{Object.entries(row.clients || {}).map(([c, n]) => `${c} (${fmtNum(n)})`).join(", ") || "–"}</dd>
           {row.silence && <><dt>Silence</dt><dd class="fp-warntext" data-testid="kv-vault-silence">No request for {(row.silence.gap_s / 3600).toFixed(1)} h since {fmtTime(row.silence.since)}; the baseline expected about {fmtNum(row.silence.expected)}
-            {row.silence.callers_still_signing_in?.length ? `, while ${row.silence.callers_still_signing_in.map((e) => names.get(e) || e).join(", ")} kept signing in` : ""}{row.silence.logging_changes ? `, after ${row.silence.logging_changes} diagnostic setting change${row.silence.logging_changes === 1 ? "" : "s"}` : ""}.</dd></>}
+            {row.silence.callers_still_signing_in?.length ? `, while ${row.silence.callers_still_signing_in.map((e) => names.get(e) || e).join(", ")} kept signing in` : ""}{row.silence.logging_changes ? `, after ${row.silence.logging_changes} diagnostic setting change${row.silence.logging_changes === 1 ? "" : "s"}` : ""}.
+            {row.silence.health ? <div class="fp-muted" data-testid="kv-vault-silence-health">Explained by Azure: {healthText(row.silence.health)} (downgraded).</div> : null}</dd></>}
+          {ctx.region && <><dt>Region</dt><dd>{ctx.region}</dd></>}
         </dl>
         {fs.length > 0 && <ul class="fp-findings">{fs.map((f, i) => <li key={i} class={`sev-${f.severity}`}><KvFindingBody f={f} onVault={() => {}} /></li>)}</ul>}
+        {ctx.defender.length > 0 && <><h3>Microsoft Defender alerts ({fmtNum(ctx.defender.length)})</h3>
+          <p class="fp-small fp-muted">Context from Defender for Key Vault: no verdict is changed by it.</p>
+          <DefenderTable rows={ctx.defender} testid="kv-vault-defender" /></>}
+        {ctx.policy.length > 0 && <><h3>Azure Policy ({fmtNum(ctx.policy.length)})</h3>
+          <PolicyTable rows={ctx.policy} testid="kv-vault-policy" /></>}
+        {ctx.health.length > 0 && <><h3>Azure health ({fmtNum(ctx.health.length)})</h3>
+          <ul class="fp-kv-changes" data-testid="kv-vault-health">{ctx.health.map((h, i) => <li key={i}><span class="fp-muted">{fmtTime(h.ts).slice(5, 16)}</span> {healthText(h)}</li>)}</ul></>}
         <h3>Requests per hour, by class</h3>
         {tl.hours.length ? <Chart option={timelineChartOption(tl)} height={170} label={`Requests per hour to ${row.vault} by class: ${tl.classes.map((c) => `${classLabel(c)} ${tl.series[c].reduce((a, b) => a + b, 0)}`).join(", ")}`} />
           : <p class="fp-small fp-muted">No timeline in this run's block{row.events ? " (made by an older engine)" : ""}.</p>}

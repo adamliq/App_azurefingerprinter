@@ -603,8 +603,10 @@ installable app, `splunk/app/entraprint-<version>.spl`. It holds three things:
   default. Each runs hourly, with the minutes spread over the hour, and triggers on rows, at the
   catalogue's severity (Key Vault: up to critical, `alert.severity` 6).
 * An `entraprint_base` macro in place of the index and sourcetype; `entraprint_kv` for the Key
-  Vault records (same index by default, raw terms `(AuditEvent OR Administrative) (keyvault OR
-  roleassignments)`); `entraprint_data` = both, for the engine.
+  Vault records (same index by default, raw terms `spl_kv.KV_TERMS`: AuditEvent or Administrative
+  with keyvault or roleassignments, the Key Vault context categories Security, Policy and
+  ResourceHealth with keyvault, ServiceHealth with "Key Vault"); `entraprint_data` = both, for the
+  engine.
 * An overview dashboard.
 
 It also runs entraprint's own detection: the two custom search commands of the next part.
@@ -2112,7 +2114,57 @@ thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
    stopped it, and `kv_recover_ctrl` says that purge protection cannot be turned off once on;
    AuditLogs do not record vault configuration, so the Activity Log is a source of its own.
 
+9. **Activity Log context is context** (`parser.KvContext`, `record_to_kv_context`; kvreport.py).
+   `Security` (Defender alerts), `ServiceHealth`, `ResourceHealth` and `Policy` records
+   (`config.KV_CONTEXT_CATEGORIES`) that concern Key Vault are kept, bounded (`CONTEXT_MAX` 2,000,
+   de-duplicated, `context_dropped` beyond), in the parse counters under `parser.CONTEXT_KEY`: every
+   path that carries `kv_stats` (`engine.Records`, the CLI through `parser.merge_kv_stats`, collected
+   datasets, `enrich.Context`) carries them without a new field to thread through, and
+   `Records.kv_context` / `Context.kv_context` read them. They are never `KvEvent`s: no session,
+   no signal, no token, no type, no verdict (`test_context_records_alone_never_make_sessions_or_anomalies`
+   compares the live day with and without them). What they do: a Defender alert is listed and put
+   on its vault and on the sessions whose principal or address it names (`kv_defender`, display
+   only; the analyst runs before the POST steps and does not read it); a health event that reports
+   Key Vault degraded or unavailable for the vault, or in its region and subscription, during a
+   silence (`kvreport.health_for`: Resource Health of the vault reported from an hour before the
+   last request, or a recovery after it; Service Health whose impact overlaps the gap, reported at
+   most `HEALTH_LOOKBACK_S` 6 h before it) downgrades `kv_silence` to 1 (2 after a logging change)
+   with its name, because the platform, not telemetry loss, explains it; `kv_logging_disabled` is
+   a recorded change and keeps its severity. A vault's region is learned from the Activity Log's
+   `location` (not `global`) and a vault definition's `location` (`parser.REGIONS_KEY`); with it
+   unknown, a regional event is named and not used. A NonCompliant policy on a vault is listed, and
+   a recovery-control definition (soft delete, purge or deletion protection, retention) is the
+   finding `kv_policy_recovery` (severity 1, KV-026). Rejected: making a Defender alert a signal
+   (it would make a session anomalous on someone else's verdict, and its field names are
+   [unverified]); suppressing a silence on any Service Health event of the subscription (regions
+   matter: a Key Vault incident in Southeast Asia says nothing about a vault in Australia East).
+
 ### Shapes
+
+```python
+@dataclass(slots=True)
+class KvContext:          # parser.py; kind: defender | service_health | resource_health | policy
+    ts: float; id: str; kind: str; op: str = ""; vault: str = ""; sub: str = ""; rg: str = ""
+    regions: tuple = (); title: str = ""; status: str = ""; previous: str = ""; severity: str = ""; text: str = ""
+    alert_type: str = ""; compromised: str = ""; ips: tuple = (); principals: tuple = ()      # Defender
+    policy: str = ""; assignment: str = ""; recovery: bool = False                            # Policy
+    tracking: str = ""; start: float = 0.0; end: float = 0.0                                  # health
+    # .bad: degraded / unavailable (health); .recovered: Resource Health available again after it
+```
+
+* Context records **[unverified]**: the `extendedProperties` and `entities` field names of a
+  Defender alert (only `alertDisplayName`, `alertType`, `severity`, `description` and
+  `compromisedEntity` are in the supplied sample), the `KV_` alertType prefix, Service Health's
+  `impactedServices` JSON string and `stage` / `impactStartTime` / `impactMitigationTime`, a
+  Policy record's `policies` JSON string, and that an `audit` / `deny` evaluation without a
+  `complianceState` means non-compliance. Counters: `context_events`, `context_<kind>`,
+  `context_duplicates`, `context_dropped`, `context_bad_time`, `context_policy_compliant`,
+  `context_rejected_<kind>`.
+* Block additions (kvreport.py): `defender` (each with the `sessions` it names), `health`,
+  `policy` (at most `CONTEXT_ROWS_MAX` 100 each), `totals.defender` / `health` / `policy`; per vault
+  `region`, `defender`, `health` (its own and its region's Service Health events), `policy` (at most
+  5 each); `silence.health` and the finding's `health` when explained; per session row
+  `kv_defender` (at most 5: `{ts, vault, title, alert_type, severity, status, match}`).
 
 ```python
 @dataclass(slots=True)
@@ -2334,6 +2386,13 @@ session section, an IP's Key Vault calls, the IP scan line).
   each principal's `objects`, `read_burst` and `baseline` (`breadth`, `objects`, `vaults`,
   `sessions` of its Key Vault profile, or null). None changes a session, a signal or a verdict.
   A block without them (an older report) still renders: the coverage card and the timeline say so.
+* **Activity Log context on the page**: the tab's *Microsoft Defender alerts*, *Azure Policy
+  findings* and *Azure health events* cards (after the run findings; none for a block without the
+  fields), vault tags (`Defender alert`, `recovery policy` / `policy`, `health event`) and an
+  *Azure context* vault filter, the drawer's context sections and the silence's "Explained by
+  Azure" line, and the session section's Defender line (`kv_defender`; a session without Key Vault
+  activity that an alert names gets a section with that line only). `kvContext`, `vaultContext`,
+  `sessionDefender`, `healthText` (keyvault.js) read them defensively; the tiles do not count them.
 * **Breadth against the normal**: "25 objects · burst 25 (usual 3)" is the run's distinct objects,
   the largest number of distinct secrets read within `kv_bulk_window`, and the identity's largest
   burst in the baseline; "new to Key Vault" when the baseline has Key Vault history but no profile
@@ -2405,14 +2464,17 @@ session section, an IP's Key Vault calls, the IP scan line).
 
 ### Tests
 
-`test/keyvault.test.mjs`: filters, indicator, tiles, vault flags and filters, breadth, a vault's
+`test/keyvault.test.mjs`: the Activity Log context (an older block without it, vault flags and the
+context filter, a session's Defender alerts), filters, indicator, tiles, vault flags and filters, breadth, a vault's
 sessions, objects, timeline and changes, the session view, an IP's calls (both sources), the
 search, coverage counts, and the graph's vault nodes, links, columns, table rows, filter counts,
 preset and Dim mode. `demo_site.cjs` drives the tab (tiles against the block, every vault and
 principal, findings, coverage and its filter, two drawers), the Anomalies filter and indicator (the
 table fits at 1440 and 1024 px), the session section and its position, the graph preset, the
-Threat IPs drawer, the search box, an imported report without the block (empty state) and one
-with `history: false` (rebuild note), in light and dark. `splunk/docker/page.cjs` checks the tab
+Threat IPs drawer, the search box, the Defender, policy and health cards, the context filter and
+drawers (kv-finance's alert, kv-dev's policy, kv-reports' explained silence), Jane's Defender line,
+an imported report without the block (empty state), one without the context fields, and one with
+`history: false` (rebuild note), in light and dark. `splunk/docker/page.cjs` checks the tab
 or its empty state, the drawer, the filter, the section and the preset in a real Splunk.
 `tests/test_keyvault.py::test_keyvault_block_for_the_page` checks the engine additions.
 

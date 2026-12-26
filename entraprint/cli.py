@@ -128,14 +128,10 @@ def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None, state
             records.setdefault("signins", []).extend(signins)
             records.setdefault("audits", []).extend(audits)
             records.setdefault("kv", []).extend(kv)
-            st = records.setdefault("kv_stats", {})
-            for k, v in kv_stats.items():
-                if isinstance(v, int):
-                    st[k] = st.get(k, 0) + v
-                elif k == "_kv_last":   # parser.LAST_KEY: each vault's newest request, over the cap included
-                    last = st.setdefault(k, {})
-                    for vault, t in v.items():
-                        last[vault] = max(last.get(vault, 0.0), t)
+            # counts add; each vault's newest request (over the cap included), its region and the
+            # Key Vault context records merge (parser.merge_kv_stats)
+            from .parser import merge_kv_stats
+            merge_kv_stats(records.setdefault("kv_stats", {}), kv_stats)
         aggs.extend(to_aggs(sessionize(signins, cfg, kv), cfg, audits, kv,
                             state.profiles.kv if state is not None else None))
     aggs.sort(key=lambda s: (s.start, s.entity))

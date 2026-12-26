@@ -412,6 +412,9 @@
 .fp-tag.kv-flag-log { border-color: var(--critical); font-weight: 600; }
 .fp-tag.kv-flag-logchg { border-style: dashed; }
 .fp-tag.kv-flag-new { border-color: var(--series-2); }
+.fp-tag.kv-flag-health { border-style: dotted; }
+.fp-tag.kv-flag-defender { border-color: var(--serious); }
+.fp-tag.kv-flag-policy { border-style: dotted; color: var(--text-secondary); }
 .fp-tag.kv-cov-yes { border-color: var(--good); }
 .fp-tag.kv-cov-partial { border-style: dashed; }
 .fp-tag.kv-cov-no { color: var(--text-secondary); }

@@ -106,15 +106,45 @@ export function kvTiles(block) {
   };
 }
 
-/** A vault's flags for its table row and drawer: silent, logging changed or disabled, new, unauthenticated probing. */
+/** A vault's flags for its table row and drawer: silent (and whether an Azure health event explains it), logging
+ * changed or disabled, new, unauthenticated probing, Defender alerts, Azure Policy non-compliance (context). */
 export function vaultFlags(block, v) {
   const fs = (block?.findings || []).filter((f) => f.vault === v.vault);
   const logChange = (v.changes || []).some((c) => /diagnostic/i.test(c.what || ""));
+  const c = vaultContext(v);
   return {
-    silent: !!v.silence, loggingDisabled: fs.some((f) => f.kind === "kv_logging_disabled"), loggingChanged: logChange,
+    silent: !!v.silence, explained: !!v.silence?.health, loggingDisabled: fs.some((f) => f.kind === "kv_logging_disabled"), loggingChanged: logChange,
     newVault: !!v.new_vault, unauth: v.unauthenticated || 0, unapproved: fs.some((f) => f.kind === "kv_unapproved_caller"),
+    defender: c.defender.length, policy: c.policy.length, recovery: c.policy.some((p) => p.recovery) || fs.some((f) => f.kind === "kv_policy_recovery"),
+    unhealthy: c.health.some((h) => h.kind === "resource_health" ? /unavailable|degraded/i.test(h.status || "") : !/resolved|complete/i.test(h.status || "")),
   };
 }
+
+/**
+ * Key Vault context of the Activity Log (parser.KvContext; kvreport ``defender``, ``health``, ``policy``): display only,
+ * never a verdict. A block from an older engine has none of these fields: every list is then empty.
+ */
+export function kvContext(block) {
+  const findings = block?.findings || [];
+  return {
+    defender: block?.defender || [], health: block?.health || [], policy: block?.policy || [],
+    policyFindings: findings.filter((f) => f.kind === "kv_policy_recovery"),
+    explained: findings.filter((f) => f.kind === "kv_silence" && f.health),
+  };
+}
+/** A vault row's context: its region, Defender alerts, health events (its own and its region's) and policy results. */
+export const vaultContext = (v) => ({ region: v?.region || "", defender: v?.defender || [], health: v?.health || [], policy: v?.policy || [] });
+/** The Defender alerts that name a session's principal or address (kvreport ``kv_defender``): display context only. */
+export const sessionDefender = (r) => (Array.isArray(r?.kv_defender) ? r.kv_defender : []);
+/** One line for a health event: the engine's text when it gave one, else title, status and regions. */
+export function healthText(h) {
+  if (!h) return "";
+  if (h.text && /^(Resource|Service) Health/.test(h.text)) return h.text;
+  const where = h.vault || (h.regions || []).join(", ");
+  return `${h.kind === "resource_health" ? "Resource Health" : "Service Health"} "${h.title || "?"}"${where ? ` (${where})` : ""}${h.status ? `: ${h.status}` : ""}`;
+}
+/** "ip 192.0.2.7" / "principal x@y" -> words for the session panel */
+export const defenderMatchText = (m) => (String(m || "").startsWith("ip ") ? `its address ${m.slice(3)}` : String(m || "").startsWith("principal ") ? `its principal ${m.slice(10)}` : "");
 
 /** Vault rows by filter: q (vault, subscription, resource group, caller), flag: "" | anomalous | silent | logging | new. */
 export function filterVaults(block, { q = "", flag = "" } = {}) {
@@ -125,6 +155,7 @@ export function filterVaults(block, { q = "", flag = "" } = {}) {
     if (flag === "silent" && !f.silent) return false;
     if (flag === "logging" && !(f.loggingDisabled || f.loggingChanged)) return false;
     if (flag === "new" && !f.newVault) return false;
+    if (flag === "context" && !(f.defender || f.policy || f.unhealthy || f.explained)) return false;
     if (!needle) return true;
     return [v.vault, v.subscription, v.resource_group, ...(v.caller_list || []).map((c) => c[0])].some((x) => x && String(x).toLowerCase().includes(needle));
   });
