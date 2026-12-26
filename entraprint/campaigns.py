@@ -55,15 +55,19 @@ the block's ``state.saved`` (``ctx.data["campaigns_changed"]``) is true only whe
 
 **Azure Key Vault** (DESIGN.md, "How the features use Key Vault"). A member session's Key Vault
 requests and Activity Log changes (``SessionAgg.kv``) are kill-chain evidence of their own
-(``source`` "keyvault"): secret reads -> credential access (T1555.006, with the vaults, the distinct
-objects and the critical ones), signing -> defense evasion (T1553.002) and decrypt / unwrap ->
-credential access, grants -> privilege escalation (to oneself) or persistence (to another
-principal), logging, network and private-endpoint changes -> defense evasion, deletes -> impact
-(T1485), purges and recovery-control changes -> impact (T1490), tampering and flooding -> impact,
-backups -> collection. They link by principal, vault and time (IP is weak): a Key Vault session of
+(``source`` "keyvault", or "activity" for the Activity Log): successful secret reads -> credential
+access (T1555.006, with the vaults, the distinct objects and the critical ones; lists are context
+of that line, not evidence of their own), reads across vaults -> credential access (T1555.006),
+signing -> defense evasion (T1553.002) and decrypt / unwrap -> credential access, grants ->
+privilege escalation (to oneself) or persistence (to another principal), logging, network and
+private-endpoint changes -> defense evasion (one item per vault), object deletes and deleted
+vaults -> impact (T1485), purges (objects or vaults) and recovery-control changes -> impact
+(T1490), tampering (T1565.001 Stored Data Manipulation) and flooding -> impact, backups ->
+collection. They link by principal, vault and time (IP is weak): a Key Vault session of
 an identity the campaign compromised joins it (``kv_identity``), a grant joins the grantor's and the
 grantee's sessions (``kv_grant``), and two sessions of one principal on one vault within
-``LINK_WINDOW`` link (``kv_vault``).
+``LINK_WINDOW`` link (``kv_vault``). A campaign is keyed by its likely-malicious Key Vault
+principals (``kvp:``) only.
 
 Everything is pure Python, bounded and JSON-ready: every cap has a counter.
 """
@@ -78,6 +82,7 @@ from .catalogue import PRIVILEGED_ROLES, is_pim_activation, privileged_role, rol
 from .config import HOSTING_ASNS, SENSITIVE_RESOURCES, is_scripted
 from .enrich import step
 from .ipstats import net_of, norm
+from .keyvault import obj_ok
 
 CAMPAIGNS_VERSION = 1
 CAND_MAX = 5000              # candidate sessions (riskiest first)
@@ -243,6 +248,13 @@ KV_SIGNAL_STAGE = {
 _KV_READ_SIGNALS = ("kv_bulk_read", "kv_enum_then_read", "kv_new_vault", "kv_new_object", "kv_first_critical",
                     "kv_coverage_growth", "kv_cross_vault", "kv_cert_key_read", "kv_denied_then_success",
                     "kv_grant_then_use")
+# Key Vault change signals (Activity Log): one evidence item per signal, so a session that turns
+# logging off on two vaults shows both
+_KV_CHANGE_SIGNALS = ("kv_rbac_model_change", "kv_network_weakened", "kv_private_endpoint_change",
+                      "kv_logging_disabled", "kv_recover_ctrl")
+# techniques of a signal in its kill-chain stage, where the stage needs another than analyst's:
+# reads across several vaults are credential access (T1555.006), not discovery
+KV_SIGNAL_TECH = {"kv_cross_vault": _KV_CRED}
 KV_STAGE_TECH = {
     "recon": "T1580 Cloud Infrastructure Discovery",
     "privilege_escalation": "T1098.003 Account Manipulation: Additional Cloud Roles",
@@ -625,7 +637,7 @@ def _kv_evidence(c: _Cand, who: str, names: dict) -> list[tuple[str, dict]]:
     base = {"source": "keyvault", "session_id": c.sid, "entity": c.entity}
     out: list[tuple[str, dict]] = []
     objs = list((kv.get("objects") or {}).values())
-    reads = [o for o in objs if o.get("kind") == "secrets" and (o.get("ops") or {}).get("read") and o.get("ok")]
+    reads = [o for o in objs if o.get("kind") == "secrets" and obj_ok(o, "read")]
     if reads and (strong & set(_KV_READ_SIGNALS) or c.ok_ips):
         vaults = sorted({o["vault"] for o in reads})
         crit = sorted(o["name"] for o in reads if o.get("crit"))
@@ -668,6 +680,17 @@ def _kv_evidence(c: _Cand, who: str, names: dict) -> list[tuple[str, dict]]:
                                        + ("" if ok else f" ({purges[0].get('outcome')}: purge protection or permissions "
                                                         "stopped it)"),
                                "technique": "T1490 Inhibit System Recovery", "objects": len(purges)}))
+    # a key vault deleted or purged (Activity Log VAULTS/DELETE, a vault purge, or the data-plane
+    # VaultDelete): impact, one item per vault
+    for ch in kv.get("changes") or ():
+        if ch.get("outcome") != "ok" or ch.get("kind") not in ("vault_delete", "vault_purge"):
+            continue
+        purge = ch["kind"] == "vault_purge"
+        where = ch.get("vault") or ch.get("rg") or ch.get("scope") or "?"
+        out.append(("impact", {**base, "source": "keyvault" if "data plane" in (ch.get("detail") or ()) else "activity",
+                               "ts": ch["ts"], "text": f"{who} {'purged' if purge else 'deleted'} key vault {where}",
+                               "technique": "T1490 Inhibit System Recovery" if purge else "T1485 Data Destruction",
+                               "vault": ch.get("vault") or ""}))
     if "kv_access_grant" in strong:
         for ch in kv.get("changes") or ():
             if ch.get("outcome") != "ok" or ch.get("kind") not in ("access_policy", "role_assignment"):
@@ -681,13 +704,23 @@ def _kv_evidence(c: _Cand, who: str, names: dict) -> list[tuple[str, dict]]:
                                      f"granted to {'itself' if to_self else _kv_short([names.get(e, e) for e in ents if e])}"
                                      + (f" ({perms})" if perms else ""),
                              "technique": KV_STAGE_TECH[st], "vault": ch.get("vault") or ""}))
+    chg_ts = min((ch["ts"] for ch in kv.get("changes") or ()), default=kv["first"])
     for k in sorted(strong & set(KV_SIGNAL_STAGE)):
         st = KV_SIGNAL_STAGE[k]
-        src = "activity" if k in ("kv_rbac_model_change", "kv_network_weakened", "kv_private_endpoint_change",
-                                  "kv_logging_disabled", "kv_recover_ctrl") else "keyvault"
-        ts = min((ch["ts"] for ch in kv.get("changes") or ()), default=kv["first"]) if src == "activity" else kv["first"]
-        out.append((st, {**base, "source": src, "ts": ts, "text": f"{who}: {text[k]}"[:240],
-                         "technique": SIGNAL_TECHNIQUES.get(k, ""), "signal": k}))
+        tech = KV_SIGNAL_TECH.get(k) or SIGNAL_TECHNIQUES.get(k, "")
+        if k in _KV_CHANGE_SIGNALS:
+            # every signal of the kind (one per vault or setting), not only the strongest
+            seen = set()
+            for s in c.a.get("signals") or ():
+                t = s.get("text", "")
+                if s.get("kind") != k or int(s.get("severity", 1) or 1) < KV_SIG_MIN or t in seen:
+                    continue
+                seen.add(t)
+                out.append((st, {**base, "source": "activity", "ts": chg_ts, "text": f"{who}: {t}"[:240],
+                                 "technique": tech, "signal": k}))
+            continue
+        out.append((st, {**base, "source": "keyvault", "ts": kv["first"], "text": f"{who}: {text[k]}"[:240],
+                         "technique": tech, "signal": k}))
     return out
 
 
@@ -940,7 +973,11 @@ def _campaign(ms: list[_Cand], kc: dict, why: Counter, compromised: dict, hostin
                                    top_net or (ms[0].a.get("display") if len(ms) == 1 else None)) if x) or "campaign"
     kvm = [c for c in ms if getattr(c.g, "kv", None)]
     # Key Vault principals: a campaign seen again through the same principal keeps its id
-    kv_keys = {f"kvp:{c.entity}" for c in kvm if c.kind != "probe"}
+    # (only a likely-malicious Key Vault principal: a grantor or a workload that was merely in a
+    # campaign once must not make every later campaign of it a continuation; comp: covers the
+    # identities the campaign compromised)
+    kv_keys = {f"kvp:{c.entity}" for c in kvm
+               if c.kind != "probe" and c.verdict == "likely_malicious" and c.entity not in compromised}
     keys = sorted({f"ip:{ip}|{asn_of[ip]}" for ip in ip_n} | {f"comp:{e}" for e in compromised} | kv_keys
                   | ({f"sess:{ms[0].sid}"} if not ip_n and not compromised and not kv_keys else set()))
     cid = _cid(keys)
@@ -964,7 +1001,8 @@ def _campaign(ms: list[_Cand], kc: dict, why: Counter, compromised: dict, hostin
         "attack": attack[:16], "attack_more": max(0, len(attack) - 16),
         "links": links_l, "links_more": links_more,
         "kill_chain": {**kc, "audits_tied": n_tied},
-        "keyvault": _kv_summary(kvm, kc) if kvm else None,
+        # only for a campaign with Key Vault members: every other campaign keeps its keys as before
+        **({"keyvault": _kv_summary(kvm, kc)} if kvm else {}),
         "_keys": keys, "_sids": [c.sid for c in ms],
     }
 
@@ -980,11 +1018,16 @@ def _kv_summary(kvm: list[_Cand], kc: dict) -> dict:
         for v, x in (kv.get("vaults") or {}).items():
             if v:
                 vaults[v] += x.get("n", 0)
+        ok_chg = [ch for ch in kv.get("changes") or () if ch.get("outcome") == "ok"]
+        for ch in ok_chg:   # vaults known only from the Activity Log (a vault deleted, logging off)
+            if ch.get("vault"):
+                vaults[ch["vault"]] += 0
         secrets += kv.get("secrets_read", 0)
-        crit += sum(1 for o in (kv.get("objects") or {}).values() if o.get("crit") and o.get("ok"))
-        deletes += len(kv.get("deletes") or ())
-        purges += len(kv.get("purges") or ())
-        changes += sum(1 for ch in kv.get("changes") or () if ch.get("outcome") == "ok")
+        crit += sum(1 for o in (kv.get("objects") or {}).values() if o.get("crit") and obj_ok(o, "read"))
+        # objects deleted plus vaults deleted; purge attempts plus vaults purged
+        deletes += len(kv.get("deletes") or ()) + sum(1 for ch in ok_chg if ch.get("kind") == "vault_delete")
+        purges += len(kv.get("purges") or ()) + sum(1 for ch in ok_chg if ch.get("kind") == "vault_purge")
+        changes += len(ok_chg)
     stages = sorted({s["stage"] for s in kc["stages"] if {"keyvault", "activity"} & set(s["sources"])}, key=STAGE_ORDER.get)
     return {"sessions": len(kvm), "events": events, "vaults": [v for v, _ in vaults.most_common(LIST_MAX)],
             "vaults_more": max(0, len(vaults) - LIST_MAX), "secrets_read": secrets, "critical": crit,

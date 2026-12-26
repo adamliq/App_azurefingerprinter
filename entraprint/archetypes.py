@@ -220,7 +220,8 @@ def _cat(key: str) -> str:
 
 def make_label(feats: dict, size: int, kinds: dict, gdf: dict, gn: int) -> tuple[str, list[str]]:
     """(label, the feature keys it names): the main identity kind, then up to LABEL_FEATURES
-    features held by at least half of the members, most distinctive first (df/size x
+    features held by at least half of the members (Key Vault operations and vaults: by all of them),
+    most distinctive first (df/size x
     log(1 + baseline sessions / baseline df)), shown in a fixed category order."""
     size = max(1, size)
     kind = max(kinds.items(), key=lambda kv: (kv[1], kv[0]))[0] if kinds else None
@@ -230,6 +231,10 @@ def make_label(feats: dict, size: int, kinds: dict, gdf: dict, gn: int) -> tuple
     scored = []
     for k, df in feats.items():
         if _cat(k) == "kind" or df / size < 0.5:
+            continue
+        # Key Vault operations and vaults name an archetype only when every member has them, so
+        # the label of an archetype with members without Key Vault is what it was without it
+        if _cat(k) in ("kvop", "kvvault") and df < size:
             continue
         idf = math.log(1 + max(gn, size) / max(1, gdf.get(k, df)))
         scored.append((-(df / size) * idf, k))

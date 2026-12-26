@@ -66,12 +66,14 @@ CLASS_FEATURES = (
     "pw_interrupts",  # PW_INTERRUPT_CODES: interrupted after the password was checked
     "audits_ok",      # AuditLogs changes the session made that succeeded
     "audits_failed",  # AuditLogs changes the session tried that failed (denied, error)
-    "kv_acted",       # Key Vault actions that succeeded: secrets read, crypto, writes, backups, restores,
-                      # recoveries, deletes, purges, Activity Log changes (KV_ACT_CLASSES)
+    "kv_acted",       # Key Vault actions that succeeded: distinct secrets read (a secret read is an
+                      # action: the secret is exposed), keys used for crypto, objects written, backed up
+                      # or deleted, restores, recoveries, successful purges, Activity Log changes
     "kv_refused",     # Key Vault requests refused: 403 denied and firewall refusals
     "kv_destructive", # Key Vault objects deleted or purged (any outcome for a purge), vaults deleted
 )
-# Key Vault operation classes (config.KV_OP_CLASSES) that are an action, not a look
+# Key Vault operation classes (config.KV_OP_CLASSES) counted as actions besides secret reads, which
+# count too (a read secret is exposed: "succeeded and acted"); lists and metadata gets do not
 KV_ACT_CLASSES = ("crypto", "write", "backup", "restore", "delete", "purge", "recover")
 
 # The codes of the "blocked" outcome: an Entra control refused the sign-in (not a wrong password).

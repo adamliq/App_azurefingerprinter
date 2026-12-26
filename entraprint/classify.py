@@ -112,8 +112,8 @@ def _audit_ok(a: dict) -> bool:
     return str(a.get("result") or "success").lower() in ("success", "0")
 
 
-_KV_VERBS = {"crypto": "used for crypto", "write": "written", "backup": "backed up", "restore": "restored",
-             "delete": "deleted", "purge": "purged", "recover": "recovered"}
+_KV_VERBS = {"crypto": "used for crypto", "write": "written", "backup": "backed up", "restore": "restore(s)",
+             "delete": "deleted", "purge": "purged", "recover": "recover request(s)"}
 
 
 def _kv_acts(kv: dict) -> tuple[list[str], int, int, int]:
@@ -126,13 +126,17 @@ def _kv_acts(kv: dict) -> tuple[list[str], int, int, int]:
     if reads:
         acts.append(f"{reads} secret(s) read")
         n += reads
-    ok_objs = [o for o in (kv.get("objects") or {}).values() if o.get("ok")]
+    # successful actions only, from the outcome-aware lists of keyvault.aggregate_kv (a denied
+    # delete or write on an object that was read successfully is no deletion or write)
+    done = {"crypto": len(kv.get("crypto") or ()), "write": len(kv.get("writes") or ()),
+            "backup": len(kv.get("backups") or ()), "restore": int(kv.get("restores", 0) or 0),
+            "delete": len(kv.get("deletes") or ()),
+            "purge": len([p for p in kv.get("purges") or () if p.get("outcome") == "ok"]),
+            "recover": int(kv.get("recovers", 0) or 0)}
     for c in KV_ACT_CLASSES:
-        k = sum(1 for o in ok_objs if (o.get("ops") or {}).get(c))
-        if c == "purge":   # a purge counts whatever its outcome ("successful or denied")
-            k = len([p for p in kv.get("purges") or () if p.get("outcome") == "ok"])
+        k = done.get(c, 0)
         if k:
-            acts.append(f"{k} object(s) {_KV_VERBS[c]}")
+            acts.append(f"{k} {_KV_VERBS[c]}" if c in ("restore", "recover") else f"{k} object(s) {_KV_VERBS[c]}")
             n += k
     chg = [c for c in kv.get("changes") or () if c.get("outcome") == "ok"]
     if chg:
@@ -141,6 +145,8 @@ def _kv_acts(kv: dict) -> tuple[list[str], int, int, int]:
         n += len(chg)
     outs = kv.get("outcomes") or {}
     refused = int(outs.get("denied", 0) or 0) + int(outs.get("firewall", 0) or 0)
+    # destructive: objects deleted, purge attempts whatever their outcome (KV-025 "successful or
+    # denied"), vaults deleted
     destructive = len(kv.get("deletes") or ()) + len(kv.get("purges") or ()) + sum(
         1 for c in chg if c.get("kind") in ("vault_delete", "vault_purge"))
     return acts, n, refused, destructive

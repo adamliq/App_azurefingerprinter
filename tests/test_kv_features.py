@@ -356,3 +356,213 @@ def test_prompt_includes_key_vault_evidence(tenant):
     p2 = build_prompt(plain, "OUTLIER")
     assert "keyvault" not in json.loads(p2.split("SESSION EVIDENCE (JSON):\n", 1)[1].rsplit("\n\nReturn", 1)[0])
     assert "Azure Key Vault activity" not in p2
+
+
+# ------------------------------------------------------------------ review fixes
+
+KV_RID = "/SUBSCRIPTIONS/1/RESOURCEGROUPS/RG/PROVIDERS/MICROSOFT.KEYVAULT/VAULTS/"
+
+
+def _kv_rec(t, op, vault, obj, status=200, oid="oid-1", ip="10.0.0.1", appid="app-1", client=""):
+    return {"time": t, "category": "AuditEvent", "operationName": op, "resourceId": KV_RID + vault.upper(),
+            "resultSignature": "OK" if status == 200 else "Forbidden", "callerIpAddress": ip,
+            "correlationId": f"{op}-{t}-{obj}", "identity": {"claim": {OID: oid, "appid": appid, "idtyp": "app"}},
+            "properties": {"id": f"https://{vault}.vault.azure.net/secrets/{obj}", "httpStatusCode": status,
+                           **({"clientInfo": client} if client else {})}}
+
+
+def _last_kv_hour(recs):
+    return max(r.get("time", "") for r in recs if str(r.get("category")) == "AuditEvent")[:13]
+
+
+def test_writes_by_a_principal_the_baseline_never_saw_are_no_rotation_job(world):
+    """Credential substitution by a new principal (KV-016 / KV-020) must not read as a routine
+    rotation: kv_rotation_job needs Key Vault history and kv_tamper fires for an unknown principal."""
+    state, recs = world
+    t0 = _last_kv_hour(recs)
+    extra = [_kv_rec(f"{t0}:1{i}:00Z", "SecretSet", "kv-finance", f"fin-db-password-{i}",
+                     oid="0badc0de-0000-4000-8000-000000000001", appid="0badc0de-0000-4000-8000-0000000000aa",
+                     ip="203.0.113.9", client="python-requests/2.31") for i in range(3)]
+    _, rep, _ = _run(state, recs + extra)
+    r = next(r for r in rep["results"] if "0badc0de" in r["entity"] and r.get("keyvault"))
+    assert any(s["kind"] == "kv_tamper" and s["severity"] == 3 for s in r["signals"])
+    assert not any(m["id"] == "kv_rotation_job" for m in r.get("patterns") or ())
+    assert any(m["id"] == "kv_secret_tampering" for m in r.get("patterns") or ())
+    assert r["class"]["intent"] != "automation"
+    # without any baseline: no rotation job either (no Key Vault history to call it routine)
+    aggs, cfg = _kv_only_aggs([("SecretSet", 200)] * 3)
+    v = patterns.build_view(aggs[0], cfg, None, [], True, kv_prof=patterns.kv_profile(None, aggs[0].entity))
+    assert v.feats["kv_no_history"] == 1
+    assert not any(m.id == "kv_rotation_job" for m in patterns.Matcher(patterns.LIBRARY).match(v))
+
+
+def test_denied_actions_on_an_object_read_successfully_are_not_actions():
+    aggs, cfg = _kv_only_aggs([])
+    recs = [_kv_rec(f"2026-12-01T10:0{i}:00Z", op, "kv-one", "s1", status)
+            for i, (op, status) in enumerate([("SecretGet", 200), ("SecretDelete", 403), ("SecretSet", 403),
+                                              ("SecretPurge", 403)])]
+    r = Records()
+    r.add(recs)
+    a = r.aggs(cfg)[0]
+    assert a.kv["deletes"] == [] and a.kv["writes"] == []
+    v = classify.view(a, cfg, {"signals": []})
+    assert v["f"]["kv_acted"] == 1 and v["kv_acts"] == ["1 secret(s) read"]
+    assert v["f"]["kv_destructive"] == 1     # the purge attempt, whatever its outcome
+    # a denied read of an object with another successful operation is no read
+    r2 = Records()
+    r2.add([_kv_rec("2026-12-01T10:00:00Z", "SecretGet", "kv-one", "s1", 403),
+            _kv_rec("2026-12-01T10:01:00Z", "SecretSet", "kv-one", "s1", 200)])
+    a2 = r2.aggs(cfg)[0]
+    assert patterns.kv_features(a2)["kv_critical"] == 0
+    from entraprint.keyvault import obj_ok
+    o = next(iter(a2.kv["objects"].values()))
+    assert obj_ok(o, "write") and not obj_ok(o, "read")
+
+
+def _with_vault_delete(recs):
+    """svc-infra-automation deletes the vault kv-payroll through the Activity Log instead of
+    deleting and purging its secrets."""
+    import copy
+    out, tmpl = [], None
+    for r in recs:
+        if str(r.get("category")) == "AuditEvent" and r.get("operationName") in ("SecretDelete", "SecretPurge") \
+                and "KV-PAYROLL" in str(r.get("resourceId", "")).upper():
+            continue
+        if str(r.get("category")) == "Administrative" and "DIAGNOSTICSETTINGS/DELETE" in str(r.get("operationName", "")).upper():
+            tmpl = r
+        out.append(r)
+    assert tmpl is not None
+    for i, rt in enumerate(("Start", "Success")):
+        v = copy.deepcopy(tmpl)
+        rid = v["resourceId"].split("/PROVIDERS/MICROSOFT.INSIGHTS")[0]
+        v.update({"resultType": rt, "resourceId": rid, "operationName": "MICROSOFT.KEYVAULT/VAULTS/DELETE",
+                  "correlationId": "vdel", "time": v["time"][:14] + "59" + v["time"][16:],
+                  "resultSignature": "Started." if i == 0 else "Succeeded.OK"})
+        v["identity"]["authorization"] = {"scope": rid.lower(), "action": "microsoft.keyvault/vaults/delete"}
+        v["properties"] = {**v["properties"], "entity": rid.lower(), "message": "microsoft.keyvault/vaults/delete",
+                           **({"statusCode": "OK"} if i else {})}
+        out.append(v)
+    return out
+
+
+def test_activity_log_vault_delete_reaches_impact(world):
+    state, recs = world
+    _, rep, _ = _run(state, _with_vault_delete(recs))
+    r = next(r for r in rep["results"] if r["display"] == "svc-infra-automation" and r.get("keyvault")
+             and r.get("campaign"))
+    assert any(s["kind"] == "kv_delete_burst" and "Key vault deleted" in s["text"] for s in r["signals"])
+    cp = next(c for c in rep["blocks"]["campaigns"]["campaigns"] if c["id"] == r["campaign"])
+    st = {s["stage"]: s for s in cp["kill_chain"]["stages"]}
+    assert any("deleted key vault kv-payroll" in e["text"] for e in st["impact"]["evidence"])
+    assert "T1485 Data Destruction" in st["impact"]["attack"]
+    # both vaults whose logging went off are in the kill chain, not only the first
+    ev = " ".join(e["text"] for e in st["defense_evasion"]["evidence"])
+    assert "kv-payroll" in ev and "kv-legacy" in ev
+    kv = cp["keyvault"]
+    assert kv["deletes"] >= 1 and {"kv-payroll", "kv-legacy"} <= set(kv["vaults"]) and "impact" in kv["stages"]
+
+
+def test_threat_ips_lose_no_key_vault_ip_when_rows_are_cut(world):
+    state, recs = world
+    import copy
+    st = copy.deepcopy(state)
+    st.cfg = Config(**{**st.cfg.__dict__, "ips_top": 0})
+    _, rep, _ = _run(st, recs)
+    blk = rep["blocks"]["ips"]
+    kv = blk["keyvault"]
+    with_kv = [r for r in blk["rows"] if "keyvault" in r]
+    assert kv["rows_with_kv"] == len(with_kv)
+    assert len(with_kv) + kv["kv_only_total"] == kv["ips"]
+    cut = [e for e in kv["kv_only"] if e["sign_ins"]]
+    assert cut, "some Key Vault IPs had a sign-in row that was not kept"
+    assert kv["kv_only"][0]["malicious_reads"] >= max(e["malicious_reads"] for e in kv["kv_only"])
+
+
+def test_threat_ips_key_vault_tallies_are_bounded(tenant, monkeypatch):
+    from entraprint import ipstats
+    state, aggs, rep, live = tenant
+    monkeypatch.setattr(ipstats, "KV_IPS_MAX", 2)
+    monkeypatch.setattr(ipstats, "KV_CALLERS_MAX", 1)
+    drops = {}
+    rows = ipstats.kv_ip_rows(Context(state.cfg, state, aggs, kv=live.kv), {}, "", drops)
+    assert len(rows) == 2 and drops["ips"] > 0
+    assert all(len(r["callers"]) <= 1 for r in rows.values())
+
+
+def test_key_vault_principal_keys_only_for_likely_malicious_members(world):
+    """A grantor or workload merely in a campaign does not key it (no 'continuing' copy later)."""
+    import copy
+    state, recs = world
+    st = copy.deepcopy(state)
+    live = Records()
+    live.add(recs)
+    aggs = live.aggs(st.cfg, state=st)
+    rep = detect(aggs, st, detail=True)
+    rep = finish(rep, Context(st.cfg, st, aggs, live.signins, live.audits, kv=live.kv, kv_stats=live.kv_stats,
+                              learn=True))
+    lm = {a["entity"] for a in rep["anomalies"] if a["analysis"]["verdict"] == "likely_malicious"}
+    keys = [k for c in st.ext["campaigns"]["campaigns"] for k in c["keys"] if k.startswith("kvp:")]
+    assert all(k[4:] in lm for k in keys), keys
+    ops = next(a["entity"] for a in rep["anomalies"] if a["display"] == "Cloud Operations")
+    assert f"kvp:{ops}" not in keys
+
+
+def _strip_kv(recs):
+    return [r for r in recs if str(r.get("category", "")) not in ("AuditEvent", "Administrative", "Security", "Policy")]
+
+
+def test_sessions_without_key_vault_keep_verdict_class_and_archetype(tenant, world):
+    """Against a run of the same window without any Key Vault record: a session with no Key Vault
+    events keeps its verdict, score, class, archetype and archetype label, and every campaign of
+    the run without Key Vault is still within one campaign (Key Vault only adds links)."""
+    state, aggs, rep, _ = tenant
+    _, recs = world
+    aggs0, rep0, _ = _run(state, _strip_kv(recs))
+    kv_sids = {a.session_id for a in aggs if a.kv}
+    r1 = {r["session_id"]: r for r in rep["results"]}
+    an1 = {a["session_id"]: a for a in rep["anomalies"]}
+    an0 = {a["session_id"]: a for a in rep0["anomalies"]}
+    n = 0
+    for r in rep0["results"]:
+        sid = r["session_id"]
+        if sid in kv_sids or sid not in r1:
+            continue
+        x = r1[sid]
+        for k in ("vector", "nn_score", "own_history_score", "types", "signals", "patterns", "cluster"):
+            assert x.get(k) == r.get(k), (sid, k)
+        assert ((an1.get(sid) or {}).get("analysis") or {}).get("verdict") == \
+            ((an0.get(sid) or {}).get("analysis") or {}).get("verdict"), sid
+        assert x["class"] == r["class"], sid
+        assert x.get("archetype") == r.get("archetype"), sid
+        n += 1
+    assert n > 100
+    camps1 = [{m["session_id"] for m in c["members"]} for c in rep["blocks"]["campaigns"]["campaigns"]]
+    for c in rep0["blocks"]["campaigns"]["campaigns"]:
+        ms = {m["session_id"] for m in c["members"]} - kv_sids
+        assert not ms or any(ms <= m for m in camps1), c["id"]
+        assert "keyvault" not in c
+
+
+def _old_baseline_world(tmp_path_factory):
+    d = tmp_path_factory.mktemp("kvold")
+    base, live = generate(d, seed=7)
+    cfg = Config()
+    b = Records()
+    b.add(_strip_kv(list(iter_records([base]))))
+    return build_baseline(b.aggs(cfg), cfg), list(iter_records([live]))
+
+
+def test_old_baseline_routine_workloads_match_no_key_vault_attack_pattern(tmp_path_factory):
+    state, recs = _old_baseline_world(tmp_path_factory)
+    assert not state.profiles.kv.history
+    _, rep, _ = _run(state, recs)
+    an = {a["session_id"]: a for a in rep["anomalies"]}
+    for who in ("svc-release-pipeline", "svc-secret-rotator", "mi-batch-legacy", "svc-orders-api"):
+        for r in rep["results"]:
+            if r["display"] != who or not r.get("keyvault") or r["session_id"] in an:
+                continue
+            bad = [m["id"] for m in r.get("patterns") or () if m["id"].startswith("kv_") and m["family"] == "attack"]
+            assert not bad, (who, bad)
+    # Jane's harvest is still an attack: her sign-ins accuse her
+    jane = next(r for r in rep["results"] if r["display"] == "Jane Citizen" and r.get("keyvault"))
+    assert an[jane["session_id"]]["analysis"]["verdict"] == "likely_malicious"

@@ -2172,8 +2172,14 @@ versions and values never kept.
 ### How the features use Key Vault
 
 Release 0.7.0 also brings Key Vault into the features that read the sessions. The rule for all of
-them: a session without Key Vault events gives exactly what it gave before (tested in
-`tests/test_kv_features.py`, `test_sessions_without_key_vault_match_as_before`).
+them: a session without Key Vault events keeps its vector, scores, signals, pattern matches,
+class, archetype and archetype label (tested in `tests/test_kv_features.py`:
+`test_sessions_without_key_vault_match_as_before`, and
+`test_sessions_without_key_vault_keep_verdict_class_and_archetype`, which compares with the same
+window run without any Key Vault record). What can change for such a session is its campaign:
+Key Vault evidence only adds links, so a campaign of the run without Key Vault is still within one
+campaign, possibly larger, with a new id when it gained Key Vault members. A campaign without
+Key Vault members has no `keyvault` key at all.
 
 * **Known patterns** (`patterns.py`). `KV_FEATURES` (`kv_events`, `kv_secrets_read`, `kv_read_burst`,
   `kv_list_then_read`, `kv_deletes`, `kv_purges`, `kv_grants`, `kv_logging_changes`, `kv_history`
@@ -2185,28 +2191,51 @@ them: a session without Key Vault events gives exactly what it gave before (test
   growth, signing-key abuse, secret tampering, backup exfiltration, a targeted secret and weakened
   protection. The last three are capped at medium. The benign ones are: a workload reading its own
   secrets, a rotation job, a deployment pipeline's burst, and infrastructure as code re-applying a
-  vault. Each cites ATT&CK and the KV catalogue (`KV-001`...). A burst counts as a pipeline only for
-  an identity with Key Vault history, no new vault and no bulk read. The benign user patterns
+  vault. Each cites ATT&CK and the KV catalogue (`KV-001`...). Every benign Key Vault pattern needs
+  Key Vault history (`kv_history` >= 3 baseline sessions): with none, a write is not explained as a
+  rotation job, a burst not as a pipeline, a vault change not as infrastructure as code (and
+  keyvault.py's `kv_tamper` fires for writes by a principal the baseline never saw). In the other
+  direction, `kv_no_history` (1 when the baseline holds no Key Vault history at all: an old baseline,
+  or none) is an `against` of weight 3 on secret harvesting, whose breadth signals cannot be
+  compared with the identity's routine then: a pipeline reading its vault every run is not called a
+  harvest, and a real harvest still matches through its sign-in signals (replayed session, hosting
+  network, new network). The benign user patterns
   (`interactive_user`, `office_egress`, `traveller`, `new_device_or_tool`) get an `against` on
   `kv_strong_signals`, so a user who also harvested a vault is not explained away as a commuter.
   The library version hash covers the new patterns.
 * **Campaigns and the kill chain** (`campaigns.py`). Key Vault evidence has source `keyvault`
-  (data plane) or `activity` (Activity Log). Reads and lists go to credential access (T1555.006),
-  with the vaults, the distinct objects and the critical hits. Decrypt and unwrap go to credential
-  access. Signing goes to defense evasion (T1553.002, a signature the vault vouches for, not a
-  credential). Grants go to privilege escalation (a self-grant) or persistence. Logging turned off
-  goes to defense evasion (T1562.008), and so does a weakened network. Deletes go to impact
-  (T1485) and purges to impact (T1490, they remove the recovery). The links are the principal's
-  object id plus the vault plus time (`kv_vault`). The IP is a weak link, as everywhere. A grant
+  (data plane) or `activity` (Activity Log). Successful secret reads go to credential access
+  (T1555.006), with the vaults, the distinct objects and the critical hits, when a read signal says
+  they are not the identity's routine or the identity was compromised from a campaign IP; lists are
+  context in that evidence ("right after listing the vault"), not evidence of their own. Reads
+  across several vaults (`kv_cross_vault`) are credential access with T1555.006 too (analyst.py
+  names T1580 for the signal alone). Decrypt and unwrap go to credential access. Signing goes to
+  defense evasion (T1553.002, a signature the vault vouches for, not a credential). Grants go to
+  privilege escalation (a self-grant) or persistence. Logging turned off goes to defense evasion
+  (T1562.008), and so does a weakened network, one evidence item per vault and setting. Object
+  deletes and a key vault deleted (Activity Log `VAULTS/DELETE` or data-plane `VaultDelete`) go to
+  impact (T1485), purges (objects or a deleted vault) to impact (T1490, they remove the recovery).
+  Tampering (`kv_tamper`: a secret, key or certificate written by an unusual identity) goes to
+  impact with T1565.001 Stored Data Manipulation, an Impact technique: the applications that read
+  the substituted value next are what it acts on (the pattern also cites T1098.001 for the
+  credential-substitution reading). The links are the principal's object id plus the vault plus
+  time (`kv_vault`). The IP is a weak link, as everywhere. A grant
   links the granter's session to the grantee's first use (`kv_grant`). That pair is a campaign
   even with no shared IP, because a grant then its use is the scenario. A Key Vault session of an
   identity whose earlier session was compromised (a token replayed later, from elsewhere, with no
   sign-in) joins that campaign within the kill-chain window (`kv_identity`). A campaign with Key
-  Vault members gets a `keyvault` summary (sessions, events, vaults, secrets read, critical,
-  deletes, purges, changes, stages).
-* **Classification** (`classify_rules.py` v3). Key Vault reads, writes, deletes, purges, crypto,
-  backups and changes are actions: a session that made them "succeeded and acted"
-  (`o_kv_acted`). That holds for a Key Vault-only session too, whose why says the token was cached.
+  Vault members gets a `keyvault` summary (sessions, events, vaults including those known only from
+  the Activity Log, secrets read, critical secrets read, deletes counting deleted vaults, purges
+  counting purged vaults, changes, stages). A campaign is keyed (`kvp:<entity>`, for continuing it
+  across runs) by its likely-malicious Key Vault principals only, so a grantor or workload that was
+  merely in one campaign does not make a later, unrelated one its continuation.
+* **Classification** (`classify_rules.py` v3). Successful Key Vault secret reads, writes, deletes,
+  purges, crypto, backups, restores, recoveries and Activity Log changes are actions: a session that
+  made them "succeeded and acted" (`o_kv_acted`). A secret read counts on purpose: the secret is
+  exposed, whoever read it, so routine workloads that poll their secrets are "acted" too; the
+  intent axis (automation) is what separates them from a harvest. Only successful requests count
+  (a denied delete or write is no action, from keyvault.aggregate_kv's outcome-aware lists and each
+  object's `okops`), while `kv_destructive` counts purge attempts whatever their outcome. That holds for a Key Vault-only session too, whose why says the token was cached.
   Lists alone mean succeeded (`o_kv_succeeded`), and only refusals mean blocked (`o_kv_blocked`).
   Grants, logging off, purges and delete bursts are abuse signals. Probing and firewall refusals
   are attempt signals. A service principal or managed identity whose session matches a benign Key
@@ -2214,11 +2243,17 @@ them: a session without Key Vault events gives exactly what it gave before (test
 * **Threat IPs** (`ipstats.py`). Each row whose IP made Key Vault requests gets `keyvault`: requests
   by class, refused, firewall-refused, unauthenticated (401), throttled, distinct secrets read
   (counted, never named), vaults, callers, and `malicious_reads` (successful secret reads from the
-  IP inside likely-malicious sessions of that caller, which get a `flag`). IPs with Key Vault
-  requests and no sign-in are listed in `blocks.ips.keyvault.kv_only` (at most `KV_ONLY_MAX`, the
-  worst first) and never become rows. Key Vault requests do not change a row's verdict.
+  IP inside likely-malicious sessions of that caller, which get a `flag`). Every Key Vault IP without
+  a row in the output is listed in `blocks.ips.keyvault.kv_only` (at most `KV_ONLY_MAX`, malicious
+  reads first), with `sign_ins` false for an IP with no sign-in and true for one whose sign-in row
+  was cut by `ips_top`, so no Key Vault IP disappears. Key Vault requests do not change a row's
+  verdict or which rows are kept. The tallies are bounded (`KV_IPS_MAX` IPs, `KV_CALLERS_MAX`
+  callers and `KV_VAULTS_MAX` vaults per IP) and what is dropped is counted in
+  `blocks.ips.keyvault.dropped`.
 * **Archetypes**: a session with Key Vault events gets up to two `kvop:<class>` and two
-  `kvvault:<name>` readable features, plus `kvop:change`. Other sessions' features are unchanged.
+  `kvvault:<name>` readable features, plus `kvop:change`. Other sessions' features are unchanged,
+  and an archetype's label names a `kvop` or `kvvault` feature only when every member has it, so
+  an archetype with members without Key Vault keeps the label it had.
 * **Search** (`lookup.py`, `lookup.js`): `kv_vaults` and `kv_objects` (`vault/kind/name`, with the
   name an `h:` hash when `kv_hash_names` is on; `entraprint kv hash NAME` prints it). The Key Vault
   caller IPs join `ips`, and the caller object ids join `object_ids`.

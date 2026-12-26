@@ -26,9 +26,13 @@ requests gets ``keyvault`` (``kv_ip_rows``): requests by operation class, refuse
 refusals, unauthenticated (401) and throttled (429) requests, distinct secrets read (a count, never
 names), vaults, callers, the sessions with Key Vault requests from it and their worst verdict, and
 ``malicious_reads``: successful secret reads from the IP inside likely-malicious sessions, with
-``flag`` saying so. IPs that made Key Vault requests but no sign-in (a token replayed elsewhere,
-unauthenticated probing) are listed in the block's ``keyvault.kv_only`` (bounded), not as rows:
-a row is about sign-ins. Key Vault requests never change a row's verdict or what rows are kept.
+``flag`` saying so. IPs that made Key Vault requests but have no row in the output are listed in
+the block's ``keyvault.kv_only`` (bounded, those with malicious reads first): IPs with no sign-in
+(a token replayed elsewhere, unauthenticated probing; ``sign_ins`` false) and IPs whose sign-in row
+was not kept (beyond ``ips_top``; ``sign_ins`` true), so no Key Vault IP disappears. A row is about
+sign-ins: Key Vault requests never change a row's verdict or what rows are kept. The tallies are
+bounded (``KV_IPS_MAX`` IPs, ``KV_CALLERS_MAX`` callers and ``KV_VAULTS_MAX`` vaults per IP), and
+what they drop is counted in ``keyvault.dropped``.
 
 Everything is pure Python, bounded and JSON-ready: every cap has a counter.
 """
@@ -53,7 +57,11 @@ IPSEEN_MAX = 50_000           # IPs remembered by the baseline (oldest last sign
 NETSEEN_MAX = 20_000          # /24 and /48 networks remembered by the baseline
 SPRAY_MIN_TARGETS = 5         # failed-only identities + unknown names that make an IP a spray
 SHARED_MIN_IDENTITIES = 5     # identities succeeding from one IP: an office, VPN or proxy
-KV_ONLY_MAX = 200             # Key Vault-only IPs (no sign-in) listed in the block
+KV_ONLY_MAX = 200             # Key Vault IPs without a row in the output listed in the block
+KV_IPS_MAX = 50_000           # IPs whose Key Vault requests are tallied (more are counted, not kept)
+KV_CALLERS_MAX = 1_000        # callers tallied per IP (more are counted, not kept)
+KV_VAULTS_MAX = 1_000         # vaults tallied per IP (more are counted, not kept)
+KV_SECRETS_MAX = 10_000       # distinct secrets tallied per IP
 
 # The Entra analogue of a WAF block: the tenant refused a sign-in from the IP. Smart lockout
 # (50053), a disabled account (50057), and Conditional Access or security defaults blocking it.
@@ -480,24 +488,28 @@ def build(report: dict, ctx) -> dict:
     kept.sort(key=key)
 
     # ---- Azure Key Vault requests per IP (the rows' IPs, and the IPs with no sign-in)
-    kvi = kv_ip_rows(ctx, anomalies, target)
+    kv_drops: dict[str, int] = {}
+    kvi = kv_ip_rows(ctx, anomalies, target, kv_drops)
     kv_block = None
     if kvi:
-        for r in rows:
+        kept_ips = {r["ip"] for r in kept}
+        for r in kept:
             e = kvi.get(r["ip"])
             if e is not None:
                 r["keyvault"] = e
-        only = sorted((e for ip, e in kvi.items() if ip not in by_ip),
+        # every Key Vault IP without a row in the output: no sign-in, or its row was not kept
+        only = sorted(({**e, "sign_ins": ip in by_ip} for ip, e in kvi.items() if ip not in kept_ips),
                       key=lambda e: (-e["malicious_reads"], -VERDICT_RANK.get(e["worst_verdict"] or "", 0),
                                      -(e["unauth"] + e["denied"] + e["firewall"]), -e["requests"], e["ip"]))
         vals = list(kvi.values())
         kv_block = {
-            "ips": len(kvi), "rows_with_kv": sum(1 for r in rows if "keyvault" in r),
+            "ips": len(kvi), "rows_with_kv": sum(1 for r in kept if "keyvault" in r),
             "kv_only": only[:KV_ONLY_MAX], "kv_only_total": len(only), "kv_only_more": max(0, len(only) - KV_ONLY_MAX),
             "totals": {k: sum(e[k] for e in vals) for k in ("requests", "changes", "ok", "denied", "firewall", "unauth",
                                                             "throttled", "malicious_reads")},
             "ips_with_malicious_reads": sum(1 for e in vals if e["malicious_reads"]),
             "source": "records" if getattr(ctx, "kv", None) else "sessions",
+            "dropped": {k: n for k, n in sorted(kv_drops.items()) if n},
         }
 
     # ---- the time lapses, within the points cap, in row order
@@ -530,9 +542,13 @@ def build(report: dict, ctx) -> dict:
     }
 
 
-def kv_ip_rows(ctx, anomalies: dict, target: str = "") -> dict[str, dict]:
+def kv_ip_rows(ctx, anomalies: dict, target: str = "", drops: dict | None = None) -> dict[str, dict]:
     """ip -> its Key Vault requests (see the module docstring); {} for a run without Key Vault.
-    From the run's records (``ctx.kv``), else from the sessions' aggregates (counts per IP only)."""
+    From the run's records (``ctx.kv``), else from the sessions' aggregates (counts per IP only).
+    ``drops`` (optional) receives what the caps dropped: ips, callers, vaults."""
+    drops = drops if drops is not None else {}
+    for k in ("ips", "callers", "vaults", "secrets"):
+        drops.setdefault(k, 0)
     sess: dict[str, list] = defaultdict(list)
     for a in ctx.aggs:
         kv = getattr(a, "kv", None)
@@ -543,9 +559,12 @@ def kv_ip_rows(ctx, anomalies: dict, target: str = "") -> dict[str, dict]:
                     sess[k].append(a)
     out: dict[str, dict] = {}
 
-    def entry(ip: str) -> dict:
+    def entry(ip: str) -> dict | None:
         e = out.get(ip)
         if e is None:
+            if len(out) >= KV_IPS_MAX:
+                drops["ips"] += 1
+                return None
             e = out[ip] = {"ip": ip, "requests": 0, "changes": 0, "ok": 0, "denied": 0, "firewall": 0, "unauth": 0,
                            "throttled": 0, "ops": Counter(), "secrets": set(), "vaults": Counter(), "callers": Counter(),
                            "names": {}, "first": None, "last": None, "mal": 0}
@@ -567,6 +586,8 @@ def kv_ip_rows(ctx, anomalies: dict, target: str = "") -> dict[str, dict]:
         if not ip or (target and ip != target) or ev.cls == "system":
             continue
         e = entry(ip)
+        if e is None:
+            continue
         e["first"] = ev.ts if e["first"] is None else min(e["first"], ev.ts)
         e["last"] = ev.ts if e["last"] is None else max(e["last"], ev.ts)
         if ev.source == "activity":
@@ -577,22 +598,35 @@ def kv_ip_rows(ctx, anomalies: dict, target: str = "") -> dict[str, dict]:
             if ev.outcome in ("ok", "denied", "firewall", "unauth", "throttled"):
                 e[ev.outcome] += 1
             if ev.outcome == "ok" and ev.cls == "read" and ev.obj_kind == "secrets" and ev.obj:
-                if len(e["secrets"]) < 10_000:
+                if len(e["secrets"]) < KV_SECRETS_MAX:
                     e["secrets"].add((ev.vault, ev.obj))
+                elif (ev.vault, ev.obj) not in e["secrets"]:
+                    drops["secrets"] += 1
                 if ev.entity and any(lo <= ev.ts <= hi for lo, hi in lm.get((ip, ev.entity), ())):
                     e["mal"] += 1
         if ev.vault:
-            e["vaults"][ev.vault] += 1
+            if ev.vault in e["vaults"] or len(e["vaults"]) < KV_VAULTS_MAX:
+                e["vaults"][ev.vault] += 1
+            else:
+                drops["vaults"] += 1
         if ev.entity:
-            e["callers"][ev.entity] += 1
-            e["names"].setdefault(ev.entity, [ev.display or ev.entity, ev.kind])
+            if ev.entity in e["callers"] or len(e["callers"]) < KV_CALLERS_MAX:
+                e["callers"][ev.entity] += 1
+                e["names"].setdefault(ev.entity, [ev.display or ev.entity, ev.kind])
+            else:
+                drops["callers"] += 1
     if not recs:   # a run on session aggregates: requests per IP only
         for ip, lst in sess.items():
             e = entry(ip)
+            if e is None:
+                continue
             for a in lst:
                 e["requests"] += int(a.kv["ips"].get(ip, 0) or 0)
-                e["callers"][a.entity] += 1
-                e["names"].setdefault(a.entity, [a.display or a.entity, a.kind])
+                if a.entity in e["callers"] or len(e["callers"]) < KV_CALLERS_MAX:
+                    e["callers"][a.entity] += 1
+                    e["names"].setdefault(a.entity, [a.display or a.entity, a.kind])
+                else:
+                    drops["callers"] += 1
                 e["first"] = a.kv["first"] if e["first"] is None else min(e["first"], a.kv["first"])
                 e["last"] = a.kv["last"] if e["last"] is None else max(e["last"], a.kv["last"])
     rows = {}

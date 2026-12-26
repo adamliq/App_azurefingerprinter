@@ -394,7 +394,9 @@ spray over residential proxies; Jane's stolen token: Key Vault secret harvesting
 match a benign one. The Key Vault patterns (14, `kv_` ids, citing the KV catalogue) need a session
 with Key Vault requests. The benign ones (a workload reading its own secrets, a rotation job, a
 deployment pipeline's burst, infrastructure as code re-applying a vault) keep routine Key Vault work
-out of the attack families. A session without Key Vault requests matches exactly as before.
+out of the attack families, but only for identities with Key Vault history in the baseline. With
+an old baseline (no Key Vault history: rebuild it), routine bursts are not called a harvest either.
+A session without Key Vault requests matches exactly as before.
 
 ```bash
 entraprint patterns list                         # the library, with ATT&CK and catalogue ids
@@ -867,8 +869,9 @@ rotation, a deployment pipeline's list-and-read burst, code signing with app-id-
 not flagged.
 
 **In the other features.** Key Vault feeds the rest of the engine; DESIGN.md, "How the features
-use Key Vault", has the details. A session without Key Vault events gets the same results as
-before.
+use Key Vault", has the details. A session without Key Vault events keeps its scores, signals,
+patterns, class and archetype; only its campaign can grow, when Key Vault evidence links it to
+more sessions.
 
 * **Known patterns:** 14 `kv_` patterns. The attack ones are secret harvesting, an identity in a
   new vault, a grant then its use, logging disabled then destruction, permission probing,
@@ -876,18 +879,20 @@ before.
   are a workload reading its own secrets, a rotation job, a deployment pipeline's burst and
   infrastructure as code. On the demo tenant, Jane's harvest matches `kv_secret_harvest` and the
   release pipeline matches `kv_pipeline_burst`, which is not an anomaly.
-* **Campaigns:** Key Vault steps join the kill chain. Reads go to credential access (T1555.006),
-  with the vault and the number of objects. Logging turned off goes to defense evasion
-  (T1562.008), and deletes and purges go to impact (T1485, T1490). Grants go to persistence or
+* **Campaigns:** Key Vault steps join the kill chain. Unusual secret reads go to credential access
+  (T1555.006), with the vault and the number of objects. Logging turned off goes to defense evasion
+  (T1562.008), one line per vault, and deletes and purges (of objects or of a whole vault, from the
+  Activity Log too) go to impact (T1485, T1490). Grants go to persistence or
   privilege escalation, and signing goes to defense evasion (T1553.002). A grant and its use form
   one campaign. A later Key Vault-only session of a compromised identity joins that identity's
   campaign.
-* **Classification:** Key Vault reads, writes, deletes and changes after a sign-in (or on a cached
-  token) are "succeeded and acted". Refusals only mean blocked. Automation that matches a benign
+* **Classification:** successful Key Vault secret reads, writes, deletes and changes after a sign-in
+  (or on a cached token) are "succeeded and acted"; a refused delete or write is no action. Refusals only mean blocked. Automation that matches a benign
   Key Vault pattern is "automation".
 * **Threat IPs:** each IP's Key Vault requests (by class, refused, firewall, unauthenticated,
   throttled). Successful secret reads from that IP in likely-malicious sessions are flagged:
-  rotate those secrets. IPs that made Key Vault requests and no sign-in are listed apart.
+  rotate those secrets. Key Vault IPs without a row (no sign-in, or a row beyond `ips_top`) are
+  listed apart, malicious reads first.
 * **Search:** the vault and object names (or their `h:` hashes; `entraprint kv hash NAME`) find
   the sessions.
 * **Export:** the Report JSON keeps every Key Vault block. The CSV adds `kv_ops`, `kv_vaults`,

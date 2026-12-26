@@ -27,6 +27,7 @@ from typing import Sequence
 
 from .catalogue import PRIVILEGED_ROLES, is_pim_activation, privileged_role
 from .config import HOSTING_ASNS, LEGACY_CLIENTS, SENSITIVE_RESOURCES, Config, is_scripted
+from .keyvault import obj_ok
 
 FAMILIES = ("attack", "abuse", "benign")
 FAMILY_ORDER = {f: i for i, f in enumerate(FAMILIES)}
@@ -73,13 +74,15 @@ PATTERN_FEATURES: tuple[str, ...] = (
 )
 # Azure Key Vault features (``kv_features``: 0 for a session without Key Vault events, so a pattern
 # that needs one never applies to it). Counts are over the session's data-plane requests and its
-# Activity Log changes; ``kv_history`` is the identity's Key Vault sessions in the baseline.
+# Activity Log changes; ``kv_history`` is the identity's Key Vault sessions in the baseline and
+# ``kv_no_history`` is 1 when the baseline holds no Key Vault history at all (an old baseline, or
+# none): breadth and novelty cannot be compared, so attack patterns that rest on them hold back.
 KV_FEATURES: tuple[str, ...] = (
     "kv_events", "kv_ok", "kv_vaults", "kv_objects", "kv_secrets_read", "kv_read_burst", "kv_lists",
     "kv_list_then_read", "kv_vault_burst", "kv_critical", "kv_crypto", "kv_sign", "kv_writes", "kv_deletes",
     "kv_delete_burst", "kv_purges", "kv_backups", "kv_restores", "kv_denied", "kv_firewall", "kv_throttled",
     "kv_changes", "kv_grants", "kv_logging_changes", "kv_config_changes", "kv_granted_before", "kv_history",
-    "kv_strong_signals",
+    "kv_strong_signals", "kv_no_history",
 )
 PATTERN_FEATURES = PATTERN_FEATURES + KV_FEATURES
 FSET = frozenset(PATTERN_FEATURES)
@@ -536,7 +539,11 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _s("hosting_network", 1, text="sign-ins from a hosting network"),
                  _s("novel_network", 1, text="sign-ins from a network new for this identity"),
                  _s("impossible_travel", 1, text="impossible travel")),
-        against=(_f("kv_history", ">=", 5, 1, "this identity reads Key Vault routinely ({v:.0f} sessions)"),),
+        against=(_f("kv_history", ">=", 5, 1, "this identity reads Key Vault routinely ({v:.0f} sessions)"),
+                 # an old baseline cannot say whether this breadth is the identity's routine (a
+                 # pipeline reads its whole vault every run): only sign-in evidence accuses then
+                 _f("kv_no_history", ">=", 1, 3, "the baseline has no Key Vault history to compare this breadth with "
+                                                 "(rebuild it)")),
         mitre=("T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores", VALID),
         catalogue=("KV-001", "KV-003", "KV-004", "KV-007"),
         note="Stolen credentials or a stolen token used to list a vault and read its secrets in a burst: "
@@ -780,13 +787,15 @@ LIBRARY: tuple[PatternDef, ...] = (
     PatternDef(
         "kv_rotation_job", "Secret rotation job", "benign", ("sp", "mi", "user"),
         require=(_f("kv_writes", ">=", 1, 1, "{v:.0f} secret(s) written"),
-                 _no("kv_tamper", 2, "a vault this identity always writes to")),
-        support=(_f("kv_history", ">=", 3, 1, "{v:.0f} Key Vault sessions in the baseline"),
-                 _f("kv_lists", ">=", 1, text="a list first"),
+                 _f("kv_history", ">=", 3, 1, "{v:.0f} Key Vault sessions in the baseline"),
+                 _no("kv_tamper", 2, "no write new for this identity")),
+        support=(_f("kv_lists", ">=", 1, text="a list first"),
                  _f("strong_signals", "<=", 0, 1, "no key signal of severity 2 or more"),
                  _f("kv_deletes", "<=", 0, text="nothing deleted")),
         against=(_s("kv_purge", 3, text="a purge"), _s("kv_delete_burst", 2, text="deletes"),
-                 _s("kv_bulk_read", 2, text="a bulk read")),
+                 _s("kv_bulk_read", 2, text="a bulk read"),
+                 _s("kv_new_vault", 3, text="a vault new for this identity"),
+                 _s("new_identity", 3, text="an identity the baseline never saw")),
         catalogue=("KV-016", "KV-020"),
         note="A scheduled rotation lists a vault and sets new versions of the same secrets every run."),
     PatternDef(
@@ -808,10 +817,12 @@ LIBRARY: tuple[PatternDef, ...] = (
     PatternDef(
         "kv_iac_reapply", "Infrastructure as code re-applying vault settings", "benign", ("user", "sp", "mi"),
         require=(_f("kv_changes", ">=", 1, 1, "{v:.0f} Activity Log change(s) to vaults"),
+                 _f("kv_history", ">=", 3, 1, "{v:.0f} Key Vault sessions in the baseline"),
                  _f("strong_signals", "<=", 0, 2, "no key signal of severity 2 or more")),
         support=(_f("history", ">=", 3, text="known identity ({v:.0f} baseline sessions)"),
                  _no("kv_access_grant", 1, "no grant beyond what the vault already had")),
-        against=(_s("kv_logging_disabled", 3, text="logging turned off"), _s("kv_network_weakened", 3, text="the network opened"),
+        against=(_s("new_identity", 3, text="an identity the baseline never saw"),
+                 _s("kv_logging_disabled", 3, text="logging turned off"), _s("kv_network_weakened", 3, text="the network opened"),
                  _s("kv_rbac_model_change", 3, text="the access model changed"),
                  _s("kv_access_grant", 2, 2, text="a new grant")),
         catalogue=("KV-010", "KV-011"),
@@ -915,11 +926,18 @@ _KV_GRANT_KINDS = ("access_policy", "role_assignment")
 _KV_CONFIG_KINDS = ("vault_write", "private_endpoint", "vault_delete", "vault_purge", "vault_other", "role_removal")
 
 
+KV_NO_HISTORY = {"sessions": 0, "no_history": True}
+
+
 def kv_profile(state, entity: str) -> dict | None:
-    """The identity's Key Vault profile in the baseline (keyvault.KvStore), or None."""
+    """The identity's Key Vault profile in the baseline (keyvault.KvStore), or None when the
+    baseline has Key Vault history but not for this identity. With no baseline, or a baseline
+    without Key Vault history, ``KV_NO_HISTORY`` (sessions 0, no_history True)."""
     profiles = getattr(state, "profiles", None) if state is not None else None
     store = getattr(profiles, "kv", None) if profiles is not None else None
-    return store.identities.get(entity) if store is not None else None
+    if store is None or not getattr(store, "history", False):
+        return KV_NO_HISTORY
+    return store.identities.get(entity)
 
 
 def kv_features(agg, kv_prof: dict | None = None, signals: Sequence[dict] = ()) -> dict[str, float]:
@@ -936,7 +954,7 @@ def kv_features(agg, kv_prof: dict | None = None, signals: Sequence[dict] = ()) 
         "kv_objects": len(kv.get("objects") or ()), "kv_secrets_read": kv.get("secrets_read", 0),
         "kv_read_burst": kv.get("read_burst", 0), "kv_lists": kv.get("lists", 0),
         "kv_list_then_read": kv.get("list_then_read", 0), "kv_vault_burst": kv.get("vault_burst", 0),
-        "kv_critical": sum(1 for o in (kv.get("objects") or {}).values() if o.get("crit") and o.get("ok")),
+        "kv_critical": sum(1 for o in (kv.get("objects") or {}).values() if o.get("crit") and obj_ok(o, "read")),
         "kv_crypto": sum(sum(x.values()) for x in crypto.values()),
         "kv_sign": sum(x.get("sign", 0) for x in crypto.values()),
         "kv_writes": len(kv.get("writes") or ()), "kv_deletes": len(kv.get("deletes") or ()),
@@ -952,6 +970,7 @@ def kv_features(agg, kv_prof: dict | None = None, signals: Sequence[dict] = ()) 
         "kv_history": int((kv_prof or {}).get("sessions", 0) or 0),
         "kv_strong_signals": sum(1 for x in signals if str(x.get("kind", "")).startswith("kv_")
                                  and int(x.get("severity", 1) or 1) >= 2),
+        "kv_no_history": 1 if (kv_prof or {}).get("no_history") else 0,
     }
 
 
