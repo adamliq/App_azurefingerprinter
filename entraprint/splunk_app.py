@@ -2,14 +2,15 @@
 
     entraprint splunk-app --out dist        ->  dist/entraprint/  and  dist/entraprint-<version>.spl
 
-The app holds the 120 catalogue searches, and the Azure Key Vault searches (spl_kv.py), as scheduled
-alerts. They are shipped disabled:
+The app holds the 120 catalogue searches, the Azure Key Vault searches (spl_kv.py) and the Azure
+Storage searches (spl_st.py), as scheduled alerts. They are shipped disabled:
 enable the ones you want in Settings → Searches, reports, and alerts. Each alert runs
 hourly, triggers when the search returns rows, and records each firing in
 Activity → Triggered Alerts. The searches read their data through the
-`entraprint_base` macro (index and sourcetype) and the Key Vault ones through `entraprint_kv`, so
-pointing the app at your data is one or two edits, not one per search. The engine reads
-`entraprint_data`, which is both. There is also an overview dashboard of the detections and what
+`entraprint_base` macro (index and sourcetype), the Key Vault ones through `entraprint_kv` and the
+Storage ones through `entraprint_storage`, so pointing the app at your data is a few edits, not one per
+search. The engine reads `entraprint_data`, which is all three (or, built with st_data=False, the first
+two without the Storage resource logs). There is also an overview dashboard of the detections and what
 they have fired.
 
 The app also runs entraprint's own anomaly detection, the PLoB engine, in Splunk: two
@@ -29,12 +30,15 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from .config import Config
-from .spl import Detection, build, coverage, kv_base, title
+from .spl import Detection, build, coverage, kv_base, st_base, title
 
 APP = "entraprint"
 MACRO = "entraprint_base"
 KV_MACRO = "entraprint_kv"      # Key Vault AuditEvent + Key Vault relevant Activity Log records
-DATA_MACRO = "entraprint_data"  # what the engine reads: (`entraprint_base`) OR (`entraprint_kv`)
+ST_MACRO = "entraprint_storage"  # Storage resource logs + Storage relevant Activity Log and context records
+DATA_MACRO = "entraprint_data"  # what the engine reads: (`entraprint_base`) OR (`entraprint_kv`) OR (`entraprint_storage`)
+# what entraprint_data leaves out of `entraprint_base` when Storage is off (st_data=False): the resource logs
+ST_DATA_OFF = "NOT (StorageRead OR StorageWrite OR StorageDelete)"
 ENGINE = f"{APP} engine"   # the engine's searches; "entraprint - <id>" names the catalogue's
 BASELINE = "default"
 # Splunk alert severities: 1 debug, 2 info, 3 low, 4 medium, 5 high, 6 critical
@@ -110,7 +114,7 @@ def engine_searches() -> str:
 # neighbour -> OUTLIER / CLUSTER -> analyst. Both ship disabled. Run the baseline once (or
 # enable it) before enabling the alert.
 [{ENGINE} - Baseline]
-description = Builds the entraprint baseline "{BASELINE}" from the last 30 days of Entra ID sign-in and audit records and Azure Key Vault records (the {DATA_MACRO} macro): identity sessions, their behavioural fingerprints and embeddings, and an outlier threshold tuned from the baseline itself. Saved on the search head in $SPLUNK_HOME/var/lib/entraprint/{BASELINE}/ for the Anomaly detection alert. Nightly.
+description = Builds the entraprint baseline "{BASELINE}" from the last 30 days of Entra ID sign-in and audit records, Azure Key Vault records and Azure Storage records (the {DATA_MACRO} macro): identity sessions, their behavioural fingerprints and embeddings, and an outlier threshold tuned from the baseline itself. Saved on the search head in $SPLUNK_HOME/var/lib/entraprint/{BASELINE}/ for the Anomaly detection alert. Nightly.
 search = `{DATA_MACRO}` | fields _raw | entraprintbaseline baseline={BASELINE}
 disabled = 1
 enableSched = 1
@@ -201,17 +205,17 @@ related = entraprintbaseline
 
 [entraprintcollect-command]
 syntax = entraprintcollect purpose=(baseline|live) (baseline=<string>)?
-shortdesc = Keeps the search's Entra ID and Azure Key Vault records for the entraprint page's next step.
-description = The page's first step (Search Splunk). Parses the Entra ID records and the Azure Key Vault records (AuditEvent, Key Vault relevant Activity Log) in _raw, keeps them on the search head for the user, and returns their records, sessions, identities, Key Vault counts (kv_events, kv_changes, kv_vaults), time span and warnings. The page then builds the baseline (| entraprintstate action=build) or analyses them (| entraprintstate action=detect).
+shortdesc = Keeps the search's Entra ID, Azure Key Vault and Azure Storage records for the entraprint page's next step.
+description = The page's first step (Search Splunk). Parses the Entra ID records, the Azure Key Vault records (AuditEvent, Key Vault relevant Activity Log) and the Azure Storage records (StorageRead, StorageWrite, StorageDelete, Storage relevant Activity Log) in _raw, keeps them on the search head for the user, and returns their records, sessions, identities, Key Vault counts (kv_events, kv_changes, kv_vaults), Storage counts (st_requests, st_changes, st_dropped; its json summary also st_accounts), time span and warnings. The page then builds the baseline (| entraprintstate action=build) or analyses them (| entraprintstate action=detect).
 usage = public
 example1 = `entraprint_data` earliest=-30d@d latest=@d | fields _raw | entraprintcollect purpose=baseline
 comment1 = Collect 30 days for a baseline; | entraprintstate action=build then builds it.
 related = entraprintstate
 
 [entraprintstate-command]
-syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips|campaigns))? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (cisa=<bool>)? (kv=<bool>)? (mode=(replace|append))? (learn=<bool>)? (threat_ips=<string>)?
+syntax = entraprintstate (baseline=<string>)? (action=(list|info|sessions|session|tune|query|set|dataset|build|detect|patterns|ips|campaigns))? (outlier_threshold=<num>)? (cluster_threshold=<num>)? (cisa=<bool>)? (kv=<bool>)? (st=<bool>)? (mode=(replace|append))? (learn=<bool>)? (threat_ips=<string>)?
 shortdesc = Reads a saved entraprint baseline: statistics, sessions, tuning, query by example, thresholds.
-description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=, cisa=<bool>: CISA ARTEX indicator matching, on by default; kv=<bool>: read Azure Key Vault records, on by default) changes the baseline's thresholds, CISA matching or Key Vault reading and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>, threat_ips=<list> for this run only) work on what entraprintcollect kept; action=ips lists its IPs. action=patterns lists the known-pattern library the baseline uses. action=campaigns lists the campaigns the baseline remembers (saved by action=detect learn=t).
+description = A generating command for the entraprint page. action=set (outlier_threshold=, cluster_threshold=, cisa=<bool>: CISA ARTEX indicator matching, on by default; kv=<bool>: read Azure Key Vault records, on by default; st=<bool>: read Azure Storage records, on by default) changes the baseline's thresholds, CISA matching, Key Vault or Storage reading and needs the admin_all_objects capability. action=build (mode=replace|append) and action=detect (learn=<bool>, threat_ips=<list> for this run only) work on what entraprintcollect kept; action=ips lists its IPs. action=patterns lists the known-pattern library the baseline uses. action=campaigns lists the campaigns the baseline remembers (saved by action=detect learn=t).
 usage = public
 example1 = | entraprintstate action=info
 comment1 = Statistics of the baseline "default", as JSON.
@@ -301,7 +305,7 @@ check_for_updates = false
 [launcher]
 author = entraprint
 version = {ver}
-description = Microsoft Entra ID and Azure Key Vault detections from entraprint: the 120 scenarios of the Entra ID detection catalogue and the Key Vault behaviours as scheduled alerts over Event Hub sign-in, audit, Key Vault and Activity Log records.
+description = Microsoft Entra ID, Azure Key Vault and Azure Storage detections from entraprint: the 120 scenarios of the Entra ID detection catalogue and the Key Vault and Storage behaviours as scheduled alerts over Event Hub sign-in, audit, Key Vault, Storage and Activity Log records.
 
 [ui]
 is_visible = true
@@ -309,7 +313,10 @@ label = entraprint
 """
 
 
-def macros_conf(index: str, sourcetype: str, kv_index: str | None = None, kv_sourcetype: str | None = None) -> str:
+def macros_conf(index: str, sourcetype: str, kv_index: str | None = None, kv_sourcetype: str | None = None,
+                st_index: str | None = None, st_sourcetype: str | None = None, st_data: bool = True) -> str:
+    data = (f"(`{MACRO}`) OR (`{KV_MACRO}`) OR (`{ST_MACRO}`)" if st_data
+            else f"(`{MACRO}` {ST_DATA_OFF}) OR (`{KV_MACRO}`)")
     return f"""# The data every entraprint search reads. Entra ID diagnostic records from Event Hub,
 # one record per event, as the Splunk Add-on for Microsoft Cloud Services indexes them.
 [{MACRO}]
@@ -330,10 +337,24 @@ definition = {kv_base(kv_index or index, kv_sourcetype or sourcetype)}
 description = Azure Key Vault AuditEvent and Key Vault relevant Activity Log records (Event Hub) for the entraprint searches
 iseval = 0
 
+# Azure Storage: the resource logs StorageRead, StorageWrite and StorageDelete (each service's diagnostic
+# setting: blob, file, queue, table), the Storage relevant Azure Activity Log records (Administrative:
+# Microsoft.Storage operations such as listKeys and account, service and container writes; diagnostic
+# settings, role assignments and locks on storage accounts) and their context (Security: Defender for
+# Storage alerts; ServiceHealth, ResourceHealth, Policy; Defender malware scanning results), selected by
+# raw terms. Storage logs are 10 to 1000 times the sign-in volume: send them to an index of their own and
+# point this macro there (entraprint splunk-app --st-index). To stop reading Storage, run
+# | entraprintstate action=set st=f (the engine then skips Storage records unparsed) and set
+# {DATA_MACRO} to (`{MACRO}` {ST_DATA_OFF}) OR (`{KV_MACRO}`) (entraprint splunk-app --no-st-data).
+[{ST_MACRO}]
+definition = {st_base(st_index or index, st_sourcetype or sourcetype)}
+description = Azure Storage resource logs and Storage relevant Activity Log records (Event Hub) for the entraprint searches
+iseval = 0
+
 # What the engine (entraprintbaseline, entraprintdetect, entraprintcollect, the page) reads.
 [{DATA_MACRO}]
-definition = (`{MACRO}`) OR (`{KV_MACRO}`)
-description = Entra ID and Azure Key Vault records for entraprint's anomaly detection
+definition = {data}
+description = Entra ID, Azure Key Vault and Azure Storage records for entraprint's anomaly detection
 iseval = 0
 """
 
@@ -459,9 +480,10 @@ def dashboard(dets: list[Detection]) -> str:
     fired = f"index=_audit action=alert_fired ss_app={app}"
     engine = f"`{DATA_MACRO}` | fields _raw | entraprintdetect baseline={BASELINE}"
     n_kv = sum(1 for d in dets if d.id.startswith("KV-"))
+    n_st = sum(1 for d in dets if d.id.startswith("ST-"))
     return f"""<form version="1.1" theme="light">
   <label>entraprint overview</label>
-  <description>The Entra ID detection catalogue and the Azure Key Vault detections ({n_kv}) as scheduled alerts. Alerts ship disabled: enable them under Detections. Data: the {MACRO} and {KV_MACRO} macros.</description>
+  <description>The Entra ID detection catalogue, the Azure Key Vault detections ({n_kv}) and the Azure Storage detections ({n_st}) as scheduled alerts. Alerts ship disabled: enable them under Detections. Data: the {MACRO}, {KV_MACRO} and {ST_MACRO} macros.</description>
   <fieldset submitButton="false">
     <input type="time" token="t">
       <label>Fired in</label>
@@ -509,6 +531,13 @@ def dashboard(dets: list[Detection]) -> str:
         <title>Key Vault records in the last hour</title>
         <search><query>`{KV_MACRO}` earliest=-1h latest=now | stats count</query></search>
         <option name="underLabel">from the {KV_MACRO} macro (0: Key Vault diagnostic settings or the macro)</option>
+      </single>
+    </panel>
+    <panel>
+      <single>
+        <title>Storage records in the last hour</title>
+        <search><query>`{ST_MACRO}` earliest=-1h latest=now | stats count</query></search>
+        <option name="underLabel">from the {ST_MACRO} macro (0: Storage diagnostic settings or the macro)</option>
       </single>
     </panel>
   </row>
@@ -570,8 +599,8 @@ export = system
 
 README = """# entraprint for Splunk
 
-The 120 scenarios of the Microsoft Entra ID detection catalogue and the Azure Key Vault
-behaviours (KV-0NN) as scheduled Splunk alerts, and entraprint's own behavioural anomaly
+The 120 scenarios of the Microsoft Entra ID detection catalogue, the Azure Key Vault
+behaviours (KV-0NN) and the Azure Storage behaviours (ST-0NN) as scheduled Splunk alerts, and entraprint's own behavioural anomaly
 detection, generated by entraprint (`entraprint splunk-app`).
 
 1. Install the app (Apps > Manage Apps > Install app from file).
@@ -579,7 +608,8 @@ detection, generated by entraprint (`entraprint splunk-app`).
    search > Search macros). By default it is index=azure sourcetype="mscs:azure:eventhub":
    one diagnostic record per event, as the Splunk Add-on for Microsoft Cloud Services
    indexes them, with JSON fields extracted at search time. If your Key Vault logs are in
-   another index or sourcetype, point `entraprint_kv` there too (see Azure Key Vault below).
+   another index or sourcetype, point `entraprint_kv` there too (see Azure Key Vault below),
+   and `entraprint_storage` at your Storage logs (see Azure Storage below).
 3. Enable the alerts you want (entraprint > Detections > All detections). Each one runs
    hourly and triggers when it returns rows; fired alerts appear under Activity > Triggered
    Alerts and on the entraprint overview dashboard. Add your own alert actions (email, SOAR,
@@ -712,6 +742,27 @@ action=set kv=f: the engine then skips Key Vault records unparsed. With Key Vaul
 own, also set `entraprint_data` to `entraprint_base`. Search Splunk and the engine's progress report
 the Key Vault requests and Activity Log changes kept (kv_events, kv_changes, kv_dropped).
 
+Azure Storage: the Storage searches (ST-001 ... ST-040, those SPL can express; ST-029 and ST-039
+are the engine's alone, ST-036 to ST-038 are not covered) and the engine read the Storage resource logs (StorageRead,
+StorageWrite, StorageDelete) and the Storage relevant Activity Log records (Administrative:
+listKeys, regenerateKey, account, service, container and policy writes, role assignments, locks and
+diagnostic settings on storage accounts) with their context (Defender for Storage alerts and malware
+scanning results, health and policy events; never a verdict). Send them to Event Hub with a
+diagnostic setting on each storage account's service (blob, file, queue, table: categories
+StorageRead, StorageWrite, StorageDelete) and the subscription's Activity Log setting (above), and
+read the Event Hub with the add-on's MSCS input (Azure Event Hub input, sourcetype
+mscs:azure:eventhub). Storage logs are 10 to 1000 times the sign-in volume: give them an Event Hub
+and an input of their own with their own index, and point `entraprint_storage` there (entraprint
+splunk-app --st-index / --st-sourcetype); the macro selects the records with raw terms. Requests
+are judged per credential: the requester for OAuth, the signing key's hash for account keys and SAS,
+the account for anonymous requests (without identity.tokenHash, as in Microsoft's samples, the searches
+name a key by its slot and a SAS by its client family, where the engine names them by a hash); Microsoft internal callers (object replication, Defender's
+scanner, Backup ...) are counted, never judged. To stop reading Storage, run | entraprintstate
+action=set st=f (the engine then skips Storage records unparsed) and set `entraprint_data` to
+(`entraprint_base` NOT (StorageRead OR StorageWrite OR StorageDelete)) OR (`entraprint_kv`)
+(entraprint splunk-app --no-st-data). Search Splunk and the engine's progress report the Storage
+requests and changes kept (st_requests, st_changes, st_dropped).
+
 By hand:
     `entraprint_data` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
     `entraprint_data` earliest=-24h | fields _raw | entraprintdetect
@@ -735,16 +786,20 @@ repository's splunk/app/README.md has the values).
 
 def write_app(out_dir, cfg: Config | None = None, index: str = "azure",
               sourcetype: str = "mscs:azure:eventhub", ver: str | None = None, kv_index: str | None = None,
-              kv_sourcetype: str | None = None) -> tuple[Path, Path]:
+              kv_sourcetype: str | None = None, st_index: str | None = None, st_sourcetype: str | None = None,
+              st_data: bool = True) -> tuple[Path, Path]:
     """Write <out>/entraprint/ and <out>/entraprint-<version>.spl; return both paths. ``kv_index`` /
     ``kv_sourcetype``: where Key Vault records are, when not with the Entra ID ones (the
-    `entraprint_kv` macro's default)."""
+    `entraprint_kv` macro's default); ``st_index`` / ``st_sourcetype`` the same for Storage records
+    (`entraprint_storage`). ``st_data=False`` writes `entraprint_data` without the Storage resource logs
+    (the Storage searches still read `entraprint_storage`)."""
     cfg = cfg or Config()
     ver = ver or version()
-    dets = build(cfg, index, sourcetype, base=f"`{MACRO}`", kv=f"`{KV_MACRO}`")
+    dets = build(cfg, index, sourcetype, base=f"`{MACRO}`", kv=f"`{KV_MACRO}`", st=f"`{ST_MACRO}`")
     files = {
         "default/app.conf": app_conf(ver),
-        "default/macros.conf": macros_conf(index, sourcetype, kv_index, kv_sourcetype),
+        "default/macros.conf": macros_conf(index, sourcetype, kv_index, kv_sourcetype, st_index, st_sourcetype,
+                                           st_data),
         "default/savedsearches.conf": savedsearches(dets) + engine_searches(),
         "default/commands.conf": commands_conf(),
         "default/searchbnf.conf": SEARCHBNF,

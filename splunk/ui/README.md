@@ -11,9 +11,9 @@ separate steps; the collected records stay on the search head, per Splunk user. 
 call runs, `EngineClient.search(…, {follow: true})` also reads the job's `search.log` each poll
 (`rest.js` `jobLog`) and sends the newest `ENTRAPRINT_PROGRESS` line the engine wrote with each
 progress event; `app.jsx` shows its step, count, rate, time left and finished steps. The default
-base search is the `entraprint_data` macro, `` (`entraprint_base`) OR (`entraprint_kv`) ``: the Entra ID
-records and the Azure Key Vault records (a page that saved the old default, `entraprint_base`, moves to it:
-`migratePrefs`); the progress lines and `entraprintcollect`'s row carry `kv_events` and `kv_changes`:
+base search is the `entraprint_data` macro, `` (`entraprint_base`) OR (`entraprint_kv`) OR (`entraprint_storage`) ``:
+the Entra ID records, the Azure Key Vault records and the Azure Storage records (a page that saved the old default, `entraprint_base`, moves to it:
+`migratePrefs`); the progress lines and `entraprintcollect`'s row carry `kv_events` and `kv_changes` (and `st_requests`, `st_changes`):
 
 | Call | Search |
 |---|---|

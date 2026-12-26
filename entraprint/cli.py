@@ -327,7 +327,7 @@ def cmd_spl(a):
     cfg = _apply_cfg(Config(), a)
     if a.state:  # the thresholds a baseline was built with
         cfg = _apply_cfg(State.load(Path(a.state)).cfg, a)
-    dets = write(a.out, cfg, a.index, a.sourcetype, a.id, a.kv_index, a.kv_sourcetype)
+    dets = write(a.out, cfg, a.index, a.sourcetype, a.id, a.kv_index, a.kv_sourcetype, a.st_index, a.st_sourcetype)
     if not dets:
         print(f"no catalogue id {a.id}")
         return 1
@@ -340,7 +340,8 @@ def cmd_splunk_app(a):
     cfg = _apply_cfg(Config(), a)
     if a.state:
         cfg = _apply_cfg(State.load(Path(a.state)).cfg, a)
-    root, pkg = write_app(a.out, cfg, a.index, a.sourcetype, kv_index=a.kv_index, kv_sourcetype=a.kv_sourcetype)
+    root, pkg = write_app(a.out, cfg, a.index, a.sourcetype, kv_index=a.kv_index, kv_sourcetype=a.kv_sourcetype,
+                          st_index=a.st_index, st_sourcetype=a.st_sourcetype, st_data=a.st_data)
     print(f"wrote {root}/ and {pkg}")
     return 0
 
@@ -622,14 +623,16 @@ def main(argv=None) -> int:
     s.add_argument("--out", help="write the markdown table here")
     s.set_defaults(func=cmd_catalogue)
 
-    s = sub.add_parser("spl", help="generate Splunk searches for the 120 detection-catalogue scenarios and the "
-                                    "Azure Key Vault behaviours (KV-0NN)")
+    s = sub.add_parser("spl", help="generate Splunk searches for the 120 detection-catalogue scenarios, the "
+                                    "Azure Key Vault behaviours (KV-0NN) and the Azure Storage behaviours (ST-0NN)")
     s.add_argument("--out", default="splunk", help="output directory (default splunk)")
     s.add_argument("--index", default="azure")
     s.add_argument("--sourcetype", default="mscs:azure:eventhub")
     s.add_argument("--kv-index", help="index of the Key Vault and Activity Log records (default: --index)")
     s.add_argument("--kv-sourcetype", help="their sourcetype (default: --sourcetype); several separated by commas")
-    s.add_argument("--id", help="only this catalogue id, e.g. COR-012 or KV-004")
+    s.add_argument("--st-index", help="index of the Azure Storage records (default: --index; give them their own)")
+    s.add_argument("--st-sourcetype", help="their sourcetype (default: --sourcetype); several separated by commas")
+    s.add_argument("--id", help="only this catalogue id, e.g. COR-012, KV-004 or ST-013")
     s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
     _cfg_args(s)
     s.set_defaults(func=cmd_spl)
@@ -641,6 +644,13 @@ def main(argv=None) -> int:
     s.add_argument("--kv-index", help="default index of the entraprint_kv macro (Key Vault; default: --index)")
     s.add_argument("--kv-sourcetype", help="default sourcetype of the entraprint_kv macro (default: --sourcetype); "
                                             "several separated by commas")
+    s.add_argument("--st-index", help="default index of the entraprint_storage macro (Azure Storage; default: "
+                                       "--index; give Storage logs an index of their own)")
+    s.add_argument("--st-sourcetype", help="default sourcetype of the entraprint_storage macro (default: "
+                                            "--sourcetype); several separated by commas")
+    s.add_argument("--no-st-data", dest="st_data", action="store_false",
+                   help="write entraprint_data without the Storage resource logs (the engine then reads no Storage "
+                        "requests; the Storage alerts still read entraprint_storage)")
     s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
     _cfg_args(s)
     s.set_defaults(func=cmd_splunk_app)

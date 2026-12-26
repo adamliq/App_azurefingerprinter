@@ -599,16 +599,17 @@ and higher `[kv]`/`[spath]` limits).
 
 **Splunk app.** `entraprint splunk-app` (`splunk_app.py`) packages the same searches as an
 installable app, `splunk/app/entraprint-<version>.spl`. It holds three things:
-* 120 alerts, and one per Azure Key Vault behaviour SPL can express (`spl_kv.py`), disabled by
-  default. Each runs hourly, with the minutes spread over the hour, and triggers on rows, at the
+* 120 alerts, and one per Azure Key Vault (`spl_kv.py`) and Azure Storage (`spl_st.py`) behaviour SPL
+  can express, disabled by default. Each runs hourly, with the minutes spread over the hour, and triggers on rows, at the
   catalogue's severity (Key Vault: up to critical, `alert.severity` 6).
 * An `entraprint_base` macro in place of the index and sourcetype; `entraprint_kv` for the Key
   Vault records (same index by default, raw terms `spl_kv.KV_TERMS`: AuditEvent or Administrative
   with keyvault or roleassignments, the Key Vault context categories Security, Policy and
   ResourceHealth with keyvault, Security also with `KV_*` or a vault URL, ServiceHealth with "Key
   Vault" or keyvault: what the parser keeps, checked by
-  `test_kv_macro_terms_select_what_the_engine_keeps`); `entraprint_data` = both, for the
-  engine.
+  `test_kv_macro_terms_select_what_the_engine_keeps`); `entraprint_storage` for the Storage records
+  (`spl_st.ST_TERMS`, checked by `test_st_macro_terms_select_what_the_engine_keeps`); `entraprint_data`
+  = all three, for the engine.
 * An overview dashboard.
 
 It also runs entraprint's own detection: the two custom search commands of the next part.
@@ -2675,9 +2676,9 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
 ### Seams for later work
 
 The page has no Storage tab yet (the block and the per-session entries are in `--ui-report` and the
-demo data); Splunk searches for the ST catalogue (`spl_st.py`) and the `entraprint_st` macro are not
-written. The features that read the sessions (patterns, classes, campaigns, Threat IPs, archetypes,
-search, export, the prompt) use storage since release 0.8.0: next section.
+demo data). The Splunk searches for the ST catalogue (`spl_st.py`) and the `entraprint_storage` macro
+are in "Storage in Splunk" below. The features that read the sessions (patterns, classes, campaigns,
+Threat IPs, archetypes, search, export, the prompt) use storage since release 0.8.0: next section.
 
 ### How the features use storage
 
@@ -2781,3 +2782,60 @@ has no `ips.storage` block and no `st_*` search caps.
   `st_bytes_out`, `st_signals`, empty for a session without storage.
 * **Prompt** (`analyst.build_prompt`): the storage evidence (`st_evidence`) and the storage
   interpretation points, with the session's known patterns, the storage ones included.
+
+### Storage in Splunk
+
+* **Macro.** `entraprint_storage` = index, sourcetype and `spl_st.ST_TERMS`: one parenthesised group of
+  raw terms, each Activity Log or context category ANDed with its own (the three resource-log
+  categories by name; `Administrative` with `storageaccounts` or `roleassignments`; `Policy` /
+  `ResourceHealth` with `storageaccounts`; `Security` / `SystemAlertId` with Storage names; alert
+  dismiss and resolve; `ServiceHealth` naming Storage; `malwarescanningresult`). Every record
+  `parser.st_category` keeps has the terms (a test over the samples, the schema doc and the demo).
+  `--st-index` / `--st-sourcetype` point it at a separate index (Storage is 10 to 1000 times the
+  sign-in volume). `entraprint_data` adds it; `--no-st-data` writes `entraprint_data` without the
+  resource logs, `entraprintstate action=set st=f` is the engine's off switch (Build keeps it).
+* **Searches** (`spl_st.StBuilder`, `build_st`): one normalisation (`fields()`) shared by all, mirroring
+  `parser.record_to_st` (account from the resource id or `accountName`, auth, outcome `case()` in
+  `st_outcome`'s order, the address without its port, the object key split, the signing key and SAS
+  hashes from `tokenHash`, skoid, the acting resource) and `storage.caller_key`, except where the engine
+  hashes with blake2b (a key without `tokenHash`, a user delegation SAS, a local user, the client
+  family): there the search keeps the readable value. The address is in `parser.st_ip`'s form (IPv6 lower
+  case and compressed as Python writes it, in eval: expand `::`, drop leading zeros, compress the longest zero
+  run) and `net` is `storage.network`'s /24 or /48, so one IPv6 client is one network. The operation class is a `case()` generated from
+  `config.ST_OP_CLASSES` and `storage.op_class`'s prefix rules; `st_internal_agents` become the same
+  rule as `storage.internal`, through `lit()`; private ranges are one regex (no literal address in the
+  app). Activity Log changes carry the Start record's body to the result (as `spl_kv`) and compare with
+  the scope's previous logged value (`streamstats current=f last()`). An ARM PATCH carries only what
+  changes, so a weakening value with no earlier write in the look-back is reported too ("previous value not
+  logged": shared key allowed, public network access enabled, firewall default Allow, TLS 1.0 / 1.1,
+  HTTPS-only off); only the bypass needs an earlier value. Denied then success (ST-033) counts
+  authorization and firewall (`AuthorizationFailure`) refusals per credential, whatever the object, as the
+  engine does. Usual volume (bulk read, deletion, coverage) is the credential's most per slot over 8 days
+  before the last 80 minutes.
+* **Volume.** Storage logs are 10 to 1000 times the sign-in volume, and eventstats, sort and streamstats
+  hold every row on the search head. Every search that reads days of requests reduces them first with
+  `stats` (which Splunk runs on the indexers): `StBuilder.usual` to one row per credential and slot,
+  `StBuilder.compact` to one row per key (credential and address, credential and operation class, account,
+  copy destination ...) for the rows before the last hour (they serve only first-seen times), keeping the
+  last hour one row per event (`md5(_raw)`); coverage (ST-014) to one row per credential and day; a grant
+  then use (ST-028) to one row per principal (its first use); a new country or network (ST-034) to one row per
+  credential, address and client before `iplocation`. What stays held is the last 80 minutes of the
+  operation class and a few rows per key, so the cost is the scan (the `TUNE` comments say how to move the
+  history into a summary index or lookup), not search-head memory; a test checks that stats comes first.
+* **ST-034** (a credential from a new country, network or client family) uses Splunk's `iplocation`; ASNs and
+  Tor exits need a lookup the user adds (TUNE). Ids SPL cannot express are `catalogue.ST_NO_SPL` (the Search
+  column of CATALOGUE.md): ST-029 and ST-039 (the engine's alone), ST-036 to ST-038 (not covered).
+* **Counts.** `splunk_commands.kv_counts` adds `datasets.st_counts` to every progress note and to the
+  baseline and collect rows; entraprintdetect loads the baseline before the first chunk and calls
+  `Records.prime` (the storage fold then keeps the addresses the baseline never saw), reusing that state;
+  `entraprintcollect purpose=live` primes with the baseline's profiles alone (no vectors), so the page's
+  Analyse (`entraprintstate action=detect` on what it saved) gives the alert's and the CLI's storage
+  signals (a test compares them on the demo).
+* **Tests.** `tests/spl_mini.py` is a small SPL interpreter (the commands and eval functions the Storage
+  searches use, Splunk's null and multivalue rules); `test_st_searches_find_the_planted_scenarios_hour_by_hour`
+  runs every Storage search over the demo tenant at each hour of the live day and compares with
+  `splunk/docker/test_app.py`'s `st_expected` (from the engine's own parse), and requires what each search
+  reports to be exactly the planted scenarios (by credential, account or address). Crafted records set off
+  each search the demo does not (ST-003, 004, 005, 011, 019, 021, 022, 025, 026, 028, 030, 031, 034, 035,
+  040), with a negative just under its threshold or for an unchanged setting each. The Docker test checks
+  the oracle and the overview's Storage panel in Splunk.
