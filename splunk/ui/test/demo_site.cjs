@@ -77,7 +77,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForSelector("[data-testid=pattern-library] tbody tr");
   const lib = await page.$$eval("[data-testid=pattern-library] tbody tr", (rs) => rs.map((r) => [...r.querySelectorAll("td")].map((td) => td.textContent.trim())));
   const row = (name) => lib.find((r) => r[0].startsWith(name)) || [];
-  check("patterns tab lists the library with counts", lib.length >= 18 && lib.length <= 50 && Number(row("Password spray")[2]) > 0
+  check("patterns tab lists the library with counts", lib.length >= 18 && lib.length <= 80 && Number(row("Password spray")[2]) > 0
     && Number(row("Spray over residential proxies")[2]) === 12 && Number(row("Device-code phishing")[2]) >= 1 && /T1528/.test(row("Device-code phishing")[6]),
     `${lib.length} patterns; spray ${row("Password spray").slice(2, 6).join("/")}`);
   check("library has attack and benign families", lib.some((r) => r[1] === "attack") && lib.some((r) => r[1] === "benign"));
@@ -1038,11 +1038,13 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const rows = csv.text.trim().split("\r\n");
     check("export CSV (one row per session, key columns)", rows.length === LIVE_N + 1 && rows[0].includes(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
     // the archetype columns (archetypes.py): id, label, emerging 1 / 0 - the planted sprays are emerging N groups
-    // (then the Key Vault columns, kvreport.compact: empty for a session without Key Vault requests)
-    const emergingRows = rows.filter((r) => /,N\d+,"?[^,]*.*,1,,,,$/.test(r));
+    // (then the Key Vault columns, kvreport.compact, and the storage ones, streport.compact: empty for a
+    // session without Key Vault or storage requests)
+    const emergingRows = rows.filter((r) => /,N\d+,"?[^,]*.*,1,,,,,,,,,$/.test(r));
     const kvRows = rows.filter((r) => /,kv-finance,25,[^,]*kv_bulk_read/.test(r));
-    check("export CSV carries the archetype and Key Vault columns", rows[0].endsWith(",archetype,archetype_label,archetype_emerging,kv_ops,kv_vaults,kv_distinct_objects,kv_signals") && emergingRows.length >= 14 && kvRows.length >= 1
-      && rows.slice(1).some((r) => /,A\d\d,.*,0,,,,$/.test(r)), `${emergingRows.length} rows of emerging archetypes, ${kvRows.length} Key Vault harvest rows`);
+    const stRows = rows.filter((r) => /,stdatalake01,\d+,\d+,[^,]*st_bulk_read/.test(r));
+    check("export CSV carries the archetype, Key Vault and storage columns", rows[0].endsWith(",archetype,archetype_label,archetype_emerging,kv_ops,kv_vaults,kv_distinct_objects,kv_signals,st_ops,st_accounts,st_objects,st_bytes_out,st_signals") && emergingRows.length >= 14 && kvRows.length >= 1
+      && stRows.length >= 1 && rows.slice(1).some((r) => /,A\d\d,.*,0,,,,,,,,,$/.test(r)), `${emergingRows.length} rows of emerging archetypes, ${kvRows.length} Key Vault harvest rows, ${stRows.length} storage bulk-read rows`);
     const bl = JSON.parse((await save("Baseline JSON")).text);
     check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === BASE_N && bl.sessions.length === BASE_N, `${bl.sessions.length} sessions`);
     const cf = await save("Config JSON");

@@ -40,15 +40,17 @@ import json
 from collections import Counter
 
 from .classify_rules import (BLOCK_CODES, CA_CODES, CLASS_FEATURES, CONFIDENCES, DISABLED_CODES, INTENTS, KV_ACT_CLASSES,
+                             ST_DESTRUCTIVE_CHANGES,
                              LOCKOUT_CODES, MFA_DENIED_CODES, MFA_PROMPT_CODES, PW_INTERRUPT_CODES, NOVELTY_SIGNALS, OPS, OUTCOMES,
                              PRED_KINDS, RULES, RULES_VERSION, ABUSE_SIGNALS, ATTEMPT_SIGNALS, AXES, COMPROMISE_SIGNALS)
 from .config import ERROR_NAMES
 from .enrich import Context, step
-from .patterns import kv_profile
+from .patterns import ST_NO_HISTORY, kv_profile, st_profile
 
 MAX_CELL_IDS = 200     # session ids listed per matrix cell (the rest are counted)
 FEATURES = frozenset(CLASS_FEATURES)
-KIND_TEXT = {"user": "user", "sp": "service principal", "mi": "managed identity", "probe": "outside network"}
+KIND_TEXT = {"user": "user", "sp": "service principal", "mi": "managed identity", "probe": "outside network",
+             "cred": "storage credential (account key, SAS or local user)", "anon": "anonymous storage caller"}
 
 
 # =========================================================================== the rule table
@@ -152,14 +154,60 @@ def _kv_acts(kv: dict) -> tuple[list[str], int, int, int]:
     return acts, n, refused, destructive
 
 
-def view(agg, cfg, row: dict, profile=None, audit: bool = True, kv_prof: dict | None = None) -> dict:
+def _human(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+def _st_acts(st: dict) -> tuple[list[str], int, int, int]:
+    """(what the session did in Azure Storage, as text; how many such actions succeeded; requests
+    refused; destructive actions) from SessionAgg.st. Successful only: an object read (its data is
+    exposed), written, deleted or copied, a successful Activity Log change. Listings and property reads
+    are looks, not actions."""
+    if not st:
+        return [], 0, 0, 0
+    acts, n = [], 0
+    reads = int(st.get("objects_read", 0) or 0)
+    if reads:
+        acts.append(f"{reads} object(s) read ({_human(st.get('bytes_out', 0) or 0)})")
+        n += reads
+    for k, verb in (("objects_written", "written"), ("objects_deleted", "deleted")):
+        x = int(st.get(k, 0) or 0)
+        if x:
+            acts.append(f"{x} object(s) {verb}")
+            n += x
+    out = sum(v for k, v in (st.get("copies") or {}).items() if str(k).startswith("out:"))
+    if out:
+        acts.append(f"{out} object(s) copied to another account")
+        n += out
+    chg = [c for c in st.get("changes") or () if c.get("outcome") == "ok"]
+    if chg:
+        kinds = sorted({str(c.get("kind", "")).replace("_", " ") for c in chg})
+        acts.append(f"{len(chg)} storage change(s) in the Activity Log ({', '.join(kinds[:3])})")
+        n += len(chg)
+    refused = int(st.get("denied", 0) or 0)
+    # destructive: objects deleted, snapshots / versions deleted, objects rewritten in place, accounts deleted
+    # and recovery switched off (ST-018 ... ST-023)
+    destructive = (int(st.get("objects_deleted", 0) or 0) + int(st.get("snapshot_deletes", 0) or 0)
+                   + int(st.get("overwrite_burst", 0) or 0)
+                   + sum(1 for c in chg if c.get("kind") in ST_DESTRUCTIVE_CHANGES))
+    return acts, n, refused, destructive
+
+
+def view(agg, cfg, row: dict, profile=None, audit: bool = True, kv_prof: dict | None = None,
+         st_prof: dict | None = None) -> dict:
     """What the rules test: the session's features, signals, error codes, pattern matches, verdict,
     types and CISA strength. ``row``: its report entry (signals, patterns, types, analysis, cisa)."""
     from .patterns import features
     signals = row.get("signals") or ()
-    f = features(agg, cfg, profile, signals, kv_prof)
+    f = features(agg, cfg, profile, signals, kv_prof, st_prof)
     kv = getattr(agg, "kv", None) or {}
     kv_acts, kv_n, kv_refused, kv_destructive = _kv_acts(kv)
+    st = getattr(agg, "st", None) or {}
+    st_acts, st_n, st_refused, st_destructive = _st_acts(st)
     errs = _errors(agg)
     ok = [a for a in agg.audits if _audit_ok(a)]
     cnt = lambda codes: sum(errs.get(c, 0) for c in codes)  # noqa: E731
@@ -171,6 +219,7 @@ def view(agg, cfg, row: dict, profile=None, audit: bool = True, kv_prof: dict | 
         "pw_interrupts": cnt(PW_INTERRUPT_CODES),
         "audits_ok": len(ok), "audits_failed": len(agg.audits) - len(ok),
         "kv_acted": kv_n, "kv_refused": kv_refused, "kv_destructive": kv_destructive,
+        "st_acted": st_n, "st_refused": st_refused, "st_destructive": st_destructive,
     })
     sigs: dict[str, int] = {}
     for s in signals:
@@ -181,7 +230,8 @@ def view(agg, cfg, row: dict, profile=None, audit: bool = True, kv_prof: dict | 
             "verdict": an.get("verdict") or "none", "types": list(row.get("types") or ()),
             "cisa": (row.get("cisa") or {}).get("strength") or "", "audits": [a.get("activity", "") for a in ok],
             "audits_failed": [a.get("activity", "") for a in agg.audits if not _audit_ok(a)],
-            "kv_acts": kv_acts, "kv_outcomes": dict(kv.get("outcomes") or {}), "kv_ops": dict(kv.get("ops") or {})}
+            "kv_acts": kv_acts, "kv_outcomes": dict(kv.get("outcomes") or {}), "kv_ops": dict(kv.get("ops") or {}),
+            "st_acts": st_acts, "st_outcomes": dict(st.get("outcomes") or {}), "st_ops": dict(st.get("ops") or {})}
 
 
 def _cmp(x: float, op: str, v: float) -> bool:
@@ -261,7 +311,8 @@ def facts(v: dict) -> dict:
         "scripted": f"{f.get('scripted_share', 0):.0%}", "ropc": _num(f.get("ropc", 0)),
         "audits": _num(len(acts)), "acts": "; ".join(acts[:2]) + (f" (+{len(acts) - 2})" if len(acts) > 2 else "")
         + (f"; {len(denied)} more failed" if denied else "")
-        + (f"; and in Key Vault: {'; '.join(v['kv_acts'][:2])}" if v.get("kv_acts") else ""),
+        + (f"; and in Key Vault: {'; '.join(v['kv_acts'][:2])}" if v.get("kv_acts") else "")
+        + (f"; and in Azure Storage: {'; '.join(v['st_acts'][:2])}" if v.get("st_acts") else ""),
         "denied": _num(len(denied)),
         "denied_acts": "; ".join(denied[:2]) + (f" (+{len(denied) - 2})" if len(denied) > 2 else ""),
         "blocks": _codes(errs, BLOCK_CODES), "prompts": _codes(errs, PW_INTERRUPT_CODES),
@@ -274,6 +325,17 @@ def facts(v: dict) -> dict:
         "kv_looks": ", ".join(f"{c} x{n}" for c, n in (v.get("kv_ops") or {}).items()) or "none",
         "kv_refusals": ", ".join(f"{o} x{n}" for o, n in (v.get("kv_outcomes") or {}).items()
                                  if o in ("denied", "firewall")) or "none",
+        # Azure Storage (SessionAgg.st)
+        "st_ok": _num(f.get("st_ok", 0)), "st_requests": _num(f.get("st_requests", 0)),
+        "st_token": (f"{_num(f.get('successes', 0))} successful sign-in(s)" if f.get("successes")
+                     else f"{_num(f.get('st_ok', 0))} storage request(s) with "
+                          + ("a key, SAS or local user (no Entra sign-in)" if v["kind"] == "cred"
+                             else "no credential (anonymous)" if v["kind"] == "anon"
+                             else "a cached token (no sign-in in the session)")),
+        "st_acts": "; ".join((v.get("st_acts") or [])[:3]) or "none",
+        "st_looks": ", ".join(f"{c} x{n}" for c, n in (v.get("st_ops") or {}).items()) or "none",
+        "st_refusals": ", ".join(f"{o} x{n}" for o, n in (v.get("st_outcomes") or {}).items()
+                                 if o != "ok") or "none",
     }
 
 
@@ -305,8 +367,9 @@ def classify_view(v: dict, rules=RULES) -> dict:
             "conf": {"intent": ci, "outcome": co}, "v": VERSION}
 
 
-def classify_session(agg, cfg, row: dict, profile=None, audit: bool = True, kv_prof: dict | None = None) -> dict:
-    return classify_view(view(agg, cfg, row, profile, audit, kv_prof))
+def classify_session(agg, cfg, row: dict, profile=None, audit: bool = True, kv_prof: dict | None = None,
+                     st_prof: dict | None = None) -> dict:
+    return classify_view(view(agg, cfg, row, profile, audit, kv_prof, st_prof))
 
 
 # =========================================================================== the report step
@@ -344,7 +407,8 @@ def classify_report(report: dict, ctx: Context) -> dict:
         # an anomaly carries the analysis, the CISA view and the patterns the analyst saw
         src = {**r, **{k: an[k] for k in ("analysis", "cisa", "patterns", "types") if an is not None and k in an}}
         c = classify_session(agg, ctx.cfg, src, _profile(ctx, agg.entity), audit,
-                             kv_profile(ctx.state, agg.entity) if getattr(agg, "kv", None) else None)
+                             kv_profile(ctx.state, agg.entity) if getattr(agg, "kv", None) else None,
+                             st_profile(ctx.state, agg.entity) if getattr(agg, "st", None) else None)
         r["class"] = c
         if an is not None and an is not r:
             an["class"] = c
@@ -386,7 +450,9 @@ def classify_scan(sessions: list[dict], aggs, cfg, profiles=None) -> None:
         if agg is not None:
             prof = profiles.get(agg.entity) if profiles is not None else None
             kvs = getattr(profiles, "kv", None) if getattr(agg, "kv", None) else None
-            s["class"] = classify_session(agg, cfg, s, prof, audit, kvs.identities.get(agg.entity) if kvs else None)
+            sts = getattr(profiles, "st", None) if getattr(agg, "st", None) else None
+            stp = (sts.identities.get(agg.entity) if sts.history else dict(ST_NO_HISTORY)) if sts is not None else None
+            s["class"] = classify_session(agg, cfg, s, prof, audit, kvs.identities.get(agg.entity) if kvs else None, stp)
 
 
 def matrix_lines(block: dict | None) -> list[str]:

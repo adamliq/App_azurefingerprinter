@@ -42,7 +42,7 @@ const ipsOf = (r) => [...new Set([...(r.lookup?.ips || []), ...(r.edges || []).f
 
 /** did the session's index drop values (over a cap) that this kind of query looks at? Such a session
  * may match on an omitted value: the page says the result can be incomplete. */
-export const capped = (r, kind) => (kind === "text" ? (r.lookup?.apps_more || 0) + (r.lookup?.app_ids_more || 0) + (r.lookup?.kv_vaults_more || 0) + (r.lookup?.kv_objects_more || 0) : r.lookup?.ips_more || 0) > 0;
+export const capped = (r, kind) => (kind === "text" ? (r.lookup?.apps_more || 0) + (r.lookup?.app_ids_more || 0) + (r.lookup?.kv_vaults_more || 0) + (r.lookup?.kv_objects_more || 0) + (r.lookup?.st_accounts_more || 0) + (r.lookup?.st_containers_more || 0) : r.lookup?.ips_more || 0) > 0;
 
 /** sign-ins and failures from the matching addresses, from the session's edges (the top 25) */
 function fromEdges(r, match) {
@@ -69,6 +69,12 @@ function textWhy(r, needle) {
   // the name an "h:" hash with kv_hash_names)
   if ([...(r.lookup?.kv_vaults || []), ...(r.lookup?.vaults || []), ...Object.keys(r.keyvault?.vaults || {}), ...(r.keyvault?.changes || []).map((c) => c.vault)].some(has)) why.push("key vault");
   if ((r.lookup?.kv_objects || []).some(has)) why.push("Key Vault object");
+  // Azure Storage (lookup.py's st_* keys, else the row's "storage" entry): an account, a container
+  // ("account/container"), a sample object path and the 8-hex hash of a key or SAS the session used
+  if ([...(r.lookup?.st_accounts || []), ...Object.keys(r.storage?.accounts || {}), ...(r.storage?.changes || []).map((c) => c.account)].some(has)) why.push("storage account");
+  if ([...(r.lookup?.st_containers || []), ...Object.keys(r.storage?.containers || {})].some(has)) why.push("storage container");
+  if ((r.lookup?.st_objects || []).some(has)) why.push("storage object");
+  if ((r.lookup?.st_credentials || []).some(has)) why.push("storage key or SAS hash");
   // a campaign or archetype id, typed whole (campaigns.py, archetypes.py): its sessions
   if (r.campaign && String(r.campaign).toLowerCase() === needle) why.push("campaign");
   if (r.archetype?.id && String(r.archetype.id).toLowerCase() === needle) why.push("archetype");

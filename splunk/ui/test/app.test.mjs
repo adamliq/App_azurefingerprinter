@@ -387,6 +387,13 @@ test("lookup: the open run by address, range, identity, id and application", () 
   const kvRun = { results: [{ ...run.results[2], lookup: { ...run.results[2].lookup, kv_vaults: ["kv-finance"], kv_objects: ["kv-finance/secrets/fin-db-password"] } }] };
   assert.deepEqual(lookup(kvRun, "kv-fin").rows[0].why, ["key vault", "Key Vault object"]);
   assert.deepEqual(lookup(kvRun, "fin-db-pass").rows[0].why, ["Key Vault object"]);
+  // Azure Storage (lookup.py st_*): accounts, containers, sample objects and key / SAS hashes find the session
+  const stRun = { results: [{ ...run.results[2], lookup: { ...run.results[2].lookup, st_accounts: ["stdatalake01"],
+    st_containers: ["stdatalake01/finance"], st_objects: ["stdatalake01/finance/2026/q4.xlsx"], st_credentials: ["5a5a3c3c"] } }] };
+  assert.deepEqual(lookup(stRun, "stdatalake").rows[0].why, ["storage account", "storage container", "storage object"]);
+  assert.deepEqual(lookup(stRun, "q4.xlsx").rows[0].why, ["storage object"]);
+  assert.deepEqual(lookup(stRun, "5a5a3c3c").rows[0].why, ["storage key or SAS hash"]);
+  assert.deepEqual(lookup({ results: [{ ...run.results[2], storage: { accounts: { stbackup01: 3 }, containers: { "stbackup01/nightly": {} } } }] }, "nightly").rows[0].why, ["storage container"]);
   assert.match(lookup(run, "10.0.0.0/7").error, /too broad/);
   assert.match(lookup(run, "1.2.3.999").error, /not an IPv4/);
   assert.ok(checkSearch("a").message);
@@ -491,17 +498,22 @@ test("transfer: JSONL is one session per line; CSV has the key columns and defus
   assert.equal(lines.length, 2);
   assert.equal(JSON.parse(lines[0]).session_id, "a@contoso.com@20261214T100000Z");
   const csv = resultsCsv(openRun.results).trim().split("\r\n");
-  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa,class,archetype,archetype_label,archetype_emerging,kv_ops,kv_vaults,kv_distinct_objects,kv_signals");
+  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa,class,archetype,archetype_label,archetype_emerging,kv_ops,kv_vaults,kv_distinct_objects,kv_signals,st_ops,st_accounts,st_objects,st_bytes_out,st_signals");
   assert.equal(csv.length, 3);
   assert.match(csv[1], /^2026-12-14T10:00:00Z,2026-12-14T11:00:00Z,a@contoso\.com,X,user,OUTLIER,likely_malicious,9,0\.5,0\.4,,OUTLIER session,'=new IP,SIN-001,T1078 Valid Accounts,192\.0\.2\.1; 198\.51\.100\.7,/);
   assert.match(csv[2], /,,normal,0,/);
   const withArch = resultsCsv([{ ...openRun.results[0], archetype: { id: "N1", label: "user, ROPC", emerging: true } }]).trim().split("\r\n");
-  assert.match(withArch[1], /,N1,"user, ROPC",1,,,,$/);
+  assert.match(withArch[1], /,N1,"user, ROPC",1,,,,,,,,,$/);
   // Azure Key Vault columns (kvreport.compact on the session): operation classes, vaults, objects, kv_* signals
   const withKv = resultsCsv([{ ...openRun.results[0], keyvault: { ops: { read: 25, list: 1 }, vaults: { "kv-finance": {} },
     objects: [{ name: "a" }, { name: "b" }], objects_more: 3 }, signals: [{ kind: "kv_bulk_read", text: "bulk" }, { kind: "novel_ip", text: "ip" }] }]).trim().split("\r\n");
-  assert.match(withKv[1], /,read x25; list x1,kv-finance,5,kv_bulk_read$/);
-  assert.match(csv[2], /,,,$/);
+  assert.match(withKv[1], /,read x25; list x1,kv-finance,5,kv_bulk_read,,,,,$/);
+  // Azure Storage columns (streport.compact on the session): operation classes, accounts, objects, bytes read, st_* signals
+  const withSt = resultsCsv([{ ...openRun.results[0], storage: { ops: { read: 400, list: 6 }, accounts: { stdatalake01: 406 },
+    objects_read: 400, objects_written: 2, objects_deleted: 1, bytes_out: 3482320896 },
+  signals: [{ kind: "st_bulk_read", text: "bulk" }, { kind: "st_enum_then_read", text: "enum" }, { kind: "novel_ip", text: "ip" }] }]).trim().split("\r\n");
+  assert.match(withSt[1], /,,,,,read x400; list x6,stdatalake01,403,3482320896,st_bulk_read; st_enum_then_read$/);
+  assert.match(csv[2], /,,,,,,,,$/);
   assert.equal(csvCell(-0.5), "-0.5");
   assert.equal(csvCell("-cmd"), "'-cmd");
   assert.equal(csvCell("@SUM(A1)"), "'@SUM(A1)");

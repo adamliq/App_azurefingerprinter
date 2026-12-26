@@ -2676,5 +2676,88 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
 
 The page has no Storage tab yet (the block and the per-session entries are in `--ui-report` and the
 demo data); Splunk searches for the ST catalogue (`spl_st.py`) and the `entraprint_st` macro are not
-written; the known-pattern library has no storage patterns (storage sessions match none); archetypes
-treat storage sessions like any other (their tests run without the storage workloads).
+written. The features that read the sessions (patterns, classes, campaigns, Threat IPs, archetypes,
+search, export, the prompt) use storage since release 0.8.0: next section.
+
+### How the features use storage
+
+The rule is Key Vault's: a session without storage events keeps its signals, pattern matches, class,
+verdict and archetype, Threat IPs rows keep their figures, and the Key Vault outputs are the same
+(tested in `tests/test_st_features.py`, `test_sessions_without_storage_keep_patterns_class_archetype_and_campaigns`,
+against the same window run without any storage record). Storage only adds campaign links and
+sessions, so a campaign of the run without storage is still within one campaign, with a new id when it
+gained storage members; a campaign without storage members has no `storage` key, a run without storage
+has no `ips.storage` block and no `st_*` search caps.
+
+* **Known patterns** (`patterns.py`). `ST_FEATURES` (`st_requests`, `st_ok`, `st_accounts`,
+  `st_containers`, `st_objects_read` / `written` / `deleted`, `st_mib_out` / `in`, the bursts,
+  `st_lists`, `st_list_then_read`, `st_snapshot_deletes`, `st_copies_out`, `st_denied`,
+  `st_denied_then_success`, `st_anonymous`, `st_anon_ok`, `st_key_requests`, `st_sas_requests`,
+  `st_exe_uploads`, the Activity Log change counts by group: `st_list_keys`, `st_sas_issued`,
+  `st_grants`, `st_logging_changes`, `st_protection_changes`, `st_config_changes`,
+  `st_account_deletes`; `st_history` from the caller's storage profile, `st_strong_signals`,
+  `st_no_history`) are all 0 without storage, and the session-level `st_*` signals are known to the
+  validator (not the run-level findings `st_silence`, `st_malware`). The pattern kinds gain `cred`
+  and `anon`. 17 `st_` patterns, as data, each requiring storage evidence: attacks -- exfiltration
+  after a risky sign-in (T1530), a leaked credential bulk download (cred, from a new network), account
+  keys listed then used (`st_key_listed_then_used`), cloud ransomware (overwrite / delete / snapshot
+  delete bursts, with recovery disabled as support), defences weakened (logging, firewall, soft
+  delete, Shared Key, public access), public exposure then anonymous reads, blob hunting (anon),
+  permission probing (denied then success), transfer to an external account (copy out,
+  replication: T1537), the SFTP backdoor (T1098.001), a role grant then its use, low and slow
+  (coverage growth); benign -- a workload reading its own blobs, the backup job (writes and deletes
+  with history, from known networks), analytics bulk read (with history, no coverage growth or
+  probing), the partner's SAS upload and the public CDN container. `st_strong_signals` is evidence
+  against the generic benign patterns (interactive user, office egress, traveller, new device),
+  which a session without storage never has.
+* **Classes** (`classify_rules.py`, `RULES_VERSION` 4: every class's rules hash moves, as with Key
+  Vault's bump to 3). Features `st_acted`, `st_refused`, `st_destructive`; compromise signals
+  `st_cred_new_network`, `st_cred_spread`, `st_key_listed_then_used`; abuse signals for the bulk read,
+  copies out, replication, delete burst, logging / network / protection / public / Shared Key changes,
+  grants, lifecycle deletes, listKeys and SAS issued; novelty for new accounts, containers, clients
+  and SAS; attempt for blob hunting. Rules `i_st_automation` (a storage automation pattern),
+  `i_st_credential` (a key, SAS or local user with nothing flagged is automation), `o_st_acted`,
+  `o_st_succeeded`, `o_st_blocked`, `o_st_attempted`. The facts say what the session did in storage
+  ("read 400 objects (3.2 GiB) from stdatalake01", refusals, the credential used).
+* **Campaigns** (`campaigns.py`). Links: `st_account` (two sessions of one principal or credential
+  on one account within the link window, `sta:` keys), `st_key` (an identity listed or regenerated
+  an account's keys, enabled SFTP or created a local user, then a credential of that account was used
+  within the window: the credential joins the identity's campaign), `st_grant` (a role assignment on
+  the account, then the grantee's storage session), `st_public` (public access enabled, then the
+  account's anonymous session), `st_identity` (the storage sessions of a compromised identity).
+  A likely-malicious storage caller not otherwise in a campaign starts one (`stp:` key). Kill-chain
+  evidence: reads -- `lateral_movement` with T1530 (collection); copies and replication out --
+  T1537 in the same stage, each item carrying `"tactic": "TA0010 Exfiltration"`; deletes, snapshot
+  deletes, overwrites -- `impact` (T1485, T1486, T1490); logging off -- `defense_evasion`
+  (T1562.008); keys listed -- `credential_access` (T1552); SFTP and local users, key regeneration --
+  `persistence` (T1098.001). **Decision: no exfiltration stage.** The eight stages are the page's
+  (`splunk/ui/src/app/campaigns.js`) and the Splunk app's; a ninth would move every kill chain and
+  the page's layout for runs without storage. Exfiltration is shown in the collection stage, named
+  by its tactic. The campaign's `storage` key sums its members: sessions, requests, accounts,
+  credentials, objects read, bytes out, objects deleted, overwritten, copied out, changes, stages.
+* **Threat IPs** (`ipstats.st_ip_rows`). Storage records are not kept, so per IP the figures come
+  from the run's 5-minute caller buckets: requests and successes per IP are exact, bucket-level
+  operation classes, bytes, refusals and throttling are shared out by the IP's share (exact when the
+  IP is alone in its bucket, else `estimated`), anonymous requests are exact. A row gets `storage`
+  (requests, ok, denied, throttled, anonymous and failed, bytes out / in, ops, accounts, callers,
+  sessions and their worst verdict, `malicious_reads` / `malicious_bytes_out` and a `flag`); the
+  block's `storage` lists the IPs without a row (`st_only`: a key, SAS or anonymous caller with no
+  sign-in) and the totals. An anonymous session counts for an IP only when the IP hunted or when the
+  session's finding is about every reader, so a CDN visitor is not implicated by a hunter. Storage
+  never changes a row's verdict or which rows are kept. Caps: `ST_IPS_MAX`, `ST_CALLERS_MAX`,
+  `ST_ACCOUNTS_MAX`, `ST_ONLY_MAX`, drops counted.
+* **Archetypes** (`archetypes.session_features`): `stop:<class>` (top 2 operation classes, and
+  `stop:change` with Activity Log changes), `stacct:<account>` (top 2), `stauth:<type>` (the main
+  authentication type), only for a session with storage; like Key Vault's they name an archetype
+  only when every member has them. Kinds `cred` and `anon` read "storage credential" and
+  "anonymous storage access".
+* **Search** (`lookup.py`, `lookup.js`): `st_accounts`, `st_containers` ("account/container"),
+  `st_objects` (sample paths, hashed with `st_hash_names`) and `st_credentials` (the 8-hex hashes of
+  keys and SAS signatures, never a key), capped (`ST_CAPS`, in the block only when the run has
+  storage); the session's storage IPs join `ips`. The page says why: "storage account", "storage
+  container", "storage object", "storage key or SAS hash".
+* **Export**: the report JSON keeps the `storage` block and entries; the results CSV
+  (`transfer.js`) gains `st_ops`, `st_accounts`, `st_objects` (read + written + deleted),
+  `st_bytes_out`, `st_signals`, empty for a session without storage.
+* **Prompt** (`analyst.build_prompt`): the storage evidence (`st_evidence`) and the storage
+  interpretation points, with the session's known patterns, the storage ones included.

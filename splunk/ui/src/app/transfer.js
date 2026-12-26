@@ -72,6 +72,9 @@ CSV_COLUMNS.push("archetype", "archetype_label", "archetype_emerging");
 // distinct objects touched and the Key Vault signals; empty for a session without Key Vault requests
 CSV_COLUMNS.push("kv_ops", "kv_vaults", "kv_distinct_objects", "kv_signals");
 const kvOps = (k) => Object.entries(k?.ops || {}).map(([c, n]) => `${c} x${n}`);
+// Azure Storage (streport.compact, the session's "storage"): requests by operation class, accounts,
+// distinct objects read / written / deleted, bytes read and the storage signals; empty without storage
+CSV_COLUMNS.push("st_ops", "st_accounts", "st_objects", "st_bytes_out", "st_signals");
 const iso = (t) => (isNum(t) ? new Date(t * 1000).toISOString().replace(/\.\d+Z$/, "Z") : "");
 /** a CSV cell; text that a spreadsheet would run as a formula (= + - @) is prefixed with ' */
 export function csvCell(v) {
@@ -105,6 +108,13 @@ export function resultsCsv(rows) {
       kv_distinct_objects: (kv.objects || []).length + (kv.objects_more || 0),
       kv_signals: (r.signals || []).filter((s) => String(s.kind || "").startsWith("kv_")).map((s) => s.kind),
     } : { kv_ops: "", kv_vaults: "", kv_distinct_objects: "", kv_signals: "" });
+    const st = r.storage;
+    Object.assign(v, st ? {
+      st_ops: kvOps(st), st_accounts: Object.keys(st.accounts || {}).filter(Boolean),
+      st_objects: (st.objects_read || 0) + (st.objects_written || 0) + (st.objects_deleted || 0),
+      st_bytes_out: st.bytes_out || 0,
+      st_signals: (r.signals || []).filter((s) => String(s.kind || "").startsWith("st_")).map((s) => s.kind),
+    } : { st_ops: "", st_accounts: "", st_objects: "", st_bytes_out: "", st_signals: "" });
     lines.push(CSV_COLUMNS.map((c) => csvCell(v[c])).join(","));
   }
   return lines.join("\r\n") + "\r\n";

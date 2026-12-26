@@ -1628,10 +1628,11 @@ def pattern_report(demo_data):
 
 
 def test_pattern_library_is_valid_data_and_round_trips():
-    from entraprint.catalogue import COVERAGE, KV_TITLES
+    from entraprint.catalogue import COVERAGE, KV_TITLES, ST_TITLES
     lib = pt.LIBRARY
-    assert 18 <= len(lib) <= 50 and len({d.id for d in lib}) == len(lib)
-    COVERAGE = {**COVERAGE, **KV_TITLES}   # the Key Vault patterns cite the KV catalogue (KV-001...)
+    assert 18 <= len(lib) <= 80 and len({d.id for d in lib}) == len(lib)
+    # the Key Vault patterns cite the KV catalogue (KV-001...), the storage patterns the ST one (ST-001...)
+    COVERAGE = {**COVERAGE, **KV_TITLES, **ST_TITLES}
     assert {d.family for d in lib} == {"attack", "abuse", "benign"}
     for d in lib:
         assert pt.PatternDef.from_dict(json.loads(json.dumps(d.to_dict()))) == d
@@ -1642,8 +1643,11 @@ def test_pattern_library_is_valid_data_and_round_trips():
     # every signal kind the fingerprint can emit is known to the library's validator
     src = (Path(pt.__file__).parent / "fingerprint.py").read_text()
     kv_src = (Path(pt.__file__).parent / "keyvault.py").read_text()   # and the Key Vault signals
+    st_src = (Path(pt.__file__).parent / "storage.py").read_text()    # and the storage signals (not the run-level
+    st_kinds = set(re.findall(r'(?:_sig\(\s*"\w+",|add\(\w+,)\s*"(st_\w+)"', st_src))   # findings st_silence, st_malware)
+    assert st_kinds and not st_kinds & {"st_silence", "st_malware"}
     assert (set(re.findall(r'Signal\("\w+", "(\w+)"', src)) | set(re.findall(r'\(\s*"\w+",\s*"(kv_\w+)"', kv_src))
-            == set(pt.SIGNAL_KINDS))
+            | st_kinds == set(pt.SIGNAL_KINDS))
     good = lib[0].to_dict()
     for bad, msg in (({**good, "colour": "red"}, "unknown keys"), ({**good, "family": "evil"}, "family"),
                      ({**good, "id": "Bad Id"}, "lower-case"), ({**good, "kinds": ["host"]}, "kinds"),
@@ -2328,7 +2332,8 @@ def test_lookup_step_indexes_each_session(tmp_path):
     """The lookup POST step: every IP, app and app id of each session (capped and counted), a
     user's object id, and the report block the page reads as run.x.lookup."""
     from entraprint.enrich import Context, finish
-    from entraprint.lookup import CAPS
+    from entraprint.lookup import CAPS, ST_CAPS, norm_ip
+    from entraprint.storage import ok_ips
     from entraprint.uidata import ui_rows
     base, live = generate(tmp_path, seed=7)
     st = build_baseline(_recs(base).aggs(Config()), Config())
@@ -2336,11 +2341,16 @@ def test_lookup_step_indexes_each_session(tmp_path):
     aggs = recs.aggs(st.cfg)
     report = finish(detect(aggs, st, detail=True), Context(st.cfg, st, aggs, recs.signins, recs.audits))
     blk = report["blocks"]["lookup"]
-    assert blk["sessions"] == len(report["results"]) == len(aggs) and blk["caps"] == CAPS and blk["ips"] > 50
+    # the tenant has storage sessions: the storage caps are in the block (lookup.py)
+    assert blk["sessions"] == len(report["results"]) == len(aggs) and blk["caps"] == {**CAPS, **ST_CAPS} and blk["ips"] > 50
     by = {a.session_id: a for a in aggs}
     for r in report["results"]:
         lk = r["lookup"]
-        assert len(lk["ips"]) + lk["ips_more"] == len({e.ip for e in by[r["session_id"]].edges if e.ip})
+        a = by[r["session_id"]]
+        # sign-in edges, plus the Key Vault and storage caller addresses
+        want = {norm_ip(e.ip) for e in a.edges if e.ip} | {norm_ip(ip) for ip in (a.kv or {}).get("ips") or () if ip}
+        want |= {norm_ip(ip) for ip in list((a.st or {}).get("ips") or ()) + list(ok_ips(a.st) if a.st else ()) if ip}
+        assert len(lk["ips"]) + lk["ips_more"] == len(want)
     jane = next(r for r in report["results"] if r["entity"] == "jane.citizen@contoso.com.au")
     assert jane["lookup"]["object_ids"] and "192.0.2.77" in jane["lookup"]["ips"]
     sp = next(r for r in report["results"] if r["kind"] == "sp")
