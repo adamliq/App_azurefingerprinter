@@ -148,3 +148,43 @@ entraprint is behavioural: most AuditLogs scenarios fire when the identity makin
 | COR-018 | Suspicious user and service principal using the same IP | partly | the source-network sessions group users and apps refused from one network; successful user and app sign-ins sharing an IP are not linked |
 | COR-019 | Suspicious user authentication, application credential change and workload authentication | yes | the user session's risky_change (credential added) and the app session's changed_then_used name each other |
 | COR-020 | Suspicious user authentication, application permission grant and workload authentication | partly | as COR-019 for an app role assignment; the grant's resource is not compared to the token's |
+
+## Azure Key Vault (KV)
+
+The 31 behaviours of *Azure Key Vault: attacks, behaviours and patterns to monitor* (docs/Azure-Key-Vault-Attacks-Behaviours-Patterns.md), from Key Vault `AuditEvent` records and the Azure Activity Log joined to the identities' sign-in sessions (README, "Azure Key Vault"). They are not among the 120 scenarios above and have no Splunk search of their own yet.
+
+**21 covered, 9 partly covered, 1 not covered.**
+
+| ID | Behaviour | Priority | Covered | How |
+|---|---|---|---|---|
+| KV-001 | Stolen credentials used to access a vault | Critical | yes | Key Vault requests join the caller's sign-in session: the session's sign-in signals (new country, network, client, token replay) and its Key Vault signals are judged together; `kv_from_new_ip`, `kv_new_vault`, `kv_new_object` |
+| KV-002 | Compromised managed identity | Critical | yes | `kv_new_vault` / `kv_new_object` for a managed identity (ManagedIdentitySignInLogs give its app id; severity 3 when it reads from a vault it never used), `kv_from_new_ip` |
+| KV-003 | Secret enumeration | High | yes | `kv_enum_then_read` (a list, then reads of `kv_enum_reads` distinct secrets within `kv_enum_window`); listing across vaults: `kv_cross_vault` |
+| KV-004 | Bulk secret extraction | Critical | yes | `kv_bulk_read`: `kv_bulk_distinct` distinct secrets within `kv_bulk_window`, beyond the identity's own largest burst |
+| KV-005 | Targeted credential theft | Critical | yes | `kv_first_critical`: a `kv_critical` object read for the first time in `kv_first_critical_days` days (also for an identity with no Key Vault history) |
+| KV-006 | Low-and-slow extraction | High | yes | `kv_coverage_growth`: `kv_coverage_new` objects first read within `kv_coverage_days` days (severity 3 when spread over 3 or more days) |
+| KV-007 | Cross-vault discovery and extraction | High | yes | `kv_cross_vault`: `kv_cross_vaults` vaults within `kv_cross_window`, outside `kv_approved` |
+| KV-008 | Access probing / permission discovery | High | yes | `kv_denied_then_success` (`kv_denied_min` refusals then success on the same object within `kv_denied_window`), `kv_access_probing`; unauthenticated probing per IP in the run's Key Vault block |
+| KV-009 | Network restriction probing | Medium-High | yes | `kv_firewall_denied` (firewall refusals; severity 2 when access then succeeds from another address) |
+| KV-010 | Privilege escalation through Azure RBAC | Critical | yes | `kv_access_grant` for role assignments on a vault (or a parent scope with a Key Vault role), severity 3 for a self-grant or a principal with little history; `kv_grant_then_use` |
+| KV-011 | Abuse of vault access policies | Critical | yes | `kv_access_grant` for access-policy writes (permissions listed), `kv_grant_then_use` within `kv_grant_window` |
+| KV-012 | Access-control model changed | Critical | partly | `kv_rbac_model_change` from the Activity Log request body; the effective permissions after the change need configuration snapshots |
+| KV-013 | Public exposure / network controls weakened | High | partly | `kv_network_weakened`: public network access enabled, firewall default Allow, broad IP rules, from the Activity Log request body (removed virtual-network rules are not compared: no configuration snapshots) |
+| KV-014 | Unauthorised private endpoint changes | High | partly | `kv_private_endpoint_change` (any private endpoint connection change; whether the network is recognised needs a network inventory) |
+| KV-015 | Logging disabled or redirected | Critical | yes | `kv_logging_disabled` (diagnostic setting deleted, AuditEvent turned off, or changed), and vault silence in the run's Key Vault block while the vault's callers keep signing in |
+| KV-016 | Secret tampering / credential substitution | Critical | partly | `kv_tamper`: secrets written by an identity that never wrote to the vault (the application reading the new version needs application logs) |
+| KV-017 | Secret availability disrupted | High | partly | `kv_delete_burst` and `kv_tamper` see the change; the failures that follow need application telemetry |
+| KV-018 | Cryptographic key misuse | Critical | yes | `kv_crypto_unusual`: crypto volume beyond `kv_crypto_factor` x the identity's largest, keys new to the caller |
+| KV-019 | Signing service abuse | Critical | partly | `kv_crypto_unusual` (signing by an identity that only managed keys, severity 3); release windows need CI/CD or signing-service logs |
+| KV-020 | Key replacement or tampering | Critical | yes | `kv_tamper` (KeyCreate, KeyImport, KeyUpdate, KeyRotate by an identity that never wrote to the vault; imports severity 3) |
+| KV-021 | Backup / restore abuse | High | yes | `kv_backup` (a backup by an identity that never made one: protected blobs, so movement, not plaintext extraction); restores counted per session |
+| KV-022 | Certificate or private-key theft | Critical | partly | `kv_cert_key_read`: the backing secret of a certificate read by a new caller; exportability needs a certificate inventory |
+| KV-023 | Certificate substitution | High | yes | `kv_tamper` (certificate import, create, update, issuer and policy changes by a new writer) |
+| KV-024 | Destructive deletion | Critical | yes | `kv_delete_burst` (`kv_delete_min` objects within `kv_delete_window`, a first delete, a vault deletion) |
+| KV-025 | Permanent destruction / purge attempts | Critical | yes | `kv_purge` (any purge attempt, successful or denied; delete then purge) |
+| KV-026 | Recovery-control changes | High | partly | `kv_recover_ctrl` (soft delete, purge protection, retention in the Activity Log request body); vaults created without protection need an Azure Policy or configuration inventory |
+| KV-027 | Persistence through identity credentials | Critical | yes | the existing `changed_then_used` / `novel_credential` signals (AuditLogs and sign-ins) in the same session as the identity's Key Vault reads |
+| KV-028 | New identity granted vault access | Critical | yes | `kv_access_grant` to a principal with little history, then `kv_grant_then_use`; the principal's creation is in AuditLogs (`new_identity`) |
+| KV-029 | Secret used for lateral movement | Critical | no | needs the destinations' authentication logs (database, storage, other subscriptions) |
+| KV-030 | Request flooding / resource exhaustion | High | partly | `kv_flood` (throttling, 429, and volume beyond the identity's largest session); latency and failure metrics need Azure Monitor metrics |
+| KV-031 | Automation or tooling changes | Medium-High | yes | `kv_new_client` (Key Vault client new for the identity; scripted clients severity 2), `kv_enum_then_read`, unauthenticated name probing in the run's block |

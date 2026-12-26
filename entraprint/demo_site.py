@@ -64,8 +64,9 @@ def demo_data(seed: int = 7) -> dict:
 
         live = Records()
         live.add(iter_records([live_file]))
-        aggs = live.aggs(state.cfg)
-        report = finish(detect(aggs, state, detail=True), Context(state.cfg, state, aggs, live.signins, live.audits))
+        aggs = live.aggs(state.cfg, state=state)
+        report = finish(detect(aggs, state, detail=True), Context(state.cfg, state, aggs, live.signins, live.audits,
+                                                                  kv=live.kv, kv_stats=live.kv_stats))
         rows = [json.loads(r["json"]) for r in ui_rows(report, live, 0, "default")]
         scans = [demo_scan(live, aggs, q, state if compare else None, state.cfg) for q, compare in DEMO_SCANS]
         # and the riskiest Threat IPs rows, so "Scan this IP" works in the demo (without the run rows:

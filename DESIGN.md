@@ -1959,3 +1959,159 @@ campaigns, classify, archetypes; none reads another's output) and meet on the pa
 * **Old reports on the Patterns tab.** A report with no pattern scores (made before the library, or
   written without it) lists the library without counts (the baseline's library in Splunk, the
   demo's own in the static demo) under a note saying the run has none, instead of an empty table.
+
+## Azure Key Vault
+
+Release 0.7.0 adds Key Vault data-plane requests (diagnostic category `AuditEvent`) and the Key
+Vault relevant part of the Azure Activity Log to the engine (`parser.py` Key Vault section,
+`keyvault.py`, `kvreport.py`, `synth_kv.py`). The source material is
+`docs/Azure-Key-Vault-Attacks-Behaviours-Patterns.md` (31 behaviours, their priorities and the
+thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
+`docs/Azure-Activity-Log-Samples-EventHubs.md`.
+
+### Decisions
+
+1. **Key Vault requests are activity of an identity.** `sessionize(signins, cfg, kv)` cuts one
+   timeline per entity: sign-ins and resolved `KvEvent`s, sign-ins first at equal times, the same
+   `idle_gap` / `max_session` / `window` rules. A Key Vault event starts or extends a session, so
+   sessions of Key Vault events alone exist (a token is cached for an hour and refreshed for days:
+   most Key Vault calls have no sign-in nearby). `Session.kv` holds them; `min_events` counts both.
+   `aggregate()` takes the name and kind of a Key Vault-only session from its first event. Events
+   with no caller (401 `Authentication` with an empty `identity`, Event Grid notifications) are
+   not sessionized: they stay vault-level events for `kvreport.py`. Attaching unauthenticated
+   requests to `probe:AS<n>` entities was rejected: Key Vault records carry no ASN, and the
+   SDKs' bearer challenge makes every workload send them.
+2. **Identity resolution** (`keyvault.resolve`, in this order): an object id (`oid` or the long
+   `objectidentifier` claim) known to the run's sign-ins or the baseline (users by `userId`,
+   service principals and managed identities by `servicePrincipalId`) -> that entity; the UPN ->
+   the user; the app id -> the service principal or managed identity, through a bounded app id map
+   (`KvStore.workloads`, 20,000 entries) learned from every workload session of the baseline
+   (`ProfileStore.update` -> `KvStore.learn_ids`) and saved with it; an app-only token's object id
+   (`idtyp=app`) -> `sp:<oid>`; otherwise `kvcaller:<oid or appid>` (stable across runs). An access
+   policy's or role assignment's principal resolves the same way (`target_entity`; a
+   `ServicePrincipal` principal type gives `sp:<oid>`).
+3. **Invariance.** `SessionAgg.kv` is `{}` without Key Vault events and is left out of
+   `to_dict()`; `keyvault.signals`, `tokens`, `text` and `features` run only when it is set. A
+   session without Key Vault events therefore has the same fingerprint text, tokens, vector,
+   signals and verdict as before (`test_non_kv_sessions_are_unchanged`: the same sign-ins and
+   audit records with and without the Key Vault records; the nearest-neighbour score may move only
+   when the nearest baseline session itself holds Key Vault activity). `cfg.kv=False` gives the
+   report of a run without Key Vault records. An old baseline has no Key Vault history
+   (`profiles.json` without `"kv"`): history-based novelty and silence are suppressed and the
+   session's features, text and the block say "the baseline has no Key Vault history: rebuild it".
+4. **Baseline profiles** (`KvStore`, `ProfileStore.kv`, `profiles.json` under `"kv"`, updated on
+   `build_baseline`, `extend_baseline` and `--learn` through `ProfileStore.update`): per identity
+   the vaults (last use), objects (first use, last use, read; at most 1,000, the least recently
+   used evicted), operation classes, `vault|class` pairs, the largest distinct-read burst,
+   list-then-read and vault breadth, largest session, crypto keys and the largest crypto count,
+   deletes, whether it ever purged, clients, Key Vault IPs (64), hours and Activity Log change
+   kinds; per vault its callers, events, active hours (for silence), first and last use,
+   certificates (for backing-secret reads), subscription and resource group; the tenant's
+   authenticated Key Vault IPs (for the bearer-challenge rule). Every cap counts what it dropped.
+   Low and slow is objects first read within `kv_coverage_days`.
+5. **Configuration** (`Config`, defaults from the document): `kv` (on), `kv_bulk_distinct` 20 /
+   `kv_bulk_window` 300 s, `kv_enum_reads` 10 / `kv_enum_window` 600 s, `kv_grant_window` 1800 s,
+   `kv_denied_min` 5 / `kv_denied_window` 900 s, `kv_cross_vaults` 3 / `kv_cross_window` 900 s,
+   `kv_first_critical_days` 30, `kv_coverage_days` 7 / `kv_coverage_new` 8, `kv_delete_min` 3 /
+   `kv_delete_window` 600 s, `kv_crypto_factor` 5 / `kv_crypto_min` 20, `kv_throttle_min` 10,
+   `kv_silence_gap` 10800 s / `kv_silence_min_expected` 10 / `kv_silence_active` 0.5,
+   `kv_unauth_min` 10, `kv_critical` (globs or `re:` regexes on the name or `vault/name`),
+   `kv_approved` (vault -> approved callers), `kv_hash_names` (off; `h:` + 6-byte BLAKE2b,
+   criticality decided before hashing). `Config.from_dict` ignores unknown keys, so old baselines
+   load with the defaults.
+6. **Operation classes** (`config.KV_OP_CLASSES`, case-insensitive, `entraprint kv ops`): read,
+   meta, list, crypto, write, backup, restore, delete, purge, recover, vault, auth, system; an
+   unlisted name is classed by its suffix. **Outcome** from `httpStatusCode` (number or string),
+   `resultSignature` and `resultType`: `ok`, `unauth` (401), `denied` (403), `firewall` (403 with
+   "Client address is not authorized", `ForbiddenByFirewall`), `throttled` (429), `notfound`,
+   `failed`. Event Grid notifications are counted and ignored.
+7. **Signals** (`keyvault.signals` returns tuples that `fingerprint.py` wraps in `Signal`; ATT&CK in
+   `analyst._TECHNIQUES`, catalogue ids in `catalogue.KV_SIGNAL_IDS`, priorities in
+   `catalogue.KV_TITLES`): `kv_bulk_read` (T1555.006), `kv_enum_then_read` (T1555.006),
+   `kv_new_vault`, `kv_new_object`, `kv_coverage_growth`, `kv_first_critical` (T1555.006),
+   `kv_cross_vault` (T1580), `kv_cert_key_read` (T1552.004), `kv_denied_then_success` (T1078.004),
+   `kv_access_probing` (T1580), `kv_firewall_denied`, `kv_from_new_ip` (weak, T1078.004),
+   `kv_new_client` (T1059.009), `kv_crypto_unusual` (T1553.002), `kv_tamper` (T1565.001),
+   `kv_backup` (T1530), `kv_delete_burst` and `kv_purge` (T1485), `kv_recover_ctrl` (T1490),
+   `kv_access_grant` and `kv_grant_then_use` (T1098.003), `kv_rbac_model_change` (T1098),
+   `kv_network_weakened` (T1562.007), `kv_private_endpoint_change` (T1599),
+   `kv_logging_disabled` (T1562.008), `kv_flood` (T1499.003); run-level `kv_silence` (T1562.008),
+   `kv_unauth_probing` (T1595.003), `kv_unapproved_caller`. A severity-3 Key Vault signal adds the
+   anomaly type **KEYVAULT** (`engine.detect`, like CISA): a workload's session holds a day of
+   routine polling, so one burst of reads barely moves its vector. An identity's first sessions
+   (no sign-in history, no Key Vault profile) are learning: no "never did this" signals and
+   doubled pace thresholds, as sign-in novelty waits for `min_history`. Rows that need sources
+   entraprint lacks are "not covered" in `catalogue.KV_COVERAGE` and the block's `not_covered`.
+8. **Interpretation in severity and text** (`config.KV_CLASS_NOTES`, the signal texts, the
+   analyst's `CONTEXT["KEYVAULT"]`): a `KeyGet` is never treated as a key export (reads of keys
+   are not counted as secret reads; crypto is its own class); a certificate get is not private-key
+   theft, its backing secret is (`kv_cert_key_read`, severity 2, "if the key is exportable");
+   `kv_backup` is severity 2 and says protected blob; a purge attempt says whether purge protection
+   stopped it, and `kv_recover_ctrl` says that purge protection cannot be turned off once on;
+   AuditLogs do not record vault configuration, so the Activity Log is a source of its own.
+
+### Shapes
+
+```python
+@dataclass(slots=True)
+class KvEvent:            # parser.py; source "kv" (AuditEvent) or "activity" (Activity Log)
+    ts: float; id: str; source: str; op: str; cls: str; outcome: str; status: int; vault: str
+    sub: str = ""; rg: str = ""; ip: str = ""; oid: str = ""; upn: str = ""; appid: str = ""; idtyp: str = ""
+    obj_kind: str = ""; obj: str = ""; version: str = ""; client: str = ""   # version: 12 chars
+    target: str = ""; target_type: str = ""; scope: str = ""; detail: tuple = ()
+    target_entity: str = ""; entity: str = ""; kind: str = ""; display: str = ""
+```
+
+* `record_to_kv(rec, stats)`: routing by `category` (`AuditEvent`; `Administrative` and the legacy
+  `Write`/`Delete`/`Action`), cheap rejects counted in `stats` (`kv_rejected_resource`,
+  `kv_bad_time`, `activity_rejected_category`, `activity_rejected_operation`,
+  `activity_rejected_role`, `activity_intermediate`). `Records.add` sends only those categories
+  to it, and never to the sign-in or audit parsers (so the CISA matcher never sees them).
+* Activity Log: the result record (`Success`/`Failure`) is kept, the `Start`/`Accept` record is
+  not; its `properties.requestbody` (a JSON string) is held, bounded (5,000), under the
+  correlation id (`stats["_activity_bodies"]`, hidden by `kv_stats_view`). A result record parsed
+  first is marked `pending` and gets its details in `parser.apply_activity_bodies`
+  (`kv_from_records`, `Records.resolve_kv`), so any record order works (Splunk returns newest first).
+  **[unverified]**: that the body is on the Start record and the shape of `requestbody` for
+  access policies (`properties.accessPolicies[].objectId/permissions`), vault properties
+  (`enableRbacAuthorization`, `publicNetworkAccess`, `networkAcls`, `enableSoftDelete`,
+  `enablePurgeProtection`, `softDeleteRetentionInDays`), role assignments
+  (`properties.roleDefinitionId/principalId/principalType`) and diagnostic settings
+  (`properties.logs[].category/categoryGroup/enabled`, destinations). The supplied samples have
+  no request bodies; without one the change is still reported, without its details.
+* `SessionAgg.kv` (`keyvault.aggregate_kv`): events, activity, system, first, last, ops by
+  class, outcomes, by_op, vaults (n, ok, sub, rg, ops, active hour buckets), objects (300; vault,
+  kind, name, ops, ok, bad, first, crit), secrets_read, read_burst, list_then_read, lists,
+  vault_burst, denied_then_ok, denied_objects, crypto per key, deletes, delete_burst, purges,
+  writes, backups, restores, recovers, firewall_ips, ips (16), clients, hours, changes (50),
+  granted_before (`keyvault.link_grants`), dropped.
+* Report block `keyvault` (`kvreport.py`, POST step after `ipstats`; `version`, `available`,
+  `history`, `baseline`, `window`, `totals`, `findings` (kind, severity, text, catalogue,
+  technique, vault / ip / session_id), `vaults`, `principals`, `changes`, `probing`, `notes`,
+  `not_covered`, `parse`, `caps`). Written only when the run has Key Vault events or the baseline
+  has Key Vault history. Each anomaly and result with Key Vault events gets `keyvault`
+  (`kvreport.compact`). `enrich.Context` has `kv` (the run's resolved events) and `kv_stats`.
+
+### Seams for later work
+
+* **Patterns, campaigns, classify, ipstats, archetypes** read the sessions as before. The Key
+  Vault facts they would use are `SessionAgg.kv`, the `kv_*` signal kinds (`catalogue.KV_SIGNAL_IDS`)
+  and `report["blocks"]["keyvault"]`; `Context.kv` has every event, callers resolved.
+* **Splunk**: `Records` parses Key Vault records collected by `entraprintcollect` (datasets keep
+  `kv` and `kv_stats`; older datasets load with none); the collection search and the `entraprint_base`
+  macro must add `category IN (AuditEvent, Administrative)`; no SPL detection or command option
+  is added yet. `splunk_app.ENGINE_MODULES` ships `keyvault` and `kvreport`.
+* **The page**: the block arrives as the `_x:keyvault` row (`uidata.block_rows`), the session
+  aggregate as `keyvault` on result rows. A Key Vault tab is not built yet.
+
+### What differs from webprint, and why
+
+webprint (DESIGN 13.9) reads Key Vault `AuditEvent` as an optional correlation source: read and
+list operations only, reduced to per-(vault, actor, IP) episodes that feed the kill chain, never
+sessionized or fingerprinted. entraprint's unit is the identity session, and the caller of a Key
+Vault request is an identity entraprint already profiles, so Key Vault requests join that session
+and are judged against that identity's history: every operation class is kept (writes, deletes,
+purges and crypto are attacks of their own here), the Activity Log is read for the control plane,
+and the app id map ties app-id-only claims to the service principal. Shared with webprint: the
+claim names and their long forms, the `/VAULTS/` resource test, object names hashed on request,
+versions and values never kept.

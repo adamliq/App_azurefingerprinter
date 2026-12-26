@@ -265,6 +265,38 @@ class Config:
     vanished_min_active_hours: float = 2.0  # ... covering at least this many of the archetype's active hours
     drift_min_sessions: int = 5       # drift is measured for archetypes with this many live sessions:
     drift_max_cos: float = 0.9        #   live centre less similar than this to the baseline centre = drift
+    # --- Azure Key Vault (keyvault.py, kvreport.py): AuditEvent data plane + Activity Log ------
+    # Defaults are the starting thresholds of docs/Azure-Key-Vault-Attacks-Behaviours-Patterns.md
+    # ("Detection measures and initial thresholds"): tune them to your workloads.
+    kv: bool = True                   # read Key Vault AuditEvent and Activity Log records (False: ignore them)
+    kv_bulk_distinct: int = 20        # distinct secrets read by one principal within kv_bulk_window...
+    kv_bulk_window: float = 300.0     #   ... = bulk extraction (above the identity's own usual breadth)
+    kv_enum_reads: int = 10           # a list operation followed by reads of this many distinct secrets...
+    kv_enum_window: float = 600.0     #   ... within this many seconds = enumeration then extraction
+    kv_grant_window: float = 1800.0   # an access-policy / role grant followed by the grantee's use within this
+    kv_denied_min: int = 5            # denied requests followed by success on the same vault/object...
+    kv_denied_window: float = 900.0   #   ... within this many seconds = permission probing that got through
+    kv_cross_vaults: int = 3          # vaults one principal touches within kv_cross_window...
+    kv_cross_window: float = 900.0    #   ... outside its approved inventory (kv_approved) and its own history
+    kv_first_critical_days: float = 30.0  # a critical object (kv_critical) not read by the principal for this long
+    kv_coverage_days: float = 7.0     # low-and-slow: objects first read by a principal within this many days...
+    kv_coverage_new: int = 8          #   ... reaching this many (this session's included)
+    kv_delete_min: int = 3            # distinct objects deleted within kv_delete_window = a delete burst
+    kv_delete_window: float = 600.0
+    kv_crypto_factor: float = 5.0     # decrypt/unwrap/sign in a session > this x the principal's largest...
+    kv_crypto_min: int = 20           #   ... baseline session, and at least this many = unusual crypto volume
+    kv_throttle_min: int = 10         # throttled (429) requests in one session = flooding
+    kv_silence_gap: float = 10800.0   # a vault silent for this long at the end of a run (seconds)...
+    kv_silence_min_expected: float = 10.0  # ... that the baseline expected at least this many events in = silence
+    kv_silence_active: float = 0.5    #   ... for a vault active in at least this share of its baseline hours
+    kv_unauth_min: int = 10           # unauthenticated (401, no identity) requests from one IP = probing
+    # critical secrets, keys and certificates: globs (fnmatch, case-insensitive) on the object name or on
+    # "<vault>/<name>"; a pattern starting with "re:" is a regular expression. A first read of one is a strong signal.
+    kv_critical: list[str] = field(default_factory=lambda: ["*prod-db*", "*signing*", "*codesign*", "*root-ca*",
+                                                            "*master-key*"])
+    # approved callers per vault (optional inventory): {"<vault>": ["<entity>|<appid>|<object id>", ...]}
+    kv_approved: dict[str, list[str]] = field(default_factory=dict)
+    kv_hash_names: bool = False       # keep object names only as short hashes in aggregates, baselines and reports
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -273,3 +305,98 @@ class Config:
     def from_dict(cls, d: dict) -> "Config":
         known = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
         return cls(**known)
+
+
+# ----------------------------------------------------------------- Azure Key Vault reference data
+# Diagnostic category of Key Vault resource logs (data plane). Only records whose resourceId names a
+# vault (/VAULTS/) or a Managed HSM (/MANAGEDHSMS/, [unverified]) are kept.
+KV_CATEGORIES = {"auditevent"}
+# Azure Activity Log categories read for Key Vault relevant control-plane changes. Diagnostic-settings
+# export writes "Administrative"; the legacy log-profile export writes Write / Delete / Action.
+# "Security" and "Policy" records exist but are not read (counted as rejected).
+ACTIVITY_CATEGORIES = {"administrative", "write", "delete", "action"}
+
+# operationName (lower case) -> operation class. The documented AuditEvent operation names; a name
+# not listed falls back on its suffix (keyvault.op_class). Classes:
+#   read     SecretGet returns the secret's value. KeyGet returns only the public part of a key (it
+#            does NOT export private key material); CertificateGet returns the public certificate
+#            (the private key, when exportable, is read through the certificate's backing secret).
+#   meta     metadata: vault, policies, contacts, issuers, deleted-object details
+#   list     enumeration of names and versions
+#   crypto   cryptographic use of a key held in the vault (no key material leaves it)
+#   write    new or changed secrets, keys, certificates and their policies (tampering, substitution)
+#   backup / restore / delete / purge / recover
+#   vault    vault configuration through the data-plane log (VaultPut/Patch/Delete/Recover)
+#   auth     a request without a valid token (Authentication, 401)
+#   system   Event Grid near-expiry / expired / policy-changed notifications: counted, never behaviour
+KV_OP_CLASSES: dict[str, str] = {
+    **{k: "read" for k in ("secretget", "keyget", "certificateget")},
+    **{k: "meta" for k in ("vaultget", "secretgetdeleted", "keygetdeleted", "certificategetdeleted",
+                           "certificatepolicyget", "certificatecontactsget", "certificateissuerget",
+                           "certificatependingget", "keyrotationpolicyget")},
+    **{k: "list" for k in ("secretlist", "secretlistversions", "secretlistdeleted", "keylist", "keylistversions",
+                           "keylistdeleted", "certificatelist", "certificatelistversions",
+                           "certificatelistdeleted", "certificateissuerslist")},
+    **{k: "crypto" for k in ("keydecrypt", "keyunwrap", "keysign", "keyverify", "keyencrypt", "keywrap")},
+    **{k: "write" for k in ("secretset", "secretupdate", "keycreate", "keyimport", "keyupdate", "keyrotate",
+                            "keyrotateifdue", "keyrotationpolicyset", "certificatecreate", "certificateimport",
+                            "certificateupdate", "certificatepolicyset", "certificatepolicyupdate",
+                            "certificateissuerset", "certificateissuerupdate", "certificateissuerdelete",
+                            "certificatecontactsset", "certificatecontactsdelete", "certificateenroll",
+                            "certificaterenew", "certificatependingmerge", "certificatependingupdate",
+                            "certificatependingdelete")},
+    **{k: "backup" for k in ("secretbackup", "keybackup", "certificatebackup")},
+    **{k: "restore" for k in ("secretrestore", "keyrestore", "certificaterestore")},
+    **{k: "delete" for k in ("secretdelete", "keydelete", "certificatedelete")},
+    **{k: "purge" for k in ("secretpurge", "keypurge", "certificatepurge")},
+    **{k: "recover" for k in ("secretrecover", "keyrecover", "certificaterecover")},
+    **{k: "vault" for k in ("vaultput", "vaultpatch", "vaultdelete", "vaultrecover")},
+    "authentication": "auth",
+}
+KV_OP_CLASS_ORDER = ("read", "list", "crypto", "write", "backup", "restore", "delete", "purge", "recover",
+                     "meta", "vault", "auth", "system", "other")
+KV_CLASS_NOTES = {
+    "read": "SecretGet returns a secret's value; KeyGet only a key's public part (no private key export); "
+            "CertificateGet the public certificate (its private key, if exportable, is in the backing secret)",
+    "meta": "metadata only (vault, policies, contacts, issuers, deleted-object details)",
+    "list": "names and versions, no values",
+    "crypto": "the key is used inside the vault: no key material leaves it, but the operation itself can be abuse "
+              "(decrypting data, signing code or tokens)",
+    "write": "new or changed secrets, keys and certificates (tampering, credential or certificate substitution)",
+    "backup": "a protected blob that only restores into a vault of the same geography and tenant: movement of "
+              "protected material, not plaintext extraction",
+    "restore": "restore of a backup blob",
+    "delete": "soft delete (recoverable while soft-delete retention lasts)",
+    "purge": "permanent destruction; impossible while purge protection is on (and purge protection, once on, "
+             "cannot be turned off)",
+    "recover": "recovery of a soft-deleted object",
+    "vault": "vault configuration as the data-plane log sees it; the Azure Activity Log has the details",
+    "auth": "no valid token: the SDKs' challenge round trip (one 401 before every authenticated call) or probing",
+    "system": "Event Grid notifications (near expiry, expired, access policy changed): counted only",
+    "other": "an operation name not in the table",
+}
+
+# Azure built-in role definition ids that grant Key Vault access (data plane, or access policies),
+# and the generic roles that can grant themselves access. Check the ids against your tenant.
+KV_ROLES = {
+    "00482a5a-887f-4fb3-b363-3b7fe8e74483": "Key Vault Administrator",
+    "8b54135c-b56d-4d72-a534-26097cfdc8d8": "Key Vault Data Access Administrator",
+    "4633458b-17de-408a-b874-0445c86b69e6": "Key Vault Secrets User",
+    "b86a8fe4-44ce-4948-aee5-eccb2c155cd7": "Key Vault Secrets Officer",
+    "14b46e9e-c2b7-41b4-b07b-48a6ebf60603": "Key Vault Crypto Officer",
+    "12338af0-0e69-4776-bea7-57ae8d297424": "Key Vault Crypto User",
+    "e147488a-f6f5-4113-8e2d-b22465e65bf6": "Key Vault Crypto Service Encryption User",
+    "a4417e6f-fecd-4de8-b567-7b0420556985": "Key Vault Certificates Officer",
+    "db79e9a7-68ee-4b58-9aeb-b90e7c24fcba": "Key Vault Certificate User",
+    "21090545-7ca7-4776-b22c-e363652d74d2": "Key Vault Reader",
+    "f25e0fa2-a7c8-4377-a976-54943a77a395": "Key Vault Contributor",
+    "8e3af657-a8ff-443c-a75c-2fe8c4bcb635": "Owner",
+    "b24988ac-6180-42a0-ab88-20f7382dd24c": "Contributor",
+    "18d7d88d-d35e-4fb5-a5c3-7773c6a72d9d": "User Access Administrator",
+}
+# roles above that give data-plane access to secrets, keys or certificates (the others manage the vault
+# or can grant access, which "grant then use" still follows)
+KV_DATA_ROLES = {"00482a5a-887f-4fb3-b363-3b7fe8e74483", "4633458b-17de-408a-b874-0445c86b69e6",
+                 "b86a8fe4-44ce-4948-aee5-eccb2c155cd7", "14b46e9e-c2b7-41b4-b07b-48a6ebf60603",
+                 "12338af0-0e69-4776-bea7-57ae8d297424", "e147488a-f6f5-4113-8e2d-b22465e65bf6",
+                 "a4417e6f-fecd-4de8-b567-7b0420556985", "db79e9a7-68ee-4b58-9aeb-b90e7c24fcba"}

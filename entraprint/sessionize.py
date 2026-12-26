@@ -35,9 +35,12 @@ class Session:
     start: float
     events: list[SignIn] = field(default_factory=list)
     truncated_events: int = 0  # sign-ins after the analysis window (counted, not analysed)
+    kv: list = field(default_factory=list)  # parser.KvEvent of the session (Key Vault, Activity Log)
 
     @property
     def end(self) -> float:
+        if self.kv:
+            return max(self.events[-1].ts if self.events else self.start, self.kv[-1].ts)
         return self.events[-1].ts if self.events else self.start
 
     @property
@@ -63,7 +66,8 @@ def source_copy(s: SignIn) -> SignIn | None:
                    target=s.entity if s.kind == "user" else s.display)
 
 
-def sessionize(signins: Iterable[SignIn], cfg: Config) -> list[Session]:
+def sessionize(signins: Iterable[SignIn], cfg: Config, kv: Iterable | None = None) -> list[Session]:
+    """``kv``: resolved parser.KvEvents (keyvault.resolve_all); those without an entity are skipped."""
     by_entity: dict[str, list[SignIn]] = defaultdict(list)
     for s in signins:
         if _wanted(s.kind, cfg.kinds):
@@ -71,13 +75,26 @@ def sessionize(signins: Iterable[SignIn], cfg: Config) -> list[Session]:
         c = source_copy(s) if cfg.sources else None
         if c is not None and _wanted("probe", cfg.kinds):
             by_entity[c.entity].append(c)
+    kv_by: dict[str, list] = defaultdict(list)
+    if kv is not None and getattr(cfg, "kv", True):
+        for k in kv:
+            if k.entity and _wanted(k.kind, cfg.kinds):
+                kv_by[k.entity].append(k)
 
     sessions: list[Session] = []
-    for entity, evs in by_entity.items():
+    for entity in list(by_entity) + [e for e in kv_by if e not in by_entity]:
+        evs = by_entity.get(entity, [])
         evs.sort(key=lambda e: (e.ts, e.id))
+        kvs = kv_by.get(entity)
+        if kvs:   # one timeline: sign-ins first at equal times, then Key Vault events
+            kvs.sort(key=lambda e: (e.ts, e.id))
+            evs = sorted([(e.ts, 0, i, e) for i, e in enumerate(evs)] + [(e.ts, 1, i, e) for i, e in enumerate(kvs)])
+            evs = [(x[3], x[1] == 1) for x in evs]
+        else:
+            evs = [(e, False) for e in evs]
         cur: Session | None = None
         last_ts = 0.0
-        for e in evs:
+        for e, is_kv in evs:
             if (cur is None or e.ts - last_ts > cfg.idle_gap
                     or (cfg.max_session and e.ts - cur.start > cfg.max_session)):
                 if cur is not None:
@@ -86,11 +103,13 @@ def sessionize(signins: Iterable[SignIn], cfg: Config) -> list[Session]:
             last_ts = e.ts
             if cfg.window and e.ts - cur.start > cfg.window:
                 cur.truncated_events += 1
+            elif is_kv:
+                cur.kv.append(e)
             else:
                 cur.events.append(e)
         if cur is not None:
             sessions.append(cur)
 
-    sessions = [s for s in sessions if len(s.events) >= cfg.min_events]
+    sessions = [s for s in sessions if len(s.events) + len(s.kv) >= cfg.min_events]
     sessions.sort(key=lambda s: (s.start, s.entity))
     return sessions

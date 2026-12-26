@@ -605,6 +605,14 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
                                   f"Unusual sign-in right after a change made to this identity: "
                                   f"{_short_list([h[0] for h in hits], 2)}",
                                   [h[0] for h in hits], [], sorted({i for h in hits for i in h[1]})))
+    # ---- Azure Key Vault (keyvault.py): only a session with Key Vault events gets any of this, so
+    # every other session's fingerprint, vector and verdict are what they were without it
+    kv_notes: list[str] = []
+    if agg.kv:
+        from . import keyvault
+        kv_sigs, kv_notes = keyvault.signals(agg, profiles, cfg, prof)
+        signals.extend(Signal(*x) for x in kv_sigs)
+        features["keyvault"] = keyvault.features(agg, kv_notes)
     signals.sort(key=lambda x: -x.severity)  # stable: ties keep pillar order
 
     # ------------------------------------------------------------ text
@@ -637,6 +645,13 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
            if agg.auth_requirements else "")
         + f"Errors: {err_txt}. Risk {agg.risk_level}."
     )
+    if agg.kv:
+        from . import keyvault
+        if not n:
+            summary = (f"{KIND_NAMES.get(agg.kind, agg.kind)} {who} active from {when} for "
+                       f"{agg.end - agg.start:.0f}s with no sign-in in the session (Key Vault activity on a "
+                       f"token issued earlier).")
+        summary += keyvault.text(agg, kv_notes)
     text = f"Key Signals: {key}. Session Summary: {summary}"
 
     # ---------------------------------------------------------- tokens
@@ -688,6 +703,8 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     tokens[f"b:ips:{_bucket(len(ip_ok))}"] += 1
     tokens[f"b:res:{_bucket(len(res_count))}"] += 1
     tokens[f"b:interactive:{_bucket(interactive)}"] += 0.5
+    if agg.kv:
+        keyvault.tokens(agg, tokens)
 
     return Fingerprint(
         session_id=agg.session_id, entity=agg.entity, display=agg.display, kind=agg.kind,

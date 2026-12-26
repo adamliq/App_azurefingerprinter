@@ -119,9 +119,13 @@ class SessionAgg:
     changed_before: list[dict] = field(default_factory=list)     # changes made *to* this identity before it
     disabled_attempts: int = 0                                    # sign-ins refused: account disabled (50057)
     cisa: dict = field(default_factory=dict)  # CISA indicator ids of its sign-ins and audit events (cisa.add)
+    # Key Vault requests and Activity Log changes of the session (keyvault.aggregate_kv); {} when none
+    kv: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        if not d["kv"]:
+            del d["kv"]   # a session without Key Vault events exports exactly as before
         d["v"] = SCHEMA_VERSION
         return d
 
@@ -303,7 +307,9 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
     dev_tools: dict[str, set] = {}
     agents = set()
     rank = {"correct": 3, "wrong": 2, "unknown": 1, "": 0}
-    first = s.events[0]
+    # a session of Key Vault events only (a cached token, no sign-in in the window) takes its
+    # identity's name and kind from them
+    first = s.events[0] if s.events else s.kv[0]
     for e in s.events:
         k = (e.ip, e.app_id, e.resource_id, e.client)
         ed = edges.get(k)
@@ -479,7 +485,15 @@ def aggregate(s: Session, cfg: Config) -> SessionAgg:
         sids=dict(sorted(sids.items())), devcode_ips=devcode, prt_devices=prts, ok_devices=sorted(okdev),
         devreg=devreg, dev_tools={k: sorted(v) for k, v in sorted(dev_tools.items())},
         agent_types=sorted(agents), cisa=_cisa_raw(s.events, cfg),
+        kv=_kv_agg(s, cfg),
     )
+
+
+def _kv_agg(s: Session, cfg: Config) -> dict:
+    if not getattr(s, "kv", None) or not getattr(cfg, "kv", True):
+        return {}
+    from .keyvault import aggregate_kv
+    return aggregate_kv(s.kv, cfg)
 
 
 def _cisa_raw(events, cfg: Config) -> dict:

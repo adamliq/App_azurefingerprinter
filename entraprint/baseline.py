@@ -59,6 +59,8 @@ class ProfileStore:
         self.asn_identities: dict[str, set[str]] = defaultdict(set)  # asn -> identities
         self.app_identities: dict[str, set[str]] = defaultdict(set)  # app id -> identities (successful)
         self.window_start: float | None = None  # first session the store has seen
+        from .keyvault import KvStore
+        self.kv = KvStore()   # Key Vault history and the app id map (keyvault.py)
 
     def established(self, ts: float, warmup_days: float) -> bool:
         """True once the store has `warmup_days` of history before `ts`. Until then, an identity or
@@ -68,6 +70,10 @@ class ProfileStore:
     def update(self, agg: SessionAgg) -> None:
         if self.window_start is None or agg.start < self.window_start:
             self.window_start = agg.start
+        if agg.kind in ("sp", "mi"):
+            self.kv.learn_ids(agg)
+        if getattr(agg, "kv", None):
+            self.kv.update(agg)
         h = self.identities[agg.entity]
         h.sessions += 1
         h.first_seen = h.first_seen or agg.start
@@ -132,6 +138,8 @@ class ProfileStore:
             "app_identities": {k: sorted(v) for k, v in self.app_identities.items()},
             "window_start": self.window_start,
         }
+        if not self.kv.empty():
+            data["kv"] = self.kv.to_dict()
         path.write_text(json.dumps(data))
 
     @classmethod
@@ -147,4 +155,6 @@ class ProfileStore:
         for k, v in data.get("app_identities", {}).items():
             ps.app_identities[k] = set(v)
         ps.window_start = data.get("window_start")
+        from .keyvault import KvStore
+        ps.kv = KvStore.from_dict(data.get("kv"))  # a baseline from before Key Vault support has none
         return ps

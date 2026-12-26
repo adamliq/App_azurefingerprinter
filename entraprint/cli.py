@@ -97,10 +97,13 @@ def _is_aggregate_file(p: str) -> bool:
     return '"sessions"' in head and '"records"' not in head
 
 
-def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None) -> list[SessionAgg]:
+def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None, state=None) -> list[SessionAgg]:
     """SessionAggs of raw logs and aggregate files. With ``records`` (a dict), the parsed sign-ins and
     audit events of the raw logs are kept in records["signins"] / records["audits"] (for enrich.Context:
-    audit events that join no session still tell the steps that AuditLogs were in the run)."""
+    audit events that join no session still tell the steps that AuditLogs were in the run), and the
+    Key Vault events in records["kv"] / records["kv_stats"]. Key Vault AuditEvent and Activity Log
+    records in the same files join their identities' sessions (keyvault.py); ``state`` is the baseline
+    whose app id map resolves Key Vault callers that did not sign in in these files."""
     aggs: list[SessionAgg] = []
     raw = []
     for p in _expand(paths):
@@ -112,12 +115,24 @@ def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None) -> li
     if raw:
         # AuditLogs streamed to the same Event Hub join the sessions of the identities that made them.
         audits = read_audits(raw, cfg.cisa)
-        signins = read_signins(raw, cfg.cisa)
+        signins = list(read_signins(raw, cfg.cisa))
+        kv, kv_stats = [], {}
+        if cfg.kv:
+            from .keyvault import resolve_all
+            from .parser import read_kv
+            kv = read_kv(raw, kv_stats)
+            prof = state.profiles if state is not None else None
+            resolve_all(kv, signins, prof.kv if prof is not None else None,
+                        prof.identities if prof is not None else ())
         if records is not None:
-            signins = list(signins)
             records.setdefault("signins", []).extend(signins)
             records.setdefault("audits", []).extend(audits)
-        aggs.extend(to_aggs(sessionize(signins, cfg), cfg, audits))
+            records.setdefault("kv", []).extend(kv)
+            st = records.setdefault("kv_stats", {})
+            for k, v in kv_stats.items():
+                if isinstance(v, int):
+                    st[k] = st.get(k, 0) + v
+        aggs.extend(to_aggs(sessionize(signins, cfg, kv), cfg, audits, kv))
     aggs.sort(key=lambda s: (s.start, s.entity))
     return aggs
 
@@ -178,6 +193,24 @@ def cmd_patterns(a):
     return 0
 
 
+def cmd_kv(a):
+    """entraprint kv ops: the Key Vault operation classes (keyvault.py) and the operations in each."""
+    from .keyvault import op_classes_table
+    rows = op_classes_table()
+    if a.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    for r in rows:
+        print(f"{r['class'].upper()}: {r['note']}")
+        ops = r["operations"]
+        for i in range(0, len(ops), 6):
+            print("  " + ", ".join(ops[i:i + 6]))
+        print()
+    print(f"{sum(len(r['operations']) for r in rows)} operations in {len(rows)} classes (matched case-insensitively; "
+          "an unknown operation is classed by its suffix: ...Get read, ...List list, ...Delete delete, ...)")
+    return 0
+
+
 def cmd_classify(a):
     from .classify import rules_doc
     doc = rules_doc()
@@ -200,8 +233,13 @@ def cmd_classify(a):
 
 def cmd_baseline(a):
     cfg = _pattern_file(_apply_cfg(Config(), a), a)
-    aggs = _load_aggs(a.logs, cfg)
+    recs: dict = {}
+    aggs = _load_aggs(a.logs, cfg, recs)
     print(f"Sessionized baseline: {len(aggs)} sessions from {len({s.entity for s in aggs})} identities")
+    kv_n = sum(1 for s in aggs if s.kv)
+    if recs.get("kv"):
+        print(f"Key Vault: {len(recs['kv'])} events ({sum(1 for e in recs['kv'] if not e.entity)} without a caller), "
+              f"{kv_n} sessions with Key Vault activity")
     state = build_baseline(aggs, cfg, a.embedder)
     state.save(Path(a.state))
     print(f"Baseline stored in {a.state} ({len(state.store)} vectors, embedder={a.embedder})")
@@ -267,7 +305,7 @@ def cmd_ipscan(a):
     cfg = state.cfg if state is not None else Config()
     recs = Records(cfg.cisa)
     recs.add(iter_records(_expand(a.logs)))
-    out = scan(recs.aggs(cfg), recs.signins, target, state, cfg, audits=recs.audits)["scan"]
+    out = scan(recs.aggs(cfg, state=state), recs.signins, target, state, cfg, audits=recs.audits)["scan"]
     p = out["profile"]
     mode = f"against the baseline in {a.state}" if state is not None else "without a baseline"
     print(f"--- IP {out['ip']} ({mode}) ---")
@@ -325,16 +363,17 @@ def cmd_detect(a):
         from .parser import iter_records
         parsed = Records(cfg.cisa)
         parsed.add(iter_records(_expand(a.logs)))
-        aggs = parsed.aggs(cfg)
-        recs = {"signins": parsed.signins, "audits": parsed.audits}
+        aggs = parsed.aggs(cfg, state=state)
+        recs = {"signins": parsed.signins, "audits": parsed.audits, "kv": parsed.kv, "kv_stats": parsed.kv_stats}
     else:
-        aggs = _load_aggs(a.logs, cfg, recs)
+        aggs = _load_aggs(a.logs, cfg, recs, state)
     print("--- Running Anomaly Detection and Classification ---")
     print(f"Searching for nearest neighbours for {len(aggs)} new sessions "
           f"against {len(state.store)} baseline sessions...")
     report = detect(aggs, state, learn=a.learn, detail=bool(a.ui_report))
     report = finish(report, Context(cfg, state, aggs, signins=recs.get("signins", []), audits=recs.get("audits", []),
-                                    learn=bool(a.learn)), a.analyst, a.model)
+                                    learn=bool(a.learn), kv=recs.get("kv", []), kv_stats=recs.get("kv_stats", {})),
+                    a.analyst, a.model)
     outl = [x for x in report["anomalies"] if "OUTLIER" in x["types"]]
     clus = [x for x in report["anomalies"] if "CLUSTER" in x["types"]]
     print(f"Found {len(outl)} potential Outlier anomalies (score < {cfg.outlier_threshold}).")
@@ -378,6 +417,11 @@ def cmd_detect(a):
     if camps:
         print("\n--- Campaigns ---")
         print("\n".join(camps))
+    from .kvreport import summary_lines as kv_lines
+    kvl = kv_lines(report.get("blocks", {}).get("keyvault"))
+    if kvl:
+        print("\n--- Azure Key Vault ---")
+        print("\n".join(kvl))
     from .archetypes import summary_lines as archetype_lines
     arch = archetype_lines(report.get("blocks", {}).get("archetypes"))
     if arch:
@@ -547,6 +591,12 @@ def main(argv=None) -> int:
     s.add_argument("--json", action="store_true", help="the definitions as JSON (the --patterns file format)")
     s.add_argument("--patterns", help="JSON pattern file to merge and validate")
     s.set_defaults(func=cmd_patterns)
+
+    s = sub.add_parser("kv", help="Azure Key Vault reference: the operation classes (kv ops)")
+    ks = s.add_subparsers(dest="action", required=True)
+    s = ks.add_parser("ops", help="list the Key Vault operation classes and the operations in each")
+    s.add_argument("--json", action="store_true", help="the table as JSON")
+    s.set_defaults(func=cmd_kv)
 
     s = sub.add_parser("classify", help="the two-axis classification (intent x outcome)")
     cs = s.add_subparsers(dest="action", required=True)

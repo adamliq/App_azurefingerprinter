@@ -20,6 +20,12 @@ with the key signals first. It then embeds the fingerprints and hunts for two th
   (ARTEX framework IOCs, TLP:CLEAR): listed addresses, ARTEX user agents, probe account names.
   A strong or medium hit makes a **CISA** anomaly; a weak one (a listed address alone) is context.
   See [CISA ARTEX indicators](#cisa-artex-indicators).
+* **Azure Key Vault:** Key Vault data-plane requests (diagnostic category `AuditEvent`) and Key
+  Vault changes in the Azure Activity Log, from the same event hub, join the session of the
+  identity that made them. Bulk or enumerated secret reads, first access to a vault or a critical
+  secret, grants followed by use, logging turned off, deletes and purges, signing by a key
+  manager, and vaults that fall silent become signals, a **KEYVAULT** anomaly type and a report
+  block. See [Azure Key Vault](#azure-key-vault).
 * **Two-axis classification:** every session also gets an *intent* (attack, abuse, automation,
   benign but unusual, benign) and an *outcome* (attempted, blocked, partial, succeeded, succeeded
   and acted), from versioned rules that say which rule decided and why. It never changes a
@@ -62,7 +68,7 @@ The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly t
 sign-in samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
 The demo's AuditLogs records use the same envelope as the AuditLogs sample there, but simpler
 targets (a real record often has `displayName: null` and names things in `modifiedProperties`).
-Expected result after `tune --apply` (129 live sessions, 72 flagged, no ordinary session
+Expected result after `tune --apply` (148 live sessions, 80 flagged, no ordinary session
 flagged; one line per finding kind, signals trimmed):
 
 ```
@@ -383,8 +389,8 @@ with a confidence (low, medium, high) and the evidence lines (`because`, `agains
 The heuristic analyst names the top attack pattern and adds its ATT&CK techniques; it does not
 change the risk score. On the demo tenant the planted scenarios get their own pattern (Ruby:
 device-code phishing; Mia and the MeetingMind app: consent phishing; the 12 residential sources:
-spray over residential proxies). 66 of the 72 anomalies match an attack or abuse pattern, and 54
-of the 57 sessions nobody flagged match a benign one.
+spray over residential proxies). 67 of the 80 anomalies match an attack or abuse pattern, and 64
+of the 68 sessions nobody flagged match a benign one.
 
 ```bash
 entraprint patterns list                         # the library, with ATT&CK and catalogue ids
@@ -637,8 +643,8 @@ section "Splunk ES context" of DESIGN.md has the design.
 
 The identity graph's filters work in two modes. **Hide** (the default) draws and lays out only
 the matching sessions. **Dim** draws the whole scope and greys what the filter does not match, so
-nothing moves; the status line above the graph says "Highlighting 160 of 286 nodes and 360 of 702
-links · 53 of 121 sessions match" (on the demo with *Likely malicious*). A session matches the
+nothing moves; the status line above the graph says "Highlighting 172 of 317 nodes and 378 of 738
+links · 57 of 131 sessions match" (on the demo with *Likely malicious*). A session matches the
 filter; its identity and the IPs and apps it used light up with it.
 
 Presets set one part of the filter and leave the rest: **Likely malicious** and **Suspicious or
@@ -738,6 +744,141 @@ opens it in its section of the Patterns tab. A baseline saved before archetypes 
 so, and a learning run or an append fits them from the stored vectors. Those know only each old
 session's kind and signals, so the labels stay coarse ("user (like Jane Citizen)") until the
 baseline is rebuilt from the logs.
+
+### Azure Key Vault
+
+Entraprint reads Key Vault activity as activity of an identity. A Key Vault request
+(`AuditEvent`) or a Key Vault change in the Azure Activity Log starts or extends its caller's
+session under the same idle-gap rules as a sign-in, so a session can hold sign-ins, AuditLogs
+changes and Key Vault requests, or Key Vault requests alone (a token issued earlier). Sessions
+without Key Vault events are fingerprinted exactly as before: same vector, score and verdict.
+
+**What to collect.** Send these to the event hub entraprint reads (or to the same Splunk index):
+
+1. **Key Vault `AuditEvent`.** On each vault: *Diagnostic settings > Add diagnostic setting*,
+   tick `AuditEvent` (or the `audit` / `allLogs` category group) and *Stream to an event hub*. For
+   every vault at once, assign Azure Policy's built-in *Deploy Diagnostic Settings for Key Vault to
+   Event Hub* (DeployIfNotExists) at the management group or subscription, and run a remediation
+   task for existing vaults. Managed HSM has its own `AuditEvent` setting.
+2. **The Azure Activity Log.** On each subscription: *Activity log > Export Activity Logs > Add
+   diagnostic setting*, tick `Administrative` and stream to the event hub (Azure Policy has a
+   built-in that does this for every subscription; check its name in your tenant). Vault
+   configuration, access policies, role assignments, private endpoints and diagnostic-setting
+   changes are only here: Entra ID AuditLogs do not record them. Entraprint keeps the Key Vault
+   relevant records (`Microsoft.KeyVault/*`, role assignments on a vault or with a Key Vault role
+   on a parent scope, diagnostic settings of a vault) and counts the rest as cheap rejects; the
+   `entraprint consume` sink stores only those.
+3. **The sign-in logs** as before, including `ServicePrincipalSignInLogs` and
+   `ManagedIdentitySignInLogs`: they tell entraprint which service principal or managed identity
+   an app id belongs to.
+
+`entraprint baseline` and `entraprint detect` read all of it from the same files (`{"records":
+[...]}` bodies, an outer array of them, or bare records). Keys are read case-insensitively and
+status codes as numbers or strings. Request URIs keep their path only (no query string), and no
+secret value is ever stored. Object names are kept as names unless `kv_hash_names` is on.
+
+**Who called.** The caller's claims are resolved in this order: an object id (long or short claim)
+that the run's or the baseline's sign-ins know (a user, a service principal, a managed identity);
+the UPN; the app id, through a map learned from service principal and managed identity sign-ins
+and kept in the baseline; an app-only token's object id as `sp:<oid>`; otherwise a stable
+`kvcaller:<oid or appid>`. Requests with no identity (the 401 `Authentication` records) belong to
+no one: the run's Key Vault block counts them per IP. The Key Vault SDKs send one unauthenticated
+request before each authenticated one (the bearer challenge), so a 401 from an address that also
+authenticates is not counted as probing.
+
+**What is detected.** Signals on the session (with ATT&CK and catalogue ids `KV-001`...`KV-031`),
+judged against a per-identity Key Vault profile in the baseline (vaults, objects with first and
+last use, operation classes, largest bursts, crypto keys, clients, IPs, hours):
+
+* pace: `kv_bulk_read` (`kv_bulk_distinct` 20 distinct secrets in `kv_bulk_window` 5 min),
+  `kv_enum_then_read` (a list, then `kv_enum_reads` 10 reads in `kv_enum_window` 10 min),
+  `kv_cross_vault` (`kv_cross_vaults` 3 vaults in 15 min), `kv_delete_burst`, `kv_purge` (any purge
+  attempt, successful or denied), `kv_denied_then_success` (`kv_denied_min` 5 refusals then success
+  in 15 min), `kv_access_probing`, `kv_flood` (throttling);
+* novelty: `kv_new_vault`, `kv_new_object`, `kv_first_critical` (a `kv_critical` object read for
+  the first time in `kv_first_critical_days` 30 days), `kv_coverage_growth` (low and slow:
+  `kv_coverage_new` 8 objects first read in `kv_coverage_days` 7 days), `kv_cert_key_read`,
+  `kv_from_new_ip` (weak: workloads share NAT), `kv_new_client`, `kv_firewall_denied`;
+* structure: `kv_crypto_unusual` (signing by an identity that only managed keys, crypto volume),
+  `kv_tamper`, `kv_backup`, and from the Activity Log `kv_access_grant`, `kv_grant_then_use` (a
+  grant, then the grantee's first use within `kv_grant_window` 30 min), `kv_rbac_model_change`,
+  `kv_network_weakened`, `kv_private_endpoint_change`, `kv_recover_ctrl`, `kv_logging_disabled`.
+
+A severity-3 Key Vault signal makes the session a **KEYVAULT** anomaly wherever it scores (a
+workload's session holds a day of routine polling, so one burst barely moves its vector). An
+identity's first sessions are learning: no "never did this" signals, and doubled pace thresholds.
+The texts say what the records cannot: a `KeyGet` returns public key material, not the key; a
+certificate get is not private-key theft (its backing secret is, if the key is exportable); a
+backup is a protected blob; purge protection cannot be turned off once on.
+
+`kv` (on by default) switches all of it off; `kv_critical` holds globs (or `re:` regexes) on object
+names or `vault/name`; `kv_approved` maps a vault to its approved callers (object ids, app ids or
+entities). `entraprint kv ops` lists the operation classes.
+
+**The report block** `keyvault` (`detect --report`, `--ui-report`, the page's `run.x.keyvault`):
+per vault (subscription and resource group, callers, operations by class and outcome, anomalous
+sessions, silence), per principal, the Activity Log changes with their sessions, unauthenticated
+probing per IP, findings (`kv_silence`: a busy vault with no request for `kv_silence_gap` 3 h at
+the end of the run while its callers keep signing in; `kv_logging_disabled`; `kv_unauth_probing`;
+`kv_unapproved_caller`), what is not covered, the parse counters and the caps. Every anomaly with
+Key Vault events carries its compact Key Vault aggregate (`keyvault`). The CLI prints a summary. A
+baseline built before Key Vault support has no Key Vault history: novelty and silence are then
+suppressed and the run says "the baseline has no Key Vault history: rebuild it".
+
+On the demo tenant the planted Key Vault attacks are: Jane's stolen token listing and reading 25
+secrets in four minutes; a web app's managed identity reading a vault it never used; an access
+policy granted to a new service principal that reads secrets ten minutes later; an automation
+account turning logging off, deleting six secrets and trying to purge one (and the vault whose
+logging it turned off falls silent); a sync account refused six times and then let in; a developer
+reading the production database password; a key manager signing 60 times; 40 unauthenticated
+requests to three vaults; and a low-and-slow reader. The routine workloads around them (polling,
+rotation, a deployment pipeline's list-and-read burst, code signing with app-id-only claims) are
+not flagged.
+
+Coverage of the 31 behaviours of [the Key Vault catalogue](docs/Azure-Key-Vault-Attacks-Behaviours-Patterns.md)
+(also in [docs/CATALOGUE.md](docs/CATALOGUE.md)):
+
+| ID | Behaviour | Priority | Covered | By |
+|---|---|---|---|---|
+| KV-001 | Stolen credentials used to access a vault | Critical | yes | `kv_from_new_ip`, `kv_new_vault`, `kv_new_object` |
+| KV-002 | Compromised managed identity | Critical | yes | `kv_new_vault`, `kv_new_object`, `kv_from_new_ip` |
+| KV-003 | Secret enumeration | High | yes | `kv_enum_then_read`, `kv_cross_vault` |
+| KV-004 | Bulk secret extraction | Critical | yes | `kv_bulk_read` |
+| KV-005 | Targeted credential theft | Critical | yes | `kv_first_critical` |
+| KV-006 | Low-and-slow extraction | High | yes | `kv_coverage_growth` |
+| KV-007 | Cross-vault discovery and extraction | High | yes | `kv_cross_vault` |
+| KV-008 | Access probing / permission discovery | High | yes | `kv_denied_then_success`, `kv_access_probing`, unauthenticated probing (block) |
+| KV-009 | Network restriction probing | Medium-High | yes | `kv_firewall_denied` |
+| KV-010 | Privilege escalation through Azure RBAC | Critical | yes | `kv_access_grant`, `kv_grant_then_use` |
+| KV-011 | Abuse of vault access policies | Critical | yes | `kv_access_grant`, `kv_grant_then_use` |
+| KV-012 | Access-control model changed | Critical | partly | `kv_rbac_model_change` |
+| KV-013 | Public exposure / network controls weakened | High | partly | `kv_network_weakened` |
+| KV-014 | Unauthorised private endpoint changes | High | partly | `kv_private_endpoint_change` |
+| KV-015 | Logging disabled or redirected | Critical | yes | `kv_logging_disabled`, vault silence (block) |
+| KV-016 | Secret tampering / credential substitution | Critical | partly | `kv_tamper` |
+| KV-017 | Secret availability disrupted | High | partly | `kv_delete_burst`, `kv_tamper` |
+| KV-018 | Cryptographic key misuse | Critical | yes | `kv_crypto_unusual` |
+| KV-019 | Signing service abuse | Critical | partly | `kv_crypto_unusual` |
+| KV-020 | Key replacement or tampering | Critical | yes | `kv_tamper` |
+| KV-021 | Backup / restore abuse | High | yes | `kv_backup` |
+| KV-022 | Certificate or private-key theft | Critical | partly | `kv_cert_key_read` |
+| KV-023 | Certificate substitution | High | yes | `kv_tamper` |
+| KV-024 | Destructive deletion | Critical | yes | `kv_delete_burst` |
+| KV-025 | Permanent destruction / purge attempts | Critical | yes | `kv_purge` |
+| KV-026 | Recovery-control changes | High | partly | `kv_recover_ctrl` |
+| KV-027 | Persistence through identity credentials | Critical | yes | `changed_then_used`, `novel_credential` |
+| KV-028 | New identity granted vault access | Critical | yes | `kv_access_grant`, `kv_grant_then_use`, `new_identity` |
+| KV-029 | Secret used for lateral movement | Critical | no | needs the destinations' authentication logs |
+| KV-030 | Request flooding / resource exhaustion | High | partly | `kv_flood` |
+| KV-031 | Automation or tooling changes | Medium-High | yes | `kv_new_client`, `kv_enum_then_read`, name probing (block) |
+
+Not covered without other sources: a secret's use after the read (KV-029: the destinations'
+authentication logs), application failures after a change (application telemetry), latency and
+service-side metrics (Azure Monitor metrics), certificate exportability, criticality and approved
+callers beyond `kv_critical` / `kv_approved` (an inventory), effective permissions after an
+access-model change (configuration snapshots), and Microsoft Defender for Key Vault alerts. The
+Splunk searches and the page's Key Vault tab are later work: the engine and the report block are
+in place.
 
 ## Tests
 

@@ -45,7 +45,8 @@ def save(p: Path, records: Records, skipped: int, source: dict) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.{os.getpid()}")
     body = {"format": FORMAT, "records": records.records, "skipped": skipped, "source": source,
-            "signins": records.signins, "audits": records.audits, "saved": time.time()}
+            "signins": records.signins, "audits": records.audits, "saved": time.time(),
+            "kv": getattr(records, "kv", []), "kv_stats": getattr(records, "kv_stats", {})}
     with gzip.open(tmp, "wb", compresslevel=3) as f:
         pickle.dump(body, f, protocol=pickle.HIGHEST_PROTOCOL)
     tmp.replace(p)
@@ -61,6 +62,7 @@ def load(p: Path) -> tuple[Records, int, dict]:
         raise ValueError("the collected data was saved by another entraprint version: search Splunk again")
     r = Records()
     r.signins, r.audits, r.records = body["signins"], body["audits"], body["records"]
+    r.kv, r.kv_stats = body.get("kv", []), body.get("kv_stats", {})   # datasets from before Key Vault support: none
     return r, body["skipped"], {**body["source"], "saved": body["saved"]}
 
 

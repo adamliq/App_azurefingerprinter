@@ -356,11 +356,11 @@ class EntraprintDetectCommand(_Collecting):
         if self.cluster_threshold is not None:
             state.cfg.cluster_threshold = self.cluster_threshold
         feed = _run_feed(self.threat_ips, state.cfg)
-        aggs = records.aggs(state.cfg, self.prog)
+        aggs = records.aggs(state.cfg, self.prog, state=state)
         report = detect(aggs, state, detail=self.output == "ui", prog=self.prog)
         self.prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
         report = finish(report, Context(state.cfg, state, aggs, records.signins, records.audits, self.prog,
-                                        data=feed))
+                                        data=feed, kv=records.kv, kv_stats=records.kv_stats))
         if self.output == "ui":
             yield from ui_rows(report, records, skipped, self.baseline)
             return
@@ -473,7 +473,7 @@ class EntraprintIpscanCommand(_Collecting):
             self.prog.step("load-baseline", f"Loading the baseline {self.baseline}")
             state = State.load(d)
         cfg = state.cfg if state is not None else _baseline_cfg(self.baseline)
-        aggs = records.aggs(cfg, self.prog)
+        aggs = records.aggs(cfg, self.prog, state=state)
         out = ip_scan(aggs, records.signins, target, state, cfg, self.prog, audits=records.audits)
         si = self.metadata.searchinfo
         head = {**out["scan"], "baseline": self.baseline if state is not None else None, "records": records.records,
@@ -738,7 +738,7 @@ class EntraprintStateCommand(GeneratingCommand):
             prog.step("load-baseline", f"Loading the baseline {self.baseline!r} to append to")
             state = State.load(d)
             before = len(state.store)
-            added = extend_baseline(state, records.aggs(state.cfg, prog), prog)
+            added = extend_baseline(state, records.aggs(state.cfg, prog, state=state), prog)
         else:
             aggs = records.aggs(Config(), prog)
             if not aggs:
@@ -771,10 +771,11 @@ class EntraprintStateCommand(GeneratingCommand):
             state.cfg.cluster_threshold = self.cluster_threshold
         static_ti = list(state.cfg.threat_ips)
         feed = _run_feed(self.threat_ips, state.cfg, bool(self.learn))
-        aggs = records.aggs(state.cfg, prog)
+        aggs = records.aggs(state.cfg, prog, state=state)
         report = detect(aggs, state, learn=self.learn, detail=True, prog=prog)
         prog.step("triage", f"Triaging {len(report['anomalies']):,} anomalies (heuristic analyst)")
-        ctx = Context(state.cfg, state, aggs, records.signins, records.audits, prog, learn=bool(self.learn), data=feed)
+        ctx = Context(state.cfg, state, aggs, records.signins, records.audits, prog, learn=bool(self.learn), data=feed,
+                      kv=records.kv, kv_stats=records.kv_stats)
         report = finish(report, ctx)
         # a learning run also saves when the remembered campaigns changed (campaigns.py), with or without new
         # sessions; a re-scored window that was already folded in changes nothing and saves nothing

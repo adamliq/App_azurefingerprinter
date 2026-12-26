@@ -25,7 +25,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.goto(URL);
   await page.waitForSelector(".fp-tiles", { timeout: 60000 });
   const tiles = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
-  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "72" && tiles["Sessions analysed"] === "129", JSON.stringify(tiles));
+  check("opens on the overview of the demo run", tiles["Anomalous sessions"] === "80" && tiles["Sessions analysed"] === "148", JSON.stringify(tiles));
   check("demo pill", /demo\s*synthetic tenant/.test(await page.textContent(".fp-pills")));
   await page.waitForTimeout(1000);
   check("overview charts", (await page.$$("main canvas")).length >= 4);
@@ -152,7 +152,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.waitForTimeout(800);
     const gs = await page.textContent(".fp-gf-status").catch(() => "");
     check("Show in graph narrows the graph to the archetype's sessions", (await page.inputValue("select[aria-label=Archetype]")) === "N1"
-      && new RegExp(`\\b${em.find((r) => /^N1 /.test(r[0]))[2]} of 129 sessions match`).test(gs), gs);
+      && new RegExp(`\\b${em.find((r) => /^N1 /.test(r[0]))[2]} of 148 sessions match`).test(gs), gs);
     await shot("archetypes-graph");
     await tab("Patterns");
   }
@@ -229,7 +229,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const clines = fs.readFileSync(cfile, "utf8").trim().split("\r\n");
     check("Export CSV has the class column", clines[0].split(",").includes("class") && clines.length - 1 === ch.length && clines.slice(1).every((l) => /,[a-z_]+\/partial,/.test(l)), clines[1]);
     await page.locator("[data-testid=class-filter] button").click();
-    check("clearing the class filter shows every anomaly again", (await anRows().count()) === 72 && /#anomalies$/.test(page.url()));
+    check("clearing the class filter shows every anomaly again", (await anRows().count()) === 80 && /#anomalies$/.test(page.url()));
     // the All sessions matrix: workloads doing their job are automation / succeeded
     await tab("Overview");
     await page.locator(".fp-card", { has: page.locator("[data-testid=class-matrix]") }).locator(".fp-seg button", { hasText: "All sessions" }).click();
@@ -287,7 +287,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await tab("Overview");
     await tab("Anomalies");
     check("the Anomalies tab from the tab bar starts without the class filter", !(await page.locator("[data-testid=class-filter] button").count())
-      && (await anRows().count()) === 72 && /#anomalies$/.test(page.url()), page.url().split("#")[1]);
+      && (await anRows().count()) === 80 && /#anomalies$/.test(page.url()), page.url().split("#")[1]);
   }
 
   await tab("Identity graph");
@@ -496,7 +496,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await tab("Embedding map");
   await idle();
   // wait for the rendered counts (the layout can start after the first idle), not a fixed sleep
-  const mapReady = await page.waitForFunction(() => /baseline 710 of 710 · live 129 of 129/.test(document.querySelector("main")?.textContent || ""),
+  const mapReady = await page.waitForFunction(() => /baseline 835 of 835 · live 148 of 148/.test(document.querySelector("main")?.textContent || ""),
     null, { timeout: 60000 }).then(() => true, () => false);
   check("embedding map", mapReady);
   await page.getByRole("button", { name: "UMAP" }).click();
@@ -508,7 +508,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForSelector("text=Non-zeros / vector");
   await page.getByRole("button", { name: "Search", exact: true }).click();
   await page.waitForSelector("text=hits from");
-  check("query by example", /^10 hits from 710 vectors/.test((await page.textContent("text=hits from")).trim()));
+  check("query by example", /^10 hits from 835 vectors/.test((await page.textContent("text=hits from")).trim()));
   await page.getByRole("button", { name: "Run tuning" }).click();
   check("tuning", /Suggested OUTLIER\s*0\.8198/.test(await page.textContent("main")));
   await shot("vdb");
@@ -835,21 +835,21 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const rep = await save("Report JSON");
     const doc = JSON.parse(rep.text);
     check("export the run as Report JSON (versioned, with run.x blocks)", doc.format === "entraprint-run" && doc.version === 1 && /^\d+\.\d+\.\d+/.test(doc.engine)
-      && doc.exported_at && doc.run.results.length === 129 && doc.run.meta.baseline === "default" && ["patterns", "cisa", "ips", "lookup", "escontext", "campaigns", "classes", "archetypes"].every((k) => doc.run.blocks[k]) && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
+      && doc.exported_at && doc.run.results.length === 148 && doc.run.meta.baseline === "default" && ["patterns", "cisa", "ips", "lookup", "escontext", "campaigns", "classes", "archetypes", "keyvault"].every((k) => doc.run.blocks[k]) && /^entraprint-run-default-\d{12}\.json$/.test(rep.name)
       && doc.run.meta.engine && doc.run.meta.score_distribution, // the _run row as the engine sent it, not rebuilt
       `${rep.name} ${(rep.text.length / 1048576).toFixed(1)} MB, ${doc.run.results.length} sessions, blocks [${Object.keys(doc.run.blocks)}]`);
     const jl = await save("Results JSONL");
     const lines = jl.text.trim().split("\n");
-    check("export Results JSONL (one session per line)", lines.length === 129 && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
+    check("export Results JSONL (one session per line)", lines.length === 148 && JSON.parse(lines[0]).session_id, `${lines.length} lines`);
     const csv = await save("CSV");
     const rows = csv.text.trim().split("\r\n");
-    check("export CSV (one row per session, key columns)", rows.length === 130 && rows[0].includes(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
+    check("export CSV (one row per session, key columns)", rows.length === 149 && rows[0].includes(",top_pattern,cisa") && rows[0].startsWith("start,end,identity,display,kind,types,verdict,risk,nn_score") && rows[0].includes(",summary,") && rows[0].includes(",attack_techniques,") && rows[0].includes(",ips,"), rows[0]);
     // the archetype columns (archetypes.py): id, label, emerging 1 / 0 - the planted sprays are emerging N groups
     const emergingRows = rows.filter((r) => /,N\d+,"?[^,]*.*,1$/.test(r));
     check("export CSV carries the archetype columns", rows[0].endsWith(",archetype,archetype_label,archetype_emerging") && emergingRows.length >= 14
       && rows.slice(1).some((r) => /,A\d\d,.*,0$/.test(r)), `${emergingRows.length} rows of emerging archetypes`);
     const bl = JSON.parse((await save("Baseline JSON")).text);
-    check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === 710 && bl.sessions.length === 710, `${bl.sessions.length} sessions`);
+    check("export the baseline (info and sessions)", bl.format === "entraprint-baseline" && bl.info.sessions === 835 && bl.sessions.length === 835, `${bl.sessions.length} sessions`);
     const cf = await save("Config JSON");
     const cfg = JSON.parse(cf.text);
     check("export the configuration", cfg.format === "entraprint-config" && typeof cfg.cfg.outlier_threshold === "number" && cfg.page.detectEarliest !== undefined, cf.name);
@@ -867,7 +867,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.waitForSelector(".fp-tiles");
     const t2 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
     const banner = await page.textContent("[data-testid=import-banner]");
-    check("import a Report JSON: it opens read-only with a banner", t2["Anomalous sessions"] === "72" && t2["Sessions analysed"] === "129"
+    check("import a Report JSON: it opens read-only with a banner", t2["Anomalous sessions"] === "80" && t2["Sessions analysed"] === "148"
       && banner.includes(`Imported report (read-only): ${rep.name}, analysed`) && /baseline\s*default/.test(banner), banner.replace(/\s+/g, " ").slice(0, 140));
     await shot("import-banner");
     await tab("Anomalies");
@@ -902,7 +902,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await page.setInputFiles("[data-testid=import-file]", process.env.UI_REPORT);
       await page.waitForFunction(() => /written by the entraprint CLI/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
       const t3 = await page.$$eval(".fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
-      check("a CLI report (detect --ui-report) opens read-only", t3["Sessions analysed"] === "129", JSON.stringify(t3));
+      check("a CLI report (detect --ui-report) opens read-only", t3["Sessions analysed"] === "148", JSON.stringify(t3));
       await tab("Data & baseline");
     }
 

@@ -36,18 +36,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from .config import AUDIT_CATEGORIES, SIGNIN_CATEGORIES
-from .parser import parse_time, records_from_body
+from .config import ACTIVITY_CATEGORIES, AUDIT_CATEGORIES, KV_CATEGORIES, SIGNIN_CATEGORIES
+from .parser import kv_activity_relevant, parse_time, records_from_body
 
 
 class JsonlSink:
     """Appends sign-in records to hourly JSONL files. Thread-safe (one consumer, many partitions)."""
 
     def __init__(self, out_dir: str | Path,
-                 categories: Iterable[str] = (*SIGNIN_CATEGORIES, *AUDIT_CATEGORIES)):
+                 categories: Iterable[str] = (*SIGNIN_CATEGORIES, *AUDIT_CATEGORIES, *KV_CATEGORIES,
+                                              *ACTIVITY_CATEGORIES)):
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
-        self.categories = set(categories)
+        # Key Vault AuditEvent and the Activity Log may share the event hub (README, "Azure Key
+        # Vault"); categories match case-insensitively, and of the Activity Log only the Key Vault
+        # relevant changes are kept (parser.kv_activity_relevant)
+        self.categories = {str(c).lower() for c in categories}
         self.lock = threading.Lock()
         self.stats: Counter[str] = Counter()
 
@@ -68,11 +72,12 @@ class JsonlSink:
                 self.stats["bad_messages"] += 1
                 continue
             for rec in recs:
-                if not isinstance(rec, dict) or rec.get("category") not in self.categories:
+                cat = str(rec.get("category") or rec.get("Category") or "").lower() if isinstance(rec, dict) else ""
+                if cat not in self.categories or (cat in ACTIVITY_CATEGORIES and not kv_activity_relevant(rec)):
                     self.stats["skipped_records"] += 1
                     continue
                 by_file.setdefault(self.path_for(rec), []).append(json.dumps(rec, separators=(",", ":")))
-                self.stats[rec["category"]] += 1
+                self.stats[rec.get("category") or rec.get("Category")] += 1
                 kept += 1
         with self.lock:
             for path, lines in by_file.items():
