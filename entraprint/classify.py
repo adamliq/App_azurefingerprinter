@@ -39,11 +39,12 @@ import hashlib
 import json
 from collections import Counter
 
-from .classify_rules import (BLOCK_CODES, CA_CODES, CLASS_FEATURES, CONFIDENCES, DISABLED_CODES, INTENTS,
+from .classify_rules import (BLOCK_CODES, CA_CODES, CLASS_FEATURES, CONFIDENCES, DISABLED_CODES, INTENTS, KV_ACT_CLASSES,
                              LOCKOUT_CODES, MFA_DENIED_CODES, MFA_PROMPT_CODES, PW_INTERRUPT_CODES, NOVELTY_SIGNALS, OPS, OUTCOMES,
                              PRED_KINDS, RULES, RULES_VERSION, ABUSE_SIGNALS, ATTEMPT_SIGNALS, AXES, COMPROMISE_SIGNALS)
 from .config import ERROR_NAMES
 from .enrich import Context, step
+from .patterns import kv_profile
 
 MAX_CELL_IDS = 200     # session ids listed per matrix cell (the rest are counted)
 FEATURES = frozenset(CLASS_FEATURES)
@@ -111,12 +112,48 @@ def _audit_ok(a: dict) -> bool:
     return str(a.get("result") or "success").lower() in ("success", "0")
 
 
-def view(agg, cfg, row: dict, profile=None, audit: bool = True) -> dict:
+_KV_VERBS = {"crypto": "used for crypto", "write": "written", "backup": "backed up", "restore": "restored",
+             "delete": "deleted", "purge": "purged", "recover": "recovered"}
+
+
+def _kv_acts(kv: dict) -> tuple[list[str], int, int, int]:
+    """(what the session did in Key Vault, as text; how many such actions succeeded; requests
+    refused; objects deleted or purged and vaults deleted) from SessionAgg.kv."""
+    if not kv:
+        return [], 0, 0, 0
+    acts, n = [], 0
+    reads = int(kv.get("secrets_read", 0) or 0)
+    if reads:
+        acts.append(f"{reads} secret(s) read")
+        n += reads
+    ok_objs = [o for o in (kv.get("objects") or {}).values() if o.get("ok")]
+    for c in KV_ACT_CLASSES:
+        k = sum(1 for o in ok_objs if (o.get("ops") or {}).get(c))
+        if c == "purge":   # a purge counts whatever its outcome ("successful or denied")
+            k = len([p for p in kv.get("purges") or () if p.get("outcome") == "ok"])
+        if k:
+            acts.append(f"{k} object(s) {_KV_VERBS[c]}")
+            n += k
+    chg = [c for c in kv.get("changes") or () if c.get("outcome") == "ok"]
+    if chg:
+        kinds = sorted({str(c.get("kind", "")).replace("_", " ") for c in chg})
+        acts.append(f"{len(chg)} vault change(s) in the Activity Log ({', '.join(kinds[:3])})")
+        n += len(chg)
+    outs = kv.get("outcomes") or {}
+    refused = int(outs.get("denied", 0) or 0) + int(outs.get("firewall", 0) or 0)
+    destructive = len(kv.get("deletes") or ()) + len(kv.get("purges") or ()) + sum(
+        1 for c in chg if c.get("kind") in ("vault_delete", "vault_purge"))
+    return acts, n, refused, destructive
+
+
+def view(agg, cfg, row: dict, profile=None, audit: bool = True, kv_prof: dict | None = None) -> dict:
     """What the rules test: the session's features, signals, error codes, pattern matches, verdict,
     types and CISA strength. ``row``: its report entry (signals, patterns, types, analysis, cisa)."""
     from .patterns import features
     signals = row.get("signals") or ()
-    f = features(agg, cfg, profile, signals)
+    f = features(agg, cfg, profile, signals, kv_prof)
+    kv = getattr(agg, "kv", None) or {}
+    kv_acts, kv_n, kv_refused, kv_destructive = _kv_acts(kv)
     errs = _errors(agg)
     ok = [a for a in agg.audits if _audit_ok(a)]
     cnt = lambda codes: sum(errs.get(c, 0) for c in codes)  # noqa: E731
@@ -127,6 +164,7 @@ def view(agg, cfg, row: dict, profile=None, audit: bool = True) -> dict:
         "ca_block_codes": cnt(CA_CODES), "mfa_denied": cnt(MFA_DENIED_CODES), "mfa_prompts": cnt(MFA_PROMPT_CODES),
         "pw_interrupts": cnt(PW_INTERRUPT_CODES),
         "audits_ok": len(ok), "audits_failed": len(agg.audits) - len(ok),
+        "kv_acted": kv_n, "kv_refused": kv_refused, "kv_destructive": kv_destructive,
     })
     sigs: dict[str, int] = {}
     for s in signals:
@@ -136,7 +174,8 @@ def view(agg, cfg, row: dict, profile=None, audit: bool = True) -> dict:
     return {"kind": agg.kind, "f": f, "sigs": sigs, "errs": errs, "patterns": list(row.get("patterns") or ()),
             "verdict": an.get("verdict") or "none", "types": list(row.get("types") or ()),
             "cisa": (row.get("cisa") or {}).get("strength") or "", "audits": [a.get("activity", "") for a in ok],
-            "audits_failed": [a.get("activity", "") for a in agg.audits if not _audit_ok(a)]}
+            "audits_failed": [a.get("activity", "") for a in agg.audits if not _audit_ok(a)],
+            "kv_acts": kv_acts, "kv_outcomes": dict(kv.get("outcomes") or {}), "kv_ops": dict(kv.get("ops") or {})}
 
 
 def _cmp(x: float, op: str, v: float) -> bool:
@@ -215,11 +254,20 @@ def facts(v: dict) -> dict:
         "confirmed": _num(f.get("passwords_confirmed", 0)),
         "scripted": f"{f.get('scripted_share', 0):.0%}", "ropc": _num(f.get("ropc", 0)),
         "audits": _num(len(acts)), "acts": "; ".join(acts[:2]) + (f" (+{len(acts) - 2})" if len(acts) > 2 else "")
-        + (f"; {len(denied)} more failed" if denied else ""),
+        + (f"; {len(denied)} more failed" if denied else "")
+        + (f"; and in Key Vault: {'; '.join(v['kv_acts'][:2])}" if v.get("kv_acts") else ""),
         "denied": _num(len(denied)),
         "denied_acts": "; ".join(denied[:2]) + (f" (+{len(denied) - 2})" if len(denied) > 2 else ""),
         "blocks": _codes(errs, BLOCK_CODES), "prompts": _codes(errs, PW_INTERRUPT_CODES),
         "fails": _codes(errs, sorted(errs)),
+        # Key Vault (SessionAgg.kv)
+        "kv_ok": _num(f.get("kv_ok", 0)),
+        "kv_token": (f"{_num(f.get('successes', 0))} successful sign-in(s)" if f.get("successes")
+                     else f"{_num(f.get('kv_ok', 0))} Key Vault request(s) with a cached token (no sign-in in the session)"),
+        "kv_acts": "; ".join((v.get("kv_acts") or [])[:3]) or "none",
+        "kv_looks": ", ".join(f"{c} x{n}" for c, n in (v.get("kv_ops") or {}).items()) or "none",
+        "kv_refusals": ", ".join(f"{o} x{n}" for o, n in (v.get("kv_outcomes") or {}).items()
+                                 if o in ("denied", "firewall")) or "none",
     }
 
 
@@ -251,8 +299,8 @@ def classify_view(v: dict, rules=RULES) -> dict:
             "conf": {"intent": ci, "outcome": co}, "v": VERSION}
 
 
-def classify_session(agg, cfg, row: dict, profile=None, audit: bool = True) -> dict:
-    return classify_view(view(agg, cfg, row, profile, audit))
+def classify_session(agg, cfg, row: dict, profile=None, audit: bool = True, kv_prof: dict | None = None) -> dict:
+    return classify_view(view(agg, cfg, row, profile, audit, kv_prof))
 
 
 # =========================================================================== the report step
@@ -289,7 +337,8 @@ def classify_report(report: dict, ctx: Context) -> dict:
         an = anomalies.get(r["session_id"])
         # an anomaly carries the analysis, the CISA view and the patterns the analyst saw
         src = {**r, **{k: an[k] for k in ("analysis", "cisa", "patterns", "types") if an is not None and k in an}}
-        c = classify_session(agg, ctx.cfg, src, _profile(ctx, agg.entity), audit)
+        c = classify_session(agg, ctx.cfg, src, _profile(ctx, agg.entity), audit,
+                             kv_profile(ctx.state, agg.entity) if getattr(agg, "kv", None) else None)
         r["class"] = c
         if an is not None and an is not r:
             an["class"] = c
@@ -330,7 +379,8 @@ def classify_scan(sessions: list[dict], aggs, cfg, profiles=None) -> None:
         agg = by_id.get(s["session_id"])
         if agg is not None:
             prof = profiles.get(agg.entity) if profiles is not None else None
-            s["class"] = classify_session(agg, cfg, s, prof, audit)
+            kvs = getattr(profiles, "kv", None) if getattr(agg, "kv", None) else None
+            s["class"] = classify_session(agg, cfg, s, prof, audit, kvs.identities.get(agg.entity) if kvs else None)
 
 
 def matrix_lines(block: dict | None) -> list[str]:

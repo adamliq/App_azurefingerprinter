@@ -215,10 +215,11 @@ def _pattern_matcher(cfg: Config):
     return Matcher(defs, getattr(cfg, "pattern_min_score", 0.5), getattr(cfg, "pattern_top_k", 3))
 
 
-def _pattern_matches(matcher, a: SessionAgg, cfg: Config, profile, signals, audit: bool, cluster=None) -> list:
+def _pattern_matches(matcher, a: SessionAgg, cfg: Config, profile, signals, audit: bool, cluster=None,
+                     kv_prof=None) -> list:
     from .patterns import build_view
     view = build_view(a, cfg, profile, signals or (), audit,
-                      {"cluster_identities": len((cluster or {}).get("identities") or ())})
+                      {"cluster_identities": len((cluster or {}).get("identities") or ())}, kv_prof)
     return [m.to_dict() for m in matcher.match(view)]
 
 
@@ -278,8 +279,10 @@ def scan(aggs: list[SessionAgg], signins: list, ip, state: State | None = None, 
             atype = atype_of(r["types"])
             item.pop("vector", None)
             item.pop("neighbours", None)
+            from .patterns import kv_profile
             item["patterns"] = _pattern_matches(matcher, a, cfg, state.profiles.get(a.entity), r["signals"], audit,
-                                                item.get("cluster"))
+                                                item.get("cluster"),
+                                                kv_profile(state, a.entity) if getattr(a, "kv", None) else None)
             out["sessions"].append({**_row(a, single or match), "types": r["types"], "nn_score": r["nn_score"],
                                     "own_history_score": r["own_history_score"], "cluster": item.get("cluster"),
                                     "signals": r["signals"], "fingerprint": r["fingerprint"],

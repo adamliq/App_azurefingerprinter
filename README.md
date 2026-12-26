@@ -389,8 +389,12 @@ with a confidence (low, medium, high) and the evidence lines (`because`, `agains
 The heuristic analyst names the top attack pattern and adds its ATT&CK techniques; it does not
 change the risk score. On the demo tenant the planted scenarios get their own pattern (Ruby:
 device-code phishing; Mia and the MeetingMind app: consent phishing; the 12 residential sources:
-spray over residential proxies). 67 of the 80 anomalies match an attack or abuse pattern, and 65
-of the 69 sessions nobody flagged match a benign one.
+spray over residential proxies; Jane's stolen token: Key Vault secret harvesting).
+74 of the 80 anomalies match an attack or abuse pattern, and 66 of the 69 sessions nobody flagged
+match a benign one. The Key Vault patterns (14, `kv_` ids, citing the KV catalogue) need a session
+with Key Vault requests. The benign ones (a workload reading its own secrets, a rotation job, a
+deployment pipeline's burst, infrastructure as code re-applying a vault) keep routine Key Vault work
+out of the attack families. A session without Key Vault requests matches exactly as before.
 
 ```bash
 entraprint patterns list                         # the library, with ATT&CK and catalogue ids
@@ -861,6 +865,34 @@ reading the production database password; a key manager signing 60 times; 40 una
 requests to three vaults; and a low-and-slow reader. The routine workloads around them (polling,
 rotation, a deployment pipeline's list-and-read burst, code signing with app-id-only claims) are
 not flagged.
+
+**In the other features.** Key Vault feeds the rest of the engine; DESIGN.md, "How the features
+use Key Vault", has the details. A session without Key Vault events gets the same results as
+before.
+
+* **Known patterns:** 14 `kv_` patterns. The attack ones are secret harvesting, an identity in a
+  new vault, a grant then its use, logging disabled then destruction, permission probing,
+  low-and-slow, signing-key abuse, secret tampering, backup exfiltration and others. The benign ones
+  are a workload reading its own secrets, a rotation job, a deployment pipeline's burst and
+  infrastructure as code. On the demo tenant, Jane's harvest matches `kv_secret_harvest` and the
+  release pipeline matches `kv_pipeline_burst`, which is not an anomaly.
+* **Campaigns:** Key Vault steps join the kill chain. Reads go to credential access (T1555.006),
+  with the vault and the number of objects. Logging turned off goes to defense evasion
+  (T1562.008), and deletes and purges go to impact (T1485, T1490). Grants go to persistence or
+  privilege escalation, and signing goes to defense evasion (T1553.002). A grant and its use form
+  one campaign. A later Key Vault-only session of a compromised identity joins that identity's
+  campaign.
+* **Classification:** Key Vault reads, writes, deletes and changes after a sign-in (or on a cached
+  token) are "succeeded and acted". Refusals only mean blocked. Automation that matches a benign
+  Key Vault pattern is "automation".
+* **Threat IPs:** each IP's Key Vault requests (by class, refused, firewall, unauthenticated,
+  throttled). Successful secret reads from that IP in likely-malicious sessions are flagged:
+  rotate those secrets. IPs that made Key Vault requests and no sign-in are listed apart.
+* **Search:** the vault and object names (or their `h:` hashes; `entraprint kv hash NAME`) find
+  the sessions.
+* **Export:** the Report JSON keeps every Key Vault block. The CSV adds `kv_ops`, `kv_vaults`,
+  `kv_distinct_objects` and `kv_signals`.
+* **The analyst's prompt:** it includes the session's Key Vault evidence.
 
 Coverage of the 31 behaviours of [the Key Vault catalogue](docs/Azure-Key-Vault-Attacks-Behaviours-Patterns.md)
 (also in [docs/CATALOGUE.md](docs/CATALOGUE.md)):

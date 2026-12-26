@@ -68,6 +68,10 @@ export const CSV_COLUMNS = ["start", "end", "identity", "display", "kind", "type
   "class"];
 // the session's archetype (archetypes.py): id, readable label and whether it is emerging (1 / 0)
 CSV_COLUMNS.push("archetype", "archetype_label", "archetype_emerging");
+// Azure Key Vault (kvreport.compact, the session's "keyvault"): requests by operation class, vaults,
+// distinct objects touched and the Key Vault signals; empty for a session without Key Vault requests
+CSV_COLUMNS.push("kv_ops", "kv_vaults", "kv_distinct_objects", "kv_signals");
+const kvOps = (k) => Object.entries(k?.ops || {}).map(([c, n]) => `${c} x${n}`);
 const iso = (t) => (isNum(t) ? new Date(t * 1000).toISOString().replace(/\.\d+Z$/, "Z") : "");
 /** a CSV cell; text that a spreadsheet would run as a formula (= + - @) is prefixed with ' */
 export function csvCell(v) {
@@ -95,6 +99,12 @@ export function resultsCsv(rows) {
     };
     const ar = r.archetype || {};
     Object.assign(v, { archetype: ar.id || "", archetype_label: ar.id ? ar.label : "", archetype_emerging: ar.id ? (ar.emerging ? 1 : 0) : "" });
+    const kv = r.keyvault;
+    Object.assign(v, kv ? {
+      kv_ops: kvOps(kv), kv_vaults: Object.keys(kv.vaults || {}).filter(Boolean),
+      kv_distinct_objects: (kv.objects || []).length + (kv.objects_more || 0),
+      kv_signals: (r.signals || []).filter((s) => String(s.kind || "").startsWith("kv_")).map((s) => s.kind),
+    } : { kv_ops: "", kv_vaults: "", kv_distinct_objects: "", kv_signals: "" });
     lines.push(CSV_COLUMNS.map((c) => csvCell(v[c])).join(","));
   }
   return lines.join("\r\n") + "\r\n";

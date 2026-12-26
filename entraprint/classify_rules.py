@@ -11,10 +11,12 @@ order):
   ``automation`` (workload identities, scripts), ``benign_unusual`` (travel, a new device or
   tool, a new network) and ``benign``;
 * **outcome** (how far it got): ``attempted`` (failures only), ``blocked`` (an Entra control
-  stopped it: smart lockout, a disabled account, Conditional Access, MFA denied), ``partial``
-  (the password was right but no token: MFA asked for, or the sign-in interrupted),
-  ``succeeded`` (a token was issued) and ``acted`` (it succeeded and then made changes that
-  AuditLogs recorded).
+  stopped it: smart lockout, a disabled account, Conditional Access, MFA denied; or Key Vault
+  refused every request), ``partial`` (the password was right but no token: MFA asked for, or the
+  sign-in interrupted), ``succeeded`` (a token was issued, or a Key Vault request succeeded with a
+  cached one) and ``acted`` (it succeeded and then made changes that AuditLogs recorded, or used
+  Key Vault: secrets read, keys used, objects written, deleted or purged, access or vault settings
+  changed in the Activity Log).
 
 A rule::
 
@@ -40,7 +42,7 @@ A predicate ``{"what": w, "arg": a, "op": ">=", "value": 1}`` (op one of ``>= <=
 """
 from __future__ import annotations
 
-RULES_VERSION = 2
+RULES_VERSION = 3
 
 INTENTS = (("attack", "Attack"), ("abuse", "Abuse"), ("automation", "Automation"),
            ("benign_unusual", "Benign, unusual"), ("benign", "Benign"))
@@ -64,7 +66,13 @@ CLASS_FEATURES = (
     "pw_interrupts",  # PW_INTERRUPT_CODES: interrupted after the password was checked
     "audits_ok",      # AuditLogs changes the session made that succeeded
     "audits_failed",  # AuditLogs changes the session tried that failed (denied, error)
+    "kv_acted",       # Key Vault actions that succeeded: secrets read, crypto, writes, backups, restores,
+                      # recoveries, deletes, purges, Activity Log changes (KV_ACT_CLASSES)
+    "kv_refused",     # Key Vault requests refused: 403 denied and firewall refusals
+    "kv_destructive", # Key Vault objects deleted or purged (any outcome for a purge), vaults deleted
 )
+# Key Vault operation classes (config.KV_OP_CLASSES) that are an action, not a look
+KV_ACT_CLASSES = ("crypto", "write", "backup", "restore", "delete", "purge", "recover")
 
 # The codes of the "blocked" outcome: an Entra control refused the sign-in (not a wrong password).
 LOCKOUT_CODES = (50053,)
@@ -86,18 +94,25 @@ COMPROMISE_SIGNALS = ("session_multi_network", "impossible_travel", "novel_crede
                       "external_app", "cisa_ioc")
 # Signals of an attack being attempted (probing, spraying, guessing), which prove nothing was taken.
 ATTEMPT_SIGNALS = ("hosting_network", "ca_probing", "auth_cycling", "client_switch", "credential_validation",
-                   "distributed_spray", "user_enumeration", "client_id_spoofing", "failure_burst")
+                   "distributed_spray", "user_enumeration", "client_id_spoofing", "failure_burst",
+                   "kv_access_probing", "kv_firewall_denied")
 # What rules an insider's abuse out: a stolen credential, or attack activity. A hosting network
 # alone does not (an insider on a cloud VM or a VPN).
 NOT_INSIDER_SIGNALS = COMPROMISE_SIGNALS + tuple(s for s in ATTEMPT_SIGNALS if s != "hosting_network")
 # What a legitimate identity can do wrong without a stolen credential.
 ABUSE_SIGNALS = ("bulk_change", "config_weakening", "break_glass_use", "dormant_identity", "disabled_account",
-                 "ca_gap_client", "trusted_location_mfa_skip")
+                 "ca_gap_client", "trusted_location_mfa_skip",
+                 # Key Vault: destructive or grant actions an insider can make with their own access
+                 "kv_delete_burst", "kv_purge", "kv_access_grant", "kv_logging_disabled", "kv_network_weakened",
+                 "kv_rbac_model_change", "kv_recover_ctrl")
 # Something new for the identity, with nothing that says attack.
 NOVELTY_SIGNALS = ("novel_country", "novel_network", "novel_ip", "novel_app", "novel_resource", "novel_client",
                    "novel_platform", "rare_network", "rare_app", "unusual_hour", "novel_access_path",
-                   "device_registration", "new_device_prt", "dev_tool_client", "volume_spike", "risky_change")
+                   "device_registration", "new_device_prt", "dev_tool_client", "volume_spike", "risky_change",
+                   "kv_new_vault", "kv_new_object", "kv_from_new_ip", "kv_new_client")
 BENIGN_UNUSUAL_PATTERNS = ("traveller", "new_device_or_tool")
+# Key Vault automation (patterns.py benign Key Vault patterns)
+KV_AUTOMATION_PATTERNS = ("kv_workload_own_secrets", "kv_rotation_job", "kv_pipeline_burst", "kv_iac_reapply")
 
 
 def _p(what: str, arg: str, op: str = ">=", value: float = 1) -> dict:
@@ -158,6 +173,9 @@ RULES: tuple[dict, ...] = (
     _r("i_scheduled", "intent", "automation", "high",
        "{benign_pattern}: a workload identity doing what it does every day",
        all_=(_p("pattern", "scheduled_workload", ">=", 0.5),)),
+    _r("i_kv_automation", "intent", "automation", "high",
+       "{benign_pattern}: Key Vault automation doing what it does every run",
+       all_=(_p("pattern", ",".join(KV_AUTOMATION_PATTERNS), ">=", 0.5), _p("kind", "sp,mi")), none=(_p("type", "any"),)),
     _r("i_workload", "intent", "automation", "medium",
        "A workload identity ({kind}): an application or managed identity, not a person",
        all_=(_p("kind", "sp,mi"),)),
@@ -185,6 +203,9 @@ RULES: tuple[dict, ...] = (
     _r("o_acted", "outcome", "acted", "high",
        "{successes} successful sign-in(s), then {audits} change(s) in AuditLogs: {acts}",
        all_=(_f("successes", ">=", 1), _f("audits_ok", ">=", 1))),
+    _r("o_kv_acted", "outcome", "acted", "high",
+       "{kv_token}, then used Key Vault: {kv_acts}",
+       any_=(_f("successes", ">=", 1), _f("kv_ok", ">=", 1)), all_=(_f("kv_acted", ">=", 1),)),
     _r("o_succeeded_denied", "outcome", "succeeded", "high",
        "{successes} successful sign-in(s); its {denied} change(s) in AuditLogs failed: {denied_acts}",
        all_=(_f("successes", ">=", 1), _f("audits_failed", ">=", 1))),
@@ -194,6 +215,9 @@ RULES: tuple[dict, ...] = (
     _r("o_succeeded", "outcome", "succeeded", "high",
        "{successes} of {sign_ins} sign-in(s) succeeded: a token was issued",
        all_=(_f("successes", ">=", 1),)),
+    _r("o_kv_succeeded", "outcome", "succeeded", "high",
+       "{kv_ok} Key Vault request(s) succeeded with a cached token (no sign-in in the session): {kv_looks}",
+       all_=(_f("kv_ok", ">=", 1),)),
     # a probe that confirmed a password and was then stopped by Conditional Access or MFA: the
     # password is known to the attacker, so this is partial (DESIGN: "the engine's passwords_confirmed"),
     # not a defensive win
@@ -209,6 +233,9 @@ RULES: tuple[dict, ...] = (
     _r("o_partial_confirmed", "outcome", "partial", "medium",
        "No token, but the password was right for {confirmed} account(s) ({fails})",
        all_=(_f("passwords_confirmed", ">=", 1),)),
+    _r("o_kv_blocked", "outcome", "blocked", "high",
+       "Key Vault refused every request ({kv_refusals})",
+       all_=(_f("kv_refused", ">=", 1), _f("kv_ok", "<=", 0), _f("successes", "<=", 0))),
     _r("o_attempted", "outcome", "attempted", "high",
        "{failures} failed sign-in(s), none succeeded ({fails})",
        all_=(_f("failures", ">=", 1),)),

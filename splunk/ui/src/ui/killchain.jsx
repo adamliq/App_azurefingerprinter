@@ -4,7 +4,7 @@
 import { fmtTime } from "./format.js";
 import { STAGES, STAGE_LABEL, STAGE_SHORT, fmtElapsed } from "../app/campaigns.js";
 
-const SOURCE = { "sign-in": "sign-in", pattern: "known pattern", audit: "AuditLogs" };
+const SOURCE = { "sign-in": "sign-in", pattern: "known pattern", audit: "AuditLogs", keyvault: "Key Vault", activity: "Activity Log" };
 
 /** Compact chips of the stages a campaign reached (in canonical order); the others are hollow. */
 export function StageChips({ campaign, all = false }) {

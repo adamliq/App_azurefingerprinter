@@ -28,7 +28,7 @@ The block lists every pattern of the library, matched or not, in library order.
 from __future__ import annotations
 
 from .enrich import Context, step
-from .patterns import LIBRARY, LIBRARY_VERSION, Matcher, build_view, load_library
+from .patterns import LIBRARY, LIBRARY_VERSION, Matcher, build_view, kv_profile, load_library
 
 MAX_MATCHES = 100   # sessions listed per pattern in the block (the rest are counted)
 
@@ -64,7 +64,8 @@ def score_report(report: dict, ctx: Context) -> dict:
         an = anomalies.get(r["session_id"])
         c = (an or {}).get("cluster") or {}
         view = build_view(agg, cfg, _profile(ctx, agg.entity), r.get("signals") or (), audit,
-                          {"cluster_identities": len(c.get("identities") or ())})
+                          {"cluster_identities": len(c.get("identities") or ())},
+                          kv_profile(ctx.state, agg.entity) if getattr(agg, "kv", None) else None)
         ms = [x.to_dict() for x in m.match(view)]
         r["patterns"] = ms
         if an is not None and an is not r:
