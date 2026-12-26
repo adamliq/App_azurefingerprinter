@@ -12,7 +12,7 @@ Conventions (as spl.py's, plus)
   (``Policy`` and ``ResourceHealth`` records naming ``keyvault``; Defender alerts: ``Security`` records
   naming "Key Vault", a ``KV_`` alert type, ``keyvault`` or a vault URL, their dismiss and resolve
   records, and continuous-export alerts, selected by ``SystemAlertId``; ``ServiceHealth`` records
-  naming "Key Vault" or ``KeyVault``), so the macro selects those too; the searches test ``category``
+  naming "Key Vault(s)" or ``KeyVault(s)``), so the macro selects those too; the searches test ``category``
   and never read them.
 * Who: ``principal`` is the caller's object id, else its application id (app-id-only claims), lower
   case; ``caller`` adds the UPN for people. The claim keys come in a long form
@@ -51,15 +51,16 @@ from .parser import _FIREWALL, _SIGNATURE_STATUS
 # is present (every documented Defender for Key Vault alert type: KV_TORAccess ...), or by a vault URL or
 # resource id; a dismiss or resolve record names the alert by id only (Security, "alerts", dismiss or
 # resolve). A continuous-export alert has no category: it is selected by its SystemAlertId key with the
-# same terms. A Service Health event names the service "Key Vault" (two tokens) or KeyVault. Each
+# same terms (an attackedResourceType spelled AzureKeyVault is one token). A Service Health event names the
+# service "Key Vault" or "Key Vaults" (two tokens) or KeyVault(s), as parser._KEYVAULT_NAMED reads it. Each
 # category is ANDed with its own terms, so the macro stays a lexicon lookup (KV_* is a prefix lookup,
 # within Security and SystemAlertId records only).
 KV_TERMS = ('(((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR '
             '((Policy OR ResourceHealth) keyvault) OR '
-            '((Security OR SystemAlertId) (keyvault OR keyvaults OR KV_* OR "key vault" OR "key vaults" OR "vault.azure.net" OR '
-            '"managedhsm.azure.net")) OR '
+            '((Security OR SystemAlertId) (keyvault OR keyvaults OR azurekeyvault OR KV_* OR "key vault" OR "key vaults" OR '
+            '"vault.azure.net" OR "managedhsm.azure.net")) OR '
             '(Security alerts (dismiss OR resolve)) OR '
-            '(ServiceHealth ("Key Vault" OR keyvault)))')
+            '(ServiceHealth ("Key Vault" OR "key vaults" OR keyvault OR keyvaults)))')
 RECENT = '"-65m@m"'
 LOOKBACK = "-30d@d"
 PRIOR = "-8d@d"   # prior use of a vault before a grant (TUNE: longer for rarely used vaults)

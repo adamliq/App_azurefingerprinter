@@ -913,9 +913,11 @@ storage and Event Hubs section).
   name); the display name is `eventName` (`properties.eventName` through Event Hubs) and the
   description `description` (`resultDescription` through Event Hubs); `properties` carries
   `severity`, `compromisedEntity`, `remediationSteps`, `intent` and alert-specific keys such as
-  `attackedResourceType`, and no `alertType`; the status is always `Active`. Through Event Hubs the
-  alert's keys may also be under `properties.eventProperties` **[unverified]**: they are read there
-  too. (2) Defender for Cloud continuous export to Event Hubs: one flat PascalCase object per alert
+  `attackedResourceType`, and no `alertType`; the status is `Active` (the Activity Log schema's
+  Security table also lists `Resolved` among common status values). Through Event Hubs, Microsoft's
+  mapping table puts the REST record's `properties` under `properties.eventProperties` (and gives the
+  top-level `category` as Administrative), while the same page's Event Hubs example has flat
+  `properties`: both shapes are **[unverified]** for alerts, and both are read. (2) Defender for Cloud continuous export to Event Hubs: one flat PascalCase object per alert
   with no category (`AlertType`, `SystemAlertId`, `AzureResourceId`, `CompromisedEntity`,
   `Entities`, `ExtendedProperties`, `Status`, `TimeGenerated`, `StartTimeUtc`; the shape of the
   SecurityAlert table, as real exports have it, though Microsoft says the export uses the alerts API
@@ -929,16 +931,21 @@ storage and Event Hubs section).
   `compromisedEntity`, or, in older samples, a `resourceId` that is the vault), or, when it names no
   other resource type and no alert type, its display name or description names Key Vault. The vault
   is the one a resource id names, else `compromisedEntity` as a bare vault name (3-24 letters, digits
-  and hyphens); the subscription and resource group come from that resource id, else from the
-  alert's own resource id (which carries the attacked resource's), else `subscriptionId` and
-  `resourceGroupName`. The alert's `location` is Defender's, never shown as the vault's region.
+  and hyphens). An alert that is Key Vault only by its text (a Resource Manager alert about key
+  vaults, a VM alert whose description mentions one) is listed, but its `compromisedEntity` is its
+  vault only when that is a vault of the run or the baseline; otherwise it has no vault and is linked
+  to no session (the page says "not linked"). The subscription and resource group come from the vault's
+  resource id, else from the alert's own resource id when it has them (the Activity Log schema's
+  Security sample has no resource group), else `subscriptionId` and `resourceGroupName`. The alert's `location` is Defender's, never shown as the vault's region.
   Every record of one alert is one entry with the newest status, keyed by its alert id alone
   (`systemAlertId`, else the last segment of an `.../alerts/<id>` resource id, else `operationId` or
-  `correlationId`, which Microsoft documents as the alert id). Microsoft documents only the Activate
-  record (status `Active`); a dismissal is reported as a
+  `correlationId`, which Microsoft documents as the alert id). Alerts-schemas documents only the
+  Activate record (status `Active`); a dismissal is reported as a
   `Microsoft.Security/locations/alerts/dismiss/action` record that names only the alert id
   **[unverified: community reports]**, so a dismiss or resolve record whose alert id matches a Key
-  Vault alert (read before or after it) sets that alert's status, and continuous export's later
+  Vault alert (read before or after it) sets that alert's status (a dismiss or resolve record is only
+  ever a status, even when it carries the alert's properties; the ids of alerts not read yet are kept
+  up to 5,000, the oldest dropped first), and continuous export's later
   records of an alert (`Status` `Resolved`, `Dismissed`) do the same. The block lists them (`defender`), each
   vault row and drawer shows its own, and a session gets them as `kv_defender` (the session panel's
   Key Vault section says why) when it overlaps the alert's time (two hours either side) and either
@@ -1116,9 +1123,9 @@ Splunk Add-on for Microsoft Cloud Services indexes them with an *Azure Event Hub
 
 **Collection stays cheap.** `entraprint_kv` is `index=... sourcetype=... (((AuditEvent OR
 Administrative) (keyvault OR roleassignments)) OR ((Policy OR ResourceHealth) keyvault) OR
-((Security OR SystemAlertId) (keyvault OR keyvaults OR KV_* OR "key vault" OR "key vaults" OR
-"vault.azure.net" OR "managedhsm.azure.net")) OR (Security alerts (dismiss OR resolve)) OR
-(ServiceHealth ("Key Vault" OR keyvault)))`: raw terms that the index's lexicon answers before a
+((Security OR SystemAlertId) (keyvault OR keyvaults OR azurekeyvault OR KV_* OR "key vault" OR
+"key vaults" OR "vault.azure.net" OR "managedhsm.azure.net")) OR (Security alerts (dismiss OR
+resolve)) OR (ServiceHealth ("Key Vault" OR "key vaults" OR keyvault OR keyvaults)))`: raw terms that the index's lexicon answers before a
 record is read (`keyvault` is a segment of `MICROSOFT.KEYVAULT` in every Key Vault resource id and
 operation; a Defender alert's Activity Log record has the alert as its resource and names the vault
 only by name, so it is selected by "Key Vault" in its `attackedResourceType` or "key vault" in its

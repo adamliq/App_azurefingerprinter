@@ -32,6 +32,7 @@ Key Vault records produce the same report as before Key Vault support. Bounded a
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from dataclasses import replace
 
 from .config import KV_OP_CLASS_ORDER
 from .enrich import step
@@ -277,7 +278,8 @@ def build(report: dict, ctx) -> dict | None:
                                                        f"({', '.join(e.detail[:2])})"})
 
     # ---- context (parser.KvContext): Defender alerts, health events, policy results; never a verdict
-    ctx_rows = kv_context(ctx.kv_stats)
+    known = set(vaults) | (set(store.vaults) if store is not None else set())
+    ctx_rows = [vault_by_name(c, known) for c in kv_context(ctx.kv_stats)]
     vault_region = kv_regions(ctx.kv_stats)
     for c in ctx_rows:   # a vault's own Resource Health record names its region (never a Defender alert's)
         if c.vault and c.regions and c.kind == "resource_health":
@@ -388,10 +390,10 @@ def build(report: dict, ctx) -> dict | None:
     defender = [c for c in ctx_rows if c.kind == "defender"]
     sess_defender: dict[str, list] = {}
     def_rows = []
-    index = SessionIndex(ctx.aggs) if any((c.ips or c.principals) and not c.dismissed for c in defender) else None
+    index = SessionIndex(ctx.aggs) if any(defender_links(c) for c in defender) else None
     for c in defender:
         row = defender_row(c)
-        if index is not None and (c.ips or c.principals) and not c.dismissed:
+        if index is not None and defender_links(c):
             for a, why in index.match(c):
                 if len(row["sessions"]) < DEFENDER_SESSIONS_MAX:
                     row["sessions"].append(a.session_id)
@@ -587,6 +589,24 @@ def health_for(rows: list, vault: str, sub: str, region: str, last: float, end: 
             continue
         best = best or c
     return best, (None if best is not None else note)
+
+
+def vault_by_name(c, known: set):
+    """A Defender alert that names Key Vault only in its text (parser.KvContext.text_only) concerns the
+    vault its compromisedEntity names when that is a vault of this run or of the baseline; it is then a
+    vault alert like any other. Otherwise it stays vault-less and is never linked to sessions."""
+    if getattr(c, "text_only", False):
+        name = (c.compromised or "").lower()
+        if name and name in known:
+            return replace(c, vault=name, text_only=False)
+    return c
+
+
+def defender_links(c) -> bool:
+    """Whether a Defender alert is linked to sessions: it names an address or a principal, is not
+    dismissed, and is a Key Vault alert by more than its text (parser.KvContext.text_only: a Resource
+    Manager or VM alert that only mentions key vaults says nothing about a vault's callers)."""
+    return bool(c.ips or c.principals) and not c.dismissed and not getattr(c, "text_only", False)
 
 
 def defender_row(c) -> dict:

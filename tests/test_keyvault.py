@@ -1433,9 +1433,11 @@ def test_defender_alert_lifecycle_is_one_entry():
               rec("2026-12-01T12:00:00Z", "dismiss", "Succeeded")):
         assert record_to_kv(r, stats) is None
     got = kv_context(stats)
-    assert len(got) == 1 and stats["context_defender"] == 1 and stats["context_duplicates"] == 2
+    # the resolve and dismiss records are statuses of the alert (never alerts of their own)
+    assert len(got) == 1 and stats["context_defender"] == 1 and stats["context_defender_status"] == 2
     c = got[0]
-    assert c.status == "Dismissed" and c.dismissed and c.closed and c.start < c.ts
+    assert c.status == "Dismissed" and c.dismissed and c.closed and c.start <= c.ts < c.updated
+    assert c.title == "TOR"
 
 
 def test_vault_region_is_not_learned_from_defender_or_policy():
@@ -1722,6 +1724,76 @@ def test_defender_alert_ipv6_address_links_a_session():
     c = KvContext(ts=1500.0, id="x", kind="defender", vault="kv-finance", ips=("2001:db8::50",))
     assert [w for _, w in SessionIndex([a]).match(c)] == ["ip 2001:db8::50"]
     assert session_match(a, {"2001:db8::50"}, set(), "kv-finance") == "ip 2001:db8::50"
+
+
+def test_defender_alert_naming_key_vault_only_in_text_has_no_vault_and_no_sessions():
+    """An alert that names Key Vault only in its title or description (no attacked resource type, no KV_
+    type, no vault resource id: a Resource Manager or VM alert) is kept as context, but its
+    compromisedEntity is a vault only when that vault is in the run or the baseline; otherwise it is
+    vault-less and linked to no session (kvreport.vault_by_name, defender_links)."""
+    from types import SimpleNamespace
+    from entraprint.kvreport import SessionIndex, defender_links, vault_by_name
+    arm = _alert_eventhub(attackedResourceType="", compromisedEntity="contoso-prod",
+                          eventName="MicroBurst exploitation toolkit used to extract keys from your Azure key vaults")
+    vm = _alert_eventhub(attackedResourceType="", compromisedEntity="vm-web-01", eventName="Suspicious process executed")
+    vm["resultDescription"] = "A process that reads secrets from a key vault ran on the machine."
+    for rec, comp in ((arm, "contoso-prod"), (vm, "vm-web-01")):
+        got, stats = _ctx_of([rec])
+        c = got[0]
+        assert c.text_only and c.vault == "" and c.compromised == comp and c.to_dict()["text_only"]
+        assert c.principals and not defender_links(c)
+        assert vault_by_name(c, {"kv-finance"}) is c
+    jane = SimpleNamespace(session_id="s1", entity="jane@contoso.com", display="Jane", start=c.ts - 60, end=c.ts + 60,
+                           kv={"ips": {"203.0.113.50": 2}, "vaults": {"kv-finance": 2}, "oids": []})
+    assert SessionIndex([jane]).match(c)   # it would match by principal: defender_links keeps it out
+    # the documented alert without attackedResourceType: its compromisedEntity is a vault of the run
+    doc = _ctx_of([_alert_eventhub(attackedResourceType="")])[0][0]
+    assert doc.text_only and doc.vault == ""
+    v = vault_by_name(doc, {"kv-finance"})
+    assert v.vault == "kv-finance" and not v.text_only and defender_links(v) and "text_only" not in v.to_dict()
+    # every other kind of evidence is not text-only
+    for rec in (_alert_eventhub(), _alert_eventhub(attackedResourceType="", alertType="KV_TORAccess")):
+        assert not _ctx_of([rec])[0][0].text_only
+
+
+def test_defender_status_cap_never_drops_a_kept_alerts_dismissal():
+    """Pending dismiss / resolve ids (alerts not kept yet) are bounded, the oldest dropped first; a
+    dismissal of a kept Key Vault alert is applied whatever the cap."""
+    from entraprint.parser import _DEFENDER_STATUS, _DEFENDER_STATUS_MAX, kv_context
+    alert = _alert_eventhub()
+    stats: dict = {}
+    record_to_kv(alert, stats)
+
+    def dismiss(aid, t):
+        return {"time": t, "resourceId": _ARID.replace(_AID, aid), "category": "Security", "resultType": "Succeeded",
+                "operationName": "Microsoft.Security/locations/alerts/dismiss/action", "properties": {}}
+    for i in range(_DEFENDER_STATUS_MAX + 10):
+        record_to_kv(dismiss(f"1_{i}", "2026-12-01T12:00:00Z"), stats)
+    assert len(stats[_DEFENDER_STATUS]) <= _DEFENDER_STATUS_MAX
+    record_to_kv(dismiss(_AID, "2026-12-01T13:00:00Z"), stats)
+    assert [c.status for c in kv_context(stats)] == ["Dismissed"]
+    # a later alert still finds a recent pending dismissal
+    late = _alert_eventhub(aid="2_late")
+    record_to_kv(dismiss("2_late", "2026-12-01T13:30:00Z"), stats)
+    record_to_kv(late, stats)
+    assert sorted(c.status for c in kv_context(stats)) == ["Dismissed", "Dismissed"]
+
+
+def test_defender_dismiss_record_with_alert_properties_only_sets_the_status():
+    """A dismiss / resolve record that carries the alert's properties (compromisedEntity,
+    attackedResourceType) is still only a status: the alert keeps its title, addresses, principals and
+    start, in either order."""
+    alert = _alert_eventhub()
+    dismiss = {"time": "2026-12-01T13:00:00Z", "resourceId": _ARID, "category": "Security", "resultType": "Succeeded",
+               "operationName": "Microsoft.Security/locations/alerts/dismiss/action",
+               "properties": {"eventName": "Dismiss Alert", "compromisedEntity": "kv-finance",
+                              "attackedResourceType": "Key Vault"}}
+    for order in ([alert, dismiss], [dismiss, alert]):
+        got, stats = _ctx_of(order)
+        assert len(got) == 1 and stats["context_defender_status"] == 1, order
+        c = got[0]
+        assert (c.vault, c.title, c.status) == ("kv-finance", "Access from a suspicious IP address to a key vault", "Dismissed")
+        assert c.ips == ("203.0.113.50",) and c.principals and c.ts < c.updated
 
 
 def test_kv_macro_sourcetypes():

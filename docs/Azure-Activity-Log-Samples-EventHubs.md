@@ -356,7 +356,7 @@ Sometimes an outer array of such objects appears depending on the consumer.
 > In the documented Activity Log record of an alert ([Alerts schemas, Azure Activity Log tab](https://learn.microsoft.com/azure/defender-for-cloud/alerts-schemas)):
 > `resourceId` is the alert itself (`.../providers/Microsoft.Security/locations/<location>/alerts/<systemAlertId>`),
 > `correlationId` and `operationId` are the alert id, `level` is always `Informational`, the status is
-> always `Active` (`subStatus` empty), the display name is `eventName` and the description is
+> `Active` (`subStatus` empty), the display name is `eventName` and the description is
 > `description`; `properties` always holds `severity`, `compromisedEntity` ("the name of the compromised
 > resource"), `remediationSteps` and `intent` (JSON-encoded string arrays), plus alert-specific keys such
 > as `attackedResourceType`, and no `alertType` or `alertDisplayName`. The second record is that shape
@@ -392,7 +392,14 @@ Sometimes an outer array of such objects appears depending on the consumer.
 }
 ```
 
-Documented shape (Event Hubs mapping of Microsoft's Activity Log alert record; values illustrative):
+Microsoft's Activity Log alert record, with flat `properties` as the Event Hubs example of the Activity log
+schema page has them (values illustrative; not an official sample either). The same page's mapping table
+puts the REST record's `properties` under `properties.eventProperties` and gives the top-level `category`
+as "Administrative" with the real one in `properties.eventCategory`: whether alerts arrive flat or nested
+is unconfirmed, and entraprint reads both. `attackedResourceType` "Key Vault" is by analogy with the
+documented "Kubernetes Service", not a documented value. That page's own Security sample has no
+`resourceGroups` segment in the alert's `resourceId`; its status values include `Resolved` as well as
+`Active`.
 
 ```json
 {

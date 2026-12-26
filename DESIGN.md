@@ -2180,6 +2180,8 @@ class KvContext:          # parser.py; kind: defender | service_health | resourc
     regions: tuple = (); title: str = ""; status: str = ""; previous: str = ""; severity: str = ""; text: str = ""
     alert_type: str = ""; compromised: str = ""; ips: tuple = (); principals: tuple = ()      # Defender
     updated: float = 0.0      # Defender: time of the newest dismiss / resolve record applied
+    text_only: bool = False   # Defender: Key Vault only in the alert's text: no vault unless compromisedEntity
+                              # is a vault of the run or baseline (kvreport.vault_by_name); else no session links
     policy: str = ""; assignment: str = ""; recovery: bool = False                            # Policy
     tracking: str = ""; start: float = 0.0; end: float = 0.0                                  # health
     itype: str = ""; impact_known: bool = False               # Service Health incidentType, impactStartTime given
@@ -2191,7 +2193,10 @@ class KvContext:          # parser.py; kind: defender | service_health | resourc
 * Context records **[unverified]**: the key names a Defender for Key Vault alert gives the caller
   (Microsoft documents only that it names the object id and the UPN or IP address:
   defender-for-key-vault-introduction), whether the Event Hubs export nests an alert's properties
-  under `properties.eventProperties`, the dismiss / resolve operations (community reports), and
+  under `properties.eventProperties` or keeps them flat (activity-log-schema's mapping table says
+  nested, with top-level category Administrative; its Event Hubs example is flat: both are read), the
+  dismiss / resolve operations (community reports; such a record only ever sets the status of its
+  alert, and up to 5,000 ids of alerts not read yet wait for their alert, the oldest dropped first), and
   whether an Activity Log alert record ever carries an `alertType`. Confirmed by Microsoft's
   documentation: the `KV_` alert type prefix (alerts-azure-key-vault), the Activity Log alert record's
   shape (alerts-schemas) and the entity shapes (sentinel entities-reference). Also [unverified]:

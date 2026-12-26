@@ -3371,6 +3371,14 @@ def test_kv_macro_terms_select_what_the_engine_keeps(tmp_path):
              [{"ServiceName": "KeyVault", "ImpactedRegions": [{"RegionName": "West Europe"}]}])}},
         {"time": "2026-12-01T10:05:00Z", "category": "ServiceHealth", "resourceId": "/subscriptions/1111",
          "properties": {"title": "Azure KeyVault - degraded", "incidentType": "Incident"}},
+        # rare spellings the parser reads (_KEYVAULT_NAMED, _KV_RESOURCE_TYPES)
+        {"time": "2026-12-01T10:05:00Z", "category": "ServiceHealth", "resourceId": "/subscriptions/1111",
+         "properties": {"title": "Degraded Key Vaults in West Europe", "incidentType": "Incident"}},
+        {"time": "2026-12-01T10:05:00Z", "category": "ServiceHealth", "resourceId": "/subscriptions/1111",
+         "properties": {"service": "KeyVaults", "incidentType": "Incident"}},
+        {"time": "2026-12-01T10:10:00Z", "category": "Security", "resourceId": "/subscriptions/1111",
+         "operationName": "Microsoft.Security/locations/alerts/activate/action",
+         "properties": {"attackedResourceType": "AzureKeyVault", "compromisedEntity": "kv-two"}},
     ]
     # the documented Defender alert shapes (alerts-schemas): the Activity Log record (its resourceId is the
     # alert; the vault only by name), through Event Hubs with category Administrative, a continuous-export
@@ -3495,10 +3503,10 @@ def test_splunk_app_kv_macros(tmp_path):
     assert macros[KV_MACRO]["definition"] == f'index=kvidx sourcetype="mscs:azure:eventhub" {KV_TERMS}'
     # the macro also selects the Key Vault context of the Activity Log, each category with its own term
     assert '((Policy OR ResourceHealth) keyvault)' in KV_TERMS
-    assert ('((Security OR SystemAlertId) (keyvault OR keyvaults OR KV_* OR "key vault" OR "key vaults" OR '
+    assert ('((Security OR SystemAlertId) (keyvault OR keyvaults OR azurekeyvault OR KV_* OR "key vault" OR "key vaults" OR '
             '"vault.azure.net" OR "managedhsm.azure.net"))') in KV_TERMS
     assert '(Security alerts (dismiss OR resolve))' in KV_TERMS
-    assert '(ServiceHealth ("Key Vault" OR keyvault))' in KV_TERMS
+    assert '(ServiceHealth ("Key Vault" OR "key vaults" OR keyvault OR keyvaults))' in KV_TERMS
     assert macros[DATA_MACRO]["definition"] == f"(`{MACRO}`) OR (`{KV_MACRO}`)"
     conf = _read_conf((root / "default" / "savedsearches.conf").read_text())
     for name in ("entraprint engine - Anomaly detection", "entraprint engine - Baseline"):

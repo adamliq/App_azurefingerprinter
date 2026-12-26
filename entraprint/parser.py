@@ -1158,6 +1158,8 @@ class KvContext:
     recovery: bool = False   # policy about soft delete / purge protection / retention (KV-026)
     tracking: str = ""       # Service Health trackingId
     updated: float = 0.0     # defender: time of the newest dismiss / resolve record applied to the alert
+    text_only: bool = False  # defender: Key Vault named only in the alert's title or description (no vault
+                             # resource, type or KV_ alert type): no vault, never linked to sessions
     start: float = 0.0       # health: impactStartTime when given, else ts; defender: when the alert was raised
     end: float = 0.0         # health: impactMitigationTime when given [unverified], else 0 (open)
     itype: str = ""          # Service Health incidentType (or eventType): Incident, Maintenance, ActionRequired ...
@@ -1214,6 +1216,8 @@ class KvContext:
         if self.kind == "defender":
             d.update(alert_type=self.alert_type, compromised=self.compromised, ips=list(self.ips),
                      principals=list(self.principals), closed=self.closed, start=self.start)
+            if getattr(self, "text_only", False):
+                d["text_only"] = True
         elif self.kind == "policy":
             d.update(policy=self.policy, assignment=self.assignment, recovery=self.recovery)
         else:
@@ -1363,7 +1367,8 @@ def _defender_body(rec: dict, props: dict) -> tuple[dict, str]:
     """(the alert's fields, shape) of a Defender for Cloud alert record. Shapes:
     * "activity": an Activity Log Security record (learn.microsoft.com/azure/defender-for-cloud/
       alerts-schemas, Azure Activity Log tab): the alert's fields are in properties (through Event Hubs
-      perhaps under properties.eventProperties [unverified], merged here); the display name is in
+      flat or under properties.eventProperties: activity-log-schema's mapping table says nested, its
+      example flat [unverified for alerts]; both are merged here); the display name is in
       eventName (properties.eventName through Event Hubs), the description in description
       (resultDescription through Event Hubs);
     * "export": continuous export (one flat PascalCase object, as the SecurityAlert table);
@@ -1551,7 +1556,10 @@ def _defender_context(rec: dict, props: dict, c: KvContext, op: str, rid: str, r
     resource type, a display name or description that names Key Vault. The vault is the one a resource
     id names, else compromisedEntity as a bare vault name (the documented Activity Log record:
     "the name of the compromised resource"); never the alert's own resource id
-    (Microsoft.Security/locations/<loc>/alerts/<id>)."""
+    (Microsoft.Security/locations/<loc>/alerts/<id>). An alert that is Key Vault only by its text is
+    ``text_only``: no vault here (kvreport.vault_by_name takes compromisedEntity when it is a vault of
+    the run or baseline) and no session links. A dismiss / resolve record is only ever a status, even
+    when it carries the alert's properties."""
     a, shape = _defender_body(rec, props)
     aid = _alert_id(rec, a, props)
     verb = op[len(_ALERT_OP):].split("/", 1)[0] if op.startswith(_ALERT_OP) else ""
@@ -1583,18 +1591,22 @@ def _defender_context(rec: dict, props: dict, c: KvContext, op: str, rid: str, r
     other_res = bool(attacked) and not kv_res
     kv_text = not other_res and not atype and bool(_KEYVAULT_NAMED.search(title) or _KEYVAULT_NAMED.search(text))
     is_kv = bool(vault or named or kv_type or kv_res or kv_text)
+    if verb in ("dismiss", "resolve") and aid and stats is not None:
+        # a dismiss / resolve record names the alert by id only [community-reported operations]; it is
+        # never an alert of its own, even when it carries the alert's properties: only its status is used
+        st = "Dismissed" if verb == "dismiss" else "Resolved"
+        ts = _kv_time(rec)
+        if ts is not None:
+            _defender_status(stats, f"ctx|defender|{aid}", ts, st)
+            _bump(stats, "context_defender_status")
+            return None
     if not is_kv:
-        if verb in ("dismiss", "resolve") and aid and stats is not None:
-            # a dismiss / resolve record names the alert by id only [community-reported operations]
-            st = "Dismissed" if verb == "dismiss" else "Resolved"
-            ts = _kv_time(rec)
-            if ts is not None:
-                _defender_status(stats, f"ctx|defender|{aid}", ts, st)
-                _bump(stats, "context_defender_status")
-                return None
         _bump(stats, "context_rejected_defender")
         return None
-    if not vault and not named and _VAULT_NAME.fullmatch(comp.lower()):
+    # Key Vault named only in the text (a Resource Manager alert about key vaults, a VM alert whose
+    # description mentions one): compromisedEntity is then not a vault, and the alert links no session
+    c.text_only = not (vault or named or kv_type or kv_res)
+    if not vault and not named and not c.text_only and _VAULT_NAME.fullmatch(comp.lower()):
         named = comp.lower()   # the documented record: compromisedEntity is the vault's name
     c.vault = vault or named
     if vrid:
@@ -1625,18 +1637,24 @@ def _defender_context(rec: dict, props: dict, c: KvContext, op: str, rid: str, r
 
 
 def _defender_status(stats: dict, cid: str, ts: float, status: str) -> None:
-    """A dismiss / resolve record of alert ``cid``: kept (newest per alert, bounded) and applied to the
-    alert's entry when it is kept, now or later (_ctx_insert, merge_kv_stats)."""
+    """A dismiss / resolve record of alert ``cid``: kept (newest per alert) and applied to the alert's entry
+    when it is kept, now or later (_ctx_insert, merge_kv_stats). The ids of alerts not kept yet are
+    bounded (_DEFENDER_STATUS_MAX: the oldest are dropped); a kept alert always takes its status."""
     pend = stats.setdefault(_DEFENDER_STATUS, {})
     old = pend.get(cid)
-    if old is None and len(pend) >= _DEFENDER_STATUS_MAX:
-        return
+    cur = (stats.get(CONTEXT_KEY) or {}).get(cid)
+    if old is None and cur is None and len(pend) >= _DEFENDER_STATUS_MAX:
+        # full: the oldest tenth of the pending ids of alerts not kept (yet) make room (amortised)
+        kept = stats.get(CONTEXT_KEY) or {}
+        old_ids = sorted((v[0], k) for k, v in pend.items() if k not in kept)
+        if not old_ids:
+            return
+        for _, k in old_ids[:max(1, _DEFENDER_STATUS_MAX // 10)]:
+            del pend[k]
     if old is None or ts > old[0]:
         pend[cid] = (ts, status)
-    keep = stats.get(CONTEXT_KEY) or {}
-    cur = keep.get(cid)
-    if cur is not None:
-        keep[cid] = _with_status(stats, cur)
+    if cur is not None:   # a kept alert takes it whatever the cap
+        stats[CONTEXT_KEY][cid] = _with_status(stats, cur)
 
 
 def _with_status(stats: dict, c: KvContext) -> KvContext:

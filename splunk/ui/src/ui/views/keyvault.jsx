@@ -186,7 +186,7 @@ function DefenderTable({ rows, onVault, onOpen, names, testid, canOpen = () => t
       <td>{sevWord(d.severity)}</td>
       <td class="fp-mono" style={{ wordBreak: "break-all" }}>{[...(d.ips || []), ...(d.principals || [])].join(", ") || <span class="fp-muted">–</span>}</td>
       {onOpen && <td>{(d.sessions || []).length ? d.sessions.slice(0, 4).map((sid, j) => <span key={sid}>{j ? ", " : ""}<button class="fp-link" type="button" onClick={() => onOpen(sid)}>{sessionWho(sid, names)}</button></span>)
-        : <span class="fp-muted">none matched</span>}{(d.sessions || []).length > 4 ? ` +${d.sessions.length - 4}` : ""}</td>}
+        : <span class="fp-muted">{d.text_only ? "not linked: Key Vault only in its text" : "none matched"}</span>}{(d.sessions || []).length > 4 ? ` +${d.sessions.length - 4}` : ""}</td>}
     </tr>)}</tbody>
   </table>;
 }

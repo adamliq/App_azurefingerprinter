@@ -1,5 +1,5 @@
 ``` KV-007 Cross-vault discovery and extraction | T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores; T1526 Cloud Service Discovery | severity high | hourly, last 80 minutes ```
-index=azure sourcetype="mscs:azure:eventhub" (((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR ((Policy OR ResourceHealth) keyvault) OR ((Security OR SystemAlertId) (keyvault OR keyvaults OR KV_* OR "key vault" OR "key vaults" OR "vault.azure.net" OR "managedhsm.azure.net")) OR (Security alerts (dismiss OR resolve)) OR (ServiceHealth ("Key Vault" OR keyvault))) category=AuditEvent earliest=-80m@m latest=now
+index=azure sourcetype="mscs:azure:eventhub" (((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR ((Policy OR ResourceHealth) keyvault) OR ((Security OR SystemAlertId) (keyvault OR keyvaults OR azurekeyvault OR KV_* OR "key vault" OR "key vaults" OR "vault.azure.net" OR "managedhsm.azure.net")) OR (Security alerts (dismiss OR resolve)) OR (ServiceHealth ("Key Vault" OR "key vaults" OR keyvault OR keyvaults))) category=AuditEvent earliest=-80m@m latest=now
 | rex field=_raw "\"(?:[^\"]*/objectidentifier|oid)\"\s*:\s*\"(?<caller_oid>[^\"]+)\""
 | rex field=_raw "\"(?:[^\"]*/upn|upn)\"\s*:\s*\"(?<caller_upn>[^\"@]+@[^\"]+)\""
 | rex field=_raw "\"appid\"\s*:\s*\"(?<caller_app>[^\"]+)\""
