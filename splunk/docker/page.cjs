@@ -16,6 +16,7 @@ const path = require("path");
 const BASE = process.env.BASE || "http://localhost:8000";
 const OUT = process.env.OUT || "page-results";
 const CUT = process.env.CUT;
+const BASE_N = Number(process.env.BASE_N || 845);
 const NAME = `ui${Date.now()}`;
 const EXPECT = process.env.EXPECT_ANOMALIES ? Number(process.env.EXPECT_ANOMALIES) : null;
 if (!CUT) { console.error("set CUT"); process.exit(2); }
@@ -72,7 +73,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await idle();
   const pill = await page.textContent(".fp-pills");
   check("page opens as the app's default view", /baseline\s*default/.test(pill), pill.replace(/\s+/g, " ").trim());
-  check("reads the scheduled searches' baseline", /710\s*sessions/.test(pill), "default: 710 sessions");
+  check("reads the scheduled searches' baseline", new RegExp(`${BASE_N}\\s*sessions`).test(pill), `default: ${BASE_N} sessions`);
 
   // the Patterns tab before any run: the library, uncounted, and how to count it
   await tab("Patterns");
@@ -95,18 +96,18 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await watch("collect-baseline");
   const loadedB = await ranges.textContent();
   // earliest=0 is all time: the range typed is the range searched
-  check("Search Splunk collects the baseline range (entraprintcollect)", /Loaded\s*710\s*sessions from/.test(loadedB) && /Source\s*Splunk all time →/.test(loadedB), (loadedB.match(/Loaded[^]*?identities[^)]*\)?/) || [""])[0]);
+  check("Search Splunk collects the baseline range (entraprintcollect)", new RegExp(`Loaded\\s*${BASE_N}\\s*sessions from`).test(loadedB) && /Source\s*Splunk all time →/.test(loadedB), (loadedB.match(/Loaded[^]*?identities[^)]*\)?/) || [""])[0]);
   await page.getByRole("button", { name: "Build baseline" }).click();
   const pb = await watch("build");
   check("the progress panel follows the engine's steps while it builds (search.log)", pb.steps.size >= 1, [...pb.steps].join(" → ") || pb.texts.join(" | "));
   const tookB = await ranges.textContent();
   check("Search Splunk and Build show how long they took", (tookB.match(/took [\d.]+ s/g) || []).length >= 2, (tookB.match(/took [\d.]+ s/g) || []).join(", "));
   const built = await page.textContent(".fp-pills");
-  check("Build baseline from what was collected (entraprintstate action=build)", new RegExp(`${NAME}\\s*·\\s*710\\s*sessions`).test(built), `${built.replace(/\s+/g, " ").trim()} | ${await toastText()}`);
+  check("Build baseline from what was collected (entraprintstate action=build)", new RegExp(`${NAME}\\s*·\\s*${BASE_N}\\s*sessions`).test(built), `${built.replace(/\s+/g, " ").trim()} | ${await toastText()}`);
   await page.getByRole("button", { name: "Append to baseline" }).click();
   await idle(600000);
   const appended = await ranges.textContent();
-  check("Append to baseline skips sessions it holds (mode=append)", /0 sessions added \(710 → 710\)/.test(appended), (appended.match(/[\d,]+ sessions added \([^)]*\)/) || [""])[0]);
+  check("Append to baseline skips sessions it holds (mode=append)", new RegExp(`0 sessions added \\(${BASE_N} → ${BASE_N}\\)`).test(appended), (appended.match(/[\d,]+ sessions added \([^)]*\)/) || [""])[0]);
   await page.getByRole("button", { name: "Auto-tune from baseline" }).click();
   await idle();
   check("auto-tune (entraprintstate action=tune)", /suggested outlier\s*0\.\d+/.test(await page.textContent("main")));
@@ -442,7 +443,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await idle();
   await page.waitForSelector("main canvas", { timeout: 60000 });
   let info = await page.textContent("main");
-  check("embedding map PCA (baseline vectors from the search head)", /baseline 710 of 710 · live \d+ of \d+/.test(info), (info.match(/baseline [\d,]+ of [\d,]+ · live [\d,]+ of [\d,]+/) || [""])[0]);
+  check("embedding map PCA (baseline vectors from the search head)", new RegExp(`baseline ${BASE_N} of ${BASE_N} · live \\d+ of \\d+`).test(info), (info.match(/baseline [\d,]+ of [\d,]+ · live [\d,]+ of [\d,]+/) || [""])[0]);
   await page.getByRole("button", { name: "UMAP" }).click();
   await idle();
   await page.waitForTimeout(800);
@@ -453,12 +454,12 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   await tab("Vector DB");
   await page.waitForSelector("text=Non-zeros / vector", { timeout: 60000 });
   const vt = await page.$$eval(".fp-tile", (ts) => ts.map((t) => `${t.querySelector(".label").textContent}=${t.querySelector(".value").textContent}`));
-  check("vector store statistics (entraprintstate action=info)", vt.some((x) => x === "Vectors=710"), vt.join(", "));
+  check("vector store statistics (entraprintstate action=info)", vt.some((x) => x === `Vectors=${BASE_N}`), vt.join(", "));
   await page.getByRole("button", { name: "Search", exact: true }).click();
   await idle();
   await page.waitForSelector("text=hits from", { timeout: 60000 });
   const hits = await page.textContent("text=hits from");
-  check("query by example (entraprintstate action=query)", /^10 hits from 710 vectors/.test(hits.trim()), hits.trim());
+  check("query by example (entraprintstate action=query)", new RegExp(`^10 hits from ${BASE_N} vectors`).test(hits.trim()), hits.trim());
   await page.getByRole("button", { name: "Run tuning" }).click();
   await idle();
   check("tuning charts", /Suggested OUTLIER/.test(await page.textContent("main")));
@@ -485,7 +486,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
   const learnt = await toastText();
   const pill2 = await page.textContent(".fp-pills");
   const grown = Number((pill2.match(new RegExp(`${NAME}\\s*·\\s*([\\d,]+)\\s*sessions`)) || [0, "0"])[1].replace(/,/g, ""));
-  check("Analyse with learn folds clean sessions into the baseline", /clean sessions learned/.test(learnt) && grown > 710, `${learnt} | baseline ${grown}`);
+  check("Analyse with learn folds clean sessions into the baseline", /clean sessions learned/.test(learnt) && grown > BASE_N, `${learnt} | baseline ${grown}`);
   await tab("Data & baseline");
   await shot("data-after");
   {
@@ -510,6 +511,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
       const nv = await page.locator("[data-testid=kv-vaults] tbody tr").count();
       check("Key Vault tab: tiles, vaults, principals and coverage", kt.includes("Vaults seen") && kt.includes("Silent vaults") && nv >= 1
         && (await page.locator("[data-testid=kv-coverage] tbody tr").count()) >= 1, `${kt.length} tiles, ${nv} vaults`);
+      await shot("keyvault");
       // without Key Vault history in the baseline no principal may be called new to Key Vault
       if (await page.locator(".fp-kv-view [data-testid=kv-no-history]").count()) {
         const brs = await page.$$eval("[data-testid=kv-breadth]", (xs) => xs.map((x) => x.textContent));
@@ -535,11 +537,12 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
       await page.locator("[data-preset=keyvault]").click();
       await page.waitForTimeout(1500);
       check("graph: the Key Vault activity preset", (await page.getAttribute("[data-preset=keyvault]", "aria-pressed")) === "true");
+      await shot("graph-keyvault");
       await page.locator("[data-preset=keyvault]").click();
     } else {
       check("Key Vault tab: the empty state says what to collect", /No Key Vault records in this run/.test(await page.textContent("main")) && /AuditEvent/.test(await page.textContent("main")));
+      await shot("keyvault");
     }
-    await shot("keyvault");
   }
 
   // IP scan: an attacker's address without and with the baseline, then as a run
@@ -736,10 +739,15 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     check("export Results JSONL (one session per line)", jl.length === doc.run.results.length && JSON.parse(jl[0]).session_id, `${jl.length} lines`);
     const csv = (await save("CSV")).text.trim().split("\r\n");
     check("export CSV (one row per session)", csv.length === doc.run.results.length + 1 && csv[0].includes(",summary,") && csv[0].includes(",attack_techniques,") && csv[0].includes(",ips,"), `${csv.length - 1} rows`);
-    check("export CSV carries the archetype columns (archetypes.py)", csv[0].endsWith(",archetype,archetype_label,archetype_emerging")
-      && csv.slice(1).some((r) => /,N\d+,.*,1$/.test(r)), `${csv.slice(1).filter((r) => /,1$/.test(r)).length} rows of emerging archetypes`);
+    const csvRow = (line) => { const out = []; let cur = "", q = false; for (let i = 0; i < line.length; i++) { const c = line[i]; if (q) { if (c === '"' && line[i + 1] === '"') { cur += '"'; i++; } else if (c === '"') q = false; else cur += c; } else if (c === '"') q = true; else if (c === ",") { out.push(cur); cur = ""; } else cur += c; } out.push(cur); return out; };
+    const hdr = csvRow(csv[0]), ai = hdr.indexOf("archetype"), ei = hdr.indexOf("archetype_emerging");
+    const emerging = csv.slice(1).map(csvRow).filter((r) => /^N\d+$/.test(r[ai] || "") && r[ei] === "1");
+    check("export CSV carries the archetype columns (archetypes.py)", ai >= 0 && hdr[ai + 1] === "archetype_label" && ei === ai + 2 && emerging.length > 0,
+      `${emerging.length} rows of emerging archetypes`);
+    check("export CSV carries the Key Vault columns (kvreport)", ["kv_ops", "kv_vaults", "kv_distinct_objects", "kv_signals"].every((c) => hdr.includes(c))
+      && csv.slice(1).map(csvRow).some((r) => r[hdr.indexOf("kv_vaults")]), `${csv.slice(1).map(csvRow).filter((r) => r[hdr.indexOf("kv_vaults")]).length} rows with Key Vault use`);
     const bl = JSON.parse((await save("Baseline JSON")).text);
-    check("export the baseline (entraprintstate action=info, action=sessions)", bl.format === "entraprint-baseline" && bl.info.baseline === NAME && bl.sessions.length === bl.info.sessions && bl.sessions.length > 710, `${bl.sessions.length} sessions`);
+    check("export the baseline (entraprintstate action=info, action=sessions)", bl.format === "entraprint-baseline" && bl.info.baseline === NAME && bl.sessions.length === bl.info.sessions && bl.sessions.length > BASE_N, `${bl.sessions.length} sessions`);
     const cfg = JSON.parse((await save("Config JSON")).text);
     check("export the configuration", cfg.format === "entraprint-config" && cfg.cfg.outlier_threshold === 0.81, `outlier ${cfg.cfg.outlier_threshold}`);
     await shot("data-export");

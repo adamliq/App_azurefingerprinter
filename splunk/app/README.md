@@ -211,6 +211,12 @@ count) for dashboards and `| spath input=json`.
 
 ![The identity graph: presets, Hide / Dim, the filters panel and one campaign's members](entraprint_graph_presets.png)
 
+![The Key Vault tab: tiles, the run's findings (probing, silence, logging disabled, a recovery policy, a silence explained by Resource Health), Defender alerts and Azure Policy findings](entraprint_keyvault.png)
+
+![A vault drawer: a silent vault whose silence Resource Health explains, its requests per hour, callers, objects and sessions](entraprint_keyvault_vault.png)
+
+![The identity graph with the Key Vault activity preset: vaults as purple squares joined to the sessions that called them](entraprint_graph_keyvault.png)
+
 **Progress.** While Search Splunk, Build baseline, Append, Analyse, Re-score or Auto-tune run,
 the panel at the bottom right (also for an IP scan) shows the engine's own step (reading records, cutting sessions,
 fingerprinting, embedding, nearest neighbours, clusters, tuning, triage, saving), how far it is
