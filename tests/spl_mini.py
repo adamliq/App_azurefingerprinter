@@ -9,6 +9,7 @@ Docker test (splunk/docker/test_app.py) runs the same searches in Splunk itself.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import math
@@ -429,6 +430,21 @@ def call(f: str, args, e, ctx):
             return ipaddress.ip_address(ip) in ipaddress.ip_network(A(0))
         except (ValueError, TypeError):
             return False
+    if f == "tostring":
+        v = _one(A(0))
+        if v is None:
+            return None
+        n = _num(v)
+        return (str(int(n)) if n == int(n) else str(n)) if isinstance(v, (int, float)) and n is not None else _str(v)
+    if f == "split":
+        v = _str(_one(A(0)))
+        if v is None:
+            return None
+        out = v.split(A(1))
+        return out if len(out) > 1 else out[0]
+    if f == "md5":
+        v = _str(_one(A(0)))
+        return None if v is None else hashlib.md5(v.encode()).hexdigest()
     if f == "mvindex":
         v = _mv(A(0))
         i = int(_num(A(1)))
@@ -875,6 +891,17 @@ def c_fields(s, rows, ctx):
     return [{k: v for k, v in r.items() if k in fs or k.startswith("_")} for r in rows]
 
 
-COMMANDS = {"rex": c_rex, "eval": c_eval, "where": c_where, "stats": c_stats, "eventstats": c_eventstats,
+# iplocation: address -> country (tests set it); others get Splunk's empty Country
+GEO: dict = {}
+
+
+def c_iplocation(s, rows, ctx):
+    field = s.split()[-1]
+    for r in rows:
+        r["Country"] = GEO.get(_str(_one(r.get(field))), "")
+    return rows
+
+
+COMMANDS = {"iplocation": c_iplocation, "rex": c_rex, "eval": c_eval, "where": c_where, "stats": c_stats, "eventstats": c_eventstats,
             "streamstats": c_streamstats, "sort": c_sort, "table": c_table, "convert": c_convert,
             "fields": c_fields}

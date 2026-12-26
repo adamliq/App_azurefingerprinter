@@ -2695,19 +2695,43 @@ treat storage sessions like any other (their tests run without the storage workl
   `st_outcome`'s order, the address without its port, the object key split, the signing key and SAS
   hashes from `tokenHash`, skoid, the acting resource) and `storage.caller_key`, except where the engine
   hashes with blake2b (a key without `tokenHash`, a user delegation SAS, a local user, the client
-  family): there the search keeps the readable value. The operation class is a `case()` generated from
+  family): there the search keeps the readable value. The address is in `parser.st_ip`'s form (IPv6 lower
+  case and compressed as Python writes it, in eval: expand `::`, drop leading zeros, compress the longest zero
+  run) and `net` is `storage.network`'s /24 or /48, so one IPv6 client is one network. The operation class is a `case()` generated from
   `config.ST_OP_CLASSES` and `storage.op_class`'s prefix rules; `st_internal_agents` become the same
   rule as `storage.internal`, through `lit()`; private ranges are one regex (no literal address in the
   app). Activity Log changes carry the Start record's body to the result (as `spl_kv`) and compare with
-  the scope's previous logged value (`streamstats current=f last()`), so an account's first logged
-  write in the look-back is not a transition. Usual volume (bulk read, deletion, coverage) is the
-  credential's most per slot over 8 days before the last 80 minutes. Ids SPL cannot express are
-  `catalogue.ST_NO_SPL` (the Search column of CATALOGUE.md).
+  the scope's previous logged value (`streamstats current=f last()`). An ARM PATCH carries only what
+  changes, so a weakening value with no earlier write in the look-back is reported too ("previous value not
+  logged": shared key allowed, public network access enabled, firewall default Allow, TLS 1.0 / 1.1,
+  HTTPS-only off); only the bypass needs an earlier value. Denied then success (ST-033) counts
+  authorization and firewall (`AuthorizationFailure`) refusals per credential, whatever the object, as the
+  engine does. Usual volume (bulk read, deletion, coverage) is the credential's most per slot over 8 days
+  before the last 80 minutes.
+* **Volume.** Storage logs are 10 to 1000 times the sign-in volume, and eventstats, sort and streamstats
+  hold every row on the search head. Every search that reads days of requests reduces them first with
+  `stats` (which Splunk runs on the indexers): `StBuilder.usual` to one row per credential and slot,
+  `StBuilder.compact` to one row per key (credential and address, credential and operation class, account,
+  copy destination ...) for the rows before the last hour (they serve only first-seen times), keeping the
+  last hour one row per event (`md5(_raw)`); coverage (ST-014) to one row per credential and day; a grant
+  then use (ST-028) to one row per principal (its first use); a new country or network (ST-034) to one row per
+  credential, address and client before `iplocation`. What stays held is the last 80 minutes of the
+  operation class and a few rows per key, so the cost is the scan (the `TUNE` comments say how to move the
+  history into a summary index or lookup), not search-head memory; a test checks that stats comes first.
+* **ST-034** (a credential from a new country, network or client family) uses Splunk's `iplocation`; ASNs and
+  Tor exits need a lookup the user adds (TUNE). Ids SPL cannot express are `catalogue.ST_NO_SPL` (the Search
+  column of CATALOGUE.md): ST-029 and ST-039 (the engine's alone), ST-036 to ST-038 (not covered).
 * **Counts.** `splunk_commands.kv_counts` adds `datasets.st_counts` to every progress note and to the
   baseline and collect rows; entraprintdetect loads the baseline before the first chunk and calls
-  `Records.prime` (the storage fold then keeps the addresses the baseline never saw), reusing that state.
+  `Records.prime` (the storage fold then keeps the addresses the baseline never saw), reusing that state;
+  `entraprintcollect purpose=live` primes with the baseline's profiles alone (no vectors), so the page's
+  Analyse (`entraprintstate action=detect` on what it saved) gives the alert's and the CLI's storage
+  signals (a test compares them on the demo).
 * **Tests.** `tests/spl_mini.py` is a small SPL interpreter (the commands and eval functions the Storage
   searches use, Splunk's null and multivalue rules); `test_st_searches_find_the_planted_scenarios_hour_by_hour`
   runs every Storage search over the demo tenant at each hour of the live day and compares with
-  `splunk/docker/test_app.py`'s `st_expected` (from the engine's own parse), and requires the searches for
-  behaviours the demo does not plant to return nothing. The Docker test checks the same in Splunk.
+  `splunk/docker/test_app.py`'s `st_expected` (from the engine's own parse), and requires what each search
+  reports to be exactly the planted scenarios (by credential, account or address). Crafted records set off
+  each search the demo does not (ST-003, 004, 005, 011, 019, 021, 022, 025, 026, 028, 030, 031, 034, 035,
+  040), with a negative just under its threshold or for an unchanged setting each. The Docker test checks
+  the oracle and the overview's Storage panel in Splunk.

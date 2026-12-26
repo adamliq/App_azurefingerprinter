@@ -206,7 +206,7 @@ related = entraprintbaseline
 [entraprintcollect-command]
 syntax = entraprintcollect purpose=(baseline|live) (baseline=<string>)?
 shortdesc = Keeps the search's Entra ID, Azure Key Vault and Azure Storage records for the entraprint page's next step.
-description = The page's first step (Search Splunk). Parses the Entra ID records, the Azure Key Vault records (AuditEvent, Key Vault relevant Activity Log) and the Azure Storage records (StorageRead, StorageWrite, StorageDelete, Storage relevant Activity Log) in _raw, keeps them on the search head for the user, and returns their records, sessions, identities, Key Vault counts (kv_events, kv_changes, kv_vaults), Storage counts (st_requests, st_changes, st_dropped, st_accounts), time span and warnings. The page then builds the baseline (| entraprintstate action=build) or analyses them (| entraprintstate action=detect).
+description = The page's first step (Search Splunk). Parses the Entra ID records, the Azure Key Vault records (AuditEvent, Key Vault relevant Activity Log) and the Azure Storage records (StorageRead, StorageWrite, StorageDelete, Storage relevant Activity Log) in _raw, keeps them on the search head for the user, and returns their records, sessions, identities, Key Vault counts (kv_events, kv_changes, kv_vaults), Storage counts (st_requests, st_changes, st_dropped; its json summary also st_accounts), time span and warnings. The page then builds the baseline (| entraprintstate action=build) or analyses them (| entraprintstate action=detect).
 usage = public
 example1 = `entraprint_data` earliest=-30d@d latest=@d | fields _raw | entraprintcollect purpose=baseline
 comment1 = Collect 30 days for a baseline; | entraprintstate action=build then builds it.
@@ -536,7 +536,7 @@ def dashboard(dets: list[Detection]) -> str:
     <panel>
       <single>
         <title>Storage records in the last hour</title>
-        <search><query>| tstats count where `{ST_MACRO}` earliest=-1h latest=now</query></search>
+        <search><query>`{ST_MACRO}` earliest=-1h latest=now | stats count</query></search>
         <option name="underLabel">from the {ST_MACRO} macro (0: Storage diagnostic settings or the macro)</option>
       </single>
     </panel>
@@ -742,8 +742,8 @@ action=set kv=f: the engine then skips Key Vault records unparsed. With Key Vaul
 own, also set `entraprint_data` to `entraprint_base`. Search Splunk and the engine's progress report
 the Key Vault requests and Activity Log changes kept (kv_events, kv_changes, kv_dropped).
 
-Azure Storage: the Storage searches (ST-001 ... ST-040, those SPL can express; ST-029, ST-034 and
-ST-036 to ST-039 are the engine's) and the engine read the Storage resource logs (StorageRead,
+Azure Storage: the Storage searches (ST-001 ... ST-040, those SPL can express; ST-029 and ST-039
+are the engine's alone, ST-036 to ST-038 are not covered) and the engine read the Storage resource logs (StorageRead,
 StorageWrite, StorageDelete) and the Storage relevant Activity Log records (Administrative:
 listKeys, regenerateKey, account, service, container and policy writes, role assignments, locks and
 diagnostic settings on storage accounts) with their context (Defender for Storage alerts and malware
@@ -755,7 +755,8 @@ mscs:azure:eventhub). Storage logs are 10 to 1000 times the sign-in volume: give
 and an input of their own with their own index, and point `entraprint_storage` there (entraprint
 splunk-app --st-index / --st-sourcetype); the macro selects the records with raw terms. Requests
 are judged per credential: the requester for OAuth, the signing key's hash for account keys and SAS,
-the account for anonymous requests; Microsoft internal callers (object replication, Defender's
+the account for anonymous requests (without identity.tokenHash, as in Microsoft's samples, the searches
+name a key by its slot and a SAS by its client family, where the engine names them by a hash); Microsoft internal callers (object replication, Defender's
 scanner, Backup ...) are counted, never judged. To stop reading Storage, run | entraprintstate
 action=set st=f (the engine then skips Storage records unparsed) and set `entraprint_data` to
 (`entraprint_base` NOT (StorageRead OR StorageWrite OR StorageDelete)) OR (`entraprint_kv`)

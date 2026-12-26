@@ -191,7 +191,7 @@ The 31 behaviours of *Azure Key Vault: attacks, behaviours and patterns to monit
 
 ## Azure Storage (ST)
 
-The 40 behaviours of *Azure Storage: attacks, behaviours and patterns to monitor* (docs/Azure-Storage-Attacks-Behaviours-Patterns.md), from Storage resource logs (StorageRead, StorageWrite, StorageDelete) and the Azure Activity Log joined to the identities' sign-in sessions, or to the credential (account key, SAS, local user) or anonymous caller when there is no identity (README, "Azure Storage"). They are not among the 120 scenarios above. Every row has a Splunk search of its own (`entraprint spl`, spl/ST-0NN.spl, and the app's alerts), except ST-029, ST-034, ST-036, ST-037, ST-038, ST-039 (the Search column says why).
+The 40 behaviours of *Azure Storage: attacks, behaviours and patterns to monitor* (docs/Azure-Storage-Attacks-Behaviours-Patterns.md), from Storage resource logs (StorageRead, StorageWrite, StorageDelete) and the Azure Activity Log joined to the identities' sign-in sessions, or to the credential (account key, SAS, local user) or anonymous caller when there is no identity (README, "Azure Storage"). They are not among the 120 scenarios above. Every row has a Splunk search of its own (`entraprint spl`, spl/ST-0NN.spl, and the app's alerts), except ST-029, ST-036, ST-037, ST-038, ST-039 (the Search column says why).
 
 **25 covered, 12 partly covered, 3 not covered.**
 
@@ -230,7 +230,7 @@ The 40 behaviours of *Azure Storage: attacks, behaviours and patterns to monitor
 | ST-031 | SAS issued through ARM / SAS policy violated | Medium | partly | `st_sas_issued` (listAccountSas / listServiceSas); SAS policy violations are not in the Event Hub schema | yes |
 | ST-032 | SFTP / local-user persistence | High | yes | `st_sftp_local_user` (SFTP / local users enabled, a local user written) and its use by the local user credential afterwards (severity 3) | yes |
 | ST-033 | Denied then successful access (probing) | Medium | yes | `st_denied_then_success` (`st_denied_min` refusals then success within `st_denied_window`) | yes |
-| ST-034 | New country / ASN / app / Tor for a credential | High | partly | `st_cred_new_network` (a network new for the credential or identity and for the account), `st_new_client`; countries, ASNs and Tor need IP enrichment of storage addresses | no: countries, ASNs and Tor need IP enrichment of storage addresses; a credential's new network is in the ST-002 and ST-006 searches, a new tool in ST-015 |
+| ST-034 | New country / ASN / app / Tor for a credential | High | partly | `st_cred_new_network` (a network new for the credential or identity and for the account), `st_new_client`; countries, ASNs and Tor need IP enrichment of storage addresses | yes |
 | ST-035 | Geo-replica read / failover | Medium | partly | `st_failover` (an account failover); reads of the -secondary endpoint are not told apart | yes |
 | ST-036 | Cloud Shell profile access | Medium | no | needs the Cloud Shell file shares' owners | no: needs the Cloud Shell file shares' owners |
 | ST-037 | Code injection via storage triggers | High | no | needs the function and Event Grid trigger containers' inventory | no: needs the function and Event Grid trigger containers' inventory |

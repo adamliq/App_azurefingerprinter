@@ -11,7 +11,7 @@ entraprint splunk-app --out splunk/app        # options as for `entraprint spl`:
 
 | What | Where |
 |---|---|
-| 120 alerts, 28 Azure Key Vault alerts (`KV-0NN`, severities up to critical) and 34 Azure Storage alerts (`ST-0NN`), named `entraprint - <ID> <title>` | `default/savedsearches.conf` |
+| 120 alerts, 28 Azure Key Vault alerts (`KV-0NN`, severities up to critical) and 35 Azure Storage alerts (`ST-0NN`), named `entraprint - <ID> <title>` | `default/savedsearches.conf` |
 | The data the searches read | macro `entraprint_base`, by default `index=azure sourcetype="mscs:azure:eventhub"` (`--index`, `--sourcetype`) |
 | The Azure Key Vault records (AuditEvent, Key Vault relevant Activity Log) | macro `entraprint_kv`: `entraprint_base`'s index and sourcetype by default (`--kv-index`, `--kv-sourcetype`), and the raw terms `(AuditEvent OR Administrative) (keyvault OR roleassignments)` |
 | The Azure Storage records (StorageRead, StorageWrite, StorageDelete, Storage relevant Activity Log and context) | macro `entraprint_storage`: `entraprint_base`'s index and sourcetype by default (`--st-index`, `--st-sourcetype`; give Storage an index of its own, it is 10 to 1000 times the sign-in volume), and raw terms (`spl_st.ST_TERMS`): the three categories by name, `Administrative` with `storageaccounts` or `roleassignments`, the Storage context |

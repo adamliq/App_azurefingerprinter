@@ -31,8 +31,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+import html
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -164,7 +166,7 @@ def st_expected(records, cfg=None) -> dict[str, set[str]]:
     objkey = lambda e: f"{e.account}/{e.container}/{e.obj}" if e.container else ""  # noqa: E731
     out: dict[str, set[str]] = {k: set() for k in ("ST-001", "ST-002", "ST-007", "ST-008", "ST-009", "ST-012",
                                                    "ST-013", "ST-016", "ST-017", "ST-018", "ST-020", "ST-023",
-                                                   "ST-027", "ST-032", "ST-033")}
+                                                   "ST-027", "ST-032", "ST-033", "ST-034")}
 
     def per(xs, key):
         d: dict = {}
@@ -237,14 +239,33 @@ def st_expected(records, cfg=None) -> dict[str, set[str]]:
                 rewritten.append(e)
         if burst(rewritten, cfg.st_overwrite_window, objkey) >= cfg.st_overwrite_min:
             out["ST-023"].add(k)
-    # ST-033: st_denied_min refusals, then success on what was refused, within st_denied_window
-    for k, xs in per([e for e in evs if e.ts >= live - cfg.st_denied_window],
-                     lambda e: (c(e), objkey(e) or f"{e.account}/{e.op.lower()}")).items():
+    # ST-033: st_denied_min refusals (authorization or firewall), then a success, by the same credential within
+    # st_denied_window (the engine's rule, storage.py: refusals counted per credential, whatever the object)
+    for k, xs in per([e for e in evs if e.ts >= live - cfg.st_denied_window], c).items():
         for e in xs:
             if e.outcome == "ok" and e.ts >= live and sum(
-                    1 for d in xs if d.outcome == "denied" and e.ts - cfg.st_denied_window <= d.ts <= e.ts) \
+                    1 for d in xs if d.outcome in ("denied", "network") and e.ts - cfg.st_denied_window < d.ts <= e.ts) \
                     >= cfg.st_denied_min:
-                out["ST-033"].add(k[0])
+                out["ST-033"].add(k)
+    # ST-034: a credential with a success more than a day (and the search's hour) earlier uses a client family new to
+    # it, or a /24 or /48 network no credential used, in the live day (countries need Splunk's iplocation)
+    from entraprint.storage import is_private, network
+    first_c: dict = {}
+    seen_fam: set = set()
+    seen_net: set = set()
+    for e in ok:
+        if e.auth == "anonymous" or not e.ip or is_private(e.ip):
+            continue
+        k, net = c(e), network(e.ip)
+        fam = (e.ua or "").lower()
+        for ch in "/ (;\t":
+            fam = fam.split(ch, 1)[0]
+        t0 = first_c.setdefault(k, e.ts)
+        if e.ts >= live and e.ts - t0 > 86400 + 3900 and ((fam and (k, fam) not in seen_fam)
+                                                          or (net and net not in seen_net)):
+            out["ST-034"].add(k)
+        seen_fam.add((k, fam))
+        seen_net.add(net)
     # ST-002: listKeys, then the account key from an address it never used, within st_listkeys_window
     acts = [r for r in records if str(r.get("category", "")).lower() == "administrative"]
     op = lambda r: str(r.get("operationName", "")).lower()  # noqa: E731
@@ -784,6 +805,20 @@ def main() -> None:
         check("ST-013 leaves a credential's usual bulk read alone (the daily analytics read)", lake not in got13,
               f"{len(got13)} credentials")
         n_st = sum(1 for r in demo_recs if str(r.get("category", "")) in ("StorageRead", "StorageWrite", "StorageDelete"))
+        # the overview dashboard's Storage panel, as shipped (a plain search: tstats cannot apply raw terms), over
+        # the replayed demo instead of the last hour
+        view = sp.call("GET", f"/servicesNS/-/{APP}/data/ui/views/{APP}_overview")["entry"][0]["content"]["eai:data"]
+        panel = re.search(r"<title>Storage records in the last hour</title>\s*<search><query>(.*?)</query>", view, re.S)
+        try:   # in the app's namespace: its macros are not exported
+            d = sp.call("POST", f"/servicesNS/admin/{APP}/search/jobs", {
+                "search": "search " + html.unescape(panel.group(1)).replace("earliest=-1h", "earliest=0"),
+                "exec_mode": "oneshot", "count": 0}) if panel else {}
+            bad = [m["text"] for m in d.get("messages") or [] if m.get("type") in ("ERROR", "FATAL")]
+            n_panel = f"error {'; '.join(bad)[:200]}" if bad else int(d["results"][0]["count"]) if panel else -1
+        except (RuntimeError, urllib.error.HTTPError, IndexError, KeyError, ValueError) as err:
+            n_panel = f"error {str(err)[:200]}"
+        check("overview: the Storage panel's search counts the Storage records",
+              isinstance(n_panel, int) and n_panel >= n_st, f"{n_panel} (demo: {n_st} resource-log records)")
         check("entraprintcollect counts the Storage records (st_requests, st_changes)",
               int(coll[0].get("st_requests") or 0) > 0 and int(coll[0].get("st_changes") or 0) > 0,
               f"{coll[0].get('st_requests')} Storage requests (demo: {n_st} resource-log records), "

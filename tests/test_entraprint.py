@@ -1021,7 +1021,7 @@ def test_spl_covers_the_catalogue_and_is_well_formed(demo_data):
     assert all(ST_COVERAGE[i][0] != "no" for i in ST_TITLES if i not in ST_NO_SPL)
     assert all(i in ST_NO_SPL for i in ST_TITLES if ST_COVERAGE[i][0] == "no")
     commands = {"eval", "where", "search", "stats", "eventstats", "streamstats", "table", "spath", "mvexpand",
-                "rex", "convert", "bin", "join", "append", "sort", "fields", "lookup"}
+                "rex", "convert", "bin", "join", "append", "sort", "fields", "lookup", "iplocation"}
     for x in dets:
         assert _spl_balanced(x.spl) is None, (x.id, _spl_balanced(x.spl))
         for path in re.findall(r"properties\.[A-Za-z_.{}0-9]+", x.spl):

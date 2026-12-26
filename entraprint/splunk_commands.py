@@ -450,6 +450,20 @@ class EntraprintCollectCommand(_Collecting):
     # purposes skip Key Vault records when the baseline has kv off
     kv_cfg = EntraprintDetectCommand.kv_cfg
 
+    def prime_state(self):
+        """Live data: <baseline>'s Storage history, before the first record (Records.prime), as entraprintdetect
+        and the CLI do, so the page's Analyse (entraprintstate action=detect on what this saves) keeps the same
+        new addresses and gives the same storage signals. Only the identity profiles are read (not the
+        vectors). None for purpose=baseline, with Storage reading off, or without the baseline."""
+        if self.purpose != "live":
+            return None
+        d = state_dir(self.baseline)
+        if not getattr(_baseline_cfg(self.baseline), "st", True) or not (d / "profiles.json").exists():
+            return None
+        from types import SimpleNamespace
+        from .baseline import ProfileStore
+        return SimpleNamespace(profiles=ProfileStore.load(d / "profiles.json"))
+
     def work(self, records, skipped):
         si = self.metadata.searchinfo
         source = {"kind": "splunk", "sid": getattr(si, "sid", None), "user": _user(self),

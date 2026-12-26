@@ -358,20 +358,322 @@ def test_st_searches_find_the_planted_scenarios_hour_by_hour(st_demo):
             evs.append(e)
     end = (int(max(e["_time"] for e in evs)) // 3600 + 1) * 3600
     nows = [end - 3600 * h for h in range(24, -1, -1)]
-    quiet = {"ST-003", "ST-004", "ST-005", "ST-011", "ST-019", "ST-021", "ST-022", "ST-025", "ST-026", "ST-030",
-             "ST-031", "ST-035"}
-    lake = "3a4b5c6d-7e8f-4a92-8b3c-4d5e6f7a8b92"
+    # every search runs; what each reports, by its subject (credential unless named), is exactly the planted
+    # scenarios: the routine workloads (the daily analytics read, the nightly backup, the CDN, Microsoft's
+    # replication and malware scanner) never appear, and the searches for behaviours the demo does not plant
+    # return nothing (crafted records set them off: test_st_crafted_records_fire_each_quiet_search_...)
+    from entraprint.synth_st import ACCOUNTS, EXFIL_ACCOUNT, ST_ATTACKS
+    jane = "6513270e-269e-4d37-b2a7-4de452e6b438"
+    ops, lake, fin, admin = ("2a3b4c5d-6e7f-4a81-9b2c-3d4e5f6a7b81", "3a4b5c6d-7e8f-4a92-8b3c-4d5e6f7a8b92",
+                             "4a5b6c7d-8e9f-4ab3-9c4d-5e6f7a8b9cb3", "5a6b7c8d-9e0f-4bc4-8d5e-6f7a8b9c0dc4")
+    sas, key = "stcred:stdatalake01:sas:5a5a3c3c", "stcred:stbackup01:accountkey:7c1e4a9b"
+    expected = {
+        "ST-001": {admin}, "ST-002": {key}, "ST-006": {sas}, "ST-007": {"192.0.2.140"}, "ST-008": {"stappdata01"},
+        "ST-009": {"stappdata01"}, "ST-010": {"stappdata01"}, "ST-012": {jane},
+        "ST-013": {sas, ops, jane, key, "stcred:stbackup01:localuser:backupsvc2"}, "ST-014": {fin}, "ST-015": {key},
+        "ST-016": {lake}, "ST-017": {"stdatalake01"}, "ST-018": {ops}, "ST-020": {"stappdata01"}, "ST-023": {ops},
+        "ST-024": {sas}, "ST-027": {"stappdata01"}, "ST-032": {"stbackup01"}, "ST-033": {fin}, "ST-034": {sas, ops}}
+    subject = {"ST-001": "who", "ST-007": "ip", **{c: "account" for c in ("ST-008", "ST-009", "ST-010", "ST-017",
+                                                                           "ST-020", "ST-027", "ST-032")}}
+    # (the SFTP local user: the engine names it by a hash of the user name, the searches by the name)
+    planted = {x.split(":", 1)[1] if x.startswith("sp:") else x for x in ST_ATTACKS} | {jane} | set(ACCOUNTS) | {
+        "stcred:stbackup01:localuser:backupsvc2"}
+    found = {}
     for t in build_st(Config(), ST_TERMS, "`entraprint_base`"):
         cid, spl = t[0], t[3]
-        if cid not in want and cid not in quiet and cid != "ST-014":
-            continue
         rows = [row for now in nows for row in spl_mini.run(spl, evs, now)]
         got = ta.row_values(rows)
-        if cid in quiet:
-            assert not rows, (cid, rows[:2])
-        else:
-            assert rows and want.get(cid, set()) <= got, (cid, want.get(cid), rows[:3])
+        assert want.get(cid, set()) <= got, (cid, want.get(cid), rows[:3])
+        if rows:
+            found[cid] = {str(r.get(subject.get(cid, "credential"))).lower() for r in rows}
         if cid == "ST-013":
             assert lake not in got and len(rows) == 5   # jane, the leaked SAS, the key, the SFTP user, ops-runner
         if cid == "ST-014":   # low and slow: the finance service reading far past its usual day, reported once
-            assert [r["credential"] for r in rows] == ["4a5b6c7d-8e9f-4ab3-9c4d-5e6f7a8b9cb3"]
+            assert [r["credential"] for r in rows] == [fin]
+        if cid == "ST-016":
+            assert {r["peer"] for r in rows} == {EXFIL_ACCOUNT}
+    assert found == expected
+    assert set().union(*found.values()) - {"192.0.2.140"} <= planted
+
+
+def test_st_page_analyse_and_entraprintdetect_give_the_same_storage_signals(tmp_path, st_demo):
+    """The page's Analyse (entraprintcollect purpose=live, then entraprintstate action=detect) primes the storage
+    fold with the baseline as entraprintdetect and the CLI do (Records.prime): both give the same storage signals
+    and the same Storage block on the demo tenant."""
+    root, _ = write_app(tmp_path / "app")
+    nonp = tmp_path / "nonp"
+    nonp.mkdir()
+    (nonp / "numpy.py").write_text("raise ImportError('no numpy, as in Splunk')\n")
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state"), "PYTHONPATH": str(nonp)}
+    bin_ = root / "bin"
+    braw = [json.dumps(r) for r in st_demo[0]][::-1]
+    lraw = [json.dumps(r) for r in st_demo[1]][::-1]
+    st = lambda *a: _chunked(bin_ / "entraprintstate.py", ["baseline=stp", *a], [], env)  # noqa: E731
+    _chunked(bin_ / "entraprintcollect.py", ["purpose=baseline", "baseline=stp"], braw, env, chunk=8000)
+    st("action=build")
+    _chunked(bin_ / "entraprintcollect.py", ["purpose=live", "baseline=stp"], lraw, env, chunk=8000)
+    # what the page analyses was folded with the baseline's known addresses (a baseline collect was not)
+    from entraprint import datasets
+    held = {pp: datasets.load(datasets.path(tmp_path / "state", "admin", pp))[0] for pp in ("baseline", "live")}
+    assert held["live"].st.known_ips and held["baseline"].st.known_ips is None
+    page = st("action=detect")
+    alert = _chunked(bin_ / "entraprintdetect.py", ["baseline=stp", "output=ui"], lraw, env, chunk=8000)
+
+    def storage(rows):
+        sig = {}
+        block = None
+        for r in rows[1:]:
+            j = json.loads(r["json"])
+            if r["session_id"] == "_x:storage":
+                block = j["block"]
+            elif not r["session_id"].startswith("_x:"):
+                kinds = sorted(s["kind"] for s in j.get("signals", []) if s["kind"].startswith("st_"))
+                if kinds:
+                    sig[r["session_id"]] = kinds
+        return sig, block
+    sp, bp = storage(page)
+    sa, ba = storage(alert)
+    assert sp and sp == sa
+    assert bp is not None and json.dumps(bp, sort_keys=True) == json.dumps(ba, sort_keys=True)
+
+
+# ---------------------------------------------------------------------- crafted records, one search at a time
+_NOW = 1798286400.0          # an hour boundary: the scheduler's dispatch time
+_RID = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/acct1"
+_OID = "aaaa1111-0000-4000-8000-000000000001"
+_P = "bbbb2222-0000-4000-8000-000000000002"
+
+
+def _iso(t: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+_N = iter(range(10 ** 9))
+
+
+def _req(t, op, status=200, auth="SAS", ip="203.0.113.9:5000", key="/acct1/c1/o.csv", text="Success", ident=None,
+         props=None, ua="Azure-Storage/12.24.0") -> dict:
+    """A storage resource-log request as the user's samples have it."""
+    low = op.lower()
+    cat = "StorageDelete" if low.startswith("delete") else "StorageWrite" if low.startswith(("put", "set", "create")) \
+        else "StorageRead"
+    n = next(_N)
+    return {"time": _iso(t), "resourceId": _RID + "/blobServices/default", "category": cat, "operationName": op,
+            "operationVersion": "2023-11-03", "schemaVersion": "1.0", "statusCode": status, "statusText": text,
+            "callerIpAddress": ip, "correlationId": f"c-{n}", "identity": {"type": auth, **(ident or {})},
+            "properties": {"accountName": "acct1", "serviceType": "blob", "objectKey": key, "userAgentHeader": ua,
+                           "responseBodySize": 100, "requestBodySize": 0, "clientRequestId": f"r-{n}", **(props or {})}}
+
+
+def _oauth(oid=_P) -> dict:
+    return {"requester": {"objectId": oid}}
+
+
+def _act(t, op, rid=_RID, body=None, result="Success", oid=_OID, ip="198.51.100.7") -> list[dict]:
+    """An Activity Log operation: its Start record (with the request body) and its result."""
+    corr = f"corr-{next(_N)}"
+    out = []
+    for i, rt in enumerate(("Start", result)):
+        props = {"eventCategory": "Administrative"}
+        if i == 0 and body is not None:
+            props["requestbody"] = json.dumps(body)
+        out.append({"time": _iso(t + i), "resourceId": rid.upper(), "operationName": op.upper(),
+                    "category": "Administrative", "resultType": rt, "callerIpAddress": ip, "correlationId": corr,
+                    "identity": {"authorization": {"scope": rid, "action": op.lower()},
+                                 "claims": {"http://schemas.microsoft.com/identity/claims/objectidentifier": oid}},
+                    "properties": props})
+    return out
+
+
+def _run(cid: str, recs: list[dict], **cfg) -> list[dict]:
+    import spl_mini
+    from entraprint.spl_st import ST_TERMS, build_st
+    spl = next(t[3] for t in build_st(Config(**cfg), ST_TERMS, "`entraprint_base`") if t[0] == cid)
+    spl_mini._PREFIX.clear()   # its per-event memo is keyed by id(): these events are new each time
+    return spl_mini.run(spl, [spl_mini.event(r) for r in recs], _NOW)
+
+
+_W = "Microsoft.Storage/storageAccounts/write"
+_DAY = 86400.0
+
+
+def _crafted():
+    """{search id: (records it must report, the value its rows must hold, records it must not report)}."""
+    now = _NOW
+    sas = {"tokenHash": "key1(0123456789ABCDEF0123456789ABCDEF),SasSignature(ABCDEF0123456789ABCDEF0123456789)"}
+    key = {"tokenHash": "key1(7C1E4A9B11111111111111111111111111111111111111111111111111111111)"}
+    role = "/providers/Microsoft.Authorization/roleDefinitions/ba92f5b4-2d11-453d-a403-e96b0029c9fe"
+    ra = _RID + "/providers/Microsoft.Authorization/roleAssignments/r1"
+    grant = lambda t: _act(t, "Microsoft.Authorization/roleAssignments/write", ra,  # noqa: E731
+                           {"properties": {"principalId": _P, "roleDefinitionId": role}})
+    throttled = lambda n_thr, n_ok: (  # noqa: E731
+        [_req(now - 1500 + i, "GetBlob", 503, text="ServerBusy", ident=key, auth="AccountKey") for i in range(n_thr)]
+        + [_req(now - 1400 + i, "GetBlob", 200, ident=key, auth="AccountKey") for i in range(n_ok)])
+    return {
+        "ST-003": (_act(now - 600, "Microsoft.Storage/storageAccounts/regenerateKey/action", body={"keyName": "key1"}),
+                   _OID,
+                   _act(now - 10 * _DAY, "Microsoft.Storage/storageAccounts/regenerateKey/action", body={"keyName": "key2"})
+                   + _act(now - 600, "Microsoft.Storage/storageAccounts/regenerateKey/action", body={"keyName": "key1"})),
+        "ST-004": ([_req(now - 3000 + i, "GetBlob", auth="AccountKey", ident=key, ip=f"198.51.100.{i}:443")
+                    for i in range(50)], "stcred:acct1:accountkey:7c1e4a9b",
+                   [_req(now - 3000 + i, "GetBlob", auth="AccountKey", ident=key, ip=f"198.51.100.{i}:443")
+                    for i in range(49)]),
+        "ST-005": ([_req(now - 600 + i, "GetBlob", ident=sas, ip=ip) for i, ip in
+                    enumerate(("198.51.100.4:1", "203.0.113.5:1", "[2001:db8:1:0::5]:443"))], "abcdef01",
+                   [_req(now - 600 + i, "GetBlob", ident=sas, ip=ip) for i, ip in
+                    enumerate(("198.51.100.4:1", "198.51.100.77:1", "[2001:db8:1:0::5]:443", "[2001:db8:1:ff::6]:443",
+                               "[2001:DB8:1::5]:443"))]),
+        "ST-011": (_act(now - 3 * _DAY, _W, body={"properties": {"allowSharedKeyAccess": False}})
+                   + _act(now - 600, _W, body={"properties": {"allowSharedKeyAccess": True}}), "re-enabled",
+                   _act(now - 3 * _DAY, _W, body={"properties": {"allowSharedKeyAccess": True}})
+                   + _act(now - 600, _W, body={"properties": {"allowSharedKeyAccess": True}})
+                   + _act(now - 500, _W, body={"properties": {"allowSharedKeyAccess": False}})),
+        "ST-019": (_act(now - 600, "Microsoft.Storage/storageAccounts/delete"), "storage account deleted",
+                   _act(now - 3 * 3600, "Microsoft.Storage/storageAccounts/delete")),
+        "ST-021": (_act(now - 600, "Microsoft.Storage/storageAccounts/managementPolicies/write",
+                        _RID + "/managementPolicies/default",
+                        {"properties": {"policy": {"rules": [{"definition": {"actions": {"baseBlob": {
+                            "delete": {"daysAfterModificationGreaterThan": 0}}}}}]}}}), "delete after 0 day(s)",
+                   _act(now - 5 * _DAY, "Microsoft.Storage/storageAccounts/managementPolicies/write",
+                        _RID + "/managementPolicies/default", {"properties": {}})
+                   + _act(now - 600, "Microsoft.Storage/storageAccounts/managementPolicies/write",
+                          _RID + "/managementPolicies/default",
+                          {"properties": {"policy": {"rules": [{"definition": {"actions": {"baseBlob": {
+                              "delete": {"daysAfterModificationGreaterThan": 365}}}}}]}}})),
+        "ST-022": (_act(now - 600, _W, body={"properties": {"encryption": {
+                       "keySource": "Microsoft.Keyvault", "keyvaultproperties": {"keyvaulturi": "https://kv-x.vault.azure.net"}}}}),
+                   "customer-managed key enabled (https://kv-x.vault.azure.net)",
+                   _act(now - 600, _W, body={"properties": {"encryption": {"keySource": "Microsoft.Storage"}}})),
+        "ST-025": (_act(now - 600, "Microsoft.Storage/storageAccounts/blobServices/write", _RID + "/blobServices/default",
+                        {"properties": {"staticWebsite": {"enabled": True, "indexDocument": "index.html"}}}),
+                   "static website enabled",
+                   _act(now - 600, "Microsoft.Storage/storageAccounts/blobServices/write", _RID + "/blobServices/default",
+                        {"properties": {"staticWebsite": {"enabled": False}}})),
+        "ST-026": (_act(now - 600, _W, body={"properties": {"publicNetworkAccess": "Enabled",
+                                                            "networkAcls": {"defaultAction": "Allow"}}}),
+                   "firewall default action Allow (was not logged)",
+                   _act(now - 3 * _DAY, _W, body={"properties": {"publicNetworkAccess": "Enabled",
+                                                                 "networkAcls": {"defaultAction": "Allow"}}})
+                   + _act(now - 600, _W, body={"properties": {"publicNetworkAccess": "Enabled",
+                                                              "networkAcls": {"defaultAction": "Allow"}}})
+                   + _act(now - 500, _W, body={"properties": {"networkAcls": {"defaultAction": "Deny"}}})),
+        "ST-028": (grant(now - 1200) + [_req(now - 900, "GetBlob", auth="OAuth", ident=_oauth())], _P,
+                   [_req(now - 2 * _DAY, "GetBlob", auth="OAuth", ident=_oauth())] + grant(now - 1200)
+                   + [_req(now - 900, "GetBlob", auth="OAuth", ident=_oauth())]),
+        "ST-030": ([_req(now - 600, "GetUserDelegationKey", auth="OAuth", ident=_oauth())], _P,
+                   [_req(now - 5 * _DAY, "GetUserDelegationKey", auth="OAuth", ident=_oauth()),
+                    _req(now - 600, "GetUserDelegationKey", auth="OAuth", ident=_oauth())]),
+        "ST-031": (_act(now - 600, "Microsoft.Storage/storageAccounts/listAccountSas/action",
+                        body={"signedPermission": "rwdl", "signedExpiry": "2027-12-31T00:00:00Z"}), "rwdl",
+                   _act(now - 3 * 3600, "Microsoft.Storage/storageAccounts/listAccountSas/action",
+                        body={"signedPermission": "r"})),
+        "ST-034": ([_req(now - 3 * _DAY + i * 3600, "GetBlob", ident=key, auth="AccountKey", ip="198.51.100.4:1")
+                    for i in range(3)] + [_req(now - 600, "GetBlob", ident=key, auth="AccountKey", ip="203.0.113.250:1")],
+                   "country Elsewhere",
+                   [_req(now - 3 * _DAY + i * 3600, "GetBlob", ident=key, auth="AccountKey", ip="198.51.100.4:1")
+                    for i in range(3)] + [_req(now - 600, "GetBlob", ident=key, auth="AccountKey", ip="198.51.100.5:1"),
+                                          _req(now - 500, "GetBlob", ident=key, auth="AccountKey", ip="10.1.2.3:1")]),
+        "ST-035": (_act(now - 600, "Microsoft.Storage/storageAccounts/failover/action"), "acct1",
+                   _act(now - 3 * 3600, "Microsoft.Storage/storageAccounts/failover/action")),
+        "ST-040": (throttled(60, 400), "stcred:acct1:accountkey:7c1e4a9b", throttled(49, 400)),
+    }
+
+
+def test_st_crafted_records_fire_each_quiet_search_and_stop_just_under():
+    """The searches the demo tenant never sets off (and ST-028, ST-034, ST-040, too slow for the hour-by-hour
+    run) report crafted records of their behaviour, and nothing just under the threshold, for an earlier
+    occurrence or a setting that did not change: ST-003 key regeneration, ST-004 one key from 50 addresses,
+    ST-005 one SAS from 3 networks (IPv6 by /48, one address in two spellings), ST-011 shared key re-enabled,
+    ST-019 account deletion, ST-021 a short lifecycle delete rule, ST-022 a customer-managed key, ST-025 a static
+    website, ST-026 a firewall opened (no earlier write logged), ST-028 a role granted then used, ST-030 a
+    user delegation key, ST-031 an account SAS, ST-034 a key from a new country, ST-035 a failover, ST-040
+    one caller flooding a throttled account."""
+    import spl_mini
+    spl_mini.GEO.update({"198.51.100.4": "Home", "198.51.100.5": "Home", "203.0.113.250": "Elsewhere"})
+    ta = _test_app()
+    for cid, (pos, value, neg) in _crafted().items():
+        rows = _run(cid, pos)
+        assert rows and any(value.lower() in v for v in ta.row_values(rows)), (cid, value, rows)
+        assert not _run(cid, neg), (cid, _run(cid, neg))
+    # ST-034 by network when the address has no country (Splunk's iplocation: private or unknown ranges)
+    rows = _run("ST-034", [_req(_NOW - 3 * _DAY, "GetBlob", ident=_oauth(), auth="OAuth", ip="192.0.2.4:1"),
+                           _req(_NOW - 600, "GetBlob", ident=_oauth(), auth="OAuth", ip="192.0.2.200:1"),
+                           _req(_NOW - 500, "GetBlob", ident=_oauth(), auth="OAuth", ip="198.18.0.9:1")])
+    assert [r["new_for_credential"] for r in rows] == ["network 198.18.0.0/24"]
+
+
+def test_st_033_counts_firewall_and_authorization_refusals_per_credential():
+    """ST-033 counts authorization (denied) and firewall (network: AuthorizationFailure) refusals per credential,
+    as the engine does: probing many objects and then succeeding on another one is reported; nine refusals, or
+    a success more than st_denied_window after them, are not."""
+    oid = _oauth()
+    fw = [_req(_NOW - 1200 + i, "GetBlob", 403, text="AuthorizationFailure", ident=sas_ident)
+          for i, sas_ident in enumerate([{"tokenHash": "SasSignature(ABCDEF0123456789)"}] * 12)]
+    ok = _req(_NOW - 1100, "GetBlob", 200, ident={"tokenHash": "SasSignature(ABCDEF0123456789)"})
+    rows = _run("ST-033", fw + [ok])
+    assert len(rows) == 1 and rows[0]["network_refusals"] == 12 and rows[0]["finding"] == "firewall refusals, then success"
+    probe = [_req(_NOW - 1200 + i, "GetBlob", 403, auth="OAuth", text="AuthorizationPermissionMismatch", ident=oid,
+                  key=f"/acct1/c{i}/x") for i in range(12)]
+    rows = _run("ST-033", probe + [_req(_NOW - 1100, "GetBlob", auth="OAuth", ident=oid, key="/acct1/other/y")])
+    assert [r["credential"] for r in rows] == [_P] and rows[0]["targets"] == "acct1/other/y"
+    assert not _run("ST-033", probe[:9] + [_req(_NOW - 1100, "GetBlob", auth="OAuth", ident=oid)])
+    assert not _run("ST-033", probe + [_req(_NOW - 1200 + 1000, "GetBlob", auth="OAuth", ident=oid)])
+    # the Docker oracle applies the engine's rule (per credential, both kinds of refusal)
+    ta = _test_app()
+    from entraprint.parser import iter_records  # noqa: F401  (the oracle parses records itself)
+    want = ta.st_expected(fw + [ok] + probe + [_req(_NOW - 1100, "GetBlob", auth="OAuth", ident=oid, key="/acct1/o/y")])
+    assert want["ST-033"] == {_P, "stcred:acct1:sas:azure-storage"}
+
+
+def test_st_spl_addresses_match_the_parser():
+    """StBuilder.fields gives callerIpAddress as parser.st_ip does (no port; IPv6 lower case and compressed as
+    Python's ipaddress writes it, so one address in two spellings is one value) and ``net`` as storage.network
+    (the /24, or the /48 of an IPv6 address), on hand-picked and random addresses."""
+    import ipaddress
+    import random
+    import spl_mini
+    from entraprint.parser import st_ip
+    from entraprint.spl_st import StBuilder
+    from entraprint.storage import network
+    rng = random.Random(5)
+    cases = ["198.51.100.4:5000", "198.51.100.4", "[2001:db8:1:0::5]:443", "[2001:DB8:1::5]:443", "2001:db8::1",
+             "[::1]:1", "::", "fe80::1", "[2001:0db8:0000:0000:0000:ff00:0042:8329]:80", "1:0:0:2:0:0:0:3",
+             "1:0:0:2:0:0:3:4", "0:0:1::", "::ffff:1.2.3.4", "[::ffff:1.2.3.4]:80", "1::2:3:4:5:6:7", "not-an-ip"]
+    for _ in range(200):
+        a = ipaddress.IPv6Address(rng.getrandbits(128) & rng.choice(
+            [2 ** 128 - 1, (2 ** 128 - 1) ^ (0xFFFFFFFF << 32), 0xFFFF << 112 | 0xFFFF, (2 ** 128 - 1) ^ (0xFFFF << 64)]))
+        s = rng.choice([a.exploded, a.compressed, a.exploded.upper()])
+        cases.append(f"[{s}]:{rng.randint(1, 65535)}" if rng.random() < 0.5 else s)
+    recs = [_req(_NOW - 600 + i, "GetBlob", ip=c) for i, c in enumerate(cases)]
+    spl = "GetBlob\n" + StBuilder(Config(), "x", "y").fields() + "\n| table _time ip net"
+    spl_mini._PREFIX.clear()
+    rows = spl_mini.run(spl, [spl_mini.event(r) for r in recs], _NOW)
+    assert len(rows) == len(cases)
+    for r in rows:
+        c = cases[int(r["_time"] - (_NOW - 600))]
+        want = st_ip(c)
+        assert (r.get("ip"), r.get("net")) == (want, network(want) or None), c
+
+
+def test_st_long_look_backs_are_reduced_before_eventstats_and_sort(tmp_path):
+    """The searches that read days of requests (8 or 30) reduce them with stats (map-reduce on the indexers: one
+    row per credential and slot, day, address ...) before any eventstats, sort or streamstats, which hold every
+    row on the search head; the overview's Storage panel is a plain search (tstats applies no raw terms)."""
+    dets = _st_dets()
+    heavy = [cid for cid, d in dets.items() if re.search(r"earliest=-(8|30)d@d", d.spl)
+             and re.search(r"category=Storage(Read|Write|Delete)", d.spl)]
+    assert {"ST-002", "ST-006", "ST-008", "ST-013", "ST-014", "ST-015", "ST-016", "ST-018", "ST-028", "ST-034"} \
+        <= set(heavy)
+    light = {"ST-009", "ST-024", "ST-025", "ST-030", "ST-032"}   # rare operations or small reads (TUNE notes)
+    for cid in heavy:
+        if cid in light:
+            continue
+        cmds = [c.strip().split(" ", 1)[0] for c in dets[cid].spl.split("\n|")[1:]]
+        first_stats = cmds.index("stats")
+        held = [i for i, c in enumerate(cmds) if c in ("eventstats", "streamstats", "sort")]
+        assert not held or first_stats < held[0], (cid, cmds)
+    root, _ = write_app(tmp_path / "app")
+    dash = next((root / "default" / "data" / "ui" / "views").glob("*overview.xml")).read_text()
+    q = re.search(r"Storage records in the last hour</title>\s*<search><query>(.*?)</query>", dash, re.S).group(1)
+    assert "tstats" not in q and q.startswith("`entraprint_storage`") and q.endswith("| stats count")

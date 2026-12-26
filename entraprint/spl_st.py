@@ -34,8 +34,12 @@ Conventions (as spl.py's and spl_kv.py's, plus)
 * Look-backs: novelty ("first time in 30 days") reads the look-back in the search. Storage data-plane
   look-backs pre-filter on operation names, auth types or user agents (raw terms), and say what they still
   read in a TUNE comment; where the engine compares with a credential's usual volume (bulk read, mass
-  deletion, low and slow) the search reads 8 days of the operation class (TUNE: keep 15-minute and daily
-  counts in a summary index).
+  deletion, low and slow) the search reads 8 days of the operation class. Before any eventstats, sort or
+  streamstats (which hold every row on the search head) a long look-back is reduced with stats, which
+  Splunk runs on the indexers (``StBuilder.usual``, ``StBuilder.compact``): the search head then holds the
+  last hour's requests and a few rows per key (TUNE: keep the history in a summary index or lookup).
+* Addresses are in parser.st_ip's form (IPv6 lower case and compressed); ``net`` is storage.network's /24
+  or /48.
 * Nothing user-supplied reaches a search unescaped: Config.st_internal_agents goes through ``lit``.
 """
 from __future__ import annotations
@@ -111,6 +115,36 @@ def internal_expr(patterns) -> str:
     return "if(" + (" OR ".join(conds) or "false()") + ", 1, 0)"
 
 
+def _v6_compress(src: str, dst: str) -> str:
+    """eval assignments: ``dst`` = the 8-group IPv6 address in ``src`` (groups without leading zeros) in
+    Python's ipaddress form: the longest run of two or more zero groups (the first on a tie) as "::"."""
+    w = f"{dst}_w"
+    cases = ", ".join(f'match({w}, ":(0:){{{k}}}"), replace({w}, "^(.*?):(0:){{{k}}}(.*)$", "\\1::\\3")'
+                      for k in range(8, 1, -1))
+    return (f'{w}=":".{src}.":", {w}=case({cases}, true(), {w}),\n'
+            f'       {dst}=replace(replace({w}, "^:([^:])", "\\1"), "([^:]):$", "\\1")')
+
+
+# callerIpAddress as parser.st_ip leaves it: an IPv6 address lower case and compressed (Python's form), so one
+# address is one value; ``net``: its /24 (IPv4) or /48 (IPv6), as storage.network
+IP_CANON = (
+    "``` IPv6 in the parser's form (lower case, compressed); net: the /24 or /48 (storage.network) ```\n"
+    '| eval v6=if(match(ip, ":") AND match(ip, "^[0-9A-Fa-f:]+$") AND NOT match(ip, "::.*::|:::"), lower(ip), null()),\n'
+    '       v6_l=if(match(v6, "::"), replace(v6, "::.*$", ""), v6), v6_r=if(match(v6, "::"), replace(v6, "^.*::", ""), ""),\n'
+    '       v6_fill=8-if(v6_l="", 0, mvcount(split(v6_l, ":")))-if(v6_r="", 0, mvcount(split(v6_r, ":"))),\n'
+    '       v6=case(isnull(v6), null(), v6_fill<0 OR (v6_fill>0 AND NOT match(v6, "::")) OR (v6_fill=0 AND match(v6, '
+    '"::")), null(),\n'
+    '               true(), mvjoin(mvappend(if(v6_l="", null(), v6_l), if(v6_fill>0, substr("0:0:0:0:0:0:0:0", 1, '
+    '2*v6_fill-1), null()), if(v6_r="", null(), v6_r)), ":")),\n'
+    '       v6=if(match(v6, "^([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}$"), replace(v6, "(^|:)0+([0-9a-f])", "\\1\\2"), null()),\n'
+    '       v6_n=replace(v6, "^([^:]+:[^:]+:[^:]+):.*$", "\\1:0:0:0:0:0"),\n'
+    "       " + _v6_compress("v6", "v6_c") + ",\n"
+    "       " + _v6_compress("v6_n", "v6_nc") + ",\n"
+    "       ip=coalesce(v6_c, ip),\n"
+    '       net=case(match(ip, "^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"), replace(ip, "\\.[0-9]+$", ".0/24"), '
+    'isnotnull(v6_nc), v6_nc."/48")')
+
+
 EXT_RE = "\\.(" + "|".join(x.lstrip(".") for x in ST_EXECUTABLE) + ")$"
 
 
@@ -158,6 +192,7 @@ class StBuilder:
                 '       principal=coalesce(oid, if(match(upn, "@"), upn, null()), appid, lower(caller_oid), lower(caller_app)),\n'
                 "       caller=lower(coalesce(upn, caller_upn, principal)), bytes_in=coalesce(tonumber('properties.requestBodySize'), 0),\n"
                 "       bytes_out=coalesce(tonumber('properties.responseBodySize'), 0)\n"
+                + IP_CANON + "\n"
                 "``` outcome as parser.st_outcome: statusCode, then the error code (statusText) and metricResponseType ```\n"
                 '| eval err=text."|".metric,\n'
                 '       outcome=case(match(err, "throttl|serverbusy") OR in(status, 429, 503), "throttled",\n'
@@ -229,14 +264,33 @@ class StBuilder:
         return ("| sort 0 _time\n"
                 f"| streamstats time_window={int(seconds)}s {count} by {by}")
 
-    def usual(self, bucket: float, by: str = "credential", objects: str = "objkey") -> str:
+    @staticmethod
+    def compact(cut: str, keys, carry=(), keep: str = "") -> str:
+        """Bounded look-backs: the rows before ``cut`` (an eval time) collapse to one per ``keys`` (their first
+        time, ``events`` and the ``carry`` fields' values) with stats, which Splunk runs on the indexers; the
+        rows from ``cut`` on (and those ``keep`` selects) stay one per event (``md5(_raw)``). What follows
+        (eventstats, sort, streamstats) then holds the recent rows and a few per key, not days of events. The
+        searches use the old rows only for first-seen times and keys."""
+        k = '."|".'.join(f'coalesce({x}, "")' for x in keys)
+        recent = f"_time>={cut}" + (f" OR {keep}" if keep else "")
+        fields = " ".join([*(f"values({f}) as {f}" for f in keys),
+                           *(f'values(eval(if(match(ck, "^r:"), {f}, null()))) as {f}' for f in carry if f not in keys)])
+        return (f'| eval ck=if({recent}, "r:".md5(_raw), "o:".{k})\n'
+                f"| stats min(_time) as _time count as events {fields} by ck")
+
+    def usual(self, bucket: float, by: str = "credential", objects: str = "objkey", carry=()) -> str:
         """The credential's most distinct objects and bytes in a ``bucket``-second slot of the look-back before
-        the last 80 minutes (``usual_objects``, ``usual_bytes``; null for a credential new in the look-back)."""
+        the last 80 minutes (``usual_objects``, ``usual_bytes``; null for a credential new in the look-back),
+        then the last 80 minutes' requests (one row each, with ``carry``). The look-back is first reduced to
+        one row per credential and slot with stats (no eventstats over days of requests)."""
         b = int(bucket)
+        fields = " ".join(f'values(eval(if(recent=1, {f}, null()))) as {f}' for f in dict.fromkeys([objects, *carry]))
         return ('| eval recent=if(_time>=relative_time(now(), "-80m@m"), 1, 0), slot=floor(_time/' + str(b) + ")\n"
-                f"| eventstats dc({objects}) as slot_objects sum(bytes_out) as slot_bytes by {by} slot\n"
+                f'| eval ck=if(recent=1, "r:".md5(_raw), "o:".{by}."|".slot)\n'
+                f"| stats min(_time) as _time dc({objects}) as slot_objects sum(bytes_out) as bytes_out values({by}) as {by} "
+                f"max(recent) as recent {fields} by ck\n"
                 "| eventstats max(eval(if(recent=0, slot_objects, null()))) as usual_objects "
-                f"max(eval(if(recent=0, slot_bytes, null()))) as usual_bytes by {by}\n"
+                f"max(eval(if(recent=0, bytes_out, null()))) as usual_bytes by {by}\n"
                 "| where recent=1")
 
     def change(self, terms: str, op_cond: str, reads: str, evals: str, change: str, scope: str = "account",
@@ -254,41 +308,45 @@ class StBuilder:
     def grant_then_use(self) -> str:
         """A storage data role (config.ST_ROLES: at the account, or a storage role at a parent scope) granted to
         a principal, then its first OAuth storage request within Config.st_grant_window, with no use before
-        the grant in the look-back."""
+        the grant in the look-back. The look-back's requests are reduced on the indexers to one row per
+        principal (its first use) with stats, not held as events."""
         w = int(self.cfg.st_grant_window)
         roles = q(sorted(ST_ROLES))
         generic = q(sorted(ST_GENERIC_ROLES))
         return (f"(({self.st} category=Administrative roleassignments) OR ({self.st} "
                 f"(category=StorageRead OR category=StorageWrite OR category=StorageDelete) {AUTH_TERMS['oauth']})) "
                 f"earliest={PRIOR} latest=now\n"
-                "``` TUNE: 8 days of OAuth storage requests (the grantee's prior use); on busy accounts keep first-use "
-                "dates in a summary index ```\n"
+                "``` TUNE: reads 8 days of OAuth storage requests (the grantee's prior use), reduced on the indexers to "
+                "one row per principal; on busy accounts keep first-use dates in a summary index ```\n"
                 + self.fields() + "\n"
-                '| eval src=if(category="Administrative", "act", "data"), body=if(src="act", '
-                "coalesce('properties.requestbody', 'properties.responseBody'), null())\n"
-                "| eventstats values(body) as body by corr op rid\n"
-                '| where (src="act" AND in(rt, "success", "succeeded") AND op="microsoft.authorization/roleassignments/write")\n'
-                '    OR (src="data" AND internal=0 AND auth="oauth" AND outcome="ok" AND isnotnull(oid))\n'
+                '| eval src=if(category="Administrative", "act", "data")\n'
+                '| where src="act" OR (internal=0 AND auth="oauth" AND outcome="ok" AND isnotnull(oid))\n'
+                "``` an Activity Log operation (its Start record holds the body), or a principal's requests ```\n"
+                '| eval gk=if(src="act", "a|".coalesce(corr, "")."|".op."|".coalesce(rid, ""), "d|".oid),\n'
+                "       body=if(src=\"act\", coalesce('properties.requestbody', 'properties.responseBody'), null()),\n"
+                '       grant_t=if(src="act" AND in(rt, "success", "succeeded") AND '
+                'op="microsoft.authorization/roleassignments/write", _time, null())\n'
+                "| stats values(src) as src values(body) as body max(grant_t) as grant_t min(_time) as first_use "
+                "values(oid) as oid values(account) as account values(rid) as rid values(caller) as caller values(ip) as "
+                "src_ips by gk\n"
+                '| where src="data" OR isnotnull(grant_t)\n'
                 "| eval body=mvindex(body, 0)\n"
                 + body_rex("principalId", "ra_oid") + "\n"
                 + body_rex("roleDefinitionId", "ra_role") + "\n"
                 '| eval role_id=lower(replace(ra_role, "^.*/", ""))\n'
                 "``` a storage role at the account, or a storage role that is not Owner / Contributor at a parent scope ```\n"
                 f'| where src="data" OR (in(role_id, {roles}) AND (isnotnull(account) OR NOT in(role_id, {generic})))\n'
-                '| eval who=if(src="act", lower(ra_oid), oid), grant_t=if(src="act", _time, null()),\n'
-                '       use_t=if(src="data", _time, null()),\n'
+                '| eval who=if(src="act", lower(ra_oid), oid), first_use=if(src="data", first_use, null()),\n'
+                '       accounts_used=if(src="data", account, null()), src_ips=if(src="data", src_ips, null()),\n'
                 '       grant=if(src="act", "role ".role_id." on ".coalesce(account, rid)." by ".caller, null())\n'
-                "| stats max(grant_t) as grant_time values(grant) as grants values(use_t) as uses "
-                'values(eval(if(src="data", account, null()))) as accounts_used '
-                'values(eval(if(src="data", ip, null()))) as src_ips by who\n'
-                f"| eval follow=mvmap(uses, if(uses>=grant_time AND uses<=grant_time+{w}, uses, null())),\n"
-                "       prior=mvmap(uses, if(uses<grant_time, uses, null()))\n"
-                "| where isnotnull(grant_time) AND isnotnull(follow) AND isnull(prior)\n"
-                "| eval first_use=tonumber(mvindex(mvsort(follow), 0)), minutes_after=round((first_use-grant_time)/60)\n"
+                "| stats max(grant_t) as grant_time values(grant) as grants min(first_use) as first_use "
+                "values(accounts_used) as accounts_used values(src_ips) as src_ips by who\n"
+                "``` the principal's first request in the look-back follows the grant within the window (none before) ```\n"
+                f"| where isnotnull(grant_time) AND first_use>=grant_time AND first_use<=grant_time+{w}\n"
+                "| eval minutes_after=round((first_use-grant_time)/60)\n"
                 + self.window("first_use") + "\n"
                 "| convert ctime(grant_time) ctime(first_use)\n"
                 "| table who grants grant_time first_use minutes_after accounts_used src_ips")
-
 
 def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
     """(id, severity, mitre, spl, window, false positives, investigate, telemetry) for each Azure Storage
@@ -330,14 +388,17 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
     add("ST-002", "T1078.004 Valid Accounts: Cloud Accounts; T1530 Data from Cloud Storage",
         f"(({st} category=Administrative listkeys) OR ({st} (category=StorageRead OR category=StorageWrite OR "
         f"category=StorageDelete) {AUTH_TERMS['accountkey']})) earliest={PRIOR} latest=now\n"
-        "``` TUNE: 8 days of account-key requests (each key's known addresses); on busy accounts keep them in a "
-        "lookup ```\n"
+        "``` TUNE: reads 8 days of account-key requests (each key's known addresses), reduced on the indexers to one "
+        "row per key and address; on busy accounts keep them in a lookup ```\n"
         + b.fields() + "\n"
         '| eval src=if(category="Administrative", "act", "data")\n'
         '| where (src="act" AND op="microsoft.storage/storageaccounts/listkeys/action" AND NOT in(coalesce(rt, ""), '
         '"failure", "failed")) OR (src="data" AND internal=0 AND auth="accountkey" AND outcome="ok")\n'
         '| eval list_t=if(src="act", _time, null()), lister=if(src="act", caller, null()), lister_ip=if(src="act", ip, '
         "null())\n"
+        "``` requests before the last hour: one row per key, address and account (an address's first use) ```\n"
+        + b.compact(f"relative_time(now(), {RECENT})", ("src", "credential", "ip", "account"),
+                    ("list_t", "lister", "lister_ip", "objkey", "bytes_out", "client_family"), keep='src="act"') + "\n"
         '| eventstats min(eval(if(src="data", _time, null()))) as ip_first by credential ip\n'
         "| sort 0 _time\n"
         "| streamstats last(list_t) as listed_at last(lister) as listed_by last(lister_ip) as listed_from by account\n"
@@ -380,20 +441,24 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         b.data(AUTH_TERMS["sas"], "-24h") + "\n"
         "``` TUNE: 24 hours of SAS requests ```\n"
         '| where in(auth, "sas", "delegationsas") AND outcome="ok"\n'
-        '| eval sas_id=coalesce(sas, credential), net=if(match(ip, "^[0-9.]+$"), replace(ip, "\\.[0-9]+$", ".0/24"), ip),\n'
+        '| eval sas_id=coalesce(sas, credential), net=coalesce(net, ip),\n'
         f"       before=if(_time<relative_time(now(), {RECENT}), net, null())\n"
         "| stats dc(net) as networks dc(before) as networks_before values(net) as nets max(_time) as last count as "
         "requests values(credential) as credential by sas_id account\n"
         f"| where networks>={cfg.st_sas_networks} AND networks_before<{cfg.st_sas_networks}  ``` entraprint "
-        f"st_sas_networks={cfg.st_sas_networks} /24 networks in 24 h ```\n"
+        f"st_sas_networks={cfg.st_sas_networks} /24 or /48 networks in 24 h ```\n"
         + b.window("last") + "\n| convert ctime(last)",
         "hourly, last 24 hours", "CDN origin pulls, apps with distributed users, partner share links.",
         "Who was the SAS given to? Revoke it (rotate the signing key, or the stored access policy).")
     add("ST-006", "T1078.004 Valid Accounts: Cloud Accounts; T1537 Transfer Data to Cloud Account",
         b.data(AUTH_TERMS["sas"], PRIOR) + "\n"
-        "``` TUNE: 8 days of SAS requests (each SAS credential's addresses and operations) ```\n"
+        "``` TUNE: reads 8 days of SAS requests (each SAS credential's addresses and operations), reduced on the "
+        "indexers to one row per credential, operation class and kind of address ```\n"
         '| where in(auth, "sas", "delegationsas") AND outcome="ok"\n'
-        f'| eval private=if({PRIVATE}, 1, 0), recent=if(_time>=relative_time(now(), {RECENT}), 1, 0)\n'
+        f'| eval private=if({PRIVATE}, 1, 0)\n'
+        + b.compact(f"relative_time(now(), {RECENT})", ("credential", "cls", "private"),
+                    ("ip", "account", "objkey", "client_family")) + "\n"
+        f'| eval recent=if(_time>=relative_time(now(), {RECENT}), 1, 0)\n'
         "| eventstats min(_time) as cred_first max(eval(if(recent=0 AND private=0, 1, 0))) as public_before by credential\n"
         "| eventstats min(_time) as class_first by credential cls\n"
         "``` a credential known for a day: its first public address, or an operation class it never used ```\n"
@@ -424,9 +489,10 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         "Any object found is exposed: is the container meant to be public? Block the address.")
     add("ST-008", "T1530 Data from Cloud Storage",
         b.data(AUTH_TERMS["anonymous"], LOOKBACK) + "\n"
-        "``` TUNE: 30 days of anonymous requests (public websites and CDNs: keep each account's first anonymous "
-        "success in a lookup) ```\n"
+        "``` TUNE: reads 30 days of anonymous requests, reduced on the indexers to one row per account (public "
+        "websites and CDNs: keep each account's first anonymous success in a lookup) ```\n"
         '| where auth="anonymous" AND outcome="ok"\n'
+        + b.compact(f"relative_time(now(), {RECENT})", ("account",), ("ip", "container", "cls", "op")) + "\n"
         "| eventstats min(_time) as account_first by account\n"
         + b.window("_time") + "\n"
         '| stats min(account_first) as account_first count as requests dc(ip) as addresses values(ip) as src_ips '
@@ -449,6 +515,8 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         "| eventstats values(body) as body by corr op rid\n"
         f'| where (src="act" AND {OP_ACCOUNT_WRITE} AND in(rt, "success", "succeeded")) OR '
         '(src="data" AND auth="anonymous" AND outcome="ok")\n'
+        "``` an anonymous read before the window cannot follow an opening reported now: not held ```\n"
+        f'| where src="act" OR _time>=relative_time(now(), {RECENT})-{int(cfg.st_public_window)}\n'
         "| eval body=mvindex(body, 0)\n" + pub + "\n"
         "| eval pub=lower(pub)\n"
         "| sort 0 _time\n"
@@ -481,10 +549,12 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
     sk = body_rex("allowSharedKeyAccess", "shared")
     add("ST-011", "T1562 Impair Defenses; T1078.004 Valid Accounts: Cloud Accounts",
         b.change(ACCOUNT_WRITE, OP_ACCOUNT_WRITE, sk, "| eval shared=lower(shared)",
-                 'if(shared="true" AND prev_shared="false", "Shared Key authorization re-enabled", null())',
+                 'if(shared="true" AND coalesce(prev_shared, "")!="true", if(isnull(prev_shared), "Shared Key '
+                 'authorization allowed (previous value not logged)", "Shared Key authorization re-enabled"), null())',
                  extra="last(shared) as prev_shared"),
-        LB, "Legacy applications, Azure Files over SMB with a key, migrations. An account's first logged write in "
-        "the look-back has no previous value and is not reported (the engine's baseline keeps the settings).",
+        LB, "Legacy applications, Azure Files over SMB with a key, migrations. An ARM PATCH carries only what "
+        "changes, so a write that sets it is reported even when the look-back holds no earlier value (\"previous "
+        "value not logged\"); a template that restates true on every deployment is reported once in the look-back.",
         "Who re-enabled it? Account keys and SAS work again: look for their first use since (ST-002).")
     # ------------------------------------------------------------------ discovery and extraction
     add("ST-012", "T1619 Cloud Storage Object Discovery; T1580 Cloud Infrastructure Discovery",
@@ -515,7 +585,7 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         b.data("", PRIOR, ("StorageRead",)) + "\n"
         "``` TUNE: 8 days of reads (each credential's usual 15 minutes); keep 15-minute counts in a summary index ```\n"
         f'| where outcome="ok" AND {reads_cls}\n'
-        + b.usual(cfg.st_bulk_window) + "\n"
+        + b.usual(cfg.st_bulk_window, carry=("container", "account", "ip", "client_family")) + "\n"
         + b.burst("dc(objkey) as objects sum(bytes_out) as bytes dc(container) as containers", "credential",
                   cfg.st_bulk_window) + "\n"
         "``` a credential with history: the thresholds and st_bulk_factor x its most; new in the look-back: the\n"
@@ -543,15 +613,18 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         "is the strongest sign.")
     add("ST-014", "T1530 Data from Cloud Storage",
         b.data("", PRIOR, ("StorageRead",)) + "\n"
-        "``` TUNE: 8 days of reads (each credential's distinct objects per day); keep daily counts in a summary "
-        "index ```\n"
+        "``` TUNE: reads 8 days of reads, counted on the indexers per credential and day (stats, no eventstats); "
+        "keep daily counts in a summary index ```\n"
         f'| where outcome="ok" AND {reads_cls} AND isnotnull(obj)\n'
-        '| eval in_24h=if(_time>=relative_time(now(), "-24h"), objkey, null()),\n'
-        f'       before=if(_time>=relative_time(now(), "-24h") AND _time<relative_time(now(), {RECENT}), objkey, null()),\n'
-        '       day=if(_time<relative_time(now(), "-24h"), floor(_time/86400), null())\n'
-        "| eventstats dc(objkey) as day_objects by credential day\n"
-        "| stats dc(in_24h) as objects_24h dc(before) as objects_before max(eval(if(isnotnull(day), day_objects, null()))) "
-        "as usual_day max(_time) as last values(account) as storage_accounts values(ip) as src_ips by credential\n"
+        "``` grp: the last 24 hours, or an earlier day; before: the last 24 hours without the last hour ```\n"
+        '| eval grp=if(_time>=relative_time(now(), "-24h"), "24h", tostring(floor(_time/86400))),\n'
+        f'       before=if(grp="24h" AND _time<relative_time(now(), {RECENT}), objkey, null())\n'
+        "| stats dc(objkey) as n dc(before) as nb max(_time) as last values(account) as storage_accounts values(ip) as "
+        "src_ips by credential grp\n"
+        '| stats max(eval(if(grp="24h", n, null()))) as objects_24h max(eval(if(grp="24h", nb, null()))) as objects_before '
+        'max(eval(if(grp!="24h", n, null()))) as usual_day max(last) as last values(storage_accounts) as storage_accounts '
+        "values(src_ips) as src_ips by credential\n"
+        "| eval objects_before=coalesce(objects_before, 0)\n"
         "``` reported in the hour the coverage crosses the threshold; credentials with history only (a new one: "
         "ST-013) ```\n"
         f"| eval limit=max({cfg.st_coverage_min}, {cfg.st_coverage_factor:g}*usual_day)\n"
@@ -567,6 +640,10 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         '| eval tool=case(match(lower(ua), "azcopy"), "azcopy", match(lower(ua), "storage explorer"), "storage explorer", '
         'match(lower(ua), "rclone"), "rclone")\n'
         '| where isnotnull(tool) AND outcome="ok"\n'
+        "``` TUNE: reads 30 days of requests naming the tools, reduced on the indexers to one row per credential, "
+        "tool and address ```\n"
+        + b.compact(f"relative_time(now(), {RECENT})", ("credential", "tool", "ip"), ("objkey", "bytes_out", "account"))
+        + "\n"
         "| eventstats min(_time) as cred_first by credential tool\n"
         "| eventstats min(_time) as ip_first by ip tool\n"
         + b.window("_time") + "\n"
@@ -581,7 +658,7 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
     copy_ops = op_terms("copy")
     add("ST-016", "T1537 Transfer Data to Cloud Account",
         b.data(copy_ops, PRIOR, ("StorageRead", "StorageWrite")) + "\n"
-        "``` TUNE: 8 days of server-side copies (the destinations already used); list your own accounts in a "
+        "``` TUNE: reads 8 days of server-side copies (the destinations already used); list your own accounts in a "
         "lookup ```\n"
         "| eval dst=coalesce('properties.destinationUri', 'properties.copyDestinationArmId')\n"
         '| rex field=dst "(?i)^(?:https?://)?(?<peer>[a-z0-9]{3,24})(?:-secondary)?\\.(?:blob|file|queue|table|dfs|web)'
@@ -589,6 +666,9 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         '| rex field=dst "(?i)/storageaccounts/(?<peer_arm>[^/]+)"\n'
         '| eval peer=lower(coalesce(peer, peer_arm))\n'
         '| where cls="copy" AND outcome="ok" AND isnotnull(peer) AND peer!=account\n'
+        "``` copies before the window: one row per destination and source account (reduced on the indexers) ```\n"
+        + b.compact(f"relative_time(now(), {RECENT})-{int(cfg.st_copy_window)}", ("peer", "account"),
+                    ("credential", "ip")) + "\n"
         "``` an account is known when it was a copy destination before the last hour, or copies out itself ```\n"
         f"| eventstats min(_time) as peer_first by peer\n"
         "| eventstats values(account) as own_accounts\n"
@@ -629,7 +709,7 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         "``` TUNE: 8 days of deletes (each credential's usual 10 minutes) ```\n"
         '| where outcome="ok" AND cls="delete"\n'
         '| eval version=if(match(lower(url), "[?&](snapshot|versionid)=|deletetype=permanent"), objkey, null())\n'
-        + b.usual(cfg.st_delete_window) + "\n"
+        + b.usual(cfg.st_delete_window, carry=("container", "version", "account", "ip", "client_family")) + "\n"
         + b.burst("dc(objkey) as deleted dc(container) as containers dc(version) as versions", "credential",
                   cfg.st_delete_window) + "\n"
         f"| where (deleted>={cfg.st_delete_min} OR containers>={cfg.st_delete_containers}) AND deleted>="
@@ -774,28 +854,35 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         "is in the engine's Storage block.")
     nw = (body_rex("publicNetworkAccess", "pna") + "\n" + body_rex("defaultAction", "acl") + "\n"
           + body_rex("bypass", "bypass") + "\n" + body_rex("minimumTlsVersion", "tls") + "\n"
+          + body_rex("supportsHttpsTrafficOnly", "https_only") + "\n"
           + '| rex field=body "(?i)\\"ipRules\\"\\s*:\\s*\\[(?<rules_raw>[^]]*)\\]"\n'
           + '| rex field=rules_raw max_match=0 "(?i)\\"value\\"\\s*:\\s*\\"(?<rules>[^\\"]+)\\""\n'
           + '| rex field=body "(?i)\\"resourceAccessRules\\"\\s*:\\s*\\[(?<rar>[^]]*\\{[^]]*)\\]"')
     add("ST-026", "T1562.007 Impair Defenses: Disable or Modify Cloud Firewall",
         b.change(ACCOUNT_WRITE, OP_ACCOUNT_WRITE, nw,
-                 '| eval pna=lower(pna), acl=lower(acl), bypass=lower(bypass), tls=lower(tls), '
+                 '| eval pna=lower(pna), acl=lower(acl), bypass=lower(bypass), tls=lower(tls), https_only=lower(https_only), '
                  'broad=mvfilter(match(rules, "^0\\.0\\.0\\.0|/([0-9]|1[0-6])$")), rules=mvjoin(mvsort(rules), ","), '
-                 'rar=if(isnotnull(rar), "added", null())',
-                 'mvappend(if(pna="enabled" AND isnotnull(prev_pna) AND prev_pna!="enabled", "public network access '
-                 'enabled (was ".prev_pna.")", null()),\n'
-                 '                   if(acl="allow" AND isnotnull(prev_acl) AND prev_acl!="allow", "firewall default '
-                 'action Allow (was ".prev_acl.")", null()),\n'
+                 'rar=if(isnotnull(rar), "added", null())\n'
+                 "``` a weak value the write sets where it was not set before; an ARM PATCH carries only what changes, so\n"
+                 "    a weak value with no earlier write in the look-back is reported too (\"not logged\") ```",
+                 'mvappend(if(pna="enabled" AND coalesce(prev_pna, "")!="enabled", "public network access '
+                 'enabled (was ".coalesce(prev_pna, "not logged").")", null()),\n'
+                 '                   if(acl="allow" AND coalesce(prev_acl, "")!="allow", "firewall default '
+                 'action Allow (was ".coalesce(prev_acl, "not logged").")", null()),\n'
                  '                   if(isnotnull(broad) AND coalesce(prev_rules, "")!=rules, "broad IP rule: ".mvjoin(broad, '
                  '", "), null()),\n'
                  '                   if(isnotnull(prev_bypass) AND bypass!=prev_bypass, "bypass ".prev_bypass." -> ".bypass, '
                  "null()),\n"
                  '                   if(isnotnull(rar), "resource instance rule added", null()),\n'
-                 '                   if(isnotnull(prev_tls) AND tls<prev_tls, "minimum TLS ".prev_tls." -> ".tls, null()))',
+                 '                   if(isnotnull(prev_tls) AND tls<prev_tls, "minimum TLS ".prev_tls." -> ".tls, null()),\n'
+                 '                   if(isnull(prev_tls) AND in(tls, "tls1_0", "tls1_1"), "minimum TLS ".tls." (previous value '
+                 'not logged)", null()),\n'
+                 '                   if(https_only="false" AND coalesce(prev_https_only, "")!="false", "HTTPS-only traffic '
+                 'turned off", null()))',
                  extra="last(pna) as prev_pna last(acl) as prev_acl last(rules) as prev_rules last(bypass) as prev_bypass "
-                       "last(tls) as prev_tls"),
-        LB, "Troubleshooting, IaC drift, onboarding. An account's first logged write in the look-back has no "
-        "previous value for the settings ARM restates (the engine's baseline keeps them).",
+                       "last(tls) as prev_tls last(https_only) as prev_https_only"),
+        LB, "Troubleshooting, IaC drift, onboarding. A template that restates a weak value on every deployment is "
+        "reported once in the look-back (\"not logged\"); bypass changes need an earlier logged value.",
         "Restore the restriction; then look for data access from new public addresses within the hour.")
     add("ST-027", "T1562.008 Impair Defenses: Disable or Modify Cloud Logs; T1562.001 Impair Defenses: Disable or "
         "Modify Tools",
@@ -882,20 +969,56 @@ def build_st(cfg: Config, st: str, base: str) -> list[tuple]:
         "access, no sign-in logs).")
     add("ST-033", "T1078.004 Valid Accounts: Cloud Accounts; T1110 Brute Force",
         b.data("", "-80m@m") + "\n"
-        '| eval denied=if(outcome="denied", 1, 0), target=coalesce(objkey, account."/".op)\n'
+        "``` refusals: authorization (denied) and the firewall (network: AuthorizationFailure), per credential as the\n"
+        "    engine counts them: probing many objects, then a success on another one, is the pattern too ```\n"
+        '| eval refused=if(in(outcome, "denied", "network"), 1, 0), network=if(outcome="network", 1, 0),\n'
+        '       target=coalesce(objkey, account."/".op)\n'
         "| sort 0 _time\n"
-        "``` the success must be on what was refused (the object, else the account and operation) ```\n"
-        f"| streamstats time_window={int(cfg.st_denied_window)}s sum(denied) as denied_before by credential target\n"
-        f'| eval got_in=if(outcome="ok" AND denied_before>={cfg.st_denied_min}, _time, null())\n'
-        "| stats sum(denied) as denied min(got_in) as success_after_denied max(denied_before) as denied_before "
+        f"| streamstats time_window={int(cfg.st_denied_window)}s sum(refused) as refused_before by credential\n"
+        f'| eval got_in=if(outcome="ok" AND refused_before>={cfg.st_denied_min}, _time, null())\n'
+        "| stats sum(refused) as refused sum(network) as network_refusals min(got_in) as success_after_refusals "
+        "max(refused_before) as refused_before values(eval(if(refused=1, target, null()))) as refused_targets "
         "values(eval(if(isnotnull(got_in), target, null()))) as targets max(_time) as last values(ip) as src_ips by "
         "credential\n"
-        f"| where isnotnull(success_after_denied)  ``` entraprint st_denied_min={cfg.st_denied_min} within "
+        f"| where isnotnull(success_after_refusals)  ``` entraprint st_denied_min={cfg.st_denied_min} within "
         f"st_denied_window={int(cfg.st_denied_window)} s ```\n"
-        + b.window("last") + "\n| convert ctime(success_after_denied) ctime(last)",
-        "hourly, last 80 minutes", "An application retrying while a new role assignment propagates.",
-        "Was a role granted in between (ST-028)? Network refusals followed by a firewall change (ST-026) are "
+        '| eval finding=if(network_refusals>0, "firewall refusals, then success", "refusals, then success")\n'
+        + b.window("last") + "\n| convert ctime(success_after_refusals) ctime(last)",
+        "hourly, last 80 minutes", "An application retrying while a new role assignment propagates; a client "
+        "whose address was just added to the firewall.",
+        "Was a role granted in between (ST-028)? Firewall refusals followed by a firewall change (ST-026) are "
         "the stronger sign.")
+    add("ST-034", "T1078.004 Valid Accounts: Cloud Accounts; T1550 Use Alternate Authentication Material",
+        b.data("", PRIOR) + "\n"
+        "``` TUNE: reads 8 days of successful requests, reduced on the indexers to one row per credential, address and "
+        "client; iplocation then runs on those rows. ASNs and Tor exits: add your lookup on ip (e.g. | lookup "
+        "asn_lookup ip OUTPUT asn) and asn to the novelty below ```\n"
+        f'| where outcome="ok" AND auth!="anonymous" AND NOT {PRIVATE}\n'
+        '| eval client_family=coalesce(client_family, "-")\n'
+        "| stats min(_time) as first max(_time) as last count as requests values(net) as net values(account) as accounts "
+        "by credential ip client_family\n"
+        "| iplocation ip\n"
+        '| eval country=if(Country="" OR isnull(Country), null(), Country)\n'
+        "| eventstats min(first) as cred_first by credential\n"
+        "| eventstats min(first) as net_first by credential net\n"
+        "| eventstats min(first) as net_any_first by net\n"
+        "| eventstats min(first) as country_first by credential country\n"
+        "| eventstats min(first) as client_first by credential client_family\n"
+        "``` a credential known for a day before the last hour: a country, a network new to it and to every other "
+        "credential (the engine's st_cred_new_network), or a client family, first seen in the last hour ```\n"
+        f"| where last>=relative_time(now(), {RECENT}) AND cred_first<relative_time(now(), {RECENT})-86400\n"
+        f'| eval since=relative_time(now(), {RECENT}),\n'
+        '       new=mvappend(if(isnotnull(country) AND country_first>=since, "country ".country, null()),\n'
+        '                    if(isnotnull(net) AND net_first>=since AND net_any_first>=since, "network ".net, null()),\n'
+        '                    if(client_family!="-" AND client_first>=since, "client ".client_family, null()))\n'
+        "| where isnotnull(new)\n"
+        "| stats values(new) as new_for_credential min(eval(if(first>=since, first, null()))) as first max(last) as last "
+        "sum(requests) as requests values(ip) as src_ips values(accounts) as storage_accounts by credential\n"
+        "| convert ctime(first) ctime(last)",
+        P8, "Travel, a new office or VPN egress, a workload moved to another region, a client library upgrade "
+        "(a new client family).",
+        "Is the credential expected there? A key or SAS used from a new country or network is the leak pattern: "
+        "rotate the key (account keys) or revoke the SAS.")
     add("ST-035", "T1530 Data from Cloud Storage",
         b.activity("failover", 'match(op, "^microsoft\\.storage/storageaccounts/failover/action$")', "-65m@m") + "\n"
         "| table _time caller principal ip account outcome",

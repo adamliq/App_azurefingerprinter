@@ -1069,8 +1069,6 @@ SIGNAL_IDS.update({k: v for k, v in ST_SIGNAL_IDS.items()})
 ST_NO_SPL: dict[str, str] = {
     "ST-029": "the AuditLogs credential activity names the application object, not the service principal the "
               "storage requests name; the engine joins them in the identity's session",
-    "ST-034": "countries, ASNs and Tor need IP enrichment of storage addresses; a credential's new network is in "
-              "the ST-002 and ST-006 searches, a new tool in ST-015",
     "ST-036": "needs the Cloud Shell file shares' owners",
     "ST-037": "needs the function and Event Grid trigger containers' inventory",
     "ST-038": "periodic metadata polling is not followed",

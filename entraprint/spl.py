@@ -1149,7 +1149,11 @@ def markdown(dets: list[Detection], cfg: Config, index: str, sourcetype: str, kv
               f"terms (`{st}`), then test `category`. Storage logs are high volume: index them on their own and "
               "regenerate with `--st-index` / `--st-sourcetype`. They correlate by account, credential and time: the "
               "requester for OAuth, the signing key's hash for account keys and SAS (`stcred:<account>:<auth>:<hash>`, "
-              "as the engine names them), the account for anonymous requests; Microsoft internal callers "
+              "as the engine names them when the record has `identity.tokenHash`), the account for anonymous "
+              "requests. Without `tokenHash` (as in Microsoft's samples) the searches name an account key by its slot "
+              "(`stcred:<account>:accountkey:key1`) and a SAS by its delegating principal or client family "
+              "(`stcred:<account>:sas:azure-storage`), where the engine uses a hash: those rows do not join the "
+              "engine's credential entities by name. Microsoft internal callers "
               "(`st_internal_agents`) are left out as the engine leaves them out."] if n_st else []),
            "* **Self-contained.** Every search normalises its own fields and sets its own time range, so it "
            "can be pasted into Search or saved and scheduled hourly as it is.",
