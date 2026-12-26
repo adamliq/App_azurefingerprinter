@@ -1331,6 +1331,20 @@ few per session: a search says when other objects were not indexed) and the hash
 `st_signals`; the analyst's prompt carries the storage evidence. A session without storage events
 is matched, classified and grouped exactly as before.
 
+**On the page** (DESIGN.md, "Storage on the page"). The **Storage** tab (after Key Vault) has tiles
+(accounts, principals, credentials, reads, bytes out, writes, deletes, denied, anonymous, config
+changes, silent accounts; the principals, credentials, anonymous and silent tiles filter), the run
+findings, the Defender for Storage alerts and malware scanning results (context: they never change a
+verdict), the accounts table with its flags (public, Shared Key, recovery off, silent, logging
+disabled, Defender, malware) and a drawer per account (callers by authentication type, containers,
+an hourly timeline, changes, sessions), principals and credentials with their volume against the
+baseline (the run's largest burst against the usual burst), Activity Log changes, anonymous access
+and the catalogue coverage. Elsewhere: an Anomalies filter and row indicator, the session panel's
+Storage section, the graph's account nodes (amber squares) and *Storage activity* preset, the
+Threat IPs drawer's Storage requests from the IP (the engine's per-IP figures) and a card of the
+Storage callers with no row in the table (a key, SAS or anonymous caller with no sign-in), a
+campaign's Storage line, the IP scan, and the search box.
+
 #### Storage in Splunk
 
 **Getting the records into Splunk.** Storage diagnostic settings stream to an event hub like the

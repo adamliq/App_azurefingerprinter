@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { accountChanges, accountContainers, accountContext, accountFlags, accountSessions, accountTimeline, callerType, changeLabel, fmtBytes, filterAccounts,
   filterPrincipals, findAccounts, hasSt, hasStSignals, noHistoryIn, opsText, parseCred, recoveryOff, sessionAccounts, sessionStDefender, sessionStView,
-  stDefenderWhy, stFilterMatch, stForIp, stForScan, stIndicator, stNoSignalText, stTextWhy, stTiles, volume, whereText } from "../src/app/storage.js";
+  stCampaignText, stDefenderWhy, stFilterMatch, stForIp, stForScan, stIndicator, stNoSignalText, stTextWhy, stTiles, volume, whereText } from "../src/app/storage.js";
 import { applyPreset, buildGraph, columnsLayout, filterCounts, filterSessions, graphMatch, linkRows, nodeRows, NO_FILTER, presetActive, scopeSessions, structFilter } from "../src/app/graph.js";
 import { checkSearch, lookup } from "../src/app/lookup.js";
 
@@ -221,6 +221,10 @@ test("Threat IPs and IP scan: storage requests from an address", () => {
   // a row's own field (ipstats) wins, whatever its shape
   const own = stForIp(run, "192.0.2.77", { storage: { requests: 99, accounts: ["a", "b"], callers: ["x"], callers_more: 2 } });
   assert.deepEqual([own.source, own.requests, own.callers, Object.keys(own.accounts)], ["ipstats", 99, 3, ["a", "b"]]);
+  // the engine's row (ipstats.st_ip_rows): outcomes from ok / denied / throttled / anonymous_failed, ops, estimated
+  const ips = stForIp(run, "203.0.113.9", { storage: { ip: "203.0.113.9", requests: 40, ok: 30, denied: 6, throttled: 0, anonymous: 4, anonymous_failed: 4,
+    bytes_out: 2048, bytes_in: 0, ops: { read: 30, list: 10 }, accounts: ["stdatalake01"], callers: [["SAS 5a5a3c3c", "stcred:x", "cred", 40]], callers_more: 0, estimated: true } });
+  assert.deepEqual([ips.outcomes, ips.ops, ips.estimated, ips.bytesOut, ips.callers], [{ ok: 30, denied: 6, failed: 4 }, { read: 30, list: 10 }, true, 2048, 1]);
   assert.deepEqual(stForScan({ storage: { requests: 5 } }), { source: "ipscan", requests: 5 });
   const sc = stForScan({ sessions: [{ storage: { requests: 3, bytes_out: 10, accounts: { a: 3 } } }, {}] });
   assert.deepEqual([sc.sessions, sc.requests, sc.bytes_out, sc.accounts.a], [1, 3, 10, 1]);
@@ -328,4 +332,12 @@ test("the tiles' notes: identity sessions only, and credentials other than keys 
   assert.deepEqual([t.principals, t.credentials, t.keys, t.sas, t.otherCreds, t.localUsers, t.idSessions, t.idAnomalous], [1, 3, 1, 1, 1, 1, 7, 3]);
   delete b.totals.identity_sessions; delete b.totals.identity_anomalous;
   assert.deepEqual([stTiles(b).idSessions, stTiles(b).idAnomalous], [1, 0]);
+});
+
+test("a campaign's Storage line (campaigns.py _st_summary)", () => {
+  assert.equal(stCampaignText(null), "");
+  assert.equal(stCampaignText({ sessions: 2, requests: 410, accounts: ["stdatalake01"], credentials: ["stcred:stdatalake01:sas:5a5a3c3c"], objects_read: 400,
+    bytes_out: 3 * 1024 ** 3, objects_deleted: 0, overwritten: 0, copied_out: 1, changes: 1, stages: ["lateral_movement"] }),
+  "2 member sessions with 410 requests · 400 objects read (3.0 GB) · 1 copy to another account · 1 Activity Log change · 1 key, SAS or anonymous caller");
+  assert.equal(stCampaignText({ sessions: 1, requests: 1 }), "1 member session with 1 request");
 });

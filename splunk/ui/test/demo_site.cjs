@@ -726,6 +726,11 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       const kvt = await det.locator("[data-testid=campaign-keyvault]").textContent().catch(() => "");
       check("Campaign detail: the members' Key Vault activity", kvt.includes(`${deep.keyvault.secrets_read} secrets read`) && deep.keyvault.vaults.every((v) => kvt.includes(v)), kvt);
     } else check("Campaign detail: no Key Vault line without Key Vault members", (await det.locator("[data-testid=campaign-keyvault]").count()) === 0);
+    // campaigns.py's Storage summary (only campaigns with Storage members carry one)
+    if (deep.storage) {
+      const stt = await det.locator("[data-testid=campaign-storage]").textContent().catch(() => "");
+      check("Campaign detail: the members' Storage activity", stt.includes(`${deep.storage.requests.toLocaleString("en-US")} request`) && deep.storage.accounts.every((a) => stt.includes(a)), stt);
+    } else check("Campaign detail: no Storage line without Storage members", (await det.locator("[data-testid=campaign-storage]").count()) === 0);
     await det.scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(OUT, "campaign-killchain.png"), clip: await det.boundingBox().then((b) => ({ x: b.x - 8, y: Math.max(0, b.y - 8), width: b.width + 16, height: Math.min(b.height + 16, 1400) })) }).catch(() => shot("campaign-killchain"));
     // a member session opens in the session panel, which names its campaign
@@ -1160,11 +1165,33 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await page.getByRole("dialog").waitFor();
       check("Threat IPs drawer: Storage requests from the IP", /406 requests by 1 caller/.test(await page.textContent("[data-testid=ip-storage]")) && /stdatalake01/.test(await page.textContent("[data-testid=ip-storage]")),
         await page.textContent("[data-testid=ip-storage]"));
+      // the engine's per-IP figures (ipstats.st_ip_rows): outcomes and operations
+      check("Threat IPs drawer: the engine's Storage outcomes and operations for the IP", (await page.locator("[data-testid=ip-storage-ops]").count()) === 1
+        && /ok \d/.test(await page.textContent("[data-testid=ip-storage-outcomes]")), await page.textContent("[data-testid=ip-storage]"));
       await page.locator("[data-testid=ip-storage]").scrollIntoViewIfNeeded();
       await shot("threat-ips-storage");
       await page.keyboard.press("Escape");
     } else check("Threat IPs drawer: Storage requests from the IP", false, "192.0.2.77 not listed");
     await page.fill(".fp-ips input[type=search]", "");
+    // Storage callers with no row in the table (a key, SAS or anonymous caller with no sign-in): blocks.ips.storage.st_only
+    {
+      const sto = await page.evaluate(async () => {
+        const d = await (await fetch("demo/data.json")).json();
+        const parts = d.run.filter((r) => r.session_id === "_x:ips").sort((a, b) => a.part - b.part);
+        return parts.length ? JSON.parse(parts.map((p) => p.text).join("")).storage || null : null;
+      });
+      const n = await page.locator("[data-testid=ips-st-only] tbody tr").count();
+      const txt = n ? await page.textContent("[data-testid=ips-st-only]") : "";
+      check("Threat IPs: the most suspicious Storage callers with no sign-in row are listed first, each with its Scan button", sto && sto.st_only.length > 0
+        && n === Math.min(15, sto.st_only.length) && txt.includes(sto.st_only[0].ip)
+        && (await page.locator("[data-testid=ips-st-only] button", { hasText: "Scan" }).count()) === n, `${n} rows of ${sto?.st_only?.length}`);
+      await page.locator("[data-testid=ips-st-only]").scrollIntoViewIfNeeded().catch(() => {});
+      await shot("ips-st-only");
+      if (sto && sto.st_only.length > 15) {
+        await page.locator("[data-testid=ips-st-only-all]").click();
+        check("Threat IPs: Show all lists every Storage caller with no row", (await page.locator("[data-testid=ips-st-only] tbody tr").count()) === sto.st_only.length);
+      }
+    }
 
     // the search box: a container name finds its account, and the row opens the drawer; an address finds the accounts it called
     await page.fill("[data-testid=search-box]", "partner-inbox");

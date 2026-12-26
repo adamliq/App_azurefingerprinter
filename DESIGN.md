@@ -2673,7 +2673,7 @@ baseline rows for sessions without the source's tokens, and the "no history: reb
   anonymous, findings, defender, malware, health, policy, coverage, not_covered, parse, caps
   (`streport.build`).
 
-### Seams for later work
+### Where the rest is
 
 The page's Storage tab is described in *Storage on the page* below (it reads the block and the
 per-session entries of `--ui-report`). The Splunk searches for the ST catalogue (`spl_st.py`) and the `entraprint_storage` macro
@@ -2914,8 +2914,11 @@ exported (`coverageSummary`, `spanText`, `entityNames`).
   session section after Key Vault's, the graph's account nodes (rounded squares in `--st-node`, a
   dark amber that stays apart from the vault purple and the verdict colours in both themes; the
   *Show: storage* toggle and the *Storage activity* preset), the Threat IPs drawer (the row's own
-  `storage` field when an engine writes one, else the sessions' 16 busiest addresses and the
-  block's anonymous hunting sources), the IP scan line, and the search box (an account, resource
+  `storage` field, `ipstats.st_ip_rows`: requests, outcomes from its ok / denied / throttled counts,
+  operations, bytes, and *estimated* when the IP shared its 5-minute caller buckets; for a report
+  without it, the sessions' 16 busiest addresses and the block's anonymous hunting sources), the
+  *Azure Storage callers not in the table* card (`blocks.ips.storage.st_only`, as Key Vault's),
+  a campaign's Storage line (`campaigns.storage`, with links to the accounts), the IP scan line, and the search box (an account, resource
   group or container name, or an address or range, finds the accounts; IP search also reaches
   storage-only sessions through every address the session kept, 256 and more, via the search
   index, and says the search may be incomplete when the session had more than it kept, or, for an

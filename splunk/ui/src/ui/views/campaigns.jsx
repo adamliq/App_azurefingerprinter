@@ -10,6 +10,7 @@ import { ClassChip } from "../classify.jsx";
 import { campaignClasses } from "../../app/crosslinks.js";
 import { classSortKey, classText } from "../../app/classify.js";
 import { kvCampaignText } from "../../app/keyvault.js";
+import { stCampaignText } from "../../app/storage.js";
 import { STAGES, campaignById, campaignOf, campaignsBlock, campaignsCsv, filterCampaigns, fmtElapsed, ipRow, membersOf, progressionText } from "../../app/campaigns.js";
 
 const STATUS = [["all", "All"], ["new", "New"], ["continuing", "Continuing"]];
@@ -139,7 +140,7 @@ function RememberedCard({ engine, toast }) {
 }
 
 function CampaignDetail({ c, block, onClose, innerRef }) {
-  const { run, openSession, setFocus, setTab, scanIp, openVault } = useContext(Ctx);
+  const { run, openSession, setFocus, setTab, scanIp, openVault, openAccount } = useContext(Ctx);
   const members = membersOf(run, c);
   const classes = campaignClasses(run, c);
   const showGraph = () => { setFocus((f) => ({ ...f, graphFilter: { campaign: c.id }, graphScope: "anomalies" })); setTab("graph"); };
@@ -211,6 +212,9 @@ function CampaignDetail({ c, block, onClose, innerRef }) {
             {c.keyvault && <><dt>Key Vault</dt><dd data-testid="campaign-keyvault">{kvCampaignText(c.keyvault)}
               {c.keyvault.vaults.length > 0 && <div class="fp-small">{c.keyvault.vaults.map((v, i) => <span key={v}>{i ? ", " : ""}<button class="fp-link" type="button" title="Open the vault on the Key Vault tab" onClick={() => openVault(v)}>{v}</button></span>)}{c.keyvault.vaults_more ? ` +${c.keyvault.vaults_more}` : ""}</div>}
               {c.keyvault.stages?.length > 0 && <div class="fp-small fp-muted">stages reached through Key Vault or the Activity Log: {c.keyvault.stages.join(", ")}</div>}</dd></>}
+            {c.storage && <><dt>Azure Storage</dt><dd data-testid="campaign-storage">{stCampaignText(c.storage)}
+              {c.storage.accounts?.length > 0 && <div class="fp-small">{c.storage.accounts.map((a, i) => <span key={a}>{i ? ", " : ""}<button class="fp-link" type="button" title="Open the account on the Storage tab" onClick={() => openAccount(a)}>{a}</button></span>)}{c.storage.accounts_more ? ` +${c.storage.accounts_more}` : ""}</div>}
+              {c.storage.stages?.length > 0 && <div class="fp-small fp-muted">stages reached through Storage or the Activity Log: {c.storage.stages.join(", ")}</div>}</dd></>}
           </dl>
         </div>
       </div>

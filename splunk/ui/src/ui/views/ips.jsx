@@ -9,7 +9,8 @@ import { IpMetrics, IpTimelapse } from "../iptl.jsx";
 import { CisaBadge, CisaIp } from "../cisa.jsx";
 import { ContextPanel } from "../escontext.jsx";
 import { IpKeyVault } from "../keyvault.jsx";
-import { IpStorage } from "../storage.jsx";
+import { IpStorage, StoreMark } from "../storage.jsx";
+import { fmtBytes } from "../../app/storage.js";
 import { campaignsByIp } from "../../app/crosslinks.js";
 import { AGGR_LABEL, BASELINE_LABEL, delta, filterIpRows, fmtSpan, ipRowsCsv, ipsBlock } from "../../app/ips.js";
 
@@ -165,6 +166,7 @@ export function ThreatIpsView() {
         </Card>
       </div>
       <KvOnlyCard kv={block.keyvault} />
+      <StOnlyCard st={block.storage} />
       {row && <IpDrawer row={row} block={block} onClose={() => { setOpen(null); opener.current?.focus?.(); }} />}
     </div>
   );
@@ -255,5 +257,40 @@ function IpDrawer({ row, block, onClose }) {
         </>}
       </aside>
     </div>
+  );
+}
+
+/** Azure Storage IPs with no row in the table (ipstats.py "storage": a key, SAS or anonymous caller with no sign-in,
+ * a token used elsewhere, or a sign-in row beyond the listed IPs). */
+const ST_ONLY_SHOWN = 15;
+function StOnlyCard({ st }) {
+  const { scanIp } = useContext(Ctx);
+  const [all, setAll] = useState(false);
+  if (!st?.st_only?.length) return null;
+  const shown = all ? st.st_only : st.st_only.slice(0, ST_ONLY_SHOWN);
+  const dropped = Object.entries(st.dropped || {}).filter(([, n]) => n).map(([k, n]) => `${fmtNum(n)} ${k.replace(/_/g, " ")}`).join(", ");
+  return (
+    <Card title={<><StoreMark /> Azure Storage callers not in the table</>} sub={`${fmtNum(st.st_only_total)} of the ${fmtNum(st.ips)} IPs that called Azure Storage have no row above: no sign-in from them in the window (an account key, a SAS or anonymous requests from an unknown host, a token used elsewhere), or their sign-in row was beyond the listed IPs. Storage requests never change an IP's verdict.`}>
+      <table class="fp-table fp-small" data-testid="ips-st-only">
+        <thead><tr><th>IP</th><th class="num">Requests</th><th class="num">OK</th><th class="num">Refused</th><th class="num">Anonymous</th><th class="num">Read</th><th>Accounts</th><th>Callers</th><th>Signed in</th><th /></tr></thead>
+        <tbody>{shown.map((e) => (
+          <tr key={e.ip}>
+            <td><span class="fp-mono">{e.ip}</span>{e.flag && <div class="fp-warntext" title={e.flag}><b>{fmtNum(e.malicious_reads)} read{e.malicious_reads === 1 ? "" : "s"} in likely-malicious sessions</b></div>}</td>
+            <td class="num">{fmtNum(e.requests)}{e.estimated ? <span class="fp-muted" title="shared out from the callers' 5-minute buckets"> ~</span> : ""}</td>
+            <td class="num">{fmtNum(e.ok)}</td>
+            <td class="num">{fmtNum((e.denied || 0) + (e.anonymous_failed || 0))}</td>
+            <td class="num">{fmtNum(e.anonymous)}</td>
+            <td class="num">{e.bytes_out ? fmtBytes(e.bytes_out) : "–"}</td>
+            <td>{(e.accounts || []).join(", ")}{e.accounts_more ? ` +${e.accounts_more}` : ""}</td>
+            <td>{(e.callers || []).map((c) => c[0]).join(", ")}{e.callers_more ? ` +${e.callers_more}` : ""}</td>
+            <td>{e.sign_ins ? "yes (not listed)" : <span class="fp-muted">none</span>}</td>
+            <td><button class="fp-btn sm" type="button" onClick={() => scanIp(e.ip)}>Scan</button></td>
+          </tr>))}</tbody>
+      </table>
+      {shown.length < st.st_only.length && <p class="fp-small"><button class="fp-link" type="button" data-testid="ips-st-only-all" onClick={() => setAll(true)}>Show all {fmtNum(st.st_only.length)} (the first {ST_ONLY_SHOWN} are the most suspicious: malicious reads, worst verdict, refusals, requests)</button></p>}
+      {st.st_only_more > 0 && <p class="fp-small fp-muted">+{fmtNum(st.st_only_more)} more IPs</p>}
+      {st.totals_complete === false && <p class="fp-small fp-muted">Some addresses were beyond a caller bucket's address cap: their requests are counted below, in no row.</p>}
+      {dropped && <p class="fp-small fp-muted">Over the Storage tallies' caps (not counted per IP): {dropped}.</p>}
+    </Card>
   );
 }

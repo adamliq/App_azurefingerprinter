@@ -4,7 +4,7 @@
 import { fmtNum, fmtTime } from "./format.js";
 import { sigLabel } from "./signals.js";
 import { changeLabel, authLabel, callerType, classLabel, fmtBytes, noHistoryIn, NO_HISTORY, outcomeLabel, sessionStDefender, sessionStView,
-  stDefenderWhy, stForIp, stForScan, stIndicator, stNoSignalText } from "../app/storage.js";
+  opsText, stDefenderWhy, stForIp, stForScan, stIndicator, stNoSignalText } from "../app/storage.js";
 
 const MAX_CONTAINERS = 10;
 
@@ -148,7 +148,10 @@ export function IpStorage({ run, ip, row, onOpen, onAccount }) {
       </p>
       {k.flag && <p class="fp-small fp-warntext"><b>{k.flag}</b></p>}
       {(k.outcomes && Object.keys(k.outcomes).length > 0) || k.bytesOut ? <p class="fp-small fp-muted" data-testid="ip-storage-outcomes">
-        {[k.outcomes ? Object.entries(k.outcomes).map(([o, n]) => `${outcomeLabel(o)} ${fmtNum(n)}`).join(", ") : "", k.bytesOut ? `${fmtBytes(k.bytesOut)} read` : ""].filter(Boolean).join(" · ")}</p> : null}
+        {[k.outcomes ? Object.entries(k.outcomes).map(([o, n]) => `${outcomeLabel(o)} ${fmtNum(n)}`).join(", ") : "", k.bytesOut ? `${fmtBytes(k.bytesOut)} read` : "",
+          k.bytesIn ? `${fmtBytes(k.bytesIn)} written` : ""].filter(Boolean).join(" · ")}</p> : null}
+      {k.ops && Object.keys(k.ops).length > 0 && <p class="fp-small fp-muted" data-testid="ip-storage-ops">{opsText(k.ops)}
+        {k.estimated && <span title="Storage requests are folded into 5-minute caller buckets; an address that shared a bucket with others gets its share of the bucket's operations, bytes and refusals"> · shared out from the callers' 5-minute buckets (estimated)</span>}</p>}
       {k.hunting.length > 0 && <p class="fp-small fp-warntext" data-testid="ip-storage-hunting">Anonymous blob hunting: {k.hunting.map((h) => `${fmtNum(h.paths)} paths tried on ${h.account}${h.failed !== null ? ` (${fmtNum(h.failed)} failed)` : ""}`).join("; ")}.</p>}
       {k.sessions.length > 0 && <ul class="fp-kv-changes">{k.sessions.slice(0, 8).map(({ r, n }) => (
         <li key={r.session_id}><button class="fp-link" type="button" onClick={() => onOpen(r.session_id)}>{r.display || r.entity}</button>

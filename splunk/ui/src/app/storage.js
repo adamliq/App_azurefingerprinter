@@ -419,9 +419,14 @@ export function stForIp(run, ip, row = null) {
   sessions.sort((a, b) => risk(b.r) - risk(a.r));
   if (own && typeof own === "object") {
     const acc = Array.isArray(own.accounts) ? Object.fromEntries(own.accounts.map((a, i) => [a, own.accounts.length - i])) : own.accounts || accounts;
+    // ipstats.st_ip_rows writes ok / denied / throttled / anonymous_failed rather than an outcome map
+    const outcomes = own.outcomes || (own.ok !== undefined
+      ? Object.fromEntries([["ok", own.ok], ["denied", own.denied], ["throttled", own.throttled], ["failed", own.anonymous_failed]].filter(([, n]) => n))
+      : null);
     return { source: "ipstats", requests: own.requests ?? own.events ?? requests, ok: own.ok ?? ok, accounts: acc,
       callers: Array.isArray(own.callers) ? own.callers.length + (own.callers_more || 0) : own.callers ?? new Set(sessions.map((x) => x.r.entity)).size,
-      outcomes: own.outcomes || null, anonymous: own.anonymous || 0, bytesOut: own.bytes_out || 0, flag: own.flag || null, sessions, hunting };
+      outcomes, anonymous: own.anonymous || 0, bytesOut: own.bytes_out || 0, bytesIn: own.bytes_in || 0, ops: own.ops || null,
+      estimated: !!own.estimated, flag: own.flag || null, sessions, hunting };
   }
   if (!sessions.length && !hunting.length) return null;
   return { source: "sessions", requests, ok, accounts, callers: new Set(sessions.map((x) => x.r.entity)).size, outcomes: null,
@@ -508,4 +513,19 @@ export function sessionAccounts(r) {
   for (const [a, n] of named) out.set(a, { n: n || 0, ok: one ? (okAll === null ? n || 0 : Math.min(n || 0, okAll)) : null, changes: 0 });
   for (const c of st.changes || []) if (c.account) { const x = out.get(c.account) || { n: 0, ok: 0, changes: 0 }; x.changes++; out.set(c.account, x); }
   return [...out.entries()];
+}
+
+/** A campaign's Storage summary (campaigns.py _st_summary): one line of what its members did in Azure Storage. */
+export function stCampaignText(k) {
+  if (!k) return "";
+  const n = (x) => Number(x || 0).toLocaleString("en-US");
+  const p = (x, one, many = `${one}s`) => `${n(x)} ${x === 1 ? one : many}`;
+  const parts = [`${p(k.sessions, "member session")} with ${p(k.requests, "request")}`];
+  if (k.objects_read) parts.push(`${p(k.objects_read, "object")} read${k.bytes_out ? ` (${fmtBytes(k.bytes_out)})` : ""}`);
+  if (k.objects_deleted) parts.push(`${n(k.objects_deleted)} deleted`);
+  if (k.overwritten) parts.push(`${n(k.overwritten)} overwritten in place`);
+  if (k.copied_out) parts.push(`${p(k.copied_out, "copy", "copies")} to another account`);
+  if (k.changes) parts.push(p(k.changes, "Activity Log change"));
+  if (k.credentials?.length) parts.push(p(k.credentials.length, "key, SAS or anonymous caller", "keys, SAS or anonymous callers"));
+  return parts.join(" · ");
 }

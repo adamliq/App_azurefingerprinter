@@ -762,6 +762,10 @@ action=set st=f (the engine then skips Storage records unparsed) and set `entrap
 (`entraprint_base` NOT (StorageRead OR StorageWrite OR StorageDelete)) OR (`entraprint_kv`)
 (entraprint splunk-app --no-st-data). Search Splunk and the engine's progress report the Storage
 requests and changes kept (st_requests, st_changes, st_dropped).
+The page's Storage tab shows the run's Storage block (accounts, principals and credentials,
+Activity Log changes, anonymous access, Defender for Storage alerts and malware results as context,
+the catalogue coverage); the known patterns, classes, campaigns, Threat IPs, archetypes, the search
+box and the CSV export read Storage too. A session without Storage requests is scored as before.
 
 By hand:
     `entraprint_data` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
