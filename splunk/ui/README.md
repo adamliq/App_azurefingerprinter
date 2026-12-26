@@ -10,17 +10,20 @@ collecting data (Search Splunk) and using it (Build baseline, Append, Analyse, R
 separate steps; the collected records stay on the search head, per Splunk user. While a long
 call runs, `EngineClient.search(…, {follow: true})` also reads the job's `search.log` each poll
 (`rest.js` `jobLog`) and sends the newest `ENTRAPRINT_PROGRESS` line the engine wrote with each
-progress event; `app.jsx` shows its step, count, rate, time left and finished steps:
+progress event; `app.jsx` shows its step, count, rate, time left and finished steps. The default
+base search is the `entraprint_data` macro, `` (`entraprint_base`) OR (`entraprint_kv`) ``: the Entra ID
+records and the Azure Key Vault records (a page that saved the old default, `entraprint_base`, moves to it:
+`migratePrefs`); the progress lines and `entraprintcollect`'s row carry `kv_events` and `kv_changes`:
 
 | Call | Search |
 |---|---|
 | `status`, `vdbStats` | `\| entraprintstate action=list`, `action=info`, `action=dataset` |
-| `loadSplunk` (Search Splunk) | `` search `entraprint_base` \| fields _raw \| entraprintcollect purpose=baseline\|live baseline=<name> `` |
+| `loadSplunk` (Search Splunk) | `` search `entraprint_data` \| fields _raw \| entraprintcollect purpose=baseline\|live baseline=<name> `` |
 | `buildBaseline` | `\| entraprintstate action=build mode=replace\|append`, on what `loadSplunk` collected |
 | `detect` | `\| entraprintstate action=detect [learn=t] [outlier_threshold=…]`, on what `loadSplunk` collected (also for Re-score) |
 | `sessionDetail` | the last run, or `\| entraprintstate action=session` for a baseline session |
 | `query`, `tune`, `setConfig` (thresholds) | `\| entraprintstate action=query`, `action=tune`, `action=set` |
-| `ipScan`, `openIpScanRun` | `` search `entraprint_base` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
+| `ipScan`, `openIpScanRun` | `` search `entraprint_data` [the identities that signed in from the IP] \| fields _raw \| entraprintipscan ip=<ip> compare=t\|f `` (`ipScanSpl`); with the baseline, its rows open as the run |
 | `patterns` | the last run's block `run.x.patterns` (the `_x:patterns` row of `entraprintdetect output=ui` / `entraprintstate action=detect`); without a run, `\| entraprintstate action=patterns` (the library, no counts). `src/app/patterns.js` derives the library rows, a pattern's sessions (`run.results[].patterns`) and its definition's lines; `views/patterns.jsx` is the tab, `PatternMatches` in `components.jsx` the session panel's list |
 | two-axis classification | no search of its own: each session's `class` and the run's `_x:classes` row (`run.x.classes`: the matrix and per-cell ids), from `action=detect`; IP scan sessions carry `class` too. `src/app/classify.js` (labels, filter, the `#anomalies?class=` hash, matrix rows), `src/ui/classify.jsx` (chip, session section, Overview matrix card) |
 | CISA ARTEX indicators | no search of its own: `entraprintstate action=info` (`status().cisa`: the table and whether matching is on), the run's `_x:cisa` row (`run.x.cisa`: the report block) and each session's `cisa`, from `action=detect`; `src/ui/cisa.jsx` (badge, session block, IP scan entry, Settings card), `src/app/cisa.js` (filter and text helpers) |

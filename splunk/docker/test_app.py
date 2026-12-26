@@ -5,8 +5,9 @@
 
 Assumes the app is installed and the demo tenant is loaded (test_app.sh does both).
 
-1. Objects: the app, its version, the 120 saved searches (shipped disabled, hourly,
-   alerting on rows), the entraprint_base macro, the dashboard and the nav.
+1. Objects: the app, its version, the saved searches (the 120 Entra ID ones and the Key Vault
+   ones; shipped disabled, hourly, alerting on rows), the entraprint_base, entraprint_kv and
+   entraprint_data macros, the dashboard and the nav.
 2. Enables every alert. Then it dispatches each saved search once per hour over the
    last --hours hours, with dispatch.now and trigger_actions=1, as the scheduler would.
 3. Compares each alert's rows with replay.py's results for the plain .spl files (--plain).
@@ -17,6 +18,9 @@ Assumes the app is installed and the demo tenant is loaded (test_app.sh does bot
    the same hours and compares every run with the engine run on that run's 25-hour window
    (with the state Splunk saved, copied out of the container), and checks its suppression.
 6. Checks that Splunk's scheduler runs the alerts, the engine's included, on their schedules.
+7. Azure Key Vault: the KV alerts find what the demo tenant planted (kv_expected: computed from the
+   demo's own records with the same thresholds), and the engine's collection search counts the
+   Key Vault records (entraprintcollect's kv_events and kv_changes).
 
 Writes results.json and APP_RESULTS.md. Exits 1 if any check fails. Standard library only.
 """
@@ -36,9 +40,86 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from entraprint.spl import regex_literals  # noqa: E402
+from entraprint.spl import build as build_spl, regex_literals  # noqa: E402
 
 APP = "entraprint"
+N_SEARCHES = len(build_spl())   # the 120 Entra ID searches and the Key Vault ones
+
+
+def kv_expected(records, cfg=None) -> dict[str, set[str]]:
+    """What the Key Vault alerts must report on these records (the demo tenant's), computed with the
+    same thresholds from the engine's own parse of the records: {detection id: values that must
+    appear in its rows (principal object or application ids, "ip:<address>", vault names)}.
+    Independent of the SPL, so a search that parses or counts wrongly fails the check."""
+    from entraprint.config import Config
+    from entraprint.parser import kv_from_records
+    cfg = cfg or Config()
+    ev = kv_from_records(records)
+    who = lambda e: (e.oid or e.appid).lower()  # noqa: E731
+    out: dict[str, set[str]] = {k: set() for k in ("KV-004", "KV-008", "KV-011", "KV-015", "KV-024", "KV-025")}
+    kv = [e for e in ev if e.source == "kv"]
+    # KV-004: distinct secrets read by one principal in one vault within kv_bulk_window
+    reads: dict = {}
+    for e in kv:
+        if e.cls == "read" and e.obj_kind == "secrets" and e.outcome == "ok" and who(e):
+            reads.setdefault((who(e), e.vault), []).append((e.ts, e.obj))
+    for (p, _), xs in reads.items():
+        for i, (t, _) in enumerate(xs):
+            if len({o for t2, o in xs if t <= t2 <= t + cfg.kv_bulk_window}) >= cfg.kv_bulk_distinct:
+                out["KV-004"].add(p)
+    # KV-008: kv_denied_min denials then success within kv_denied_window; unauthenticated probing per IP
+    for e in kv:
+        if e.outcome == "ok" and who(e):
+            n = sum(1 for d in kv if d.outcome == "denied" and who(d) == who(e) and d.vault == e.vault
+                    and e.ts - cfg.kv_denied_window <= d.ts <= e.ts)
+            if n >= cfg.kv_denied_min:
+                out["KV-008"].add(who(e))
+    authed = {e.ip for e in kv if who(e)}
+    unauth: dict = {}
+    for e in kv:
+        if e.outcome == "unauth" and not who(e) and e.ip and e.ip not in authed:
+            unauth.setdefault(e.ip, []).append(e.vault)
+    for ip, vs in unauth.items():
+        if len(vs) >= cfg.kv_unauth_min or (len(set(vs)) >= 2 and len(vs) >= cfg.kv_unauth_min // 2):
+            out["KV-008"].add(f"ip:{ip}")
+    # KV-011: an access policy names a principal that then uses Key Vault for the first time
+    first_use: dict = {}
+    for e in kv:
+        if e.outcome == "ok" and e.cls in ("read", "backup", "crypto") and who(e):
+            first_use.setdefault(who(e), e.ts)
+    for e in ev:
+        if e.source == "activity" and e.cls == "access_policy" and e.outcome == "ok":
+            for d in e.detail:
+                if d.startswith("policy "):
+                    p = d[7:].split("=", 1)[0]
+                    if p in first_use and e.ts <= first_use[p] <= e.ts + cfg.kv_grant_window:
+                        out["KV-011"].add(p)
+    # KV-015: a vault's diagnostic setting deleted, or AuditEvent no longer exported
+    for e in ev:
+        if e.source == "activity" and e.outcome == "ok" and e.vault and (
+                e.cls == "diag_delete" or (e.cls == "diag_write" and not any(
+                    d.startswith("logs=") and ("AuditEvent" in d or "audit" in d.lower().split("=")[1].split(","))
+                    for d in e.detail))):
+            out["KV-015"].add(e.vault)
+    # KV-024: kv_delete_min distinct objects deleted within kv_delete_window
+    dels: dict = {}
+    for e in kv:
+        if e.cls == "delete" and e.outcome == "ok" and who(e):
+            dels.setdefault(who(e), []).append((e.ts, e.objkey))
+    for p, xs in dels.items():
+        if any(len({o for t2, o in xs if t <= t2 <= t + cfg.kv_delete_window}) >= cfg.kv_delete_min for t, _ in xs):
+            out["KV-024"].add(p)
+    # KV-025: any purge attempt
+    out["KV-025"] = {e.vault for e in kv if e.cls == "purge"}
+    return out
+
+
+def row_values(rows: list[dict]) -> set[str]:
+    out: set[str] = set()
+    for r in rows:
+        for v in r.values():
+            out.update(str(x).lower() for x in (v if isinstance(v, list) else [v]))
+    return out
 
 
 class Splunk:
@@ -109,7 +190,7 @@ def engine_checks(sp: Splunk, a, check, dispatch, nows: list[int]) -> dict:
     bmax = max(parse_time(r["time"]) for r in iter_records([demo / "baseline.jsonl"]))
     lmax = max(parse_time(r["time"]) for r in iter_records([demo / "live.jsonl"]))
     events = [(float(r["t"]), json.loads(r["_raw"])) for r in
-              in_app("`entraprint_base` earliest=0 latest=+10y | eval t=_time | fields t _raw")]
+              in_app("`entraprint_data` earliest=0 latest=+10y | eval t=_time | fields t _raw")]
     cut = int(bmax + max(t for t, _ in events) - lmax) + 1
     base_recs = [r for t, r in events if t < cut]
     live_recs = [r for t, r in events if t >= cut]
@@ -140,7 +221,7 @@ def engine_checks(sp: Splunk, a, check, dispatch, nows: list[int]) -> dict:
     state = lambda: State.load(tmp / "splunk")  # noqa: E731
 
     # entraprintdetect over the live day, against the engine on the same records
-    rows = in_app(f"`entraprint_base` earliest={cut} latest=+10y | fields _raw | entraprintdetect")
+    rows = in_app(f"`entraprint_data` earliest={cut} latest=+10y | fields _raw | entraprintdetect")
     rep = analyse_all(detect(aggs_from_records(live_recs, state().cfg), state()), "heuristic")
     mv = lambda v: tuple(v) if isinstance(v, list) else (v,) if v else ()  # noqa: E731
     got = sorted((r["session_id"], mv(r["types"]), float(r["nn_score"]), int(r["risk_score"]), r["verdict"],
@@ -149,7 +230,7 @@ def engine_checks(sp: Splunk, a, check, dispatch, nows: list[int]) -> dict:
                    x["analysis"]["verdict"], tuple(x["analysis"]["catalogue"])) for x in rep["anomalies"])
     v = Counter(r["verdict"] for r in rows)
     # each row's archetype (archetypes.py): "| search archetype_emerging=1" lists the planted sprays
-    emerging = in_app(f"`entraprint_base` earliest={cut} latest=+10y | fields _raw | entraprintdetect "
+    emerging = in_app(f"`entraprint_data` earliest={cut} latest=+10y | fields _raw | entraprintdetect "
                       "| search archetype_emerging=1 | stats dc(archetype) AS groups count")
     check("entraprintdetect rows carry the archetype (archetype_emerging=1 finds the emerging groups)",
           emerging and int(emerging[0]["groups"]) >= 3 and int(emerging[0]["count"]) >= 14,
@@ -239,7 +320,8 @@ def main() -> None:
                  {"count": 0, "search": f"eai:acl.app={APP}"})["entry"]
     ss = [e for e in ss if e["name"].startswith(f"{APP} - ")]
     names = sorted(e["name"] for e in ss)
-    check("120 saved searches", len(ss) == 120, f"{len(ss)} found")
+    check(f"{N_SEARCHES} saved searches", len(ss) == N_SEARCHES,
+          f"{len(ss)} found ({sum(1 for n in names if n.split(' ')[2].startswith('KV-'))} Key Vault)")
     c = [e["content"] for e in ss]
     check("all shipped disabled", all(x.get("disabled") in (True, "1", 1) for x in c))
     check("all scheduled hourly", all(x.get("is_scheduled") in (True, "1", 1)
@@ -247,9 +329,17 @@ def main() -> None:
     check("all alert when rows > 0", all(x.get("alert_type") == "number of events" and x.get("alert_comparator")
                                          == "greater than" and str(x.get("alert_threshold")) == "0"
                                          and x.get("alert.track") in (True, "1", 1) for x in c))
-    check("searches use the entraprint_base macro", all("`entraprint_base`" in x["search"] for x in c))
+    check("searches use the entraprint_base or (Key Vault) entraprint_kv macro",
+          all("`entraprint_base`" in e["content"]["search"] or (" KV-" in e["name"] and "`entraprint_kv`" in
+                                                                 e["content"]["search"]) for e in ss))
     m = sp.call("GET", f"/servicesNS/-/{APP}/admin/macros/entraprint_base")["entry"][0]["content"]
     check("entraprint_base macro", "index=" in m.get("definition", ""), m.get("definition", ""))
+    m = sp.call("GET", f"/servicesNS/-/{APP}/admin/macros/entraprint_kv")["entry"][0]["content"]
+    check("entraprint_kv macro (Key Vault, raw-term selection)",
+          "index=" in m.get("definition", "") and "keyvault" in m.get("definition", ""), m.get("definition", ""))
+    m = sp.call("GET", f"/servicesNS/-/{APP}/admin/macros/entraprint_data")["entry"][0]["content"]
+    check("entraprint_data macro (what the engine reads)",
+          m.get("definition", "") == "(`entraprint_base`) OR (`entraprint_kv`)", m.get("definition", ""))
     views = [e["name"] for e in sp.call("GET", f"/servicesNS/-/{APP}/data/ui/views",
                                         {"count": 0, "search": f"eai:acl.app={APP}"})["entry"]]
     check("views: the page, its classic fallback, the overview dashboard",
@@ -286,7 +376,7 @@ def main() -> None:
         sp.call("POST", ss_path(n) + "/enable")
     enabled = sp.call("GET", f"/servicesNS/-/{APP}/saved/searches", {"count": 0, "search": f"eai:acl.app={APP}"})
     check("all enabled", sum(1 for e in enabled["entry"] if e["name"].startswith(f"{APP} - ")
-                             and not e["content"].get("disabled")) == 120)
+                             and not e["content"].get("disabled")) == N_SEARCHES)
     # let the scheduler pick up the newly enabled alerts before firing them: in one run, three alerts
     # that fired within seconds of enabling all 120 were dropped from Triggered Alerts at the
     # scheduler's next minute (the audit log kept them), which a single alert did not reproduce
@@ -367,6 +457,26 @@ def main() -> None:
 
     # ---------------------------------------------------------------- 5. the anomaly detection engine
     engine = engine_checks(sp, a, check, dispatch, nows) if a.demo else {}
+
+    # ---------------------------------------------------------------- 7. Azure Key Vault
+    if a.demo:
+        from entraprint.parser import iter_records
+        demo_recs = list(iter_records([Path(a.demo) / "baseline.jsonl", Path(a.demo) / "live.jsonl"]))
+        want_kv = kv_expected(demo_recs)
+        for did, want in sorted(want_kv.items()):
+            got = row_values(results.get(did, {}).get("rows", []))
+            check(f"{did} finds what the demo tenant planted", want and want <= got,
+                  f"expected {', '.join(sorted(want)) or 'nothing (the demo plants nothing: check kv_expected)'}; "
+                  f"{len(results.get(did, {}).get('rows', []))} rows" + (f", missing {', '.join(sorted(want - got))}"
+                                                                         if want - got else ""))
+        coll = sp.call("POST", f"/servicesNS/{a.user}/{APP}/search/jobs",
+                       {"search": "search `entraprint_data` earliest=0 latest=+10y | fields _raw | "
+                                  "entraprintcollect purpose=live", "exec_mode": "oneshot", "count": 0}).get("results") or [{}]
+        n_kv = sum(1 for r in demo_recs if str(r.get("category", "")).lower() == "auditevent")
+        check("entraprintcollect counts the Key Vault records (kv_events, kv_changes)",
+              int(coll[0].get("kv_events") or 0) > 0 and int(coll[0].get("kv_changes") or 0) > 0,
+              f"{coll[0].get('kv_events')} Key Vault requests (demo: {n_kv} AuditEvent records), "
+              f"{coll[0].get('kv_changes')} Activity Log changes")
 
     # ---------------------------------------------------------------- 6. the real scheduler
     # the alerts' own hourly schedules (minutes spread over the hour) run while the test does;

@@ -6,7 +6,8 @@
 // As on fortiprint's page, collecting data and using it are two steps:
 //
 //   status / vdbStats   | entraprintstate action=list, action=info, action=dataset
-//   loadSplunk          `entraprint_base` | fields _raw | entraprintcollect purpose=baseline|live
+//   loadSplunk          `entraprint_data` | fields _raw | entraprintcollect purpose=baseline|live
+//                       (entraprint_data = (`entraprint_base`) OR (`entraprint_kv`): Entra ID and Key Vault)
 //                       (the parsed records are kept on the search head, per Splunk user)
 //   buildBaseline       | entraprintstate action=build mode=replace|append
 //   detect              | entraprintstate action=detect [learn=t] [outlier_threshold=..]
@@ -114,7 +115,7 @@ export function lastProgress(log) {
 }
 export const DEFAULT_SETTINGS = {
   baseline: "default",
-  baseSearch: "`entraprint_base`",
+  baseSearch: "`entraprint_data`",
   baselineEarliest: "-30d@d", baselineLatest: "@d",
   detectEarliest: "-24h@h", detectLatest: "now",
 };
@@ -122,8 +123,17 @@ const NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 const q = (v) => `"${String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 const jsonRows = (rows) => rows.map((r) => JSON.parse(r.json));
 
+/** Saved preferences over the defaults. The default base search before Key Vault support (0.7.0) was
+ *  `entraprint_base` (Entra ID only); a page that saved it unchanged moves to `entraprint_data`, which
+ *  adds the Key Vault records. Any other base search is the user's and is kept. */
+export function migratePrefs(saved) {
+  const p = { ...DEFAULT_SETTINGS, ...(saved || {}) };
+  if (String(p.baseSearch || "").trim() === "`entraprint_base`") p.baseSearch = DEFAULT_SETTINGS.baseSearch;
+  return p;
+}
+
 function loadPrefs() {
-  try { return { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") }; } catch { return { ...DEFAULT_SETTINGS }; }
+  try { return migratePrefs(JSON.parse(localStorage.getItem(PREFS_KEY) || "{}")); } catch { return { ...DEFAULT_SETTINGS }; }
 }
 
 /** {fields, columns} pages -> [{field: value}] */

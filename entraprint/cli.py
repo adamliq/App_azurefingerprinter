@@ -265,7 +265,7 @@ def cmd_spl(a):
     cfg = _apply_cfg(Config(), a)
     if a.state:  # the thresholds a baseline was built with
         cfg = _apply_cfg(State.load(Path(a.state)).cfg, a)
-    dets = write(a.out, cfg, a.index, a.sourcetype, a.id)
+    dets = write(a.out, cfg, a.index, a.sourcetype, a.id, a.kv_index, a.kv_sourcetype)
     if not dets:
         print(f"no catalogue id {a.id}")
         return 1
@@ -278,7 +278,7 @@ def cmd_splunk_app(a):
     cfg = _apply_cfg(Config(), a)
     if a.state:
         cfg = _apply_cfg(State.load(Path(a.state)).cfg, a)
-    root, pkg = write_app(a.out, cfg, a.index, a.sourcetype)
+    root, pkg = write_app(a.out, cfg, a.index, a.sourcetype, kv_index=a.kv_index, kv_sourcetype=a.kv_sourcetype)
     print(f"wrote {root}/ and {pkg}")
     return 0
 
@@ -549,19 +549,24 @@ def main(argv=None) -> int:
     s.add_argument("--out", help="write the markdown table here")
     s.set_defaults(func=cmd_catalogue)
 
-    s = sub.add_parser("spl", help="generate Splunk searches for the 120 detection-catalogue scenarios")
+    s = sub.add_parser("spl", help="generate Splunk searches for the 120 detection-catalogue scenarios and the "
+                                    "Azure Key Vault behaviours (KV-0NN)")
     s.add_argument("--out", default="splunk", help="output directory (default splunk)")
     s.add_argument("--index", default="azure")
     s.add_argument("--sourcetype", default="mscs:azure:eventhub")
-    s.add_argument("--id", help="only this catalogue id, e.g. COR-012")
+    s.add_argument("--kv-index", help="index of the Key Vault and Activity Log records (default: --index)")
+    s.add_argument("--kv-sourcetype", help="their sourcetype (default: --sourcetype)")
+    s.add_argument("--id", help="only this catalogue id, e.g. COR-012 or KV-004")
     s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
     _cfg_args(s)
     s.set_defaults(func=cmd_spl)
 
-    s = sub.add_parser("splunk-app", help="package the 120 searches as an installable Splunk app (.spl)")
+    s = sub.add_parser("splunk-app", help="package the searches as an installable Splunk app (.spl)")
     s.add_argument("--out", default="splunk/app", help="output directory (default splunk/app)")
     s.add_argument("--index", default="azure", help="default of the entraprint_base macro")
     s.add_argument("--sourcetype", default="mscs:azure:eventhub", help="default of the entraprint_base macro")
+    s.add_argument("--kv-index", help="default index of the entraprint_kv macro (Key Vault; default: --index)")
+    s.add_argument("--kv-sourcetype", help="default sourcetype of the entraprint_kv macro (default: --sourcetype)")
     s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
     _cfg_args(s)
     s.set_defaults(func=cmd_splunk_app)

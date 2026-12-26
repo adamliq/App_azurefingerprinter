@@ -81,9 +81,19 @@ def summary(purpose: str, records: Records, skipped: int, source: dict, cfg: Con
                         "ServicePrincipalSignInLogs (or the entraprint_base macro)")
     elif not records.records:
         warnings.append("the search returned no events: check the time range and the entraprint_base macro")
+    kv = getattr(records, "kv", None) or []
+    kv_stats = getattr(records, "kv_stats", None) or {}
+    n_kv = sum(1 for e in kv if e.source == "kv")
+    if kv and not getattr(cfg or Config(), "kv", True):
+        warnings.append(f"{len(kv)} Azure Key Vault records were collected, but the baseline does not read Key Vault "
+                        "(| entraprintstate action=set kv=t turns it on)")
     return {
         "purpose": purpose, "records": records.records, "skipped": skipped, "signins": len(records.signins),
-        "audits": len(records.audits), "sessions": len(aggs), "identities": len({a.entity for a in aggs}),
+        "audits": len(records.audits),
+        # Azure Key Vault (keyvault.py): data-plane requests, Activity Log changes, vaults, parse counters
+        "kv_events": n_kv, "kv_changes": len(kv) - n_kv, "kv_vaults": len({e.vault for e in kv if e.vault}),
+        "kv_parse": {k: v for k, v in sorted(kv_stats.items()) if not k.startswith("_")},
+        "sessions": len(aggs), "identities": len({a.entity for a in aggs}),
         "kinds": dict(sorted(kinds.items())),
         "from": min((a.start for a in aggs), default=None), "to": max((a.end for a in aggs), default=None),
         "source": source, "warnings": warnings,

@@ -954,6 +954,25 @@ def _record_paths(o, pre=""):
     return out
 
 
+# Activity Log request-body paths the Key Vault searches read: the keys parser._activity_details reads
+# (lower case), so the searches and the engine read the same [unverified] request bodies.
+KV_BODY_PATHS = {"properties.principalid", "properties.roledefinitionid", "properties.accesspolicies.objectid",
+                 "properties.enablerbacauthorization", "properties.publicnetworkaccess",
+                 "properties.networkacls.defaultaction", "properties.networkacls.iprules.value",
+                 "properties.networkacls.bypass", "properties.enablesoftdelete", "properties.enablepurgeprotection",
+                 "properties.softdeleteretentionindays", "properties.logs"}
+
+
+def test_kv_body_paths_are_the_parsers():
+    import inspect
+
+    from entraprint import parser
+    src = inspect.getsource(parser._activity_details)
+    for p in KV_BODY_PATHS:
+        for part in p.split(".")[1:]:
+            assert f'"{part}"' in src, part
+
+
 def test_spl_covers_the_catalogue_and_is_well_formed(demo_data):
     _, _, _, d = demo_data
     known = set()
@@ -966,17 +985,26 @@ def test_spl_covers_the_catalogue_and_is_well_formed(demo_data):
                 known |= _record_paths(r)
     prefixes = {p.rsplit(".", n)[0] for p in known for n in range(1, 4)} | known
     dets = build_spl(Config())
-    assert [x.id for x in dets] == list(TITLES)
+    from entraprint.catalogue import KV_COVERAGE, KV_TITLES
+    from entraprint.spl_kv import ENGINE_ONLY
+    assert [x.id for x in dets[:120]] == list(TITLES)
+    # every Key Vault behaviour entraprint covers has a search, except those that need what SPL lacks
+    assert [x.id for x in dets[120:]] == [i for i in KV_TITLES if i not in ENGINE_ONLY]
+    assert all(KV_COVERAGE[i][0] != "no" for i in KV_TITLES if i not in ENGINE_ONLY)
     commands = {"eval", "where", "search", "stats", "eventstats", "streamstats", "table", "spath", "mvexpand",
                 "rex", "convert", "bin", "join", "append", "sort", "fields", "lookup"}
     for x in dets:
         assert _spl_balanced(x.spl) is None, (x.id, _spl_balanced(x.spl))
-        for path in re.findall(r"properties\.[A-Za-z_.{}0-9]+", x.spl):
+        body = re.findall(r"spath input=body path=(\S+)", x.spl)   # Activity Log request bodies (spl_kv)
+        for path in body:
+            assert path.lower().replace("{}", "") in KV_BODY_PATHS, (x.id, path)
+        for path in re.findall(r"properties\.[A-Za-z_.{}0-9]+", re.sub(r"spath input=body path=\S+", "", x.spl)):
             assert path.rstrip(".") in prefixes, (x.id, path)
         for cmd in re.findall(r"(?:^|\n|\[)\s*\|\s*([a-z]+)", x.spl):
             assert cmd in commands, (x.id, cmd)
-        assert x.spl.startswith('index=azure sourcetype="mscs:azure:eventhub"'), x.id
-        assert x.severity in ("low", "medium", "high") and x.mitre.startswith("T")
+        assert re.match(r'\(*index=azure sourcetype="mscs:azure:eventhub"', x.spl), x.id
+        assert x.severity in ("low", "medium", "high", "critical") and x.mitre.startswith("T")
+        assert x.severity != "critical" or x.id.startswith("KV-")
 
 
 def test_spl_follows_entraprint_config():
@@ -1031,11 +1059,11 @@ def _read_conf(text: str) -> dict:
 def test_splunk_app_saved_searches(tmp_path):
     root, pkg = write_app(tmp_path)
     conf = _read_conf((root / "default" / "savedsearches.conf").read_text())
-    dets = build_spl(base=f"`{MACRO}`")
+    dets = build_spl(base=f"`{MACRO}`", kv="`entraprint_kv`")
     assert list(conf) == [search_name(d) for d in dets] + ["entraprint engine - Baseline",
                                                            "entraprint engine - Anomaly detection"]
     eng = conf["entraprint engine - Anomaly detection"]
-    assert eng["search"].endswith("| entraprintdetect baseline=default recent=3600 min_risk=3")
+    assert eng["search"] == "`entraprint_data` | fields _raw | entraprintdetect baseline=default recent=3600 min_risk=3"
     assert eng["disabled"] == "1" and eng["alert.suppress.fields"] == "session_id"
     assert "| entraprintbaseline baseline=default" in conf["entraprint engine - Baseline"]["search"]
     cmds = _read_conf((root / "default" / "commands.conf").read_text())
@@ -1046,10 +1074,14 @@ def test_splunk_app_saved_searches(tmp_path):
         s = conf[search_name(d)]
         # the search survives the .conf round trip (trailing spaces aside) and reads through the macro
         assert s["search"].replace(" \n", "\n") == "\n".join(x.rstrip() for x in d.spl.strip().splitlines())
-        assert "index=" not in s["search"] and f"`{MACRO}`" in s["search"]
+        assert "index=" not in s["search"]
+        assert f"`{MACRO}`" in s["search"] or (d.id.startswith("KV-") and "`entraprint_kv`" in s["search"])
         assert s["disabled"] == "1" and s["enableSched"] == "1" and s["quantity"] == "0"
         assert re.fullmatch(r"\d{1,2} \* \* \* \*", s["cron_schedule"])
-        assert s["alert.severity"] == {"low": "3", "medium": "4", "high": "5"}[d.severity]
+        assert s["alert.severity"] == {"low": "3", "medium": "4", "high": "5", "critical": "6"}[d.severity]
+        if d.id.startswith("KV-"):   # the job's range covers the search's own look-back
+            m = re.search(r"earliest=(-\d+d@d)", d.spl)
+            assert s["dispatch.earliest_time"] == (m.group(1) if m else "-26h"), d.id
         assert d.id in s["description"] and "\n" not in s["description"]
     macros = _read_conf((root / "default" / "macros.conf").read_text())
     assert macros[MACRO]["definition"] == 'index=azure sourcetype="mscs:azure:eventhub"'
@@ -3193,3 +3225,130 @@ def test_enrich_steps_run_in_step_modules_order():
     for lst in (enrich.PRE, enrich.POST):
         order = [rank[fn.__module__] for _, fn in lst]
         assert order == sorted(order)
+
+
+# ---------------------------------------------------------------- Azure Key Vault in Splunk (spl_kv.py)
+
+def _kv_dets(**kw):
+    return {d.id: d for d in build_spl(Config(**kw)) if d.id.startswith("KV-")}
+
+
+def test_kv_spl_thresholds_come_from_the_config():
+    """Each threshold search uses Config's value: change one, the search changes with it."""
+    base = _kv_dets()
+    cases = {"kv_bulk_distinct": ("KV-004", 20, 7), "kv_denied_min": ("KV-008", 5, 9),
+             "kv_cross_vaults": ("KV-007", 3, 6), "kv_delete_min": ("KV-024", 3, 11)}
+    for key, (did, default, new) in cases.items():
+        assert getattr(Config(), key) == default, key
+        changed = _kv_dets(**{key: new})[did].spl
+        assert changed != base[did].spl, key
+        assert re.search(rf"(>=|>)\s*{new}\b", changed), (key, did)
+    # windows: seconds in the searches' streamstats / time comparisons
+    w = _kv_dets(kv_bulk_window=420)["KV-004"].spl
+    assert "time_window=420s" in w and "time_window=420s" not in base["KV-004"].spl
+    # purge: any attempt, no threshold
+    assert "purge" in base["KV-025"].spl.lower()
+
+
+def test_kv_spl_reads_the_kv_macro_and_index():
+    """Key Vault searches select Key Vault records with raw terms (cheap), from the Key Vault
+    index and sourcetype when they differ, and Entra ID records only where they join sign-ins."""
+    from entraprint.spl_kv import KV_TERMS
+    dets = {d.id: d for d in build_spl(Config(), kv_index="kvidx", kv_sourcetype="kv:st") if d.id.startswith("KV-")}
+    for d in dets.values():
+        assert f'index=kvidx sourcetype="kv:st" {KV_TERMS}' in d.spl, d.id
+        assert _spl_balanced(d.spl) is None, d.id
+    assert 'index=azure sourcetype="mscs:azure:eventhub"' in dets["KV-028"].spl   # joins AuditLogs / sign-ins
+    app = {d.id: d for d in build_spl(base=f"`{MACRO}`", kv="`entraprint_kv`") if d.id.startswith("KV-")}
+    assert all("`entraprint_kv`" in d.spl and "index=" not in d.spl for d in app.values())
+
+
+def test_kv_spl_escapes_configured_values():
+    """Approved principals and critical secret names come from the configuration: quotes and
+    backslashes in them stay inside their string, so they cannot change the search."""
+    from entraprint.spl_kv import glob_regex, lit
+    evil = 'x" OR 1=1 | delete | eval a="\\'
+    assert lit(evil) == '"x\\" OR 1=1 | delete | eval a=\\"\\\\"'
+    dets = _kv_dets(kv_approved={evil: [evil, "sp:" + evil]}, kv_critical=[evil, "prod-*-key?"])
+    joined = "\n".join(d.spl for d in dets.values())
+    assert "| delete" in joined   # the value is there, but only inside quoted strings:
+    assert "| delete" not in re.sub(r'"(?:\\.|[^"\\])*"', '""', joined)
+    for d in dets.values():
+        assert _spl_balanced(d.spl) is None, d.id
+    assert glob_regex("prod-*-key?") == "^prod\\-.*\\-key.$"
+    assert re.fullmatch(glob_regex("prod-*-key?"), "prod-db-key1")
+    assert not re.fullmatch(glob_regex("prod-*-key?"), "test-db-key1")
+    assert glob_regex("re:(unclosed") is None   # an invalid regular expression is left out, not searched
+
+
+def test_kv_spl_regexes_match_the_records(tmp_path):
+    """The claim, vault and object rex of the Key Vault searches read what the parser reads, on the
+    demo tenant's own Key Vault records (as the add-on indexes them: one JSON record per event)."""
+    from entraprint.parser import iter_records, kv_from_records
+    from entraprint.spl import regex_literals, spl_unescape
+    from entraprint.spl_kv import CLAIMS
+    base, live = generate(tmp_path, seed=7)
+    recs = [r for r in iter_records([live]) if str(r.get("category", "")).lower() == "auditevent"]
+    assert recs
+    pats = [re.compile(re.sub(r"\(\?<(?=[A-Za-z_])", "(?P<", spl_unescape(raw))) for _, raw in regex_literals(CLAIMS)]
+    evs = kv_from_records(recs)
+    by_id = {}
+    for e in evs:
+        by_id.setdefault(e.oid or e.appid, e)
+    n = 0
+    for r in recs:
+        raw = json.dumps(r)
+        got = {}
+        for p in pats:
+            m = p.search(raw)
+            if m:
+                got.update({k: v for k, v in m.groupdict().items() if v})
+        who = got.get("caller_oid") or got.get("caller_app")
+        if who:
+            assert who in by_id, who
+            n += 1
+    assert n > len(recs) // 2
+
+
+def test_kv_collect_reports_key_vault_counts(tmp_path):
+    """Search Splunk (entraprintcollect) counts the Key Vault records it parsed, in its row, its
+    summary and its progress lines."""
+    from entraprint.parser import iter_records
+    from entraprint.splunk_app import write_app
+    root, _ = write_app(tmp_path / "app")
+    base, live = generate(tmp_path, seed=7)
+    nonp = tmp_path / "nonp"
+    nonp.mkdir()
+    (nonp / "numpy.py").write_text("raise ImportError('no numpy, as in Splunk')\n")
+    env = {"ENTRAPRINT_STATE_DIR": str(tmp_path / "state"), "PYTHONPATH": str(nonp)}
+    recs = list(iter_records([live]))
+    n_audit = sum(1 for r in recs if str(r.get("category", "")).lower() == "auditevent")
+    n_admin = sum(1 for r in recs if str(r.get("category", "")).lower() == "administrative")
+    assert n_audit and n_admin
+    log: list[str] = []
+    c = _chunked(root / "bin" / "entraprintcollect.py", ["purpose=live", "baseline=kv"],
+                 [json.dumps(r) for r in recs][::-1], env, chunk=4000, log=log)[0]
+    summ = json.loads(c["json"])
+    assert 0 < int(c["kv_events"]) <= n_audit and 0 < int(c["kv_changes"]) <= n_admin
+    assert (summ["kv_events"], summ["kv_changes"]) == (int(c["kv_events"]), int(c["kv_changes"]))
+    assert summ["kv_vaults"] >= 3
+    prog = _progress(log[-1])
+    assert prog[-1]["kv_events"] == summ["kv_events"] and prog[-1]["kv_changes"] == summ["kv_changes"]
+    assert any("Key Vault" in str(p.get("label", "")) for p in prog)
+
+
+def test_splunk_app_kv_macros(tmp_path):
+    from entraprint.splunk_app import DATA_MACRO, KV_MACRO
+    root, _ = write_app(tmp_path / "app", kv_index="kvidx")
+    macros = _read_conf((root / "default" / "macros.conf").read_text())
+    assert macros[MACRO]["definition"] == 'index=azure sourcetype="mscs:azure:eventhub"'
+    assert macros[KV_MACRO]["definition"].startswith('index=kvidx sourcetype="mscs:azure:eventhub" (AuditEvent')
+    assert macros[DATA_MACRO]["definition"] == f"(`{MACRO}`) OR (`{KV_MACRO}`)"
+    conf = _read_conf((root / "default" / "savedsearches.conf").read_text())
+    for name in ("entraprint engine - Anomaly detection", "entraprint engine - Baseline"):
+        assert conf[name]["search"].startswith(f"`{DATA_MACRO}` | fields _raw | "), name
+    kv = {n: s for n, s in conf.items() if n.startswith("entraprint - KV-")}
+    assert len(kv) == sum(1 for d in build_spl() if d.id.startswith("KV-"))
+    assert any(s["alert.severity"] == "6" for s in kv.values())
+    bnf = (root / "default" / "searchbnf.conf").read_text()
+    assert "(kv=<bool>)?" in bnf and "`entraprint_base` earliest" not in bnf
