@@ -112,21 +112,48 @@ export function stIndicator(r) {
 
 const sum = (rows, f) => rows.reduce((a, r) => a + (f(r) || 0), 0);
 
+/**
+ * The block's account rows, plus a row for each silent account (st_silence finding) the rows lack: an account with
+ * no request in the whole run has a row of its own from streport 0.8.0 on (requests 0, silence, baseline); a block
+ * from before has the finding only, so the page makes the row from it (the Silent tile, filter and drawer agree).
+ */
+export function blockAccounts(block) {
+  const as = block?.accounts || [];
+  const have = new Set(as.map((a) => a.account));
+  const extra = [];
+  for (const f of block?.findings || []) {
+    if (f.kind !== "st_silence" || !f.account || have.has(f.account)) continue;
+    have.add(f.account);
+    extra.push({ account: f.account, requests: 0, ops: {}, auth: {}, outcomes: {}, services: {}, bytes_in: 0, bytes_out: 0,
+      anonymous_ok: 0, anonymous_failed: 0, denied: 0, callers_by_auth: {}, anomalous_sessions: [], changes: [], defender: [],
+      flags: ["silent"], recovery: [], timeline: [], timeline_dropped: 0, baseline: null,
+      silence: { since: f.ts ?? null, absent: true, text: f.text || "" }, stub: true });
+  }
+  return extra.length ? [...as, ...extra] : as;
+}
+
 /** The Storage tab's tiles, from the block's account rows, principals, findings and totals. */
 export function stTiles(block) {
   if (!block) return null;
-  const as = block.accounts || [], t = block.totals || {}, ps = block.principals || [];
+  const as = blockAccounts(block), t = block.totals || {}, ps = block.principals || [];
   const op = (c) => sum(as, (a) => a.ops?.[c]);
   const types = ps.map((x) => callerType(x.entity, x.kind));
   return {
-    accounts: t.accounts ?? as.length, requests: t.requests || 0, sessions: t.st_sessions || 0, anomalous: t.anomalous_sessions || 0,
+    accounts: Math.max(t.accounts ?? 0, as.length), requests: t.requests || 0, sessions: t.st_sessions || 0, anomalous: t.anomalous_sessions || 0,
     principals: types.filter((x) => x === "identity").length, credentials: types.filter((x) => x === "credential").length,
     keys: ps.filter((x) => parseCred(x.entity)?.type === "accountkey").length, sas: ps.filter((x) => /sas$/.test(parseCred(x.entity)?.type || "")).length,
+    // the credential types that are neither (local users of SFTP, Kerberos without an Entra id, ...)
+    otherCreds: types.filter((x, i) => x === "credential" && !/^(accountkey|.*sas)$/.test(parseCred(ps[i].entity)?.type || "")).length,
+    localUsers: ps.filter((x) => parseCred(x.entity)?.type === "localuser").length,
+    // sessions of Entra identities only (the Principals tile; credentials and anonymous callers have their own)
+    // (a block from before the totals: from the principal rows, whose session lists hold 20 at most)
+    idSessions: t.identity_sessions ?? ps.reduce((n, x, i) => n + (types[i] === "identity" ? (x.sessions || []).length : 0), 0),
+    idAnomalous: t.identity_anomalous ?? ps.reduce((n, x, i) => n + (types[i] === "identity" ? (x.anomalous_sessions || []).length : 0), 0),
     reads: op("read"), lists: op("list"), writes: op("write") + op("copy"), deletes: op("delete"),
     bytesOut: t.bytes_out ?? sum(as, (a) => a.bytes_out), bytesIn: t.bytes_in ?? sum(as, (a) => a.bytes_in),
     denied: sum(as, (a) => a.denied), anonymous: t.anonymous ?? sum(as, (a) => (a.anonymous_ok || 0) + (a.anonymous_failed || 0)),
     anonymousOk: sum(as, (a) => a.anonymous_ok), changes: t.changes ?? (block.changes || []).length,
-    silent: as.filter((a) => a.silence).length + (block.findings || []).filter((f) => f.kind === "st_silence" && !as.some((a) => a.account === f.account)).length,
+    silent: as.filter((a) => a.silence).length,
     logging: (block.findings || []).filter((f) => f.kind === "st_logging_disabled").length,
     internal: t.internal || 0, defender: t.defender ?? (block.defender || []).length, malware: t.malware ?? (block.malware || []).length,
   };
@@ -167,7 +194,7 @@ export const AFLAGS = [["", "All"], ["anomalous", "With anomalies"], ["public", 
   ["silent", "Silent"], ["context", "Defender / malware"]];
 export function filterAccounts(block, { q = "", flag = "" } = {}) {
   const needle = q.trim().toLowerCase();
-  return (block?.accounts || []).filter((a) => {
+  return blockAccounts(block).filter((a) => {
     const f = accountFlags(block, a);
     if (flag === "anomalous" && !(a.anomalous_sessions || []).length) return false;
     if (flag === "public" && !(f.public || f.anonymous)) return false;
@@ -201,7 +228,9 @@ export function accountSessions(run, account) {
 
 /**
  * An account's containers in the run, from its sessions' entries (each lists its 20 busiest containers):
- * [{container, requests, read, write, delete, list, callers: [entity], sessions}], busiest first; more: what the lists left out.
+ * [{container, requests, read, write, delete, list, callers: [entity], sessions}], busiest first; more: what the lists left
+ * out across these sessions, an upper bound for this account (a session on several accounts counts its whole
+ * containers_more, whichever account they were on: the compact entry does not say).
  */
 export function accountContainers(run, account) {
   const m = new Map();
@@ -269,20 +298,27 @@ export function accountContext(block, account) {
 }
 
 /**
- * A principal's or credential's volume against its normal: {objects, bytes, usualObjects, usualBytes, text, wide};
- * usual* are null without history. history false says so and never marks the volume as wide (novelty is held
- * back then, by the engine and the page).
+ * A principal's or credential's volume against its normal: {objects, bytes, burst, bytesBurst, usualObjects,
+ * usualBytes, text, wide}. objects and bytes are the run's totals (every session); burst and bytesBurst its largest
+ * Config.st_bulk_window, which is what the baseline's read_max and bytes_max are (the largest window of each past
+ * session): only bursts are compared, so a backup reading its usual amount in many sessions is not wide. usual* are
+ * null without history. history false says so and never marks the volume as wide (novelty is held back then, by the
+ * engine and the page). A block from before bytes_burst compares objects only.
  */
 export function volume(p, history = true) {
   const b = history ? p?.baseline : null;
   const objects = p?.objects_read ?? null, bytes = p?.bytes_out ?? null, burst = p?.read_burst ?? 0;
+  const bytesBurst = p?.bytes_burst ?? null;
   const usualObjects = b ? b.read_max ?? null : null, usualBytes = b ? b.bytes_max ?? null : null;
-  let text = objects === null ? "–" : `${p.objects_read.toLocaleString("en-US")} object${objects === 1 ? "" : "s"} · ${fmtBytes(bytes)}`;
+  const n = (x) => Number(x || 0).toLocaleString("en-US");
+  let text = objects === null ? "–" : `${n(objects)} object${objects === 1 ? "" : "s"} · ${fmtBytes(bytes)} this run`;
+  if (objects !== null && (burst || bytesBurst)) text += ` · largest burst ${n(burst)}${bytesBurst === null ? "" : ` · ${fmtBytes(bytesBurst)}`}`;
   if (!history) text += " · no Storage history";
   else if (!b) text += p?.baseline === undefined ? "" : " · new to Storage";
-  else text += ` (usual burst ≤ ${Number(usualObjects || 0).toLocaleString("en-US")} · ${fmtBytes(usualBytes || 0)})`;
-  const wide = !history ? false : b ? burst > Math.max((usualObjects || 0) * 5, (usualObjects || 0) + 50) || (bytes || 0) > Math.max((usualBytes || 0) * 5, 1e8) : burst >= 50;
-  return { objects, bytes, burst, usualObjects, usualBytes, text, wide };
+  else text += ` (usual burst ≤ ${n(usualObjects)} · ${fmtBytes(usualBytes || 0)})`;
+  const wideBytes = bytesBurst !== null && bytesBurst > Math.max((usualBytes || 0) * 5, 1e8);
+  const wide = !history ? false : b ? burst > Math.max((usualObjects || 0) * 5, (usualObjects || 0) + 50) || wideBytes : burst >= 50 || (bytesBurst || 0) > 1e8;
+  return { objects, bytes, burst, bytesBurst, usualObjects, usualBytes, text, wide };
 }
 
 /** Principal rows by filter: q (identity, display, account, signal), type (callerType), flagged. */
@@ -411,7 +447,7 @@ export function stForScan(scan) {
 export const MAX_ACCOUNTS = 20;
 export function findAccounts(run, c) {
   const block = stBlock(run);
-  const all = block?.accounts || [];
+  const all = blockAccounts(block);
   if (!all.length || !c?.ok) return { rows: [], more: 0 };
   const hitConts = new Map();
   let names;
@@ -457,13 +493,19 @@ export function stTextWhy(r, needle) {
 /** A finding's or change's account text: the account, else the scope it was made at. */
 export const whereText = (c) => c.account || [c.scope, c.resource_group || c.subscription].filter(Boolean).join(" ") || "?";
 
-/** The graph's storage accounts of a session (requests and Activity Log changes): [[account, {n, ok, changes}]]. */
+/**
+ * The graph's storage accounts of a session (requests and Activity Log changes): [[account, {n, ok, changes}]].
+ * Outcomes are per session in the compact entry, so ok is exact only for a session on one account; on more it is
+ * null (the edge's failed count is then unknown, shown as "–", never a share made up from the session's).
+ */
 export function sessionAccounts(r) {
   const st = r?.storage;
   if (!st) return [];
   const out = new Map();
-  const okAll = Object.values(st.outcomes || {}).length ? (st.outcomes.ok || 0) / Math.max(1, st.requests || 0) : 1;
-  for (const [a, n] of Object.entries(st.accounts || {})) if (a) out.set(a, { n: n || 0, ok: Math.round((n || 0) * okAll), changes: 0 });
+  const named = Object.entries(st.accounts || {}).filter(([a]) => a);
+  const one = named.length <= 1;
+  const okAll = Object.values(st.outcomes || {}).length ? st.outcomes.ok || 0 : null;
+  for (const [a, n] of named) out.set(a, { n: n || 0, ok: one ? (okAll === null ? n || 0 : Math.min(n || 0, okAll)) : null, changes: 0 });
   for (const c of st.changes || []) if (c.account) { const x = out.get(c.account) || { n: 0, ok: 0, changes: 0 }; x.changes++; out.set(c.account, x); }
   return [...out.entries()];
 }

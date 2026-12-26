@@ -11,7 +11,7 @@ import { sigLabel } from "../signals.js";
 import { StoreMark } from "../storage.jsx";
 import { entityNames } from "../../app/keyvault.js";
 import { AFLAGS, CALLER_TYPES, NO_HISTORY, ST_CHART_CLASSES, ST_COLLECT, accountChanges, accountContainers, accountContext, accountFlags, accountSessions,
-  accountTimeline, authLabel, authList, callerType, classLabel, coverageSummary, filterAccounts, filterPrincipals, fmtBytes, opsList, opsText,
+  accountTimeline, authLabel, blockAccounts, authList, callerType, classLabel, coverageSummary, filterAccounts, filterPrincipals, fmtBytes, opsList, opsText,
   outcomeLabel, outcomesList, spanText, stBlock, stTiles, volume, whereText } from "../../app/storage.js";
 
 function Tile({ label, value, note, onClick, active, testid }) {
@@ -57,7 +57,7 @@ export function StorageView() {
   const [open, setOpen] = useState(null);
   const opener = useRef(null);
   useEffect(() => {
-    if (focus.stAccount) { if (block?.accounts?.some((a) => a.account === focus.stAccount)) setOpen(focus.stAccount); setFocus((f) => ({ ...f, stAccount: null })); }
+    if (focus.stAccount) { if (blockAccounts(block).some((a) => a.account === focus.stAccount)) setOpen(focus.stAccount); setFocus((f) => ({ ...f, stAccount: null })); }
   }, [focus.stAccount, block]);
   const arows = useMemo(() => filterAccounts(block, { q: aq, flag: aflag }), [block, aq, aflag]);
   const prows = useMemo(() => filterPrincipals(block, { q: pq, type: ptype, flagged: pflag }), [block, pq, ptype, pflag]);
@@ -78,10 +78,11 @@ export function StorageView() {
     );
   }
   const hist = block.history !== false;
-  const row = open ? (block.accounts || []).find((a) => a.account === open) : null;
+  const allAccounts = blockAccounts(block);
+  const row = open ? allAccounts.find((a) => a.account === open) : null;
   const cs = coverageSummary(block);
   const covRows = cs.rows.filter((r) => cover === "all" || (cover === "hit" ? r.hits > 0 : r.status === cover));
-  const canOpen = new Set((block.accounts || []).map((a) => a.account));
+  const canOpen = new Set(allAccounts.map((a) => a.account));
   const openAcct = (a) => { if (canOpen.has(a)) setOpen(a); };
   const acols = [
     { key: "account", label: "Account", sort: (a) => a.account, render: (a) => <><b>{a.account}</b><div><AccountTags f={accountFlags(block, a)} /></div></> },
@@ -96,7 +97,7 @@ export function StorageView() {
     { key: "denied", label: "Failed", num: true, sort: (a) => a.requests - (a.outcomes?.ok || 0),
       render: (a) => { const bad = outcomesList(a.outcomes).filter(([o]) => o !== "ok"); return bad.length ? <span class="fp-small" title={bad.map(([o, n]) => `${outcomeLabel(o)} ${n}`).join("\n")}>{bad.map(([o, n]) => `${n} ${o}`).join(", ")}</span> : ""; } },
     { key: "anomalous", label: "Anomalous", num: true, sort: (a) => (a.anomalous_sessions || []).length, render: (a) => ((a.anomalous_sessions || []).length ? <b class="fp-warnnum">{fmtNum(a.anomalous_sessions.length)}</b> : "") },
-    { key: "last", label: "Last request (UTC)", render: (a) => (a.last ? fmtTime(a.last).slice(5, 16) : "–") },
+    { key: "last", label: "Last request (UTC)", render: (a) => (a.requests && a.last ? fmtTime(a.last).slice(5, 16) : <span class="fp-muted">{a.silence ? "none this run" : "–"}</span>) },
   ];
   const pcols = [
     { key: "entity", label: "Identity or credential", sort: (x) => x.display || x.entity, render: (x) => {
@@ -117,8 +118,8 @@ export function StorageView() {
     <div class="fp-kv-view" data-testid="st-view">
       <div class="fp-tiles fp-ips-tiles" data-testid="st-tiles">
         <Tile label="Accounts" value={fmtNum(t.accounts)} note={`${fmtNum(t.requests)} requests${t.internal ? ` · ${fmtNum(t.internal)} internal` : ""}`} />
-        <Tile label="Principals" value={fmtNum(t.principals)} note={`${fmtNum(t.sessions)} sessions · ${fmtNum(t.anomalous)} anomalous`} onClick={() => setPtype((x) => (x === "identity" ? "" : "identity"))} active={ptype === "identity"} testid="st-tile-principals" />
-        <Tile label="Credentials" value={fmtNum(t.credentials)} note={`${fmtNum(t.keys)} account key${t.keys === 1 ? "" : "s"} · ${fmtNum(t.sas)} SAS`} onClick={() => setPtype((x) => (x === "credential" ? "" : "credential"))} active={ptype === "credential"} testid="st-tile-credentials" />
+        <Tile label="Principals" value={fmtNum(t.principals)} note={`${fmtNum(t.idSessions)} session${t.idSessions === 1 ? "" : "s"} · ${fmtNum(t.idAnomalous)} anomalous`} onClick={() => setPtype((x) => (x === "identity" ? "" : "identity"))} active={ptype === "identity"} testid="st-tile-principals" />
+        <Tile label="Credentials" value={fmtNum(t.credentials)} note={`${fmtNum(t.keys)} account key${t.keys === 1 ? "" : "s"} · ${fmtNum(t.sas)} SAS${t.localUsers ? ` · ${fmtNum(t.localUsers)} local user${t.localUsers === 1 ? "" : "s"}` : ""}${t.otherCreds > t.localUsers ? ` · ${fmtNum(t.otherCreds - t.localUsers)} Kerberos` : ""}`} onClick={() => setPtype((x) => (x === "credential" ? "" : "credential"))} active={ptype === "credential"} testid="st-tile-credentials" />
         <Tile label="Reads" value={fmtNum(t.reads)} note={`${fmtNum(t.lists)} list calls`} />
         <Tile label="Bytes out" value={fmtBytes(t.bytesOut)} note={`${fmtBytes(t.bytesIn)} in`} testid="st-tile-bytes" />
         <Tile label="Writes" value={fmtNum(t.writes)} note="uploads, blocks and server-side copies" />
@@ -195,7 +196,7 @@ export function StorageView() {
 
 function FindingBody({ f, onAccount, onOpen }) {
   return <>
-    <span class="fp-badge">{sevWord(f.severity)}</span> <b>{sigLabel(f.kind)}</b>
+    <span class="fp-badge">{sevWord(f.severity)}</span> <b>{((l) => l.charAt(0).toUpperCase() + l.slice(1))(sigLabel(f.kind))}</b>
     {f.account && <> · {onAccount ? <button class="fp-link" type="button" onClick={() => onAccount(f.account)}>{f.account}</button> : f.account}</>}: {f.text}
     <span class="fp-muted fp-small">{f.catalogue?.length ? ` · ${f.catalogue.join(", ")}` : ""}</span>
     {f.session_id && onOpen ? <> <button class="fp-link fp-small" type="button" onClick={() => onOpen(f.session_id)}>open session</button></> : null}
@@ -212,8 +213,10 @@ function ContextTable({ rows, onAccount, canOpen, onOpen, names, testid, malware
       <td><b>{malware ? d.status || d.title : d.title || d.alert_type}</b><div class="fp-muted">{malware ? d.text : [d.title ? d.alert_type : "", d.status].filter(Boolean).join(" · ")}</div>
         {!malware && d.text ? <div class="fp-muted" title={d.text}>{String(d.text).slice(0, 140)}</div> : null}</td>
       <td>{String(d.severity || "–").toLowerCase()}</td>
-      {!malware && <td class="fp-mono" style={{ wordBreak: "break-all" }}>{[...(d.ips || []), ...(d.principals || [])].join(", ") || <span class="fp-muted">–</span>}</td>}
-      {onOpen && <td>{(d.sessions || []).length ? d.sessions.slice(0, 4).map((s, j) => { const sid = typeof s === "string" ? s : s.session_id; return <span key={sid}>{j ? ", " : ""}<button class="fp-link" type="button" title={typeof s === "object" ? s.why : ""} onClick={() => onOpen(sid)}>{sessionWho(sid, names)}</button></span>; })
+      {/* an address never breaks in two (the list wraps between names); a long principal name may */}
+      {!malware && <td class="fp-mono" data-testid="st-defender-names">{[...(d.ips || []).map((x) => [x, true]), ...(d.principals || []).map((x) => [x, false])].map(([x, ip], j, all) =>
+        <span key={j} class={ip ? "fp-nowrap" : undefined} style={ip ? undefined : { wordBreak: "break-all" }}>{String(x)}{j < all.length - 1 ? ", " : ""}</span>)}{![...(d.ips || []), ...(d.principals || [])].length && <span class="fp-muted">–</span>}</td>}
+      {onOpen && <td>{(d.sessions || []).length ? d.sessions.slice(0, 4).map((s, j) => { const sid = typeof s === "string" ? s : s.session_id; return <span key={sid} class="fp-nowrap">{j ? ", " : ""}<button class="fp-link" type="button" title={typeof s === "object" ? s.why : ""} onClick={() => onOpen(sid)}>{sessionWho(sid, names)}</button></span>; })
         : <span class="fp-muted">none matched</span>}{(d.sessions || []).length > 4 ? ` +${d.sessions.length - 4}` : ""}</td>}
     </tr>)}</tbody>
   </table>;
@@ -311,7 +314,7 @@ function AccountDrawer({ row, block, names, onClose }) {
         </div>
         <p class="sub"><AccountTags f={flags} /> subscription <span class="fp-mono">{row.subscription || "?"}</span> · resource group {row.resource_group || "?"}</p>
         <dl class="fp-kv">
-          <dt>Requests</dt><dd>{fmtNum(row.requests)}{row.first ? ` · ${spanText(fmtTime, row.first, row.last)}` : ""}{row.internal ? ` · ${fmtNum(row.internal)} internal (counted, not judged)` : ""}</dd>
+          <dt>Requests</dt><dd>{fmtNum(row.requests)}{row.requests && row.first ? ` · ${spanText(fmtTime, row.first, row.last)}` : ""}{row.internal ? ` · ${fmtNum(row.internal)} internal (counted, not judged)` : ""}</dd>
           <dt>Services</dt><dd>{Object.entries(row.services || {}).map(([s, n]) => `${s} ${fmtNum(n)}`).join(" · ") || "–"}</dd>
           <dt>By class</dt><dd>{opsList(row.ops).map(([c, n]) => `${classLabel(c)} ${fmtNum(n)}`).join(" · ") || "–"}</dd>
           <dt>Outcomes</dt><dd>{outcomesList(row.outcomes).map(([o, n]) => `${outcomeLabel(o)} ${fmtNum(n)}`).join(" · ") || "–"}</dd>
@@ -320,7 +323,8 @@ function AccountDrawer({ row, block, names, onClose }) {
           {(row.anonymous_ok || row.anonymous_failed) ? <><dt>Anonymous</dt><dd>{fmtNum(row.anonymous_ok)} succeeded, {fmtNum(row.anonymous_failed)} failed{b ? (b.anonymous_ok ? " · anonymous reads in the baseline too" : " · none in the baseline") : ""}</dd></> : null}
           {flags.recovery.length > 0 && <><dt>Recovery off</dt><dd class="fp-warntext" data-testid="st-account-recovery">{flags.recovery.join(", ")}</dd></>}
           {b && <><dt>Baseline</dt><dd>{fmtNum(b.callers)} callers · about {fmtNum(b.requests_per_day)} requests a day, active in {Math.round((b.active_share || 0) * 100)}% of its hours{b.shared_key_sessions ? ` · ${fmtNum(b.shared_key_sessions)} key or SAS sessions` : " · no key or SAS use"}</dd></>}
-          {row.silence && <><dt>Silence</dt><dd class="fp-warntext" data-testid="st-account-silence">No request for {fmtNum(row.silence.hours, 1)} h{row.silence.since ? ` since ${fmtTime(row.silence.since)}` : ""}{row.silence.absent ? " (none in the whole run)" : ""}; the baseline expected about {fmtNum(row.silence.expected)}.
+          {row.silence && <><dt>Silence</dt><dd class="fp-warntext" data-testid="st-account-silence">{row.silence.hours == null ? (row.silence.text || "No request at the end of the run although the baseline expected some.")
+            : <>No request for {fmtNum(row.silence.hours, 1)} h{row.silence.since ? ` since ${fmtTime(row.silence.since)}` : ""}{row.silence.absent ? " (none in the whole run)" : ""}; the baseline expected about {fmtNum(row.silence.expected)}.</>}
             {row.silence.explained_by_health ? <div class="fp-muted">A Resource Health event covers it (downgraded).</div> : null}</dd></>}
           {Object.keys(row.internal_agents || {}).length > 0 && <><dt>Internal callers</dt><dd class="fp-small">{Object.entries(row.internal_agents).map(([a, n]) => `${a} (${fmtNum(n)})`).join(", ")}</dd></>}
         </dl>
@@ -340,7 +344,7 @@ function AccountDrawer({ row, block, names, onClose }) {
         {authList(row.callers_by_auth).length ? <table class="fp-table fp-small" data-testid="st-account-callers">
           <thead><tr><th>Authentication</th><th>Callers</th></tr></thead>
           <tbody>{authList(row.callers_by_auth).map(([a, list]) => <tr key={a}><td>{authLabel(a)}</td><td>{list.map((e, i) => <span key={e}>{i ? ", " : ""}{who(e)}</span>)}</td></tr>)}</tbody>
-        </table> : <p class="fp-small fp-muted">No caller session in the run (Activity Log changes or internal callers only).</p>}
+        </table> : <p class="fp-small fp-muted">{row.requests ? "No caller session in the run (Activity Log changes or internal callers only)." : "No request in the run."}</p>}
         <h3>Containers ({fmtNum(conts.rows.length)})</h3>
         {conts.rows.length ? <table class="fp-table fp-small" data-testid="st-account-containers">
           <thead><tr><th>Container / share</th><th class="num">Requests</th><th class="num">Read</th><th class="num">Written</th><th class="num">Deleted</th><th class="num">Listed</th><th>Callers</th></tr></thead>

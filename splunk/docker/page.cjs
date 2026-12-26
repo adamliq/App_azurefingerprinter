@@ -566,11 +566,18 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
       check("Storage tab: the account drawer opens", (await page.locator("[data-testid=st-account-drawer] [data-testid=st-account-callers]").count()) === 1);
       await shot("storage-drawer");
       await page.keyboard.press("Escape");
-      await tab("Anomalies");
-      await page.selectOption("[data-testid=st-filter]", "activity");
+      // the run's Storage sessions (the tab's "Open in Anomalies" link names them): with any, the filter must list
+      // rows (synth writes Storage records by default, so load.py sends them to Splunk with the rest)
+      const stSessions = (await page.locator("[data-testid=st-open-anomalies]").count()) > 0;
+      await tab("Storage");
+      await page.waitForSelector("[data-testid=st-view]", { timeout: 20000 });
+      if (stSessions) await page.locator("[data-testid=st-open-anomalies] button").first().click();   // every session, Storage filter on
+      else { await tab("Anomalies"); await page.selectOption("[data-testid=st-filter]", "activity"); }
+      await page.waitForSelector("[data-testid=st-filter]", { timeout: 20000 });
       await page.waitForTimeout(400);
       const rowsSt = await page.locator(".fp-table tbody tr.clickable").count();
-      check("Anomalies: the Storage filter, each row with its indicator", rowsSt === 0 || (await page.locator(".fp-table [data-testid=st-indicator]").count()) === rowsSt, `${rowsSt} rows`);
+      check("Anomalies: the Storage filter lists the run's Storage sessions, each row with its indicator", (stSessions ? rowsSt >= 1 : rowsSt === 0)
+        && (await page.locator(".fp-table [data-testid=st-indicator]").count()) === rowsSt, `${rowsSt} rows, Storage sessions ${stSessions}`);
       if (rowsSt) {
         await page.locator(".fp-table tbody tr.clickable").first().click();
         await page.waitForSelector("[data-testid=session-storage]", { timeout: 20000 });

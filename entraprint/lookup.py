@@ -15,7 +15,9 @@ that. This POST step adds ``lookup`` to each entry of ``report["results"]``:
                                                  # "h:" hash when Config.kv_hash_names is on)
 
 The Key Vault keys are present only on a session with Key Vault events, and its Key Vault caller IPs
-join ``ips`` (a token replayed from an IP with no sign-in is still found by that IP).
+join ``ips`` (a token replayed from an IP with no sign-in is still found by that IP). A session with Azure
+Storage requests adds its kept storage caller addresses to ``ips`` (``st_ips``: how many), and the addresses
+over its keep (``ip_count`` past them) to ``ips_more``: a SAS or key used from many addresses is still found.
 
 and ``report["blocks"]["lookup"]``: ``{"version", "sessions", "ips", "capped_sessions", "caps"}``.
 Every list is capped (``CAPS``) and the rest counted, never dropped silently.
@@ -57,11 +59,18 @@ def session_lookup(agg, object_ids=()) -> dict:
     """The ``lookup`` entry of one SessionAgg."""
     out: dict = {}
     kv = getattr(agg, "kv", None) or {}
+    st = getattr(agg, "st", None) or {}
     ips = [norm_ip(_text(e.ip)) for e in agg.edges if e.ip] + [norm_ip(_text(ip)) for ip in kv.get("ips") or () if ip]
-    for key, vals in (("ips", ips),
+    st_ips = {norm_ip(_text(ip)) for ip in list(st.get("_ips_seen") or ()) + list(st.get("ips") or ()) if ip}
+    for key, vals in (("ips", ips + sorted(st_ips)),
                       ("apps", [e.app for e in agg.edges]),
                       ("app_ids", [e.app_id for e in agg.edges])):
         out[key], out[f"{key}_more"] = _capped(vals, CAPS[key])
+    if st:
+        # Azure Storage caller addresses: those the session kept (storage.IPS_SESSION); the rest of its distinct
+        # count (ip_count, an estimate past a few hundred) is counted, so the page says a search may miss them
+        out["st_ips"] = len(st_ips)
+        out["ips_more"] += max(0, int(st.get("ip_count") or 0) - len(st_ips))
     out["object_ids"] = sorted({_text(x) for x in list(object_ids) + list(kv.get("oids") or ())} - {""})[:CAPS["object_ids"]]
     if kv:
         objs = (kv.get("objects") or {}).values()

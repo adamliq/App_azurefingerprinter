@@ -111,6 +111,27 @@ def _principals_of(a) -> set:
     return mine
 
 
+def _is_identity(a) -> bool:
+    e = a.entity or ""
+    return not (e.startswith(("stcred:", "stanon:")) or a.kind in ("cred", "anon"))
+
+
+def _empty_row(name: str, sub: str, rg: str, ts) -> dict:
+    """An account row with no request in the run (an Activity Log change only, or silent all run)."""
+    return {"account": name, "subscription": sub, "resource_group": rg, "requests": 0, "services": {}, "auth": {},
+            "ops": {}, "outcomes": {}, "bytes_in": 0, "bytes_out": 0, "first": ts, "last": ts, "internal": 0,
+            "internal_agents": {}, "anonymous_ok": 0, "anonymous_failed": 0, "denied": 0,
+            "callers_by_auth": defaultdict(list), "anomalous_sessions": [], "changes": [], "silence": None,
+            "defender": [], "public": False, "shared_key": None, "flags": [], "baseline": None, "recovery": [],
+            "timeline": [], "timeline_dropped": 0}
+
+
+def _baseline(store, name: str, ac: dict) -> dict:
+    exp, share = store.account_rate(name, 24)
+    return {"callers": len(ac["callers"]), "requests_per_day": round(exp, 1), "active_share": round(share, 3),
+            "anonymous_ok": ac["anon_ok"], "shared_key_sessions": ac["shared_key"], "auth": ac["auth"]}
+
+
 def build(report: dict, ctx) -> dict | None:
     cfg = ctx.cfg
     if not getattr(cfg, "st", True):
@@ -167,10 +188,7 @@ def build(report: dict, ctx) -> dict | None:
         for name, r in accounts.items():
             ac = store.accounts.get(name)
             if ac:
-                exp, share = store.account_rate(name, 24)
-                r["baseline"] = {"callers": len(ac["callers"]), "requests_per_day": round(exp, 1),
-                                 "active_share": round(share, 3), "anonymous_ok": ac["anon_ok"],
-                                 "shared_key_sessions": ac["shared_key"], "auth": ac["auth"]}
+                r["baseline"] = _baseline(store, name, ac)
                 r["public"] = bool(ac.get("public"))
 
     # ---- per principal / credential
@@ -211,6 +229,8 @@ def build(report: dict, ctx) -> dict | None:
             "bytes_in": sum(a.st["bytes_in"] for a in ss), "objects_read": sum(a.st["objects_read"] for a in ss),
             "objects_deleted": sum(a.st["objects_deleted"] for a in ss),
             "read_burst": max(a.st["read_burst"] for a in ss),
+            # the largest Config.st_bulk_window of any of its sessions: what baseline read_max / bytes_max compare to
+            "bytes_burst": max(a.st.get("bytes_burst", 0) for a in ss),
             "sessions": [a.session_id for a in ss][:20], "anomalous_sessions": [x["session_id"] for x in flagged][:20],
             "worst_verdict": (worst.get("analysis") or {}).get("verdict") if worst else None,
             "max_risk": (worst.get("analysis") or {}).get("risk_score") if worst else None,
@@ -234,15 +254,7 @@ def build(report: dict, ctx) -> dict | None:
             chg_rows.append(row)
             r = accounts.get(c["account"])
             if r is None and c["account"] and len(accounts) < ACCOUNTS_MAX:
-                r = accounts[c["account"]] = {"account": c["account"], "subscription": c["sub"],
-                                              "resource_group": c["rg"], "requests": 0, "services": {}, "auth": {},
-                                              "ops": {}, "outcomes": {}, "bytes_in": 0, "bytes_out": 0, "first": c["ts"],
-                                              "last": c["ts"], "internal": 0, "internal_agents": {},
-                                              "anonymous_ok": 0, "anonymous_failed": 0, "denied": 0,
-                                              "callers_by_auth": defaultdict(list), "anomalous_sessions": [],
-                                              "changes": [], "silence": None, "defender": [], "public": False,
-                                              "shared_key": None, "flags": [], "baseline": None, "recovery": [],
-                                              "timeline": [], "timeline_dropped": 0}
+                r = accounts[c["account"]] = _empty_row(c["account"], c["sub"], c["rg"], c["ts"])
             if r is not None:
                 r["changes"].append({k: row[k] for k in ("ts", "what", "actor", "outcome")})
             if c["outcome"] != "ok":
@@ -392,6 +404,12 @@ def build(report: dict, ctx) -> dict | None:
                 txt += f"; Resource Health: {bad[-1].title or bad[-1].status}"
             sil = {"since": since, "expected": round(exp_all, 1), "hours": round((run_hi - since) / 3600, 1),
                    "absent": last is None, "explained_by_health": bool(bad)}
+            if name not in accounts and len(accounts) < ACCOUNTS_MAX:
+                # no request in the whole run (logging removed, or the account went dark): a row of its own so
+                # the page lists it, with its baseline
+                accounts[name] = _empty_row(name, ac.get("sub") or "", ac.get("rg") or "", since)
+                accounts[name]["baseline"] = _baseline(store, name, ac)
+                accounts[name]["public"] = bool(ac.get("public"))
             if name in accounts:
                 accounts[name]["silence"] = sil
             findings.append({"kind": "st_silence", "severity": sev, "account": name, "ts": since or run_hi,
@@ -415,6 +433,9 @@ def build(report: dict, ctx) -> dict | None:
         "requests": run.requests if run is not None else 0, "changes": len(chg_rows),
         "accounts": len(accounts), "callers": len(principals), "st_sessions": len(aggs),
         "anomalous_sessions": sum(1 for a in aggs if a.session_id in by_sid),
+        # sessions of Entra identities (not of a key, SAS, local user or anonymous caller): the page's Principals
+        "identity_sessions": sum(1 for a in aggs if _is_identity(a)),
+        "identity_anomalous": sum(1 for a in aggs if _is_identity(a) and a.session_id in by_sid),
         "anonymous": sum(r["anonymous_ok"] + r["anonymous_failed"] for r in accounts.values()),
         "internal": sum(r["internal"] for r in accounts.values()),
         "bytes_out": sum(r["bytes_out"] for r in accounts.values()),

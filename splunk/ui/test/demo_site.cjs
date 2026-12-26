@@ -1027,7 +1027,8 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     const stt = await page.$$eval("[data-testid=st-tiles] .fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, [t.querySelector(".value").textContent, t.querySelector(".note")?.textContent || ""]])));
     check("Storage: tiles (accounts, principals, credentials, reads, bytes out, writes, deletes, denied, anonymous, changes, silent)",
       ["Accounts", "Principals", "Credentials", "Reads", "Bytes out", "Writes", "Deletes", "Denied", "Anonymous", "Config changes", "Silent accounts"].every((k) => stt[k])
-      && stt.Accounts[0] === "4" && stt.Principals[0] === "7" && stt.Credentials[0] === "3" && /1 account key · 1 SAS/.test(stt.Credentials[1])
+      && stt.Accounts[0] === "4" && stt.Principals[0] === "7" && stt.Credentials[0] === "3" && /1 account key · 1 SAS · 1 local user/.test(stt.Credentials[1])
+      && stt.Principals[1].startsWith(`${stb.totals.identity_sessions} session`) && stb.totals.identity_sessions < stb.totals.st_sessions
       && /GB$/.test(stt["Bytes out"][0]) && stt["Config changes"][0] === String(stb.totals.changes) && stt.Anonymous[0] === String(stb.totals.anonymous), JSON.stringify(stt));
     check("Storage: every account and principal listed; run findings shown", (await page.locator("[data-testid=st-accounts] tbody tr").count()) === stb.accounts.length
       && (await page.locator("[data-testid=st-principals] tbody tr").count()) === stb.principals.length
@@ -1043,7 +1044,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.locator("[data-testid=st-view] [aria-label='Account flags'] button", { hasText: /^All$/ }).click();
     const sas = page.locator("[data-testid=st-principals] tbody tr", { hasText: "SAS 5a5a3c3c on stdatalake01" });
     check("Storage: a credential row has its accounts, volume vs normal and signals", (await sas.count()) === 1 && /stdatalake01/.test(await sas.textContent())
-      && /220 objects · 651\.0 MB \(usual burst ≤ 0 · 0 B\)/.test(await sas.textContent()) && /credential/.test(await sas.textContent())
+      && /220 objects · 651\.0 MB this run · largest burst 220 · 651\.0 MB \(usual burst ≤ 0 · 0 B\)/.test(await sas.textContent()) && /credential/.test(await sas.textContent())
       && (await sas.locator(".fp-warnnum[data-testid=st-volume]").count()) === 1, await sas.textContent());
     const jn = page.locator("[data-testid=st-principals] tbody tr", { hasText: "Jane Citizen" });
     check("Storage: an identity without Storage history in the baseline is new to Storage", /new to Storage/.test(await jn.textContent()), await jn.textContent());
@@ -1438,6 +1439,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       const sb = pre.run.blocks.storage;
       delete sb.window; delete sb.defender; delete sb.malware; delete sb.health; delete sb.policy; delete sb.coverage;
       for (const a of sb.accounts) { delete a.timeline; delete a.timeline_dropped; delete a.recovery; for (const d of a.defender || []) delete d.kind; }
+      // an account silent the whole run, from before streport gave such an account a row: the finding only
+      sb.findings = [...(sb.findings || []), { kind: "st_silence", severity: 2, account: "starchive01", ts: sb.accounts[0].first, catalogue: ["ST-027"],
+        text: "starchive01 silent for 6.0 h at the end of the run, with no request in the whole run: the baseline expected about 40 requests in that time" }];
       const preFile = path.join(OUT, "pre-page-report-st.json");
       fs.writeFileSync(preFile, JSON.stringify(pre));
       await page.setInputFiles("[data-testid=import-file]", preFile);
@@ -1452,6 +1456,18 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       check("an older Storage block: the drawer says there is no timeline, and lists the account's own Defender rows",
         (await page.locator("[data-testid=st-no-timeline]").count()) === 1 && (await page.locator("[data-testid=st-account-defender] li").count()) === 2);
       await page.keyboard.press("Escape");
+      // the Silent tile counts the account with no request, its filter lists it, and its drawer opens
+      const silentTile = await page.textContent("[data-testid=st-tile-silent]");
+      await page.locator("[data-testid=st-tile-silent]").click();
+      const silentRows = await page.$$eval("[data-testid=st-accounts] tbody tr", (rs) => rs.map((r) => r.textContent));
+      check("an account silent the whole run: the Silent tile, its filter and the table agree", /Silent accounts\s*1(?!\d)/.test(silentTile) && silentRows.length === 1
+        && /starchive01/.test(silentRows[0]) && /none this run/.test(silentRows[0]), `${silentTile} | ${silentRows.join(" | ")}`);
+      await page.locator("[data-testid=st-accounts] tbody tr", { hasText: "starchive01" }).first().click();
+      await page.locator("[data-testid=st-account-drawer][data-account=starchive01]").waitFor({ timeout: 10000 });
+      check("an account silent the whole run: its drawer says so", /no request in the whole run/.test(await page.textContent("[data-testid=st-account-silence]")));
+      await shot("storage-silent-drawer");
+      await page.keyboard.press("Escape");
+      await page.locator("[data-testid=st-tile-silent]").click();
       await tab("Data & baseline");
 
       const nh = JSON.parse(JSON.stringify(doc));

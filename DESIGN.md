@@ -2709,7 +2709,18 @@ exported (`coverageSummary`, `spanText`, `entityNames`).
   context: they never change a verdict, and the session section says so.
 * **Small engine additions, for the page only** (none changes a session, a signal or a verdict):
   - each account's `timeline` (`[[epoch hour, {class: n}]]`, the newest 336 distinct hours, added
-    order-independently by `storage.timeline_add`; what the cap drops is `timeline_dropped`);
+    order-independently by `storage.timeline_add`; what the cap drops is `timeline_dropped`). The
+    run holds at most `storage.TIMELINE_RUN_HOURS_MAX` (50,000) account-hours of timeline in all,
+    about 11 MB, whatever the number of accounts (`RUN_ACCOUNTS_MAX` is 5,000 while the block shows
+    200): an hour past that budget is counted in the account's `timeline_dropped` and the run's
+    `st_timeline_dropped`, never kept;
+  - a row for a silent account with no request in the whole run (requests 0, its `silence`, its
+    baseline), so the Silent tile, the Silent filter and the drawer agree; for a block from before,
+    the page makes the row from the `st_silence` finding (`blockAccounts`);
+  - the principal row's `bytes_burst` and the totals' `identity_sessions` and
+    `identity_anomalous` (the Principals tile counts the sessions of Entra identities only);
+  - the search index (`lookup.py`): a session's kept storage caller addresses join `lookup.ips`
+    (`st_ips` says how many) and the rest of its distinct addresses count in `ips_more`;
   - each account's `recovery` (the recovery controls a successful Activity Log change turned off:
     soft delete, container or share soft delete, versioning, change feed, point-in-time restore, and
     immutability, legal hold or lock removals; `streport.recovery_off`), with the *recovery controls
@@ -2723,13 +2734,19 @@ exported (`coverageSummary`, `spanText`, `entityNames`).
   says there is no timeline.
 * **The account drawer is built on the page** from the sessions, as the vault drawer is: callers by
   auth type come from the block; containers and the account's sessions are the union of the
-  sessions' entries (each lists its 20 busiest containers; the drawer says how many were left out).
-  A session's ops are per session, not per account, so the sessions table shows them only for a
-  session on one account. "Show in graph" filters the graph to the exact account (`stAccount`).
-* **Volume against the normal**, not breadth: a caller's objects and bytes read against its
-  baseline's largest burst (`read_max`, `bytes_max`). Without Storage history in the baseline the
-  page says so and never calls a caller new or marks the volume wide, as the engine holds novelty
-  back.
+  sessions' entries (each lists its 20 busiest containers; the drawer says *up to* how many were
+  left out, since a session on several accounts does not say on which its other containers were).
+  A session's ops and outcomes are per session, not per account, so the sessions table shows ops,
+  and the graph's link shows a failed count, only for a session on one account (on more, the
+  failed count is "–", never a share made up from the session's). "Show in graph" filters the graph to the exact account (`stAccount`).
+* **Volume against the normal**, not breadth, and like for like: the baseline's `read_max` and
+  `bytes_max` are the largest `Config.st_bulk_window` of any past session, so only the run's
+  largest burst (`read_burst`, `bytes_burst`) is compared with them and can mark the volume wide.
+  The run's totals are shown beside it ("480 objects · 960.0 MB this run · largest burst 20 · 40.0
+  MB (usual burst ≤ 20 · 40.0 MB)"): a backup reading its usual amount in 24 sessions is not wide.
+  A block from before `bytes_burst` compares objects only. Without Storage history in the baseline
+  the page says so and never calls a caller new or marks the volume wide, as the engine holds
+  novelty back.
 * **Everywhere else the compact entry is enough**: the Anomalies filter (*with Storage activity*,
   *with Storage signals*) and STORAGE type, the row indicator (`ST n sig · requests · bytes`), the
   session section after Key Vault's, the graph's account nodes (rounded squares in `--st-node`, a
@@ -2738,7 +2755,9 @@ exported (`coverageSummary`, `spanText`, `entityNames`).
   `storage` field when an engine writes one, else the sessions' 16 busiest addresses and the
   block's anonymous hunting sources), the IP scan line, and the search box (an account, resource
   group or container name, or an address or range, finds the accounts; IP search also reaches
-  storage-only sessions through their addresses). Every reader is defensive: a missing field is
+  storage-only sessions through every address the session kept, 256 and more, via the search
+  index, and says the search may be incomplete when the session had more than it kept, or, for an
+  index from before, more than its 16 busiest). Every reader is defensive: a missing field is
   an empty list, never an error.
 
 ### Tests

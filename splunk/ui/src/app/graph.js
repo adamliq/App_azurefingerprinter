@@ -183,7 +183,7 @@ export function buildGraph(run, { scope = "anomalies", entity = null, maxSession
       for (const [a, x] of sessionAccounts(r)) {
         const n = addNode(accountKey(a), { kind: "account", label: a, account: a, fanIn: 0, identities: new Set(), requests: 0 });
         n.fanIn++; n.identities.add(r.entity); n.requests += x.n;
-        edges.push({ source: sessionKey(r.session_id), target: accountKey(a), kind: "st", requests: x.n, failed: Math.max(0, x.n - x.ok), changes: x.changes,
+        edges.push({ source: sessionKey(r.session_id), target: accountKey(a), kind: "st", requests: x.n, failed: x.ok === null ? null : Math.max(0, x.n - x.ok), changes: x.changes,
                      weight: Math.log10(10 + x.n + x.changes) });
       }
     }

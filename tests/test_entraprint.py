@@ -2340,7 +2340,13 @@ def test_lookup_step_indexes_each_session(tmp_path):
     by = {a.session_id: a for a in aggs}
     for r in report["results"]:
         lk = r["lookup"]
-        assert len(lk["ips"]) + lk["ips_more"] == len({e.ip for e in by[r["session_id"]].edges if e.ip})
+        a = by[r["session_id"]]
+        if a.st:   # Azure Storage: its kept caller addresses join the index, the rest of ip_count in ips_more
+            seen = set(a.st["_ips_seen"])
+            assert lk["st_ips"] == len(seen) and seen <= set(lk["ips"]) | {e.ip for e in a.edges}
+            assert lk["ips_more"] == max(0, a.st["ip_count"] - len(seen))
+            continue
+        assert len(lk["ips"]) + lk["ips_more"] == len({e.ip for e in a.edges if e.ip})
     jane = next(r for r in report["results"] if r["entity"] == "jane.citizen@contoso.com.au")
     assert jane["lookup"]["object_ids"] and "192.0.2.77" in jane["lookup"]["ips"]
     sp = next(r for r in report["results"] if r["kind"] == "sp")

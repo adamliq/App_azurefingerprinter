@@ -171,14 +171,23 @@ test("the account drawer: sessions, containers, timeline, changes, context", () 
 test("principals and credentials: volume against the baseline, filters", () => {
   const p = (e) => block.principals.find((x) => x.entity === e);
   const jane = volume(p("jane@c"));
-  assert.match(jane.text, /^10 objects · 5\.0 MB · new to Storage$/);
+  assert.match(jane.text, /^10 objects · 5\.0 MB this run · largest burst 60 · new to Storage$/);
   assert.ok(jane.wide); // burst 60 with no history of its own
   const key = volume(p("stcred:stbackup01:accountkey:7c1e4a9b"));
-  assert.equal(key.text, "41 objects · 0 B (usual burst ≤ 50 · 1.0 MB)");
+  assert.equal(key.text, "41 objects · 0 B this run · largest burst 3 (usual burst ≤ 50 · 1.0 MB)");
   assert.ok(!key.wide);
   const nh = volume(p("jane@c"), false);
   assert.ok(/no Storage history$/.test(nh.text) && !nh.wide && nh.usualObjects === null);
-  assert.equal(volume(p("stanon:stcdnweb01")).text, "3 objects · 0 B"); // no baseline field at all: says nothing
+  assert.match(volume(p("stanon:stcdnweb01")).text, /^3 objects · 0 B this run( · largest burst \d+)?$/); // no baseline field at all: says nothing
+  // a backup app: 24 sessions each at its usual burst; the run's total is 24x the burst but no burst is over
+  const MB = 1048576;
+  const backup = volume({ objects_read: 480, bytes_out: 24 * 40 * MB, read_burst: 20, bytes_burst: 40 * MB, baseline: { read_max: 20, bytes_max: 40 * MB } });
+  assert.ok(!backup.wide, backup.text);
+  assert.equal(backup.text, "480 objects · 960.0 MB this run · largest burst 20 · 40.0 MB (usual burst ≤ 20 · 40.0 MB)");
+  // one burst of 2 GB against a usual 40 MB is wide, the object count usual
+  assert.ok(volume({ objects_read: 20, bytes_out: 2048 * MB, read_burst: 20, bytes_burst: 2048 * MB, baseline: { read_max: 20, bytes_max: 40 * MB } }).wide);
+  // a block from before bytes_burst: the bytes are not compared (the total is no burst)
+  assert.ok(!volume({ objects_read: 480, bytes_out: 24 * 40 * MB, read_burst: 20, baseline: { read_max: 20, bytes_max: 40 * MB } }).wide);
   const ids = (o) => filterPrincipals(block, o).map((x) => x.entity);
   assert.deepEqual(ids({ type: "credential" }), ["stcred:stbackup01:accountkey:7c1e4a9b", "stcred:stdatalake01:sas:5a5a3c3c"]);
   assert.deepEqual(ids({ type: "anonymous" }), ["stanon:stcdnweb01"]);
@@ -234,10 +243,26 @@ test("the search box finds accounts by name, container and address", () => {
   assert.deepEqual(found.accounts.rows.map((a) => a.account), ["stbackup01"]);
   // an IP search finds a storage-only session (no sign-in edge from it)
   assert.ok(lookup(run, "203.0.113.25").rows.some((x) => x.r.entity === "stcred:stbackup01:accountkey:7c1e4a9b"));
+  // a SAS used from 300 addresses: the entry shows the 16 busiest; an address past them is found through the
+  // engine's search index (lookup.ips, st_ips), and an index from before it says the search may be incomplete
+  const ips16 = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`198.51.100.${i + 1}`, { requests: 5, ok: 5 }]));
+  const spread = (lk) => ({ results: [{ session_id: "stcred:acct:sas:abcd1234@x", entity: "stcred:acct:sas:abcd1234", types: [], start: 0, edges: [],
+    storage: stEntry({ acct: 300 }, { ips: ips16, ip_count: 300 }), ...(lk ? { lookup: lk } : {}) }] });
+  const old = lookup(spread(null), "203.0.113.9");
+  assert.deepEqual([old.rows.length, old.incomplete], [0, 1]);
+  assert.equal(lookup(spread(null), "198.51.100.0/24").rows.length, 1);
+  const idx = lookup(spread({ ips: [...Object.keys(ips16), "203.0.113.9"], ips_more: 283, st_ips: 17 }), "203.0.113.9");
+  assert.deepEqual([idx.rows.length, idx.incomplete], [1, 0]);
+  const miss = lookup(spread({ ips: Object.keys(ips16), ips_more: 284, st_ips: 16 }), "203.0.113.200");
+  assert.deepEqual([miss.rows.length, miss.incomplete], [0, 1]);
 });
 
 test("graph: storage accounts are nodes behind Show: storage, linked to the sessions that used or changed them", () => {
-  assert.deepEqual(sessionAccounts(byId("stcred")).map(([a, x]) => [a, x.n, x.ok]), [["stbackup01", 40, 39], ["stdatalake01", 2, 2]]);
+  // two accounts: the session's outcomes do not say which account failed, so ok (and the edge's failed) is unknown
+  assert.deepEqual(sessionAccounts(byId("stcred")).map(([a, x]) => [a, x.n, x.ok]), [["stbackup01", 40, null], ["stdatalake01", 2, null]]);
+  const one = { storage: stEntry({ stx: 10 }, { outcomes: { ok: 7, denied: 3 } }) };
+  one.storage.requests = 10;
+  assert.deepEqual(sessionAccounts(one), [["stx", { n: 10, ok: 7, changes: 0 }]]);
   assert.deepEqual(sessionAccounts(byId("ops")), [["stappdata01", { n: 0, ok: 0, changes: 2 }]]);
   assert.deepEqual(sessionAccounts(byId("bob")), []);
   const off = buildGraph(run, { scope: "all" });
@@ -253,6 +278,7 @@ test("graph: storage accounts are nodes behind Show: storage, linked to the sess
   assert.ok(accts.every((n) => pos[n.key][0] > pos["n:192.0.2.77"][0]));
   assert.ok(nodeRows(g).some((r) => r.kind === "storage account" && r.label === "stdatalake01"));
   assert.equal(linkRows(g).find((r) => r.b === "stappdata01").kind, "changed storage account");
+  assert.equal(linkRows(g).find((r) => r.a.startsWith("stcred:stbackup01") && r.b === "stbackup01").failed, null);
   assert.equal(linkRows(g).find((r) => r.b === "stcdnweb01").kind, "used storage account");
   assert.equal(structFilter({ ...NO_FILTER, showAccounts: true, storage: "activity" }).showAccounts, true);
   assert.equal(structFilter({ ...NO_FILTER, showAccounts: true, storage: "activity" }).storage, "");
@@ -278,4 +304,28 @@ test("graph: the Storage filter, the account chip, counts, the preset and Dim mo
   // sessions without storage: the graph and the filters are unchanged
   const plain = { results: [byId("bob")] };
   assert.deepEqual(buildGraph(plain, { scope: "all", filter: { showAccounts: true } }).nodes.map((n) => n.kind).sort(), buildGraph(plain, { scope: "all" }).nodes.map((n) => n.kind).sort());
+});
+
+test("a silent account with no request in the run: the tile, the Silent filter and the drawer row agree", () => {
+  // a block from before streport made rows for them: the finding only
+  const old = { history: true, accounts: [{ account: "stlive", requests: 5 }], findings: [{ kind: "st_silence", account: "stgone", ts: 100, text: "stgone silent for 6.0 h" }] };
+  assert.equal(stTiles(old).silent, 1);
+  const rows = filterAccounts(old, { flag: "silent" });
+  assert.deepEqual(rows.map((a) => [a.account, a.requests, !!a.silence]), [["stgone", 0, true]]);
+  assert.ok(accountFlags(old, rows[0]).silent);
+  assert.equal(stTiles(old).accounts, 2);
+  // the engine's own row (0.8.0): no duplicate
+  const now = { history: true, accounts: [{ account: "stlive", requests: 5 }, { account: "stgone", requests: 0, silence: { hours: 6, expected: 40, absent: true } }],
+    findings: old.findings, totals: { accounts: 2 } };
+  assert.deepEqual([stTiles(now).silent, filterAccounts(now, { flag: "silent" }).length, filterAccounts(now).length], [1, 1, 2]);
+});
+
+test("the tiles' notes: identity sessions only, and credentials other than keys and SAS", () => {
+  const b = { accounts: [], totals: { st_sessions: 19, anomalous_sessions: 12, identity_sessions: 7, identity_anomalous: 3 },
+    principals: [{ entity: "jane@c", kind: "user", sessions: ["a"] }, { entity: "stcred:a:accountkey:1", kind: "cred" }, { entity: "stcred:a:sas:2", kind: "cred" },
+      { entity: "stcred:a:localuser:3", kind: "cred" }, { entity: "stanon:a", kind: "anon" }] };
+  const t = stTiles(b);
+  assert.deepEqual([t.principals, t.credentials, t.keys, t.sas, t.otherCreds, t.localUsers, t.idSessions, t.idAnomalous], [1, 3, 1, 1, 1, 1, 7, 3]);
+  delete b.totals.identity_sessions; delete b.totals.identity_anomalous;
+  assert.deepEqual([stTiles(b).idSessions, stTiles(b).idAnomalous], [1, 0]);
 });
