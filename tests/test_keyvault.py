@@ -771,3 +771,308 @@ def test_keyvault_coverage_hits_once_per_session_and_row():
     rep = {"results": [{"signals": [{"kind": k} for k in kinds]}]}
     cov = {r["id"]: r for r in coverage_rows(rep, [{"catalogue": [row, row]}])}
     assert cov[row]["hits"] == 2
+
+
+# ------------------------------------------------------------------ review fixes (0.7.0)
+
+def _iso(t: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z"
+
+
+_LIVE_T0 = 1797303600.0   # 2026-12-15 03:00 UTC, the synth tenant's live day
+
+
+def _kvrec(t, vault, op, claim=None, obj=None, status=200, ip="20.53.110.85", desc=""):
+    from entraprint import synth_kv as S
+    props = {"clientInfo": "Azure.Security.KeyVault.Secrets/4.5.0", "httpStatusCode": status}
+    if obj:
+        uri = f"https://{vault}.vault.azure.net/{obj[0]}/{obj[1]}"
+        props["requestUri"] = uri + "?api-version=7.4"
+        if status < 400:
+            props["id"] = uri + "/0123456789abcdef0123456789abcdef"
+    rg = S.VAULTS.get(vault, "rg-x")
+    sig = {200: "OK", 401: "Unauthorized", 403: "Forbidden", 404: "NotFound"}.get(status, str(status))
+    return {"time": _iso(t), "operationName": op, "category": "AuditEvent", "resultSignature": sig,
+            "resourceId": f"/SUBSCRIPTIONS/{S.SUB.upper()}/RESOURCEGROUPS/{rg.upper()}/PROVIDERS/MICROSOFT.KEYVAULT/VAULTS/{vault.upper()}",
+            "resultType": "Success" if status < 400 else sig, "resultDescription": desc, "callerIpAddress": ip,
+            "correlationId": f"c{t}{op}{obj}", "identity": {"claim": claim} if claim else {}, "properties": props}
+
+
+def _claim(x, appid_only=False):
+    from entraprint import synth_kv as S
+    return {"appid": x["app_id"]} if appid_only else {S.OID_CLAIM: x["id"], "appid": x["app_id"]}
+
+
+def _signin_of(base: Path, x, t: float) -> dict:
+    """A copy of one of workload x's baseline sign-ins, moved to time t."""
+    import copy
+    for r in iter_records([base]):
+        p = r.get("properties") or {}
+        if r.get("category") in ("ServicePrincipalSignInLogs", "ManagedIdentitySignInLogs") and \
+                (p.get("appId") == x["app_id"] or p.get("servicePrincipalId") == x["id"]):
+            r = copy.deepcopy(r)
+            r["time"] = _iso(t)
+            r["properties"]["createdDateTime"] = _iso(t)
+            r["properties"]["id"] = f"sid-{t}"
+            r["correlationId"] = f"cid-{t}"
+            return r
+    raise KeyError(x["name"])
+
+
+def _act(t, op, rid, body=None, claims=None, start=True, corr=None, rt="Success", status="OK"):
+    """An Activity Log operation: its Start record with the request body (start=True), or only its
+    result record with the body as responseBody (start=False)."""
+    corr = corr or f"corr-{t}-{op}"
+    ident = {"authorization": {"scope": rid, "action": op.lower()}, "claims": claims or {OID: "admin-oid", "appid": "portal"}}
+    out = []
+    if start:
+        p = {"requestbody": json.dumps(body)} if body is not None else {}
+        out.append({"time": _iso(t), "resourceId": rid.upper(), "operationName": op.upper(), "category": "Administrative",
+                    "resultType": "Start", "correlationId": corr, "identity": ident, "properties": p})
+    p = {"statusCode": status}
+    if body is not None and not start:
+        p["responseBody"] = json.dumps(body)
+    out.append({"time": _iso(t + 2), "resourceId": rid.upper(), "operationName": op.upper(), "category": "Administrative",
+                "resultType": rt, "resultSignature": f"Succeeded.{status}" if rt == "Success" else f"Failed.{status}",
+                "correlationId": corr, "identity": ident, "properties": p})
+    return out
+
+
+def _live(tenant, recs, cfg_over=None):
+    """Detect a hand-made live set against a copy of the synth tenant's baseline."""
+    import copy
+    state = copy.deepcopy(tenant[2][0])
+    for k, v in (cfg_over or {}).items():
+        setattr(state.cfg, k, v)
+    live = Records()
+    live.add(recs)
+    aggs = live.aggs(state.cfg, state=state)
+    rep = detect(aggs, state, detail=True)
+    return finish(rep, Context(state.cfg, state, aggs, live.signins, live.audits, kv=live.kv, kv_stats=live.kv_stats))
+
+
+def _sigs(rep, display=None):
+    return {(s["kind"], s["severity"]) for r in rep["results"] if r.get("keyvault") and (display is None or r["display"] == display)
+            for s in r["signals"] if s["kind"].startswith("kv_")}
+
+
+KV_ROLE = "/providers/Microsoft.Authorization/roleDefinitions/4633458b-17de-408a-b874-0445c86b69e6"   # Key Vault Secrets User
+OTHER_ROLE = "/providers/Microsoft.Authorization/roleDefinitions/acdd72a7-3385-48ef-bd42-f606fba81ae7"  # Reader
+RA = "Microsoft.Authorization/roleAssignments/write"
+
+
+def _ra_body(role, oid="new-sp-oid", ptype="ServicePrincipal"):
+    return {"properties": {"roleDefinitionId": "/subscriptions/1111" + role, "principalId": oid, "principalType": ptype}}
+
+
+def test_activity_parent_scope_roles_response_body_and_signatures():
+    """A parent-scope role assignment is kept with a known Key Vault role (from the requestbody or,
+    without one, the responseBody), dropped when its role stays unknown or is not a Key Vault role;
+    a management group is a scope; "Failed.Conflict" is 409; a deleted vault's id names the vault."""
+    sub = "/subscriptions/1111/providers/microsoft.authorization/roleassignments/ra-1"
+    mg = "/providers/microsoft.management/managementgroups/corp/providers/microsoft.authorization/roleassignments/ra-2"
+    recs = (_act(_LIVE_T0, RA, sub, _ra_body(KV_ROLE), start=False, corr="a")             # responseBody only
+            + _act(_LIVE_T0 + 10, RA, sub.replace("ra-1", "ra-3"), None, corr="b")       # no body anywhere
+            + _act(_LIVE_T0 + 20, RA, sub.replace("ra-1", "ra-4"), _ra_body(OTHER_ROLE), corr="c")
+            + _act(_LIVE_T0 + 30, RA, mg, _ra_body(KV_ROLE), corr="d")
+            + _act(_LIVE_T0 + 40, "Microsoft.KeyVault/vaults/write", RID.lower(), {}, corr="e", rt="Failure",
+                   status="Conflict"))
+    stats: dict = {}
+    evs = kv_from_records(recs, stats)
+    kept = {(e.op.lower(), e.sub, e.status) for e in evs}
+    assert ("microsoft.authorization/roleassignments/write", "1111", 200) in kept or \
+        any(e.sub == "1111" and e.op.lower() == RA.lower() for e in evs)
+    ras = [e for e in evs if e.op.lower() == RA.lower()]
+    assert len(ras) == 2 and {e.sub for e in ras} == {"1111", "mg:corp"}
+    assert all(e.target == "new-sp-oid" for e in ras)
+    assert stats.get("activity_rejected_unknown_role") == 1
+    vw = [e for e in evs if e.op.lower().endswith("vaults/write")]
+    assert vw and vw[0].status == 409 and vw[0].outcome != "ok"
+    dv = record_to_kv(_rec(op="VaultPurge", resourceId="/SUBSCRIPTIONS/1111/PROVIDERS/MICROSOFT.KEYVAULT/LOCATIONS/EASTUS/DELETEDVAULTS/KV-GONE",
+                           uri="https://kv-gone.vault.azure.net/"))
+    assert dv is not None and dv.vault == "kv-gone"
+
+
+def test_disabled_object_release_class_and_diag_state():
+    from entraprint.keyvault import diag_state
+    e = record_to_kv(_rec(status=403, resultDescription="Operation get is not allowed on a disabled secret."))
+    assert e.outcome == "disabled"
+    assert kv_op_class("KeyRelease") == "export" and kv_op_class("SecurityDomainDownload") == "backup"
+    assert kv_op_class("SecurityDomainUpload") == "restore"
+    # a metrics-only setting does not turn the audit logs off; one that lists AuditEvent disabled does
+    assert diag_state(("setting=m",), {}) != "off"
+    assert diag_state(("setting=m", "logs_off=AuditEvent"), {}) == "off"
+    assert diag_state(("setting=m", "logs=AuditEvent"), {}) == "on"
+
+
+def test_kv_tokens_and_ratio():
+    from entraprint.embed import HashingEmbedder
+    from entraprint.fingerprint import Fingerprint
+    from entraprint.keyvault import is_kv_token
+    assert is_kv_token("kv") and is_kv_token("kv:op:read") and is_kv_token("sig:kv_bulk_read")
+    assert not is_kv_token("kvx") and not is_kv_token("sig:novel_ip")
+    emb = HashingEmbedder()
+
+    def mk(toks):
+        return Fingerprint("s", "e", "e", "user", 0.0, 0.0, {}, [], "", {t: 1.0 for t in toks})
+    plain, mixed = mk(["app:outlook", "ip:net1"]), mk(["app:outlook", "ip:net1", "kv", "kv:op:read"])
+    assert emb.kv_ratio(plain) is None
+    assert emb.kv_ratio(mixed) > 1.0
+
+
+def test_old_baseline_learn_keeps_history_off(tenant, tmp_path):
+    """detect --learn on a baseline without Key Vault adds the run's Key Vault profiles, but history
+    (novelty, silence, Key Vault vector tokens) stays off across a save and load until a rebuild."""
+    from entraprint.keyvault import history
+    base, live, _ = tenant
+    state, aggs, _ = _run(_split(base, False), list(iter_records([live])), old_state=True, tmp=tmp_path)
+    for a in aggs:   # what detect --learn does (ProfileStore.update)
+        state.profiles.update(a)
+    assert state.profiles.kv.history and not history(state.profiles)
+    state.save(tmp_path)
+    again = State.load(tmp_path)
+    assert not again.profiles.kv_vectors and not history(again.profiles)
+    live2 = Records()
+    live2.add(list(iter_records([live])))
+    aggs2 = live2.aggs(again.cfg, state=again)
+    rep = detect(aggs2, again, detail=True)
+    for r in rep["results"]:
+        assert not any(t.startswith(("sig:kv_", "kv:")) for t in (r.get("tokens") or []))
+        if any(a.session_id == r["session_id"] and a.kv for a in aggs2):
+            assert not {s["kind"] for s in r["signals"]} & {"kv_new_vault", "kv_new_object", "kv_first_critical"}
+
+
+def test_signin_only_scores_ignore_kv_in_the_baseline(tenant):
+    """A run of sign-ins only against a baseline built with Key Vault scores the sessions as a
+    baseline without Key Vault would (kvr). The exception is a workload that polls Key Vault all day:
+    every one of its baseline sessions held Key Vault events, so its sign-in-only session matches
+    no baseline session's shape (session boundaries, not tokens); the run's block says the vault
+    fell silent."""
+    base, live, (state, _, _) = tenant
+    _, _, rep0 = _run(_split(base, False), _split(live, False))
+    rep = _live(tenant, _split(live, False))
+    kv_ids = set(state.profiles.kv.identities)
+    a0 = {a["session_id"] for a in rep0["anomalies"]}
+    ak = {a["session_id"]: a for a in rep["anomalies"]}
+    extra = [ak[x] for x in set(ak) - a0]
+    assert len(extra) <= 3 and all(a["entity"] in kv_ids for a in extra), [a["display"] for a in extra]
+    assert a0 <= set(ak)
+    s0 = {r["session_id"]: r.get("nn_score") for r in rep0["results"]}
+    near = [r for r in rep["results"] if r["entity"] not in kv_ids and s0.get(r["session_id"]) is not None]
+    assert len(near) > 50
+    for r in near:
+        assert abs(r["nn_score"] - s0[r["session_id"]]) < 0.02, r["session_id"]
+
+
+def test_object_id_with_and_without_upn_is_one_caller():
+    oid = "aaaa-1111"
+    up = {OID: oid, "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "admin@contoso.com", "appid": "cli"}
+    recs = [_rec(identity={"claim": up}, t="2026-12-01T10:00:00Z"),
+            _rec(identity={"claim": {OID: oid, "appid": "cli"}}, t="2026-12-01T10:01:00Z", correlationId="x2"),
+            _rec(identity={"claim": {OID: oid, "appid": "cli", "idtyp": "user"}}, t="2026-12-01T10:02:00Z", correlationId="x3")]
+    evs = [record_to_kv(r) for r in recs]
+    resolve_all(evs)
+    assert {e.entity for e in evs} == {"admin@contoso.com"}
+
+
+def test_kv_cap_keeps_the_vault_last_seen():
+    from entraprint.parser import LAST_KEY
+    recs = [_rec(t=f"2026-12-01T1{h}:00:00Z", correlationId=f"c{h}") for h in range(6)]
+    stats: dict = {}
+    evs = kv_from_records(recs, stats, max_requests=2)
+    assert len(evs) == 2 and stats["kv_dropped"] == 4
+    assert max(stats[LAST_KEY].values()) >= record_to_kv(recs[-1]).ts
+
+
+def test_grant_to_an_sp_without_sign_in_then_use(tenant):
+    """A role assignment to a service principal that never signed in, then its reads with an object
+    id and app id: kv_grant_then_use at severity 3, matched by object id."""
+    from entraprint import synth_kv as S
+    rid = f"/subscriptions/{S.SUB}/resourcegroups/{S.VAULTS['kv-finance']}/providers/microsoft.keyvault/vaults/kv-finance"
+    grant = _act(_LIVE_T0, RA, rid + "/providers/microsoft.authorization/roleassignments/ra-x",
+                 _ra_body(KV_ROLE, oid="bbbb-new-sp"))
+    claim = {S.OID_CLAIM: "bbbb-new-sp", "appid": "bbbb-new-app", "idtyp": "app"}
+    reads = [_kvrec(_LIVE_T0 + 300 + i, "kv-finance", "SecretGet", claim, ("secrets", f"fin-x{i}"), ip="198.51.100.9")
+             for i in range(3)]
+    rep = _live(tenant, grant + reads)
+    assert ("kv_grant_then_use", 3) in _sigs(rep)
+
+
+def test_vault_purge_denied_and_restore_and_key_release(tenant):
+    from entraprint import synth_kv as S
+    base = tenant[0]
+    fin = S.FIN
+    recs = [_signin_of(base, fin, _LIVE_T0 - 10)]
+    recs += [_kvrec(_LIVE_T0 + i * 5, "kv-finance", "SecretRestore", _claim(fin), ("secrets", f"restored-{i}")) for i in range(3)]
+    recs += [_kvrec(_LIVE_T0 + 60, "kv-finance", "KeyRelease", _claim(fin), ("keys", "fin-hsm-key"))]
+    rep = _live(tenant, recs)
+    kinds = {k for k, _ in _sigs(rep)}
+    assert "kv_backup" in kinds and "kv_key_release" in kinds
+    rel = next(s for r in rep["results"] for s in r["signals"] if s["kind"] == "kv_key_release")
+    assert rel["severity"] >= 2
+    # a denied vault purge is still kv_purge 3
+    infra = {S.OID_CLAIM: S.INFRA["id"], "appid": S.INFRA["app_id"], "idtyp": "app"}
+    rid = f"/subscriptions/{S.SUB}/providers/microsoft.keyvault/locations/australiaeast/deletedvaults/kv-old"
+    rep = _live(tenant, _act(_LIVE_T0, "Microsoft.KeyVault/locations/deletedVaults/purge/action", rid, None,
+                             claims=infra, start=False, rt="Failure", status="Forbidden"))
+    assert ("kv_purge", 3) in _sigs(rep)
+
+
+def test_name_probing_and_disabled_objects(tenant):
+    from entraprint import synth_kv as S
+    crm = S.CRM
+    names = ["admin", "root", "db", "sql", "prod", "api", "key", "token", "pass", "ftp", "smtp", "jwt"]
+    recs = [_signin_of(tenant[0], crm, _LIVE_T0 - 10)]
+    recs += [_kvrec(_LIVE_T0 + i * 2, "kv-crm", "SecretGet", _claim(crm), ("secrets", f"guess-{w}"), status=404,
+                    desc="Secret not found") for i, w in enumerate(names)]
+    assert any(k == "kv_access_probing" for k, _ in _sigs(_live(tenant, recs)))
+    # 403 on disabled secrets is not probing, and a later success is not denied-then-success
+    recs = [_signin_of(tenant[0], crm, _LIVE_T0 - 10)]
+    recs += [_kvrec(_LIVE_T0 + i * 2, "kv-crm", "SecretGet", _claim(crm), ("secrets", "crm-old"), status=403,
+                    desc="Operation get is not allowed on a disabled secret.") for i in range(8)]
+    recs += [_kvrec(_LIVE_T0 + 60, "kv-crm", "SecretGet", _claim(crm), ("secrets", "crm-old"))]
+    kinds = {k for k, _ in _sigs(_live(tenant, recs))}
+    assert "kv_access_probing" not in kinds and "kv_denied_then_success" not in kinds
+
+
+def test_bulk_read_by_a_principal_nobody_saw(tenant):
+    from entraprint import synth_kv as S
+    claim = {S.OID_CLAIM: "cccc-stranger", "appid": "cccc-app", "idtyp": "app"}
+    recs = [_kvrec(_LIVE_T0 + i * 4, "kv-finance", "SecretGet", claim, ("secrets", f"fin-s{i}"), ip="198.51.100.20")
+            for i in range(25)]
+    sigs = _sigs(_live(tenant, recs))
+    assert ("kv_bulk_read", 3) in sigs and ("kv_new_vault", 3) in sigs
+
+
+def test_metrics_only_diagnostic_setting_is_not_logging_disabled(tenant):
+    from entraprint import synth_kv as S
+    d = (f"/subscriptions/{S.SUB}/resourcegroups/{S.VAULTS['kv-crm']}/providers/microsoft.keyvault/vaults/kv-crm"
+         "/providers/microsoft.insights/diagnosticsettings/metrics-to-law")
+    body = {"properties": {"workspaceId": "/subscriptions/x/law", "metrics": [{"category": "AllMetrics", "enabled": True}],
+                           "logs": []}}
+    rep = _live(tenant, _act(_LIVE_T0, "Microsoft.Insights/diagnosticSettings/write", d, body))
+    assert not any(k == "kv_logging_disabled" and sev >= 3 for k, sev in _sigs(rep))
+    assert not any(f["kind"] == "kv_logging_disabled" for f in rep["blocks"]["keyvault"]["findings"])
+
+
+def test_bearer_challenges_without_an_address_are_not_probing(tenant):
+    from entraprint import synth_kv as S
+    fin = S.FIN
+    recs = [_signin_of(tenant[0], fin, _LIVE_T0 - 10)]
+    for i in range(30):
+        recs.append(_kvrec(_LIVE_T0 + i * 30, "kv-finance", "Authentication", None, ("secrets", "fin-db"), status=401, ip=""))
+        recs.append(_kvrec(_LIVE_T0 + i * 30 + 1, "kv-finance", "SecretGet", _claim(fin), ("secrets", "fin-db"), ip=""))
+    rep = _live(tenant, recs)
+    assert not any(f["kind"] == "kv_unauth_probing" for f in rep["blocks"]["keyvault"]["findings"])
+
+
+def test_techniques_for_the_new_mappings():
+    from entraprint.analyst import signal_techniques
+    def ids(s):
+        return {t.split()[0] for t in signal_techniques(s)}
+    assert "T1552.004" in ids({"kind": "kv_key_release", "text": ""})
+    assert "T1553.002" in ids({"kind": "kv_crypto_unusual", "text": "unusual sign volume"})
+    assert "T1555.006" in ids({"kind": "kv_crypto_unusual", "text": "decrypt volume"})
+    assert "T1580" in ids({"kind": "kv_firewall_denied", "text": ""})
+    assert "T1490" in ids({"kind": "kv_purge", "text": ""})

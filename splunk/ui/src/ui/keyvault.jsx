@@ -27,7 +27,8 @@ const sevText = (s) => (s >= 3 ? "high" : s === 2 ? "medium" : "low");
 export function KvSignal({ s }) {
   return (
     <li class={`sev-${s.severity}`} data-kv-signal={s.kind}>
-      <span class="fp-badge">{sevText(s.severity)}</span> <b>{sigLabel(s.kind)}</b>: {s.text}
+      <span class="fp-badge">{sevText(s.severity)}</span> {String(s.text || "").toLowerCase().startsWith(String(sigLabel(s.kind)).toLowerCase())
+        ? s.text : <><b>{sigLabel(s.kind)}</b>: {s.text}</>}
       {s.catalogue?.length ? <span class="fp-muted fp-small"> ({s.catalogue.join(", ")})</span> : null}
     </li>
   );
@@ -38,10 +39,11 @@ export function KvSignal({ s }) {
  * session did per class and outcome, its vaults, its objects (critical first), its sequences (list then
  * read, denied then success), the grants it used, its Activity Log changes and its Key Vault signals.
  */
-export function KvSection({ doc, onVault }) {
+export function KvSection({ doc, onVault, history = null }) {
   const v = sessionKvView(doc);
   if (!v) return null;
-  const noHist = noHistoryIn(v.notes);
+  // the run's block decides (history: false); a session's own notes only when there is no block
+  const noHist = history === false || noHistoryIn(v.notes);
   return (
     <section class="fp-kv-section" data-testid="session-keyvault">
       <h3><VaultMark /> Key Vault</h3>

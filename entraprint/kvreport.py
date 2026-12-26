@@ -28,14 +28,15 @@ from collections import Counter, defaultdict
 
 from .config import KV_OP_CLASS_ORDER
 from .enrich import step
-from .keyvault import ACTIVITY_KINDS, NO_HISTORY_NOTE, client_family
-from .parser import kv_stats_view
+from .keyvault import ACTIVITY_KINDS, NO_HISTORY_NOTE, client_family, diag_state, history
+from .parser import LAST_KEY, kv_stats_view
 
 KVREPORT_VERSION = 1
 VAULTS_MAX = 200
 PRINCIPALS_MAX = 300
 CHANGES_MAX = 200
 PROBES_MAX = 50
+CHALLENGE_S = 10.0             # a 401 then an authenticated request to the same vault/object within this: a challenge
 LIST_CAP = 8
 SESSION_OBJECTS_MAX = 50       # objects listed in a session's "keyvault" entry
 TIMELINE_HOURS_MAX = 336       # hours of a vault's timeline (the page's vault drawer): two weeks
@@ -51,6 +52,8 @@ NOT_COVERED = [
     "Config.kv_approved are its stand-ins)",
     "Effective permissions after an access-model change: needs configuration snapshots",
     "Microsoft Defender for Key Vault alerts are not read",
+    "Managed HSM local RBAC (role assignments inside the HSM) is read as vault configuration, not judged as a "
+    "grant; its operation names are unverified",
 ]
 
 
@@ -67,6 +70,8 @@ def compact(kv: dict) -> dict:
             "objects": [{k: o[k] for k in ("vault", "kind", "name", "ops", "ok", "bad", "crit")}
                         for o in objs[:SESSION_OBJECTS_MAX]],
             "objects_more": max(0, len(objs) - SESSION_OBJECTS_MAX),
+            # the same per vault: a vault's drawer counts only what was left out in that vault
+            "objects_more_by_vault": dict(Counter(o["vault"] for o in objs[SESSION_OBJECTS_MAX:])),
             "secrets_read": kv["secrets_read"], "read_burst": kv["read_burst"],
             "list_then_read": kv["list_then_read"], "vault_burst": kv["vault_burst"],
             "denied_then_ok": kv["denied_then_ok"], "crypto": kv["crypto"], "deletes": kv["deletes"],
@@ -81,7 +86,7 @@ def build(report: dict, ctx) -> dict | None:
         return None
     state = ctx.state
     store = state.profiles.kv if state is not None else None
-    hist = bool(store is not None and store.history)
+    hist = bool(store is not None and history(state.profiles))
     events = list(ctx.kv or [])
     aggs = [a for a in ctx.aggs if getattr(a, "kv", None)]
     if not events and not aggs and not hist:
@@ -91,6 +96,11 @@ def build(report: dict, ctx) -> dict | None:
     if not events and not aggs:
         notes.append("no Key Vault records in this run: check that AuditEvent diagnostic settings and the Azure "
                      "Activity Log stream to the Event Hub this data comes from")
+    dropped = int((ctx.kv_stats or {}).get("kv_dropped", 0) or 0)
+    if dropped:
+        notes.append(f"{dropped:,} Key Vault requests over the cap (Config.kv_max_events) were counted, not kept: "
+                     f"the sessions and vaults they belong to are incomplete (a vault's last request is still "
+                     f"known, so it is not reported silent)")
     caps = Counter()
 
     # ---- per vault
@@ -116,7 +126,25 @@ def build(report: dict, ctx) -> dict | None:
         run_lo = t if run_lo is None else min(run_lo, t)
         run_hi = t if run_hi is None else max(run_hi, t)
     auth_ips = set(store.ips) if store is not None else set()
+    # the SDKs' bearer challenge: a 401 followed within seconds by an authenticated request to the same
+    # vault (and object): not probing, whatever address (or none) the 401 was logged with
+    authed: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for e in events:
+        if e.source == "kv" and e.entity and e.cls != "system":
+            for k in ((e.vault, e.obj), (e.vault, "")):
+                if len(authed[k]) < 5000:
+                    authed[k].append(e.ts)
+    for v in authed.values():
+        v.sort()
+
+    def _challenge(e) -> bool:
+        import bisect
+        ts = authed.get((e.vault, e.obj) if e.obj else (e.vault, ""), ())
+        i = bisect.bisect_left(ts, e.ts)
+        return i < len(ts) and ts[i] - e.ts <= CHALLENGE_S
+
     unauth: dict[str, dict] = {}
+    challenges = 0
     principals: dict[str, dict] = {}
     changes = []
     for e in events:
@@ -172,6 +200,9 @@ def build(report: dict, ctx) -> dict | None:
         elif e.outcome == "unauth":
             if r is not None:
                 r["unauthenticated"] += 1
+            if _challenge(e):
+                challenges += 1
+                continue
             u = unauth.setdefault(e.ip or "?", {"ip": e.ip or "?", "events": 0, "vaults": Counter(), "objects": set(),
                                                 "first": e.ts, "last": e.ts})
             u["events"] += 1
@@ -223,9 +254,8 @@ def build(report: dict, ctx) -> dict | None:
         chg_rows.append(row)
         if e.vault and e.vault in vaults:
             vaults[e.vault]["changes"].append({k: row[k] for k in ("ts", "what", "actor", "outcome")})
-        logs = next((d for d in e.detail if d.startswith("logs=")), "")
-        if e.cls == "diag_delete" or (e.cls == "diag_write" and logs and
-                                      not any(x in logs.lower() for x in ("auditevent", "audit", "alllogs"))):
+        if e.cls == "diag_delete" or (e.cls == "diag_write" and e.outcome == "ok" and diag_state(
+                e.detail, store.config.get(e.vault) if hist else None) == "off"):
             findings.append({"kind": "kv_logging_disabled", "severity": 3, "vault": e.vault, "ts": e.ts,
                              "session_id": sid, "text": f"Key Vault audit logging {'deleted' if e.cls == 'diag_delete' else 'turned off'} "
                                                        f"on {e.vault or '?'} by {e.display or e.entity or '?'} "
@@ -233,7 +263,8 @@ def build(report: dict, ctx) -> dict | None:
 
     # ---- silence: a busy vault with no request at the end of the run
     if hist and run_hi is not None:
-        last_seen: dict[str, float] = {}
+        # each vault's newest request, the ones over the cap included (parser.note_last)
+        last_seen: dict[str, float] = dict((ctx.kv_stats or {}).get(LAST_KEY) or {})
         for e in events:
             if e.source == "kv" and e.vault and e.cls != "system":
                 last_seen[e.vault] = max(last_seen.get(e.vault, 0.0), e.ts)
@@ -269,9 +300,10 @@ def build(report: dict, ctx) -> dict | None:
     # ---- unauthenticated probing per IP
     probes = []
     for ip, u in sorted(unauth.items(), key=lambda kv: -kv[1]["events"]):
-        challenge = ip in auth_ips
-        if challenge:
+        if ip in auth_ips:
             continue   # the SDKs' bearer challenge from a caller that also authenticates
+        if ip == "?":
+            continue   # no address logged: nothing to attribute the requests to (counted in the totals)
         row = {"ip": ip, "events": u["events"], "vaults": dict(u["vaults"].most_common(LIST_CAP)),
                "objects": len(u["objects"]), "first": u["first"], "last": u["last"]}
         if len(probes) < PROBES_MAX:
@@ -339,7 +371,8 @@ def build(report: dict, ctx) -> dict | None:
         "window": {"first": run_lo, "last": run_hi},
         "totals": {"events": data_plane, "activity": sum(1 for e in events if e.source == "activity"),
                    "system": sum(1 for e in events if e.cls == "system"),
-                   "unauthenticated": sum(u["events"] for u in unauth.values()),
+                   "unauthenticated": sum(u["events"] for u in unauth.values()) + challenges,
+                   "bearer_challenges": challenges,
                    "vaults": len(vaults), "principals": len(principals), "kv_sessions": len(aggs),
                    "anomalous_sessions": sum(1 for a in aggs if a.session_id in by_sid),
                    "findings": len(findings)},

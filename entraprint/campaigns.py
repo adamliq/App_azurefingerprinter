@@ -237,6 +237,7 @@ _KV_CRED = "T1555.006 Credentials from Password Stores: Cloud Secrets Management
 KV_SIGNAL_STAGE = {
     "kv_first_critical": "credential_access", "kv_coverage_growth": "credential_access",
     "kv_cert_key_read": "credential_access", "kv_cross_vault": "credential_access",
+    "kv_key_release": "credential_access",
     "kv_access_probing": "recon", "kv_denied_then_success": "recon", "kv_firewall_denied": "recon",
     "kv_grant_then_use": "privilege_escalation", "kv_rbac_model_change": "privilege_escalation",
     "kv_network_weakened": "defense_evasion", "kv_private_endpoint_change": "defense_evasion",
@@ -246,7 +247,7 @@ KV_SIGNAL_STAGE = {
 }
 # the read signals that make a member's secret reads evidence (or a compromise from a campaign IP)
 _KV_READ_SIGNALS = ("kv_bulk_read", "kv_enum_then_read", "kv_new_vault", "kv_new_object", "kv_first_critical",
-                    "kv_coverage_growth", "kv_cross_vault", "kv_cert_key_read", "kv_denied_then_success",
+                    "kv_coverage_growth", "kv_cross_vault", "kv_cert_key_read", "kv_key_release", "kv_denied_then_success",
                     "kv_grant_then_use")
 # Key Vault change signals (Activity Log): one evidence item per signal, so a session that turns
 # logging off on two vaults shows both

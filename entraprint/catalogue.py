@@ -767,14 +767,18 @@ KV_COVERAGE: dict[str, tuple[str, str]] = {
                       "(severity 3 when spread over 3 or more days)"),
     "KV-007": ("yes", "`kv_cross_vault`: `kv_cross_vaults` vaults within `kv_cross_window`, outside `kv_approved`"),
     "KV-008": ("yes", "`kv_denied_then_success` (`kv_denied_min` refusals then success on the same object within "
-                      "`kv_denied_window`), `kv_access_probing`; unauthenticated probing per IP in the run's "
-                      "Key Vault block"),
+                      "`kv_denied_window`; severity 2 right after a grant to the caller: role propagation), "
+                      "`kv_access_probing` (refusals on many objects, or `kv_probe_names` distinct names refused or "
+                      "not found within `kv_probe_window`); refusals of a disabled object are availability, not "
+                      "probing; unauthenticated probing per IP in the run's Key Vault block"),
     "KV-009": ("yes", "`kv_firewall_denied` (firewall refusals; severity 2 when access then succeeds from another "
                       "address)"),
-    "KV-010": ("yes", "`kv_access_grant` for role assignments on a vault (or a parent scope with a Key Vault "
-                      "role), severity 3 for a self-grant or a principal with little history; `kv_grant_then_use`"),
+    "KV-010": ("yes", "`kv_access_grant` for role assignments on a vault (or a resource group, subscription or "
+                      "management group with a Key Vault role), severity 3 for a self-grant or a principal with little "
+                      "history; `kv_grant_then_use`, correlated on the grantee's object id"),
     "KV-011": ("yes", "`kv_access_grant` for access-policy writes (permissions listed), `kv_grant_then_use` within "
-                      "`kv_grant_window`"),
+                      "`kv_grant_window` (also for a principal in a full vault definition whose previous policies are "
+                      "unknown: severity 2, 3 for a principal new to the baseline)"),
     "KV-012": ("partial", "`kv_rbac_model_change` from the Activity Log request body; the effective permissions "
                           "after the change need configuration snapshots"),
     "KV-013": ("partial", "`kv_network_weakened`: public network access enabled, firewall default Allow, broad IP "
@@ -782,8 +786,9 @@ KV_COVERAGE: dict[str, tuple[str, str]] = {
                           "compared: no configuration snapshots)"),
     "KV-014": ("partial", "`kv_private_endpoint_change` (any private endpoint connection change; whether the "
                           "network is recognised needs a network inventory)"),
-    "KV-015": ("yes", "`kv_logging_disabled` (diagnostic setting deleted, AuditEvent turned off, or changed), and "
-                      "vault silence in the run's Key Vault block while the vault's callers keep signing in"),
+    "KV-015": ("yes", "`kv_logging_disabled` (diagnostic setting deleted; AuditEvent present and disabled, or no "
+                      "longer exported by a setting that exported it; changed), and vault silence in the run's Key "
+                      "Vault block (severity 3 while the vault's callers keep signing in)"),
     "KV-016": ("partial", "`kv_tamper`: secrets written by an identity that never wrote to the vault (the "
                           "application reading the new version needs application logs)"),
     "KV-017": ("partial", "`kv_delete_burst` and `kv_tamper` see the change; the failures that follow need "
@@ -795,13 +800,15 @@ KV_COVERAGE: dict[str, tuple[str, str]] = {
     "KV-020": ("yes", "`kv_tamper` (KeyCreate, KeyImport, KeyUpdate, KeyRotate by an identity that never wrote to "
                       "the vault; imports severity 3)"),
     "KV-021": ("yes", "`kv_backup` (a backup by an identity that never made one: protected blobs, so movement, not "
-                      "plaintext extraction); restores counted per session"),
+                      "plaintext extraction; a restore into a vault the identity never restored into)"),
     "KV-022": ("partial", "`kv_cert_key_read`: the backing secret of a certificate read by a new caller; "
+                          "`kv_key_release` (Secure Key Release / key export by an identity that never released); "
                           "exportability needs a certificate inventory"),
     "KV-023": ("yes", "`kv_tamper` (certificate import, create, update, issuer and policy changes by a new writer)"),
     "KV-024": ("yes", "`kv_delete_burst` (`kv_delete_min` objects within `kv_delete_window`, a first delete, a "
                       "vault deletion)"),
-    "KV-025": ("yes", "`kv_purge` (any purge attempt, successful or denied; delete then purge)"),
+    "KV-025": ("yes", "`kv_purge` (any purge attempt, successful or denied, of objects or of a deleted vault "
+                      "through the Activity Log; delete then purge)"),
     "KV-026": ("partial", "`kv_recover_ctrl` (soft delete, purge protection, retention in the Activity Log request "
                           "body); vaults created without protection need an Azure Policy or configuration inventory"),
     "KV-027": ("yes", "the existing `changed_then_used` / `novel_credential` signals (AuditLogs and sign-ins) in the "
@@ -812,7 +819,8 @@ KV_COVERAGE: dict[str, tuple[str, str]] = {
     "KV-030": ("partial", "`kv_flood` (throttling, 429, and volume beyond the identity's largest session); latency "
                           "and failure metrics need Azure Monitor metrics"),
     "KV-031": ("yes", "`kv_new_client` (Key Vault client new for the identity; scripted clients severity 2), "
-                      "`kv_enum_then_read`, unauthenticated name probing in the run's block"),
+                      "`kv_enum_then_read`, authenticated object-name probing (`kv_access_probing`), unauthenticated "
+                      "name probing in the run's block"),
 }
 
 KV_SIGNAL_IDS: dict[str, tuple[str, ...]] = {
@@ -825,7 +833,8 @@ KV_SIGNAL_IDS: dict[str, tuple[str, ...]] = {
     "kv_cross_vault": ("KV-007",),
     "kv_cert_key_read": ("KV-022",),
     "kv_denied_then_success": ("KV-008",),
-    "kv_access_probing": ("KV-008",),
+    "kv_access_probing": ("KV-008", "KV-031"),
+    "kv_key_release": ("KV-022",),
     "kv_firewall_denied": ("KV-009",),
     "kv_from_new_ip": ("KV-001",),
     "kv_new_client": ("KV-031",),

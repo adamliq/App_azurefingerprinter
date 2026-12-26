@@ -10,7 +10,7 @@ import { fmtNum, fmtTime } from "../format.js";
 import { sigLabel } from "../signals.js";
 import { VaultMark } from "../keyvault.jsx";
 import { KV_CHART_CLASSES, KV_COLLECT, NO_HISTORY, breadth, classLabel, coverageSummary, filterPrincipals, filterVaults, kvBlock, kvTiles, opsList, opsText,
-  outcomeLabel, outcomesList, vaultChanges, vaultFlags, vaultObjects, vaultSessions, vaultTimeline } from "../../app/keyvault.js";
+  outcomeLabel, outcomesList, vaultChanges, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, entityNames, spanText } from "../../app/keyvault.js";
 
 function Tile({ label, value, note, onClick, active, testid }) {
   const body = <><div class="label">{label}</div><div class="value">{value}</div>{note && <div class="note">{note}</div>}</>;
@@ -52,6 +52,7 @@ export function KeyVaultView() {
   }, [focus.kvVault, block]);
   const vrows = useMemo(() => filterVaults(block, { q: vq, flag: vflag }), [block, vq, vflag]);
   const prows = useMemo(() => filterPrincipals(block, { q: pq, flagged: pflag }), [block, pq, pflag]);
+  const names = useMemo(() => entityNames(run, block), [run, block]);
 
   if (!run) return <Empty title="No detection run yet">Analyse recent sign-ins on <button class="fp-link" type="button" onClick={() => setTab("data")}>Data &amp; baseline</button>.</Empty>;
   const t = kvTiles(block);
@@ -105,7 +106,7 @@ export function KeyVaultView() {
         <Tile label="Denied" value={fmtNum(t.denied)} note={t.throttled ? `${fmtNum(t.throttled)} throttled (429)` : "403 forbidden"} />
         <Tile label="Firewall-denied" value={fmtNum(t.firewall)} note="client address not authorised" />
         <Tile label="Unauthenticated" value={fmtNum(t.unauth)} note={t.probing ? `${fmtNum(t.probing)} probing address${t.probing === 1 ? "" : "es"}` : "401, no identity"} />
-        <Tile label="Destructive" value={fmtNum(t.destructive)} note={t.purges ? `${fmtNum(t.purges)} purge attempts` : "deletes and purges"} />
+        <Tile label="Destructive" value={fmtNum(t.destructive)} note={t.purges ? `${fmtNum(t.purges)} purge attempt${t.purges === 1 ? "" : "s"}` : "deletes and purges"} />
         <Tile label="Config changes" value={fmtNum(t.changes)} note={t.logging ? `${fmtNum(t.logging)} logging disabled` : "Azure Activity Log"} />
         <Tile label="Silent vaults" value={fmtNum(t.silent)} note={block.history ? "quiet against the baseline" : "needs baseline history"} onClick={() => setVflag((f) => (f === "silent" ? "" : "silent"))} active={vflag === "silent"} testid="kv-tile-silent" />
       </div>
@@ -137,12 +138,12 @@ export function KeyVaultView() {
           onRowClick={(p) => openSession((p.anomalous_sessions?.length ? p.anomalous_sessions : p.sessions)[0])} /></div>
       </Card>
       <Card title={`Activity Log changes (${fmtNum((block.changes || []).length)})`} sub="Access policies, role assignments, vault configuration, private endpoints and diagnostic settings, with the session that made them. AuditLogs do not record vault configuration: these come from the Azure Activity Log.">
-          <ChangesTable rows={block.changes || []} onOpen={openSession} onVault={setOpen} testid="kv-changes" />
+          <ChangesTable rows={block.changes || []} onOpen={openSession} onVault={setOpen} names={names} testid="kv-changes" />
         </Card>
         <Card title={`Unauthenticated probing (${fmtNum((block.probing || []).length)})`} sub="Requests with no identity (401) from addresses that never made an authenticated Key Vault call. The Key Vault SDKs send one unauthenticated request before each authenticated one, so a workload's own address is left out.">
           {(block.probing || []).length ? <table class="fp-table fp-small" data-testid="kv-probing">
             <thead><tr><th>IP</th><th class="num">Requests</th><th>Vaults</th><th class="num">Names tried</th><th>When (UTC)</th></tr></thead>
-            <tbody>{block.probing.map((p) => <tr key={p.ip}><td class="fp-mono">{p.ip}</td><td class="num">{fmtNum(p.events)}</td><td>{Object.entries(p.vaults || {}).map(([v, n]) => `${v} (${n})`).join(", ")}</td><td class="num">{fmtNum(p.objects)}</td><td>{fmtTime(p.first).slice(5, 16)} → {fmtTime(p.last).slice(11, 16)}</td></tr>)}</tbody>
+            <tbody>{block.probing.map((p) => <tr key={p.ip}><td class="fp-mono">{p.ip}</td><td class="num">{fmtNum(p.events)}</td><td>{Object.entries(p.vaults || {}).map(([v, n]) => `${v} (${n})`).join(", ")}</td><td class="num">{fmtNum(p.objects)}</td><td>{spanText(fmtTime, p.first, p.last)}</td></tr>)}</tbody>
           </table> : <p class="fp-small fp-muted">None in this run.</p>}
         </Card>
       <Card title="Catalogue coverage" sub={`The ${cs.rows.length || 31} Key Vault behaviours of the attack catalogue (KV-001 … KV-031): ${fmtNum(cs.yes)} covered, ${fmtNum(cs.partial)} partly, ${fmtNum(cs.no)} not covered; ${fmtNum(cs.hit)} seen in this run.`}>
@@ -174,7 +175,7 @@ function KvFindingBody({ f, onVault }) {
   </>;
 }
 
-function ChangesTable({ rows, onOpen, onVault, testid }) {
+function ChangesTable({ rows, onOpen, onVault, testid, names = new Map() }) {
   if (!rows.length) return <p class="fp-small fp-muted">None in this run.</p>;
   return (
     <div data-testid={testid}><DataTable rows={rows} rowKey={(c) => `${c.ts}|${c.op}|${c.vault}|${c.actor}`} maxHeight={360} isClickable={(c) => !!c.session_id} onRowClick={(c) => onOpen(c.session_id)} columns={[
@@ -182,7 +183,10 @@ function ChangesTable({ rows, onOpen, onVault, testid }) {
       { key: "what", label: "Change", render: (c) => <span>{c.what}{c.outcome !== "ok" ? <span class="fp-muted"> ({outcomeLabel(c.outcome)})</span> : ""}{c.detail?.length ? <div class="fp-small fp-muted" title={c.detail.join("\n")}>{c.detail.slice(0, 2).join(" · ")}</div> : null}</span> },
       { key: "vault", label: "Vault or scope", render: (c) => (c.vault ? (onVault ? <button class="fp-link" type="button" onClick={(e) => { e.stopPropagation(); onVault(c.vault); }}>{c.vault}</button> : c.vault) : <span class="fp-small">{c.scope || "–"}</span>) },
       { key: "actor", label: "By", sort: (c) => c.actor_display || c.actor, render: (c) => <span title={c.actor}>{c.actor_display || c.actor}{c.anomalous ? <b class="fp-warnnum"> · anomalous</b> : ""}</span> },
-      { key: "targets", label: "Granted to", sort: (c) => (c.targets || []).join(","), render: (c) => <span class="fp-small" style={{ wordBreak: "break-all" }}>{(c.targets || []).join(", ") || c.target || ""}</span> },
+      { key: "targets", label: "Granted to", sort: (c) => (c.targets || []).map((t) => names.get(t) || t).join(","), render: (c) => {
+        const ts = (c.targets || []).length ? c.targets : c.target ? [c.target] : [];
+        return <span class="fp-small" style={{ wordBreak: "break-all" }}>{ts.map((t, i) => <span key={t} title={t}>{i ? ", " : ""}{names.get(t) || t}</span>)}</span>;
+      } },
     ]} /></div>
   );
 }
@@ -231,15 +235,10 @@ function VaultDrawer({ row, block, onClose }) {
   const tl = useMemo(() => vaultTimeline(row, 336, block.window?.last ?? null), [row, block]);
   const chg = vaultChanges(block, row.vault);
   // callers by display name (the principals' rows), the entity in the title
-  const names = useMemo(() => {
-    const m = new Map();
-    for (const r of run?.results || []) if (r.entity && r.display) m.set(r.entity, r.display);
-    for (const p of block.principals || []) if (p.display) m.set(p.entity, p.display);
-    return m;
-  }, [block, run]);
+  const names = useMemo(() => entityNames(run, block), [block, run]);
   const who = (e) => <span title={e}>{names.get(e) || e}</span>;
   const fs = (block.findings || []).filter((f) => f.vault === row.vault);
-  const showGraph = () => { setFocus((f) => ({ ...f, graphFilter: { text: row.vault, keyvault: "activity", showVaults: true }, graphScope: "all" })); setTab("graph"); };
+  const showGraph = () => { setFocus((f) => ({ ...f, graphFilter: { vault: row.vault, keyvault: "activity", showVaults: true }, graphScope: "all" })); setTab("graph"); };
   return (
     <div class="fp-drawer-wrap">
       <div class="fp-drawer-backdrop" onClick={onClose} />
@@ -280,7 +279,7 @@ function VaultDrawer({ row, block, onClose }) {
         </table> : <p class="fp-small fp-muted">No object-level request in the run's sessions.</p>}
         {(objs.rows.length > 40 || objs.more > 0) && <p class="fp-small fp-muted">{objs.rows.length > 40 ? `${fmtNum(objs.rows.length - 40)} more listed objects; ` : ""}{objs.more ? `the sessions left out ${fmtNum(objs.more)} objects (each lists at most 50)` : ""}</p>}
         <h3>Activity Log changes ({fmtNum(chg.length)})</h3>
-        <ChangesTable rows={chg} onOpen={openSession} testid="kv-vault-changes" />
+        <ChangesTable rows={chg} onOpen={openSession} names={names} testid="kv-vault-changes" />
         <h3>Sessions ({fmtNum(sess.length)})</h3>
         {sess.length ? <table class="fp-table fp-small" data-testid="kv-vault-sessions">
           <thead><tr><th>Identity</th><th>Start (UTC)</th><th class="num">Requests</th><th>By class</th><th>Verdict</th><th class="num">Risk</th></tr></thead>

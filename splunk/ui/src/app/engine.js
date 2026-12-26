@@ -577,8 +577,11 @@ export class EngineClient {
   async m_sessionDetail({ sessionId }) {
     const live = this.run?.results.find((r) => r.session_id === sessionId);
     if (live) {
+      // kvHistory: the run's Key Vault block says whether the baseline has Key Vault history; the
+      // engine writes the "no history" note into the features of anomalous sessions only
+      const kvb = this.run?.x?.keyvault;
       return { collection: "live", doc: { ...live, text: live.fingerprint }, anomaly: live.types.length ? live : null,
-               neighbours: live.neighbours, spl: this.rawSpl(live.entity) };
+               neighbours: live.neighbours, spl: this.rawSpl(live.entity), kvHistory: kvb ? kvb.history !== false : null };
     }
     const rows = await this.state(`action=session session_id=${q(sessionId)}`, { phase: "Reading the baseline session" });
     const m = JSON.parse(rows[0].json);

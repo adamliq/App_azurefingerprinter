@@ -26,6 +26,8 @@ NO_FILTER.patternMatched = false;
 // (off by default: a graph without it is the graph of a run without Key Vault)
 NO_FILTER.keyvault = "";
 NO_FILTER.showVaults = false;
+// one vault by its exact name (the vault drawer's "Show in graph"): the sessions that called or changed it
+NO_FILTER.vault = "";
 /** a session's Key Vault vaults (its "keyvault" entry: requests and Activity Log changes) */
 export const sessionVaults = (r) => {
   const kv = r.keyvault;
@@ -72,6 +74,7 @@ export function filterSessions(results, f = NO_FILTER) {
     if (f.archetype && r.archetype?.id !== f.archetype) return false;
     if (f.keyvault === "activity" && !r.keyvault) return false;
     if (f.keyvault === "signals" && !hasKvSignal(r)) return false;
+    if (f.vault && !sessionVaults(r).some(([v]) => v === f.vault)) return false;
     if (addr) {
       if (!(r.edges || []).some((e) => e.ip && normIp(e.ip) === addr)) return false;
     } else if (text) {

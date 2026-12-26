@@ -510,7 +510,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForSelector("text=hits from");
   check("query by example", /^10 hits from 835 vectors/.test((await page.textContent("text=hits from")).trim()));
   await page.getByRole("button", { name: "Run tuning" }).click();
-  check("tuning", /Suggested OUTLIER\s*0\.8198/.test(await page.textContent("main")));
+  check("tuning", /Suggested OUTLIER\s*0\.8189/.test(await page.textContent("main")));
   await shot("vdb");
 
   // ---- Threat IPs: tiles, series, the top-IP table, the drawer with the time lapse, scan and graph
@@ -1097,16 +1097,35 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await shot("import-old-keyvault");
       await tab("Anomalies");
       check("an old report without Key Vault: no Key Vault filter on Anomalies", !(await page.locator("[data-testid=kv-filter]").count()));
+      await tab("Identity graph");
+      await page.waitForSelector("[data-preset=clear]", { timeout: 30000 });
+      check("an old report without Key Vault: no Key Vault preset on the graph", !(await page.locator("[data-preset=keyvault]").count()));
       const nohist = JSON.parse(JSON.stringify(doc));
       nohist.run.blocks.keyvault.history = false;
       nohist.run.blocks.keyvault.notes = ["the baseline has no Key Vault history: rebuild it with the Key Vault records (no vault silence, and no novelty in the sessions' signals)"];
-      // as the engine writes it: no baseline breadth for anyone, and the sessions carry the note
+      // as the engine writes it (entraprint detect --ui-report against a baseline built without Key
+      // Vault): no baseline breadth for anyone; only ANOMALOUS sessions carry features, so only they
+      // have the note; a normal Key Vault session has its "keyvault" entry and no features
       for (const p of nohist.run.blocks.keyvault.principals) p.baseline = null;
       const nhNote = "the baseline has no Key Vault history: rebuild it";
-      for (const r of nohist.run.results) if (r.features?.keyvault) r.features.keyvault.notes = [nhNote];
-      // one anomalous Key Vault session without a Key Vault signal: its panel must not claim it matched a history
-      const quiet = nohist.run.results.find((r) => r.features?.keyvault && r.analysis);
-      if (quiet) quiet.signals = (quiet.signals || []).filter((x) => !String(x.kind || "").startsWith("kv_"));
+      for (const r of nohist.run.results) {
+        if (!r.keyvault) continue;
+        if (r.types?.length && r.features?.keyvault) r.features.keyvault.notes = [nhNote];
+        else if (r.features) delete r.features;
+      }
+      // a normal Key Vault session (no features, no note): its panel must not claim it matched a history
+      const isQuiet = (r) => r && r.keyvault && !r.types?.length && !r.features && !(r.signals || []).some((x) => String(x.kind || "").startsWith("kv_"));
+      const byId = new Map(nohist.run.results.map((r) => [r.session_id, r]));
+      const qrow = nohist.run.blocks.keyvault.principals.find((p) => !(p.anomalous_sessions || []).length && isQuiet(byId.get((p.sessions || [])[0])));
+      const quiet = qrow ? byId.get(qrow.sessions[0]) : null;
+      // a Key Vault caller IP with no sign-in row (the Threat IPs card "Key Vault callers not in the table")
+      const kvi = nohist.run.blocks.ips?.keyvault;
+      if (kvi) {
+        kvi.kv_only = [{ ip: "198.51.100.77", requests: 12, secrets_read: 4, denied: 1, firewall: 0, unauth: 2, throttled: 0, changes: 0, ok: 9,
+          vaults: ["kv-app-prod"], vaults_more: 0, callers: [["svc-orders-api", 12]], callers_more: 0, sign_ins: false, malicious_reads: 0,
+          worst_verdict: null }];
+        kvi.kv_only_total = 1; kvi.kv_only_more = 0;
+      }
       const nhFile = path.join(OUT, "nohist-report-kv.json");
       fs.writeFileSync(nhFile, JSON.stringify(nohist));
       await tab("Data & baseline");
@@ -1118,15 +1137,28 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       const brs = await page.$$eval("[data-testid=kv-breadth]", (xs) => xs.map((x) => x.textContent));
       check("a baseline without Key Vault history: no principal is called new to Key Vault or marked wide", brs.length > 0 && brs.every((t) => /no Key Vault history/.test(t) && !/new to Key Vault/.test(t))
         && !(await page.locator("[data-testid=kv-principals] .fp-warnnum[data-testid=kv-breadth]").count()), brs.slice(0, 3).join(" | "));
+      check("a baseline without Key Vault history: the report has a normal Key Vault session without features", !!quiet);
       if (quiet) {
-        const qrow = nohist.run.blocks.keyvault.principals.find((p) => (p.anomalous_sessions || []).includes(quiet.session_id) && p.anomalous_sessions[0] === quiet.session_id);
-        if (qrow) {
+        {
           await page.locator("[data-testid=kv-principals] tbody tr", { hasText: qrow.display || qrow.entity }).first().click();
           await page.waitForSelector("[data-testid=kv-no-signal]", { timeout: 10000 }).catch(() => {});
           const ns = (await page.locator("[data-testid=kv-no-signal]").count()) ? await page.textContent("[data-testid=kv-no-signal]") : "";
-          check("a baseline without Key Vault history: a session without a Key Vault signal says novelty is off", /novelty is off/.test(ns) && !/matched the identity/.test(ns), ns);
+          const banner = (await page.locator("[data-testid=session-keyvault] [data-testid=kv-no-history]").count()) > 0;
+          check("a baseline without Key Vault history: a normal session (no note of its own) says novelty is off, with the rebuild banner",
+            /novelty is off/.test(ns) && !/matched the identity/.test(ns) && banner, ns);
+          await shot("nohist-normal-session");
           await tab("Key Vault");
         }
+      }
+      if (kvi) {
+        await tab("Threat IPs");
+        await page.waitForSelector("[data-testid=ips-kv-only]", { timeout: 15000 }).catch(() => {});
+        const kvo = (await page.locator("[data-testid=ips-kv-only] tbody tr").count());
+        const txt = kvo ? await page.textContent("[data-testid=ips-kv-only]") : "";
+        check("Threat IPs: a Key Vault caller with no sign-in row is listed with its Scan button",
+          kvo === 1 && /198\.51\.100\.77/.test(txt) && /svc-orders-api/.test(txt)
+          && (await page.locator("[data-testid=ips-kv-only] button", { hasText: "Scan" }).count()) === 1, txt.slice(0, 160));
+        await shot("ips-kv-only");
       }
       await tab("Data & baseline");
     }

@@ -161,6 +161,13 @@ def _read_npy(path: Path) -> SparseRows:
     return rows
 
 
+def _scaled(s: float, scale, i: int) -> float:
+    """A row's score times its Key Vault ratio (NumpyStore: float32 product, capped at 1)."""
+    if scale is None or scale[i] == 1.0:
+        return s
+    return min(f32(f32(s) * f32(scale[i])), 1.0)
+
+
 class SparseStore:
     """NumpyStore's interface on sparse rows: exact cosine search through an inverted index."""
 
@@ -190,23 +197,29 @@ class SparseStore:
                 self._by_entity.setdefault(self.meta[i]["entity"], []).append(i)
 
     def search(self, q: SparseRows, k: int = 5, exclude_entity: str | None = None,
-               only_entity: str | None = None) -> list[list[tuple[float, dict]]]:
-        """Top-k cosine matches per query row; ties go to the older row, as in NumpyStore."""
+               only_entity: str | None = None, kv_free=None) -> list[list[tuple[float, dict]]]:
+        """Top-k cosine matches per query row; ties go to the older row, as in NumpyStore. ``kv_free``:
+        per query row, True to score it against the rows as if they had no Key Vault tokens."""
         if len(self) == 0:
             return [[] for _ in range(len(q))]
         self._ensure()
         excluded = set(self._by_entity.get(exclude_entity, [])) if exclude_entity else set()
+        scale = None
+        if kv_free is not None and any(kv_free):
+            from .store import kv_scale
+            scale = kv_scale(self.meta)
         out = []
-        for qr in q:
+        for n, qr in enumerate(q):
+            sc = scale if scale is not None and kv_free[n] else None
             if only_entity:
                 cand = self._by_entity.get(only_entity, [])
-                scored = [(dot(qr, self.rows[i]), i) for i in cand if i not in excluded]
+                scored = [(_scaled(dot(qr, self.rows[i]), sc, i), i) for i in cand if i not in excluded]
             else:
                 acc: dict[int, list[float]] = {}
                 for j, v in qr.items():
                     for i, w in self._index.get(j, ()):
                         acc.setdefault(i, []).append(v * w)
-                scored = [(f32(math.fsum(p)), i) for i, p in acc.items() if i not in excluded]
+                scored = [(_scaled(f32(math.fsum(p)), sc, i), i) for i, p in acc.items() if i not in excluded]
                 # rows sharing no column score 0, which can outrank negative overlaps
                 zeros, i = [], 0
                 while len(zeros) < k and i < len(self.rows):

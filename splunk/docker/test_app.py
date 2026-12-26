@@ -61,12 +61,12 @@ def kv_expected(records, cfg=None) -> dict[str, set[str]]:
     # KV-001: suspicious sign-in then Key Vault use (people on hosting networks; workloads by risk or a new one)
     out["KV-001"] = {w for w, _ in kv001_expected(records)}
     kv = [e for e in ev if e.source == "kv"]
-    # KV-004: distinct secrets read by one principal in one vault within kv_bulk_window
+    # KV-004: distinct secrets read by one principal (across vaults, as the engine) within kv_bulk_window
     reads: dict = {}
     for e in kv:
         if e.cls == "read" and e.obj_kind == "secrets" and e.outcome == "ok" and who(e):
-            reads.setdefault((who(e), e.vault), []).append((e.ts, e.obj))
-    for (p, _), xs in reads.items():
+            reads.setdefault(who(e), []).append((e.ts, e.objkey))
+    for p, xs in reads.items():
         for i, (t, _) in enumerate(xs):
             if len({o for t2, o in xs if t <= t2 <= t + cfg.kv_bulk_window}) >= cfg.kv_bulk_distinct:
                 out["KV-004"].add(p)

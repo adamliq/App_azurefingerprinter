@@ -666,7 +666,10 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
             continue  # an old baseline has no Key Vault history: Key Vault stays out of the vector
         w = SEVERITY_WEIGHT[sig.severity]
         tokens[f"sig:{sig.kind}"] += w
-        tokens[f"pillar:{sig.pillar}"] += w / 2
+        if not sig.kind.startswith("kv_"):
+            # a Key Vault signal adds no pillar weight: every Key Vault token is then "sig:kv_*" or
+            # "kv*" (keyvault.is_kv_token), so the vector without them is known (engine.kv_ratio)
+            tokens[f"pillar:{sig.pillar}"] += w / 2
         for tag in sig.tags[:10]:
             tokens[f"sig:{sig.kind}:{tag}"] += w / 2
     tokens[f"kind:{agg.kind}"] += 2.0

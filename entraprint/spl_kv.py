@@ -158,22 +158,25 @@ class KvBuilder:
         vault, op, cls, status, outcome, ip, client, obj_kind, obj, objkey."""
         return (CLAIMS + "\n"
                 "| eval rid=lower(coalesce(resourceId, 'identity.authorization.scope')), op=lower(operationName),\n"
-                "       rt=lower(resultType), sig=lower(replace(resultSignature, \"[\\s_.-]\", \"\"))\n"
+                "       rt=lower(resultType), sig=lower(replace(mvindex(split(resultSignature, \".\"), -1), \"[\\s_-]\", \"\"))\n"
+                "``` sig: \"Failed.Conflict\" -> conflict; a numeric signature is the status (parser._status) ```\n"
                 '| rex field=rid "/providers/microsoft\\.keyvault/(?:vaults|managedhsms)/(?<vault>[^/]+)"\n'
                 "| eval principal=lower(coalesce(caller_oid, caller_app)), caller=lower(coalesce(caller_upn, caller_oid, "
                 "caller_app)),\n"
                 '       ip=if(match(callerIpAddress, "^[0-9.]+:[0-9]+$"), replace(callerIpAddress, ":[0-9]+$", ""), '
                 "callerIpAddress),\n"
                 "       uri=coalesce('properties.id', 'properties.requestUri'), client='properties.clientInfo',\n"
-                f"       status=coalesce(tonumber('properties.httpStatusCode'), {_sig_status_expr()})\n"
+                f"       status=coalesce(tonumber('properties.httpStatusCode'), tonumber('properties.statusCode'), "
+                f"if(match(sig, \"^[1-5][0-9][0-9]$\"), tonumber(sig), null()), {_sig_status_expr()})\n"
                 '| rex field=uri "(?i)^https?://[^/]+/(?<obj_kind>secrets|keys|certificates)/(?<obj>[^/?#]+)"\n'
                 '| eval obj_kind=lower(obj_kind), objkey=vault."/".obj_kind."/".obj,\n'
                 f"       cls={_op_class_expr()},\n"
                 f'       outcome=case(match(lower(coalesce(resultDescription, "")), {lit(FIREWALL_RE)}), "firewall",\n'
-                '                    status=401 OR op="authentication", "unauth", status=403, "denied", '
-                'status=429, "throttled",\n'
+                '                    status=401 OR op="authentication", "unauth",\n'
+                '                    status=403 AND match(lower(coalesce(resultDescription, "")), "disabled"), "disabled",\n'
+                '                    status=403, "denied", status=429, "throttled",\n'
                 '                    status=404, "notfound", status>=200 AND status<400, "ok",\n'
-                '                    isnull(status) AND in(rt, "success", "succeeded"), "ok", true(), "failed")')
+                '                    isnull(status) AND in(coalesce(rt, ""), "success", "succeeded", ""), "ok", true(), "failed")')
 
     def data(self, terms: str = "", earliest: str = "-65m@m") -> str:
         """Key Vault data-plane requests (AuditEvent), normalised."""
@@ -185,8 +188,9 @@ class KvBuilder:
         Start record (``body``); ``op_cond`` selects the operations."""
         return (f"{self.kv} category=Administrative {terms} earliest={earliest} latest=now\n"
                 + self.fields() + "\n"
-                "| eval corr=lower(correlationId), body='properties.requestbody'\n"
-                "``` the request body is on the Start record [unverified]: carry it to the result ```\n"
+                "| eval corr=lower(correlationId), body=coalesce('properties.requestbody', 'properties.responseBody')\n"
+                "``` the request body is on the Start record, the response body on the result [unverified]: carry it "
+                "to the result ```\n"
                 "| eventstats values(body) as body by corr op rid\n"
                 f'| where NOT in(coalesce(rt, ""), "start", "started", "accept", "accepted") AND {op_cond}\n'
                 "| eval body=mvindex(body, 0)")
@@ -261,7 +265,12 @@ class KvBuilder:
                 + self.fields() + "\n"
                 '| eval src=case(category="AuditEvent", "kv", category="Administrative", "act", '
                 'category="AuditLogs", "audit", true(), "sp"),\n'
-                "       corr=lower(correlationId), body=if(src=\"act\", 'properties.requestbody', null())\n"
+                "       corr=lower(correlationId), body=if(src=\"act\", coalesce('properties.requestbody', "
+                "'properties.responseBody'), null())\n"
+                "``` an app-id-only caller is the object id its other requests carry with that app id (the engine "
+                "resolves it through the app id map) ```\n"
+                "| eval kv_oid=if(src=\"kv\", lower(caller_oid), null())\n"
+                "| eventstats values(kv_oid) as app_oids by caller_app\n"
                 "| eventstats values(body) as body by corr op rid\n"
                 f'| where src!="act" OR (in(rt, "success", "succeeded") AND {op_cond})\n'
                 "| eval body=mvindex(body, 0)\n"
@@ -272,7 +281,8 @@ class KvBuilder:
                 '| eval role_id=lower(replace(ra_role, "^.*/", "")), granted=coalesce(ra_oid, ap_oid)\n'
                 "``` a role at a parent scope counts when it grants Key Vault access ```\n"
                 f'| where src!="act" OR isnotnull(vault) OR in(role_id, {roles})\n'
-                "| eval who=case(src=\"act\", granted, src=\"kv\", principal, src=\"audit\", "
+                "| eval who=case(src=\"act\", granted, src=\"kv\", coalesce(kv_oid, if(mvcount(app_oids)=1, app_oids, "
+                "null()), principal), src=\"audit\", "
                 "mvindex('properties.targetResources{}.id', 0),\n"
                 "                true(), coalesce('properties.servicePrincipalId', 'properties.appId'))\n"
                 "| mvexpand who\n"
@@ -413,8 +423,10 @@ def build_kv(cfg: Config, kv: str, base: str, hosting: str, legacy: str, suspici
         "hourly, last 80 minutes", "Deployment pipelines and secret-sync tools list, then read what they need.",
         "Was the caller a known pipeline? List the secrets read and rotate them if not.")
     add("KV-004", "critical", T1555,
-        b.burst('cls="read" AND obj_kind="secrets" AND outcome="ok" AND isnotnull(principal)', "dc(obj)",
-                cfg.kv_bulk_distinct, cfg.kv_bulk_window, "principal vault", terms="SecretGet")
+        b.burst('cls="read" AND obj_kind="secrets" AND outcome="ok" AND isnotnull(principal)', "dc(objkey)",
+                cfg.kv_bulk_distinct, cfg.kv_bulk_window, "principal", terms="SecretGet")
+        .replace("values(client) as clients by principal", "values(client) as clients values(vault) as vaults "
+                 "by principal", 1)
         .replace("| where reached>=",
                  f"``` entraprint kv_bulk_distinct={cfg.kv_bulk_distinct} within kv_bulk_window="
                  f"{int(cfg.kv_bulk_window)} s (TUNE: sync tools, pipelines, restarts) ```\n| where reached>=", 1)

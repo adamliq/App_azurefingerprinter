@@ -996,6 +996,9 @@ def test_spl_covers_the_catalogue_and_is_well_formed(demo_data):
             for r in json.loads(line)["records"]:
                 known |= _record_paths(r)
     prefixes = {p.rsplit(".", n)[0] for p in known for n in range(1, 4)} | known
+    # documented Activity Log fields that no fixture carries: the result record's responseBody (the
+    # role-assignment body when the Start record has none; [unverified] in Event Hub exports)
+    prefixes |= {"properties.responseBody"}
     dets = build_spl(Config())
     from entraprint.catalogue import KV_COVERAGE, KV_TITLES
     from entraprint.spl_kv import ENGINE_ONLY

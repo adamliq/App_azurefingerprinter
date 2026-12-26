@@ -143,6 +143,10 @@ class ProfileStore:
         }
         if not self.kv.empty():
             data["kv"] = self.kv.to_dict()
+        # set by build_baseline only (never by learning): a baseline built without Key Vault records
+        # keeps vectors without Key Vault, and no usable Key Vault history, until it is rebuilt,
+        # however many Key Vault sessions --learn folds into it (keyvault.history)
+        data["kv_vectors"] = bool(self.kv_vectors)
         path.write_text(json.dumps(data))
 
     @classmethod
@@ -160,5 +164,5 @@ class ProfileStore:
         ps.window_start = data.get("window_start")
         from .keyvault import KvStore
         ps.kv = KvStore.from_dict(data.get("kv"))  # a baseline from before Key Vault support has none
-        ps.kv_vectors = ps.kv.history
+        ps.kv_vectors = bool(data.get("kv_vectors", ps.kv.history))
         return ps

@@ -29,8 +29,9 @@ def to_aggs(sessions: list[Session], cfg: Config, audits=None, kv=None, kv_store
         attach_audits(aggs, audits, cfg)
         link_targets(aggs, audits, cfg)
     if kv and getattr(cfg, "kv", True):
-        from .keyvault import link_grants
+        from .keyvault import link_grants, mark_fresh
         link_grants(aggs, kv, cfg, kv_store, audits)
+        mark_fresh(aggs, kv, cfg)
     aggs = drop_typos(aggs, cfg) if cfg.sources else aggs
     mark_spray(aggs, cfg)
     return aggs
@@ -58,7 +59,7 @@ class Records:
     def add(self, records) -> None:
         from .cisa import matcher
         from .config import ACTIVITY_CATEGORIES, KV_CATEGORIES
-        from .parser import record_to_audit, record_to_kv, record_to_signin
+        from .parser import note_last, record_to_audit, record_to_kv, record_to_signin
         m = matcher(getattr(self, "cisa", True))
         if not hasattr(self, "kv"):   # a Records unpickled from before Key Vault support
             self.kv, self.kv_stats = [], {}
@@ -78,7 +79,9 @@ class Records:
                     dup = "kv_duplicates" if k.source == "kv" else "activity_duplicates"
                     if ("k", k.id) in self._seen:
                         st[dup] = st.get(dup, 0) + 1
-                    elif k.source == "kv" and kv_max is not None and self.kv_requests >= kv_max:
+                        continue
+                    note_last(st, k)   # each vault's newest request, over the cap too (kv_silence)
+                    if k.source == "kv" and kv_max is not None and self.kv_requests >= kv_max:
                         st["kv_dropped"] = st.get("kv_dropped", 0) + 1   # over the cap: counted, not kept
                     else:
                         self._seen.add(("k", k.id))
@@ -204,10 +207,19 @@ EMBED_BATCH = 500
 
 
 def _embed_into(store, emb, fps: list[Fingerprint], prog: Progress) -> None:
-    """Embed and store in batches, reporting after each (the rows are the same as in one go)."""
+    """Embed and store in batches, reporting after each (the rows are the same as in one go). A row
+    with Key Vault tokens also stores "kvr" (HashingEmbedder.kv_ratio): sessions without Key Vault
+    events are scored against it as if it had none (detect, kv_free)."""
+    ratio = getattr(emb, "kv_ratio", None)
     for i in range(0, len(fps), EMBED_BATCH):
         part = fps[i:i + EMBED_BATCH]
-        store.add(emb.embed(part), [_meta(fp) for fp in part])
+        meta = [_meta(fp) for fp in part]
+        if ratio is not None:
+            for m, fp in zip(meta, part):
+                r = ratio(fp)
+                if r is not None:
+                    m["kvr"] = r
+        store.add(emb.embed(part), meta)
         prog.tick(min(i + EMBED_BATCH, len(fps)))
 
 
@@ -276,13 +288,21 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
     V = state.embedder.embed(fps)
 
     prog.step("neighbours", f"Nearest baseline sessions ({len(state.store):,} vectors) for each session", len(fps))
+    # A session without Key Vault tokens is compared with each baseline row as if the row had none
+    # (meta "kvr", _embed_into): a run whose Key Vault records are missing (not streamed, ingestion
+    # lag, over the cap) or an identity's sign-in-only session then scores as it would against a
+    # baseline without Key Vault. Hashing embedder only (the text embedders have no tokens).
+    from .keyvault import is_kv_token
+    kv_free = [not any(is_kv_token(t) for t in fp.tokens) for fp in fps] \
+        if getattr(state.embedder, "kv_ratio", None) is not None else [False] * len(fps)
     # NumPy searches every row at once; the sparse store (Splunk) row by row, so it can report
     batch = not isinstance(V, vectors.SparseRows)
-    nn_any = state.store.search(V, k=5 if detail else 3) if batch else None
+    nn_any = state.store.search(V, k=5 if detail else 3, kv_free=kv_free) if batch else None
     results = []
     for i, fp in enumerate(fps):
-        nn = nn_any[i] if batch else state.store.search(take(V, i), k=5 if detail else 3)[0]
-        own = state.store.search(take(V, i), k=3 if detail else 1, only_entity=fp.entity)[0]
+        kf = [kv_free[i]]
+        nn = nn_any[i] if batch else state.store.search(take(V, i), k=5 if detail else 3, kv_free=kf)[0]
+        own = state.store.search(take(V, i), k=3 if detail else 1, only_entity=fp.entity, kv_free=kf)[0]
         results.append({
             "fp": fp,
             "session": aggs[i],
@@ -292,7 +312,7 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
             "types": [],
         })
         if detail:
-            other = state.store.search(take(V, i), k=3, exclude_entity=fp.entity)[0]
+            other = state.store.search(take(V, i), k=3, exclude_entity=fp.entity, kv_free=kf)[0]
             results[-1]["neighbours"] = {"any": _hits(nn), "same_identity": _hits(own), "other_identities": _hits(other)}
         prog.tick(i + 1)
 

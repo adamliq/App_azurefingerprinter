@@ -156,12 +156,14 @@ _TECHNIQUES = {
     "kv_cert_key_read": "T1552.004 Unsecured Credentials: Private Keys",
     "kv_denied_then_success": "T1078.004 Valid Accounts: Cloud Accounts",
     "kv_access_probing": "T1580 Cloud Infrastructure Discovery",
-    "kv_firewall_denied": "T1078.004 Valid Accounts: Cloud Accounts",
+    "kv_firewall_denied": "T1580 Cloud Infrastructure Discovery",
     "kv_from_new_ip": "T1078.004 Valid Accounts: Cloud Accounts",
     "kv_new_client": "T1059.009 Command and Scripting Interpreter: Cloud API",
-    "kv_crypto_unusual": "T1553.002 Subvert Trust Controls: Code Signing",
+    # decrypt / unwrap volume and new keys; signing abuse is T1553.002 (signal_techniques)
+    "kv_crypto_unusual": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+    "kv_key_release": "T1552.004 Unsecured Credentials: Private Keys",
     "kv_tamper": "T1565.001 Data Manipulation: Stored Data Manipulation",
-    "kv_backup": "T1530 Data from Cloud Storage",
+    "kv_backup": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
     "kv_delete_burst": "T1485 Data Destruction",
     "kv_purge": "T1485 Data Destruction",
     "kv_recover_ctrl": "T1490 Inhibit System Recovery",
@@ -173,6 +175,21 @@ _TECHNIQUES = {
     "kv_logging_disabled": "T1562.008 Impair Defenses: Disable or Modify Cloud Logs",
     "kv_flood": "T1499.003 Endpoint Denial of Service: Application Exhaustion Flood",
 }
+# a second technique for some signals (the same as the Splunk search of their catalogue row, spl_kv.py)
+_TECHNIQUES_MORE = {"kv_purge": ("T1490 Inhibit System Recovery",)}
+_CODE_SIGNING = "T1553.002 Subvert Trust Controls: Code Signing"
+
+
+def signal_techniques(s: dict) -> set[str]:
+    """The ATT&CK techniques of one signal ({kind, text, ...}): _TECHNIQUES, plus _TECHNIQUES_MORE;
+    Key Vault crypto misuse is code signing only when the operations are signing."""
+    k = s.get("kind", "")
+    if k == "kv_crypto_unusual" and "sign" in str(s.get("text", "")).lower():
+        return {_CODE_SIGNING}
+    out = {_TECHNIQUES[k]} if k in _TECHNIQUES else set()
+    return out | set(_TECHNIQUES_MORE.get(k, ()))
+
+
 _TAKEOVER = {"impossible_travel", "novel_country", "hosting_network", "rare_network", "scripted_client",
              "resource_burst", "risky_protocol", "risky_sign_in", "legacy_auth", "client_switch",
              "auth_cycling", "ca_evasion", "ca_gap_client", "trusted_location_mfa_skip", "session_multi_network",
@@ -273,7 +290,7 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
         score = 6
     verdict = "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
     kinds = {s["kind"] for s in anomaly["signals"]}
-    techniques = {_TECHNIQUES[k] for k in kinds if k in _TECHNIQUES}
+    techniques = {t for s in anomaly["signals"] for t in signal_techniques(s)}
     if "cisa_ioc" in kinds and isinstance(anomaly.get("cisa"), dict):
         techniques |= _cisa.techniques(anomaly)
     pattern = _pattern_factor(anomaly, factors, techniques)
@@ -441,7 +458,8 @@ def _kv_actions(kinds: set[str], a: dict) -> list[str]:
     vaults = ", ".join(list(kv.get("vaults") or ())[:3]) or "the vaults listed"
     acts = []
     if kinds & {"kv_bulk_read", "kv_enum_then_read", "kv_new_vault", "kv_first_critical", "kv_cross_vault",
-                "kv_coverage_growth", "kv_denied_then_success", "kv_grant_then_use", "kv_cert_key_read"}:
+                "kv_coverage_growth", "kv_denied_then_success", "kv_grant_then_use", "kv_cert_key_read",
+                "kv_key_release"}:
         acts.append(f"Treat the secrets read in {vaults} as exposed: rotate them (the session's Key Vault objects "
                     "list names them), starting with credentials to production data stores, and look for their use "
                     "from new places in the destinations' own logs")

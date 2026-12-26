@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { breadth, coverageSummary, filterPrincipals, filterVaults, findVaults, hasKv, hasKvSignals, kvFilterMatch, kvCampaignText, kvForIp, kvForScan, kvIndicator,
-  kvNoSignalText, kvTiles, noHistoryIn, opsList, outcomesList, sessionKvView, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, vaultChanges } from "../src/app/keyvault.js";
+  kvNoSignalText, kvTiles, noHistoryIn, opsList, entityNames, spanText, outcomesList, sessionKvView, vaultFlags, vaultObjects, vaultSessions, vaultTimeline, vaultChanges } from "../src/app/keyvault.js";
 import { buildGraph, columnsLayout, filterCounts, filterSessions, graphMatch, linkRows, nodeRows, NO_FILTER, presetActive, applyPreset, structFilter, scopeSessions } from "../src/app/graph.js";
 import { checkSearch, lookup } from "../src/app/lookup.js";
 
@@ -237,4 +237,20 @@ test("graph: the Key Vault filter, its counts, the preset and Dim mode", () => {
   const m = graphMatch(g, run.results, { ...NO_FILTER, keyvault: "signals" });
   assert.ok(m.nodes.has("v:kv-finance") && m.nodes.has("v:kv-legacy") && !m.nodes.has("v:kv-app"));
   assert.equal(m.counts.matched, 2);
+  // the vault drawer's "Show in graph": the exact vault, not a substring ("kv-fin" is not "kv-finance")
+  assert.deepEqual(ids({ vault: "kv-finance" }), ["jane@c", "sp:app"]);
+  assert.deepEqual(ids({ vault: "kv-fin" }), []);
+});
+
+test("Key Vault: objects left out per vault; grant targets by name; a span over two days", () => {
+  const r = { results: [{ session_id: "s1", entity: "e1", display: "E1", keyvault: { vaults: { a: { n: 60 }, b: { n: 5 } }, objects: [],
+    objects_more: 12, objects_more_by_vault: { a: 12 } } }] };
+  assert.equal(vaultObjects(r, "a").more, 12);
+  assert.equal(vaultObjects(r, "b").more, 0); // left out in vault a only
+  const names = entityNames(r, { principals: [{ entity: "sp:x", display: "svc-x" }] });
+  assert.equal(names.get("e1"), "E1");
+  assert.equal(names.get("sp:x"), "svc-x");
+  const fmt = (t) => new Date(t * 1000).toISOString().replace("T", " ");
+  assert.equal(spanText(fmt, 1797253453, 1797257053), "12-14 13:04 → 14:04");
+  assert.equal(spanText(fmt, 1797253453, 1797253453 + 86400), "12-14 13:04 → 12-15 13:04");
 });

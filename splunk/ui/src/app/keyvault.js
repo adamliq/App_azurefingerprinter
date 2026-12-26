@@ -7,13 +7,14 @@ import { inCidr, normIp } from "./target.js";
 
 /** The operation classes in the engine's order (config.KV_OP_CLASS_ORDER), with their labels. */
 export const KV_CLASSES = [
-  ["read", "read"], ["list", "list"], ["crypto", "crypto"], ["write", "write"], ["backup", "backup"], ["restore", "restore"],
+  ["read", "read"], ["list", "list"], ["crypto", "crypto"], ["write", "write"], ["export", "key release / export"],
+  ["backup", "backup"], ["restore", "restore"],
   ["delete", "delete"], ["purge", "purge"], ["recover", "recover"], ["meta", "metadata"], ["vault", "vault config"],
   ["auth", "unauthenticated"], ["system", "system"], ["other", "other"],
 ];
 export const classLabel = (c) => (KV_CLASSES.find((x) => x[0] === c) || [c, c])[1];
 /** Outcomes (parser._outcome), worst last: the page orders and labels them, never by colour alone. */
-export const KV_OUTCOMES = [["ok", "ok"], ["notfound", "not found"], ["throttled", "throttled (429)"], ["failed", "failed"],
+export const KV_OUTCOMES = [["ok", "ok"], ["notfound", "not found"], ["throttled", "throttled (429)"], ["disabled", "object disabled (403)"], ["failed", "failed"],
   ["unauth", "unauthenticated (401)"], ["denied", "denied (403)"], ["firewall", "firewall denied"]];
 export const outcomeLabel = (o) => (KV_OUTCOMES.find((x) => x[0] === o) || [o, o])[1];
 const ORDER = new Map(KV_CLASSES.map(([k], i) => [k, i]));
@@ -32,6 +33,18 @@ const CHANGE_KINDS = { access_policy: "access policy change", role_assignment: "
 export const changeLabel = (k) => CHANGE_KINDS[k] || String(k || "").replace(/_/g, " ");
 
 export const kvBlock = (run) => run?.x?.keyvault || null;
+/** entity -> display name, from the run's sessions and the block's principals (a grant target or caller by name) */
+export function entityNames(run, block) {
+  const m = new Map();
+  for (const r of run?.results || []) if (r.entity && r.display) m.set(r.entity, r.display);
+  for (const p of block?.principals || []) if (p.display) m.set(p.entity, p.display);
+  return m;
+}
+/** "a → b" of two epoch times: the end as a time only when both fall on the same UTC day */
+export const spanText = (fmt, a, b) => {
+  const x = fmt(a), y = fmt(b);
+  return `${x.slice(5, 16)} → ${x.slice(0, 10) === y.slice(0, 10) ? y.slice(11, 16) : y.slice(5, 16)}`;
+};
 /** a session's Key Vault aggregate: the run row's "keyvault" (kvreport.compact), else its features' summary */
 export const sessionKv = (r) => r?.keyvault || null;
 export const hasKv = (r) => !!(r?.keyvault || r?.features?.keyvault);
@@ -141,7 +154,10 @@ export function vaultObjects(run, vault) {
   for (const r of run?.results || []) {
     const kv = r.keyvault;
     if (!kv?.vaults?.[vault]) continue;
-    if (kv.objects_more) more += kv.objects_more;
+    // objects the session's list left out in THIS vault (kvreport.compact); an entry from before the
+    // per-vault count says only how many it left out across its vaults
+    if (kv.objects_more_by_vault) more += kv.objects_more_by_vault[vault] || 0;
+    else if (kv.objects_more) more += kv.objects_more;
     for (const o of kv.objects || []) {
       if (o.vault !== vault) continue;
       const key = `${o.kind}/${o.name}`;

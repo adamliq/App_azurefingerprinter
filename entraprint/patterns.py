@@ -53,7 +53,7 @@ SIGNAL_KINDS = (
     "kv_cross_vault", "kv_cert_key_read", "kv_denied_then_success", "kv_access_probing", "kv_firewall_denied",
     "kv_from_new_ip", "kv_new_client", "kv_crypto_unusual", "kv_tamper", "kv_backup", "kv_delete_burst", "kv_purge",
     "kv_recover_ctrl", "kv_access_grant", "kv_grant_then_use", "kv_rbac_model_change", "kv_network_weakened",
-    "kv_private_endpoint_change", "kv_logging_disabled", "kv_flood",
+    "kv_private_endpoint_change", "kv_logging_disabled", "kv_flood", "kv_key_release",
 )
 KV_SIGNAL_KINDS = tuple(k for k in SIGNAL_KINDS if k.startswith("kv_"))
 

@@ -2000,10 +2000,17 @@ thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
    grant to a baseline user who did not sign in during the run still resolves.
 3. **Invariance.** `SessionAgg.kv` is `{}` without Key Vault events and is left out of
    `to_dict()`; `keyvault.signals`, `tokens`, `text` and `features` run only when it is set. A
-   session without Key Vault events therefore has the same fingerprint text, tokens, vector,
-   signals, types and verdict as before (`test_non_kv_sessions_are_unchanged`: the same sign-ins
-   and audit records with and without the Key Vault records). What is computed over all sessions
-   is NOT invariant: archetypes are built with the Key Vault sessions (ids, labels and
+   session without Key Vault events therefore has the same fingerprint text, tokens, vector and
+   signals as before (`test_non_kv_sessions_are_unchanged`: the same sign-ins and audit records
+   with and without the Key Vault records). Its scores are kept close to those of a baseline
+   without Key Vault by `kvr`: each stored row (hashing embedder) keeps the ratio of its raw
+   vector's norm to its norm without Key Vault tokens (`HashingEmbedder.kv_ratio`), and
+   `NumpyStore.search` / `SparseStore.search` take `kv_free` (the queries without Key Vault tokens)
+   and score those against `row × kvr`, capped at 1: the row's non-Key-Vault part as if the row had
+   none. This is exact for the cosine with the non-Key-Vault part, so types and verdicts follow;
+   Milvus ignores it. It cannot undo session boundaries: a workload that polls Key Vault all day
+   has no sign-in-only baseline session, so a run without its Key Vault records can score its
+   sign-in sessions as outliers (`test_signin_only_scores_ignore_kv_in_the_baseline`). What is computed over all sessions is NOT invariant: archetypes are built with the Key Vault sessions (ids, labels and
    assignments of other sessions can change), neighbour lists and the nearest-neighbour score can
    change when the nearest baseline session holds Key Vault activity, and a sign-in-only session
    of the run without Key Vault records can be absorbed into a Key Vault session of the same
@@ -2015,7 +2022,11 @@ thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
    relative to the identity's history are capped at severity 2; and the session's features, text
    and the block say "the baseline has no Key Vault history: rebuild it". The first Key Vault
    session of a baseline being built is fingerprinted before the store has history, so it too
-   lacks the Key Vault tokens.
+   lacks the Key Vault tokens. History is `kv.history and kv_vectors` (`keyvault.history`):
+   `kv_vectors` is written to profiles.json by `baseline` (true when it saw Key Vault records) and
+   is false when a baseline without Key Vault is extended with `detect --learn`, which adds the
+   run's Key Vault profiles but would otherwise switch novelty and Key Vault tokens on for a
+   baseline whose stored vectors have none. Only a rebuild sets it.
 4. **Baseline profiles** (`KvStore`, `ProfileStore.kv`, `profiles.json` under `"kv"`, updated on
    `build_baseline`, `extend_baseline` and `--learn` through `ProfileStore.update`): per identity
    the vaults (last use), objects (first use, last use, read; at most 1,000, the least recently
@@ -2132,7 +2143,22 @@ class KvEvent:            # parser.py; source "kv" (AuditEvent) or "activity" (A
   `enablePurgeProtection`, `softDeleteRetentionInDays`), role assignments
   (`properties.roleDefinitionId/principalId/principalType`) and diagnostic settings
   (`properties.logs[].category/categoryGroup/enabled`, destinations). The supplied samples have
-  no request bodies; without one the change is still reported, without its details.
+  no request bodies; without one the change is still reported, without its details. When there is
+  no `requestbody`, `properties.responseBody` (the created resource, same `properties` shape for
+  role assignments) is read instead (`parser._record_body`) **[unverified]**: that Event Hub
+  exports carry it. A role assignment or removal on a parent scope (resource group, subscription,
+  or management group: `sub = "mg:<name>"`, kind `management_group`) is kept only with a known Key
+  Vault role: one whose role stays unknown once the bodies are applied (the record had no
+  correlation id, or no record of the operation had a body) is dropped
+  (`activity_rejected_unknown_role`). `entraprint consume` keeps body-less parent-scope role
+  records, as the role is decided at read time. `Failed.Conflict` style result signatures take the
+  last dotted part (409). A 403 whose description says the object is disabled is the outcome
+  `disabled`. Deleted-vault resource ids (`deletedVaults`, `deletedManagedHsms`) name the vault.
+* **[unverified] operation names**: `KeyRelease`, `KeyExport` (class `export`, signal
+  `kv_key_release`), `KeyRandom` (meta), `SecurityDomainDownload` (backup),
+  `SecurityDomainUpload` (restore) and the Managed HSM local RBAC operations
+  (`RoleAssignment*`, `RoleDefinition*`, `SecurityDomainStatus`: vault configuration, not judged
+  as grants; the report's not-covered list says so). None is in the supplied samples.
 * `SessionAgg.kv` (`keyvault.aggregate_kv`): events, activity, system, first, last, ops by
   class, outcomes, by_op, vaults (n, ok, sub, rg, ops, active hour buckets), objects (300; vault,
   kind, name, ops, ok, bad, first, crit), secrets_read, read_burst, list_then_read, lists,
@@ -2315,9 +2341,13 @@ session section, an IP's Key Vault calls, the IP scan line).
   back, so the page does too: `breadth(p, block.history)` says "no Key Vault history" and never
   marks the breadth as wide. A Key Vault session without a Key Vault signal says "matched the
   identity's history" only when there is one; under the old-baseline note it says novelty is off.
+  The session panel takes "no history" from the run's block (`detail.kvHistory`, from
+  `run.x.keyvault.history`), not from the session's notes: the engine writes features (and so the
+  note) for anomalous sessions only, and a normal Key Vault session must show the rebuild banner
+  too. The notes are the fallback when the run has no block.
   Principals without an anomalous session are clickable too (their first session opens).
 * **Indicator without a column.** The engine already adds the `KEYVAULT` type (a purple square in
-  the Type badge). The Top signal cell gets one more line, `KV 26 req · 3 sig` (truncated at
+  the Type badge). The Top signal cell gets one more line, `KV 3 sig · 26 req` (truncated at
   128 px, the request, change and signal texts in its title), as the pattern line does: a column
   pushed the table out of its card at 1024 px. The signal count comes first (`KV 3 sig · 7 req
   +2 chg`), so the truncation never hides it. The Anomalies filter (*with Key Vault activity* /

@@ -36,7 +36,7 @@ export function hasWebGL2() {
 export const forcedColors = () => { try { return matchMedia("(forced-colors: active)").matches; } catch { return false; } };
 
 /** The graph's filters: which sessions to draw (or highlight), and which IP / app nodes. c: per-option counts over the scope. */
-function GraphFilters({ f, set, c, onClear }) {
+function GraphFilters({ f, set, c, onClear, kv = true }) {
   const kinds = new Set(f.kinds);
   // no kind ticked off means all kinds; ticking all back on is "all" again
   const shown = (k) => !kinds.size || kinds.has(k);
@@ -105,19 +105,19 @@ function GraphFilters({ f, set, c, onClear }) {
         {VERDICTS.map(([v, l]) => <label key={v} class="fp-check"><input type="checkbox" checked={vShown(v)} onChange={() => toggleVerdict(v)} /> {l}{cnt(c.verdicts[v])}</label>)}
         <label class="fp-check" style={{ marginLeft: "8px" }}><input type="checkbox" checked={f.failedOnly} onChange={(e) => set({ failedOnly: e.target.checked })} /> with failed sign-ins{cnt(c.failed)}</label>
         <label class="fp-check" title="the session's known-pattern matches include an attack or abuse pattern"><input type="checkbox" checked={!!f.patternMatched} onChange={(e) => set({ patternMatched: e.target.checked })} /> known attack pattern{cnt(c.patternMatched || 0)}</label>
-        <label class="fp-check" style={{ marginLeft: "8px" }}>Key Vault
+        {kv && <label class="fp-check" style={{ marginLeft: "8px" }}>Key Vault
           <select class="fp-input" aria-label="Key Vault" data-testid="graph-kv-filter" value={f.keyvault || ""} onChange={(e) => set({ keyvault: e.target.value })}>
             <option value="">any session</option>
             <option value="activity">with Key Vault activity{cnt(c.kvActivity || 0)}</option>
             <option value="signals">with Key Vault signals{cnt(c.kvSignals || 0)}</option>
           </select>
-        </label>
+        </label>}
       </div>
       <div class="fp-row">
         <span class="fp-small fp-muted">Show:</span>
         <label class="fp-check"><input type="checkbox" checked={f.showIps} onChange={(e) => set({ showIps: e.target.checked })} /> IP addresses</label>
         <label class="fp-check"><input type="checkbox" checked={f.showApps} onChange={(e) => set({ showApps: e.target.checked })} /> apps and resources</label>
-        <label class="fp-check" title="the key vaults the sessions called or changed (Key Vault AuditEvent and Activity Log)"><input type="checkbox" data-testid="graph-show-vaults" checked={!!f.showVaults} onChange={(e) => set({ showVaults: e.target.checked })} /> vaults</label>
+        {kv && <label class="fp-check" title="the key vaults the sessions called or changed (Key Vault AuditEvent and Activity Log)"><input type="checkbox" data-testid="graph-show-vaults" checked={!!f.showVaults} onChange={(e) => set({ showVaults: e.target.checked })} /> vaults</label>}
         <label class="fp-check">shared by ≥ <input class="fp-input" type="number" min="1" max="100" value={f.minShared} style={{ width: "56px" }} onInput={(e) => set({ minShared: Math.max(1, Number(e.target.value) || 1) })} /> identities</label>
         <span style={{ flex: 1 }} />
         <span class="fp-small fp-muted">Counts are sessions in scope before filtering.</span>
@@ -282,6 +282,7 @@ function sessionFilterText(f) {
   if (f.campaign) out.push(f.campaign === ANY_CAMPAIGN ? "campaign members" : `campaign ${f.campaign}`);
   if (f.patternMatched) out.push("known attack pattern");
   if (f.keyvault) out.push(f.keyvault === "signals" ? "Key Vault signals" : "Key Vault activity");
+  if (f.vault) out.push(`vault ${f.vault}`);
   return out.join(", ");
 }
 function structFilterText(f) {
@@ -508,6 +509,7 @@ export function GraphView() {
     if (d) s.getCamera().animate({ x: d.x, y: d.y, ratio: 0.25 }, { duration: 500 });
   };
 
+  const hasKvRun = !!run?.x?.keyvault;
   if (!run) return <Empty title="No detection run yet">The graph shows the last detection run. Analyse sign-ins on <button class="fp-link" type="button" onClick={() => setTab("data")}>Data &amp; baseline</button>.</Empty>;
 
   const counts = data ? data.nodes.reduce((m, n) => { m[n.kind] = (m[n.kind] || 0) + 1; return m; }, {}) : {};
@@ -539,7 +541,8 @@ export function GraphView() {
       </div>
       <div class="fp-row fp-gf-bar">
         <span class="fp-row fp-gf-presets" role="group" aria-label="Filter presets">
-          {PRESETS.map(([k, l]) => <button key={k} class="fp-btn sm" type="button" data-preset={k} aria-pressed={k !== "clear" && presetActive(filter, k) ? "true" : "false"}
+          {/* the Key Vault preset only on a run with Key Vault records (run.x.keyvault), as the Anomalies filter */}
+          {PRESETS.filter(([k]) => k !== "keyvault" || hasKvRun).map(([k, l]) => <button key={k} class="fp-btn sm" type="button" data-preset={k} aria-pressed={k !== "clear" && presetActive(filter, k) ? "true" : "false"}
             disabled={k === "clear" && filterIsEmpty(filter)} onClick={() => setFilter((f) => applyPreset(f, k))}>{l}</button>)}
         </span>
         <span style={{ flex: 1 }} />
@@ -548,7 +551,7 @@ export function GraphView() {
         <button class="fp-btn sm" type="button" aria-expanded={panel ? "true" : "false"} aria-controls="fp-graph-filters" onClick={() => setPanel((x) => !x)}>
           {panel ? "▾" : "▸"} Filters ({nActive} active)</button>
       </div>
-      {panel && counts0 && <GraphFilters f={filter} set={setF} c={counts0} onClear={() => setFilter({ ...NO_FILTER })} />}
+      {panel && counts0 && <GraphFilters f={filter} set={setF} c={counts0} kv={hasKvRun || !!filter.keyvault || !!filter.showVaults} onClear={() => setFilter({ ...NO_FILTER })} />}
       <p class="fp-small fp-gf-status" role="status" aria-live="polite" data-matched={status ? status.matched : undefined} data-mode={match ? "dim" : "hide"}>{statusLine}</p>
       {glError && <div class="fp-warntext fp-small fp-gf-note">The graph needs WebGL2: {glError} It is shown as a table instead.</div>}
       {forced && view === "table" && !glError && <div class="fp-warntext fp-small fp-gf-note" data-testid="graph-forced">Forced colours are on, so the graph opens as a table. Choose Graph above to see the canvas.</div>}

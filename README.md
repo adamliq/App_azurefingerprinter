@@ -759,8 +759,14 @@ Entraprint reads Key Vault activity as activity of an identity. A Key Vault requ
 (`AuditEvent`) or a Key Vault change in the Azure Activity Log starts or extends its caller's
 session under the same idle-gap rules as a sign-in, so a session can hold sign-ins, AuditLogs
 changes and Key Vault requests, or Key Vault requests alone (a token issued earlier). Sessions
-without Key Vault events are fingerprinted exactly as before: same fingerprint, signals, vector,
-types and verdict. What is computed over all sessions can differ: archetypes, neighbour lists
+without Key Vault events are fingerprinted as before: same fingerprint, signals and vector. Their
+scores are taken against the baseline rows with the Key Vault part of each row discounted (each
+stored row keeps `kvr`, the ratio of its full vector's norm to its norm without Key Vault tokens,
+and a session without Key Vault tokens compares with `row × kvr`, capped at 1), so a baseline
+built with Key Vault scores them as a baseline without it would (except a workload that polls Key
+Vault all day: none of its baseline sessions is sign-ins only, so a run without its Key Vault
+records can make its sessions outliers, and the vault's silence says why). What is computed over all
+sessions can differ: archetypes, neighbour lists
 (and what follows from them), and the few sign-in-only sessions that a Key Vault event now joins
 to a session of the same identity.
 
@@ -776,9 +782,13 @@ to a session of the same identity.
    built-in that does this for every subscription; check its name in your tenant). Vault
    configuration, access policies, role assignments, private endpoints and diagnostic-setting
    changes are only here: Entra ID AuditLogs do not record them. Entraprint keeps the Key Vault
-   relevant records (`Microsoft.KeyVault/*`, role assignments on a vault or with a Key Vault role
-   on a parent scope, diagnostic settings of a vault) and counts the rest as cheap rejects; the
-   `entraprint consume` sink stores only those.
+   relevant records (`Microsoft.KeyVault/*`, role assignments on a vault, role assignments and
+   removals on a parent scope (resource group, subscription or management group) with a known Key
+   Vault role, diagnostic settings of a vault) and counts the rest as cheap rejects. The role of a
+   parent-scope assignment is read from `properties.requestbody`, else `properties.responseBody`;
+   one whose role stays unknown (no body on any record of the operation) is dropped
+   (`activity_rejected_unknown_role`). The `entraprint consume` sink stores the relevant records
+   and keeps body-less parent-scope role records, whose role is only known later.
 3. **The sign-in logs** as before, including `ServicePrincipalSignInLogs` and
    `ManagedIdentitySignInLogs`: they tell entraprint which service principal or managed identity
    an app id belongs to.
@@ -795,8 +805,12 @@ and kept in the baseline, but only when the token has no object id (in a delegat
 id is the client application, not the caller); an app-only token's object id as `sp:<oid>`;
 otherwise a stable `kvcaller:<oid or appid>`. Requests with no identity (the 401 `Authentication` records) belong to
 no one: the run's Key Vault block counts them per IP. The Key Vault SDKs send one unauthenticated
-request before each authenticated one (the bearer challenge), so a 401 from an address that also
-authenticates is not counted as probing.
+request before each authenticated one (the bearer challenge), so a 401 followed within 10 s by an
+authenticated request to the same vault and object is not counted as probing (the block counts
+them as `bearer_challenges`), and records with no caller address are never probing. When one
+caller's object id appears with a UPN in some records and without one in others, the run's records
+map the object id to the UPN (and its `idtyp` to a user or service principal), so the requests stay
+in one session.
 
 **What is detected.** Signals on the session (with ATT&CK and catalogue ids `KV-001`...`KV-031`),
 judged against a per-identity Key Vault profile in the baseline (vaults, objects with first and
@@ -805,23 +819,35 @@ last use, operation classes, largest bursts, crypto keys, clients, IPs, hours):
 * pace: `kv_bulk_read` (`kv_bulk_distinct` 20 distinct secrets in `kv_bulk_window` 5 min),
   `kv_enum_then_read` (a list, then `kv_enum_reads` 10 reads in `kv_enum_window` 10 min),
   `kv_cross_vault` (`kv_cross_vaults` 3 vaults in 15 min), `kv_delete_burst`, `kv_purge` (any purge
-  attempt, successful or denied), `kv_denied_then_success` (`kv_denied_min` 5 refusals then success
-  in 15 min), `kv_access_probing`, `kv_flood` (throttling);
+  attempt, successful or denied, and any vault purge), `kv_denied_then_success` (`kv_denied_min` 5
+  refusals then success in 15 min; severity 2, "role propagation delay?", when a grant to the
+  caller came just before), `kv_access_probing` (refusals across objects, and name probing:
+  `kv_probe_names` 10 distinct names refused or not found in `kv_probe_window` 10 min; a 403 on a
+  disabled object is the outcome `disabled`, not a refusal), `kv_flood` (throttling);
 * novelty: `kv_new_vault`, `kv_new_object`, `kv_first_critical` (a `kv_critical` object read for
   the first time in `kv_first_critical_days` 30 days), `kv_coverage_growth` (low and slow:
-  `kv_coverage_new` 8 objects first read in `kv_coverage_days` 7 days), `kv_cert_key_read`,
+  `kv_coverage_new` 8 objects first read in `kv_coverage_days` 7 days, over at least two days, and
+  not with a bulk or enumeration signal; objects created in the same window by the caller are not
+  counted), `kv_cert_key_read`,
   `kv_from_new_ip` (weak: workloads share NAT), `kv_new_client`, `kv_firewall_denied`;
 * structure: `kv_crypto_unusual` (signing by an identity that only managed keys, crypto volume),
-  `kv_tamper`, `kv_backup`, and from the Activity Log `kv_access_grant`, `kv_grant_then_use` (a
-  grant, then the grantee's first use within `kv_grant_window` 30 min), `kv_rbac_model_change`,
+  `kv_tamper`, `kv_backup` (backups, and restores into a vault that never had one),
+  `kv_key_release` (Managed HSM / Premium key release or export; [unverified] operation names), and
+  from the Activity Log `kv_access_grant` (also at management-group scope), `kv_grant_then_use` (a
+  grant, then the grantee's first use within `kv_grant_window` 30 min, matched by entity or object
+  id; severity 2 when the grant's state was unknown), `kv_rbac_model_change`,
   `kv_network_weakened`, `kv_private_endpoint_change`, `kv_recover_ctrl`, `kv_logging_disabled`.
 
 A severity-3 Key Vault signal makes the session a **KEYVAULT** anomaly wherever it scores (a
 workload's session holds a day of routine polling, so one burst barely moves its vector). An
 identity's first sessions are learning: no "never did this" signals, and doubled pace thresholds.
 A principal the baseline never saw at all (no sign-in, no Key Vault history: a new or stolen
-service principal) is not spared: `kv_first_critical` is severity 3 for it, and `kv_new_vault`
-says it is a principal nobody saw.
+service principal) is not spared: no doubled thresholds, `kv_first_critical` is severity 3 for it,
+and `kv_new_vault` says it is a principal nobody saw (severity 3 when it also read
+`kv_bulk_distinct` secrets). `kv_first_critical` looks back from the earlier of the session start
+and the baseline's last record, and says so when the baseline is stale. Key release / export and
+security-domain download and upload are classes (`export`, `backup`, `restore`); Managed HSM local
+RBAC (role assignments inside the HSM) is read as vault configuration and is not judged as a grant.
 
 Changes are judged as changes, not as the fields a request carries. An infrastructure-as-code
 apply re-sends the whole vault definition every time, so the baseline remembers per vault the last
@@ -847,8 +873,11 @@ entities). `entraprint kv ops` lists the operation classes.
 per vault (subscription and resource group, callers, operations by class and outcome, anomalous
 sessions, silence), per principal, the Activity Log changes with their sessions, unauthenticated
 probing per IP, findings (`kv_silence`: a busy vault with no request for `kv_silence_gap` 3 h at
-the end of the run while its callers keep signing in; `kv_logging_disabled`; `kv_unauth_probing`;
-`kv_unapproved_caller`), what is not covered, the catalogue's 31 rows with this run's hits
+the end of the run, severity 2, or 3 while its callers keep signing in or after its logging
+changed; the end is the last Key Vault record read, also one over the `kv_max_events` cap, which
+is counted as `kv_dropped` and noted; `kv_logging_disabled`; `kv_unauth_probing`;
+`kv_unapproved_caller`; `kv_logging_disabled` when a diagnostic setting turns the Key Vault logs
+off, not when it changes metrics only or other categories), what is not covered, the catalogue's 31 rows with this run's hits
 (`coverage`), each vault's hourly timeline by class, each principal's distinct objects and its
 baseline breadth, the parse counters and the caps. Every anomaly with Key Vault events carries its
 compact Key Vault aggregate (`keyvault`). The CLI prints a summary.
@@ -860,9 +889,10 @@ drawer per vault (callers, object coverage with critical flags, requests per hou
 Activity Log changes, sessions), the principals (distinct objects against their normal breadth,
 Key Vault signals, worst verdict), the Activity Log changes, unauthenticated probing and the
 catalogue coverage. A run without Key Vault records says what to collect; a baseline without Key
-Vault history says to rebuild it. The session panel has a Key Vault section (after CISA), Anomalies
+Vault history says to rebuild it (in the tab and in every session panel). The session panel has a Key Vault section (after CISA), Anomalies
 a Key Vault filter and a `KV … req` line under the top signal, the identity graph a *Show: vaults*
-toggle and a *Key Vault activity* preset, the Threat IPs drawer the Key Vault calls from the IP
+toggle and a *Key Vault activity* preset (on runs with Key Vault records; a vault drawer's *Show in
+graph* filters on that vault exactly), the Threat IPs drawer the Key Vault calls from the IP
 (outcomes, distinct secrets read, the malicious-reads flag) and the tab a card of the Key Vault
 callers without a row (`kv_only`), the campaign detail its members' Key Vault activity, and the
 search box finds vaults and objects by name (and the vaults an address called).
@@ -874,7 +904,9 @@ not make every one of its sessions an outlier); pace signals that compare with t
 own history (`kv_bulk_read`, `kv_enum_then_read`, `kv_cross_vault`, `kv_delete_burst`) are capped
 at severity 2; and the sessions and the run say "the baseline has no Key Vault history: rebuild
 it". What needs no history (logging turned off, grants, denied then success, purges) still
-fires. Rebuild the baseline (`entraprint baseline`) with the Key Vault records to get all of it.
+fires. `detect --learn` does not turn Key Vault history on: it adds the run's Key Vault profiles,
+but vectors and novelty stay off until `entraprint baseline` (the `kv_vectors` flag in
+profiles.json). Rebuild the baseline with the Key Vault records to get all of it.
 
 On the demo tenant the planted Key Vault attacks are: Jane's stolen token listing and reading 25
 secrets in four minutes; a web app's managed identity reading a vault it never used; an access

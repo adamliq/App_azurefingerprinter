@@ -290,6 +290,8 @@ class Config:
     kv_silence_min_expected: float = 10.0  # ... that the baseline expected at least this many events in = silence
     kv_silence_active: float = 0.5    #   ... for a vault active in at least this share of its baseline hours
     kv_unauth_min: int = 10           # unauthenticated (401, no identity) requests from one IP = probing
+    kv_probe_names: int = 10          # distinct object names refused (403) or not found (404) for one principal...
+    kv_probe_window: float = 600.0    #   ... within this many seconds = authenticated object-name probing
     # bounded memory: data-plane requests kept per run (about 1 KB each parsed); the rest are counted
     # (kv_dropped) and reported, not kept. Activity Log changes are few and always kept.
     kv_max_events: int = 200_000
@@ -354,9 +356,21 @@ KV_OP_CLASSES: dict[str, str] = {
     **{k: "purge" for k in ("secretpurge", "keypurge", "certificatepurge")},
     **{k: "recover" for k in ("secretrecover", "keyrecover", "certificaterecover")},
     **{k: "vault" for k in ("vaultput", "vaultpatch", "vaultdelete", "vaultrecover")},
+    # Secure Key Release and key export: private key material handed out of the vault (to an attested
+    # environment) [unverified operation names: check them against Microsoft's Key Vault / Managed HSM
+    # logging documentation]
+    **{k: "export" for k in ("keyrelease", "keyexport")},
+    "keyrandom": "meta",
+    # Managed HSM ("hsm:<name>") [unverified names]: the security domain is the HSM's own protected
+    # backup; local RBAC role assignments and definitions are HSM configuration (grants inside an HSM
+    # are not followed by kv_access_grant / kv_grant_then_use: not covered)
+    "securitydomaindownload": "backup", "securitydomainupload": "restore",
+    **{k: "vault" for k in ("roleassignmentcreate", "roleassignmentdelete", "roleassignmentget",
+                            "roleassignmentlist", "roledefinitionset", "roledefinitiondelete", "roledefinitionget",
+                            "roledefinitionlist", "securitydomainstatus")},
     "authentication": "auth",
 }
-KV_OP_CLASS_ORDER = ("read", "list", "crypto", "write", "backup", "restore", "delete", "purge", "recover",
+KV_OP_CLASS_ORDER = ("read", "list", "crypto", "write", "export", "backup", "restore", "delete", "purge", "recover",
                      "meta", "vault", "auth", "system", "other")
 KV_CLASS_NOTES = {
     "read": "SecretGet returns a secret's value; KeyGet only a key's public part (no private key export); "
@@ -366,6 +380,8 @@ KV_CLASS_NOTES = {
     "crypto": "the key is used inside the vault: no key material leaves it, but the operation itself can be abuse "
               "(decrypting data, signing code or tokens)",
     "write": "new or changed secrets, keys and certificates (tampering, credential or certificate substitution)",
+    "export": "Secure Key Release / key export: private key material leaves the vault (to an attested "
+              "environment): the one operation that exports a key",
     "backup": "a protected blob that only restores into a vault of the same geography and tenant: movement of "
               "protected material, not plaintext extraction",
     "restore": "restore of a backup blob",

@@ -183,7 +183,7 @@ export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, 
       </>}
       {doc.cisa && <CisaSection cisa={doc.cisa} table={cisaTable} />}
       {/* Azure Key Vault (kvreport.compact): the session's own activity, before the context of its campaign and Splunk ES */}
-      <KvSection doc={doc} onVault={onVault} />
+      <KvSection doc={doc} onVault={onVault} history={detail.kvHistory} />
       {children}
       <h3>Key signals</h3>
       {signals.length ? signals.map((s, i) => (

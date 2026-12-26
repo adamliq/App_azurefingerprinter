@@ -120,7 +120,7 @@ def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None, state
         if cfg.kv:
             from .keyvault import resolve_all
             from .parser import read_kv
-            kv = read_kv(raw, kv_stats)
+            kv = read_kv(raw, kv_stats, cfg.kv_max_events)
             prof = state.profiles if state is not None else None
             resolve_all(kv, signins, prof.kv if prof is not None else None,
                         prof.identities if prof is not None else ())
@@ -132,6 +132,10 @@ def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None, state
             for k, v in kv_stats.items():
                 if isinstance(v, int):
                     st[k] = st.get(k, 0) + v
+                elif k == "_kv_last":   # parser.LAST_KEY: each vault's newest request, over the cap included
+                    last = st.setdefault(k, {})
+                    for vault, t in v.items():
+                        last[vault] = max(last.get(vault, 0.0), t)
         aggs.extend(to_aggs(sessionize(signins, cfg, kv), cfg, audits, kv,
                             state.profiles.kv if state is not None else None))
     aggs.sort(key=lambda s: (s.start, s.entity))

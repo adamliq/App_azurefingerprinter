@@ -596,11 +596,15 @@ def _claims(rec: dict) -> tuple[str, str, str, str]:
 
 
 _RID = re.compile(r"/subscriptions/([^/]+)(?:/resourcegroups/([^/]+))?", re.I)
+_MG = re.compile(r"/providers/microsoft\.management/managementgroups/([^/]+)", re.I)
+PARENT_SCOPES = ("resource_group", "subscription", "management_group")
+ROLE_KINDS = ("role_assignment", "role_removal")
 
 
 def _rid_parts(rid: str) -> tuple[str, str, str, str]:
     """resourceId -> (subscription, resource group, vault, kind) all lower case; kind is "vault",
-    "hsm", "resource_group", "subscription" or ""."""
+    "hsm", "resource_group", "subscription", "management_group" (subscription "mg:<name>") or "".
+    A deleted vault (/locations/<region>/deletedVaults/<name>, its purge) names the vault."""
     low = rid.lower()
     m = _RID.search(low)
     sub, rg = (m.group(1) or "", m.group(2) or "") if m else ("", "")
@@ -610,6 +614,18 @@ def _rid_parts(rid: str) -> tuple[str, str, str, str]:
         if i >= 0:
             name = low[i + len(marker):].split("/", 1)[0]
             return sub, rg, (name if kind == "vault" else f"hsm:{name}"), kind
+    i = low.find("/providers/microsoft.keyvault/locations/")
+    if i >= 0:
+        parts = low[i:].split("/")   # ['', 'providers', 'microsoft.keyvault', 'locations', loc, kind, name, ...]
+        if len(parts) > 6 and parts[5] in ("deletedvaults", "deletedmanagedhsms") and parts[6]:
+            return sub, rg, (parts[6] if parts[5] == "deletedvaults" else f"hsm:{parts[6]}"), \
+                "vault" if parts[5] == "deletedvaults" else "hsm"
+    if not m:
+        g = _MG.search(low)
+        if g:
+            rest = low[g.end():]
+            if not rest.strip("/") or rest.startswith("/providers/microsoft.authorization/"):
+                return f"mg:{g.group(1)}", "", "", "management_group"
     if m:
         rest = low[m.end():]
         if not rest.strip("/") or rest.startswith("/providers/microsoft.authorization/"):
@@ -625,11 +641,13 @@ def _status(code, signature: str, result_type: str) -> int:
     except (TypeError, ValueError):
         pass
     for s in (signature, result_type):
-        s = re.sub(r"[\s_.-]", "", (s or "").lower())
-        if s.isdigit() and 100 <= int(s) <= 599:
-            return int(s)
-        if s in _SIGNATURE_STATUS:
-            return _SIGNATURE_STATUS[s]
+        # "Failed.Conflict", "Succeeded.OK": the last part names the code
+        for part in ((s or "").lower(), (s or "").lower().rsplit(".", 1)[-1]):
+            part = re.sub(r"[\s_.-]", "", part)
+            if part.isdigit() and 100 <= int(part) <= 599:
+                return int(part)
+            if part in _SIGNATURE_STATUS:
+                return _SIGNATURE_STATUS[part]
     return 0
 
 
@@ -640,7 +658,9 @@ def _outcome(status: int, description: str, result_type: str, op_cls: str) -> st
     if status == 401 or op_cls == "auth":
         return "unauth"
     if status == 403:
-        return "denied"
+        # refused because the object is disabled ("Operation get is not allowed on a disabled
+        # secret"): an availability event (KV-017), not a permission refusal or probing
+        return "disabled" if "disabled" in d else "denied"
     if status == 429:
         return "throttled"
     if status == 404:
@@ -783,7 +803,7 @@ def _activity_kind(op: str, rkind: str) -> str | None:
             return "object_write"   # a secret or key written through Azure Resource Manager
         return "vault_other"
     if op.startswith("microsoft.authorization/roleassignments/"):
-        if rkind in ("vault", "hsm", "resource_group", "subscription"):
+        if rkind in ("vault", "hsm", *PARENT_SCOPES):
             return "role_assignment" if op.endswith("/write") else "role_removal" if op.endswith("/delete") else None
         return None
     if op.startswith("microsoft.insights/diagnosticsettings/") and rkind in ("vault", "hsm"):
@@ -817,28 +837,56 @@ def kv_activity_relevant(rec: dict) -> bool:
         ident = _ci(rec, "identity")
         auth = _ci(ident, "authorization") if isinstance(ident, dict) else None
         rid = _str(_ci(auth, "scope")) if isinstance(auth, dict) else ""
-    return bool(op) and _activity_kind(op, _rid_parts(rid)[3]) is not None
+    if not op:
+        return False
+    rkind = _rid_parts(rid)[3]
+    kind = _activity_kind(op, rkind)
+    if kind in ROLE_KINDS and rkind in PARENT_SCOPES:
+        # a parent-scope role assignment is relevant only with a Key Vault role; when this record
+        # carries no body (a result record without responseBody), it is kept: its Start record may
+        # name the role
+        props = _ci(rec, "properties", "Properties")
+        body = _record_body(props if isinstance(props, dict) else {})
+        if body:
+            return _activity_details(kind, rkind, rid, body, None) is not None
+    return kind is not None
 
 
-def _activity_details(kind: str, rkind: str, rid: str, body: dict, stats):
-    """(target, target_type, scope, detail) of an Activity Log change from its request body; None
-    for a parent-scope role assignment whose role gives no Key Vault access."""
+def _record_body(props: dict) -> dict:
+    """The change's body in one record: requestbody (the Start record), else responseBody (the
+    result record carries what was created: a role assignment's principal and role, a vault's full
+    properties [unverified: Microsoft's Activity Log schema]); {} when neither is JSON."""
+    for names in (("requestbody", "requestBody"), ("responseBody", "responsebody")):
+        b = _lower_keys(_json_value(_ci(props, *names)))
+        if isinstance(b, dict) and b:
+            return b
+    return {}
+
+
+def _activity_details(kind: str, rkind: str, rid: str, body: dict, stats, final: bool = True):
+    """(target, target_type, scope, detail) of an Activity Log change from its body; None for a
+    parent-scope (resource group, subscription, management group) role assignment or removal whose
+    role gives no Key Vault access, or whose role stays unknown (``final``: no body will follow)."""
     target = target_type = scope = ""
     detail: list[str] = []
-    if kind == "role_assignment":
+    if kind in ROLE_KINDS:
         p = body.get("properties") if isinstance(body.get("properties"), dict) else body
         target = _str(p.get("principalid")).lower()
         target_type = _str(p.get("principaltype"))
         role = _str(p.get("roledefinitionid")).rsplit("/", 1)[-1].lower()
         from .config import KV_ROLES
-        if rkind in ("resource_group", "subscription") and role and role not in KV_ROLES:
-            _bump(stats, "activity_rejected_role")   # a parent-scope role with no Key Vault access
-            return None
+        if rkind in PARENT_SCOPES and role not in KV_ROLES:
+            if role:
+                _bump(stats, "activity_rejected_role")   # a parent-scope role with no Key Vault access
+                return None
+            if final:
+                _bump(stats, "activity_rejected_unknown_role")   # no body names the role: not kept
+                return None
         if role:
             detail.append(f"role={KV_ROLES.get(role, role)}")
         scope = "vault" if rkind in ("vault", "hsm") else rkind
-    elif kind == "role_removal":
-        scope = "vault" if rkind in ("vault", "hsm") else rkind
+        if kind == "role_removal":
+            target = target_type = ""   # a removal grants nothing; its role is kept for the analyst
     elif kind in ("access_policy", "vault_write"):
         p = body.get("properties") if isinstance(body.get("properties"), dict) else {}
         for ap in (p.get("accesspolicies") or [])[:20]:
@@ -870,8 +918,12 @@ def _activity_details(kind: str, rkind: str, rid: str, body: dict, stats):
         logs = body.get("properties", {}).get("logs") if isinstance(body.get("properties"), dict) else None
         if isinstance(logs, list):
             on = sorted({_str(x.get("category") or x.get("categorygroup")) for x in logs
-                         if isinstance(x, dict) and x.get("enabled") in (True, "true", "True")})
+                         if isinstance(x, dict) and str(x.get("enabled")).strip().lower() == "true"})
+            off = sorted({_str(x.get("category") or x.get("categorygroup")) for x in logs
+                          if isinstance(x, dict) and str(x.get("enabled")).strip().lower() != "true"} - {""})
             detail.append(f"logs={','.join(on) or 'none'}")
+            if off:
+                detail.append(f"logs_off={','.join(off)}")
         dest = [k for k in ("eventhubauthorizationruleid", "workspaceid", "storageaccountid", "marketplacepartnerid")
                 if isinstance(body.get("properties"), dict) and body["properties"].get(k)]
         if dest:
@@ -895,11 +947,12 @@ def apply_activity_bodies(events: list, stats: dict | None) -> list:
             rid = key.split("|", 2)[2]
             e.pending = ""
             rb = pend.pop(key, None)
-            if rb:
-                got = _activity_details(e.cls, rkind, rid, _lower_keys(_json_value(rb)), stats)
-                if got is None:   # counted as kept when parsed; not kept after all
+            got = _activity_details(e.cls, rkind, rid, _lower_keys(_json_value(rb)) if rb else {}, stats)
+            if got is None:   # counted as kept when parsed; not kept after all
+                if stats is not None:
                     stats["activity_events"] = stats.get("activity_events", 1) - 1
-                    continue
+                continue
+            if rb:
                 e.target, e.target_type, e.scope, d = got
                 e.detail = tuple(d[:12])
         out.append(e)
@@ -951,7 +1004,13 @@ def _activity_event(rec: dict, stats) -> KvEvent | None:
     rb = _ci(props, "requestbody", "requestBody")
     if not rb and corr and stats is not None:
         rb = stats.get(PENDING_KEY, {}).pop(_pending_key(corr, op, rid), None)
-    got = _activity_details(kind, rkind, rid, _lower_keys(_json_value(rb)), stats)
+    body = _lower_keys(_json_value(rb)) if rb else {}
+    if not body:   # no Start record (yet): the result record's responseBody [unverified]
+        body = _record_body({"responseBody": _ci(props, "responseBody", "responsebody")})
+        rb = rb or (body or None)
+    # without a body now, the Start record may still come (Splunk returns newest first): a
+    # parent-scope role assignment is judged once it has (apply_activity_bodies)
+    got = _activity_details(kind, rkind, rid, body, stats, final=bool(body) or not corr)
     if got is None:
         return None
     target, target_type, scope, detail = got
@@ -967,15 +1026,31 @@ def _activity_event(rec: dict, stats) -> KvEvent | None:
     return ev
 
 
-def read_kv(paths: Iterable[str | Path], stats: dict | None = None) -> list[KvEvent]:
+LAST_KEY = "_kv_last"   # in the parse counters: vault -> its newest data-plane request, kept or over the cap
+
+
+def note_last(stats: dict | None, ev: KvEvent) -> None:
+    """Remember a vault's newest data-plane request, BEFORE the cap (Config.kv_max_events) drops it: a
+    capped busy vault must not look silent (kvreport, kv_silence). Bounded by the vaults."""
+    if stats is None or ev.source != "kv" or not ev.vault or ev.cls == "system":
+        return
+    last = stats.setdefault(LAST_KEY, {})
+    if ev.ts > last.get(ev.vault, 0.0) and (ev.vault in last or len(last) < 20000):
+        last[ev.vault] = ev.ts
+
+
+def read_kv(paths: Iterable[str | Path], stats: dict | None = None, max_requests: int | None = None) -> list[KvEvent]:
     """Key Vault AuditEvent and Activity Log records from the same captures, de-duplicated, in time order."""
-    return kv_from_records(iter_records(paths), stats)
+    return kv_from_records(iter_records(paths), stats, max_requests)
 
 
-def kv_from_records(records: Iterable[dict], stats: dict | None = None) -> list[KvEvent]:
+def kv_from_records(records: Iterable[dict], stats: dict | None = None, max_requests: int | None = None) -> list[KvEvent]:
+    """``max_requests`` (Config.kv_max_events): data-plane requests kept at most, the rest counted in
+    stats["kv_dropped"] (Activity Log changes are few and always kept), as engine.Records does."""
     stats = {} if stats is None else stats
     seen: set[str] = set()
     out = []
+    n = 0
     for rec in records:
         k = record_to_kv(rec, stats)
         if k is None:
@@ -983,7 +1058,12 @@ def kv_from_records(records: Iterable[dict], stats: dict | None = None) -> list[
         if k.id in seen:
             _bump(stats, "kv_duplicates")
             continue
+        note_last(stats, k)
+        if k.source == "kv" and max_requests is not None and n >= max_requests:
+            _bump(stats, "kv_dropped")   # over the cap: counted, not kept
+            continue
         seen.add(k.id)
+        n += k.source == "kv"
         out.append(k)
     out = apply_activity_bodies(out, stats)
     out.sort(key=lambda e: (e.ts, e.id))

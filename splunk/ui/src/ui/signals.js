@@ -23,7 +23,7 @@ const LABEL = {
   kv_cross_vault: "many vaults in a short time", kv_cert_key_read: "certificate private key read", kv_denied_then_success: "Key Vault denied, then success",
   kv_access_probing: "Key Vault access probing", kv_firewall_denied: "Key Vault firewall denial", kv_from_new_ip: "Key Vault from a new IP",
   kv_new_client: "new Key Vault client", kv_crypto_unusual: "unusual key crypto use", kv_tamper: "Key Vault object written (tamper)",
-  kv_backup: "Key Vault backup", kv_delete_burst: "Key Vault delete burst", kv_purge: "Key Vault purge", kv_recover_ctrl: "vault recovery controls weakened",
+  kv_backup: "Key Vault backup or restore", kv_key_release: "Key Vault key released (export)", kv_delete_burst: "Key Vault delete burst", kv_purge: "Key Vault purge", kv_recover_ctrl: "vault recovery controls weakened",
   kv_access_grant: "Key Vault access granted", kv_grant_then_use: "Key Vault grant, then use", kv_rbac_model_change: "vault access model changed",
   kv_network_weakened: "vault network weakened", kv_private_endpoint_change: "vault private endpoint change", kv_logging_disabled: "Key Vault logging disabled",
   kv_flood: "Key Vault request flood", kv_silence: "key vault silent", kv_unauth_probing: "unauthenticated Key Vault probing",
