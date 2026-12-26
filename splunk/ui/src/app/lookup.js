@@ -12,6 +12,7 @@
 // user's object id), falling back on the top sign-in edges for runs made before that existed.
 import { findArchetypes, findCampaigns } from "./crosslinks.js";
 import { findVaults } from "./keyvault.js";
+import { findAccounts } from "./storage.js";
 import { inCidr, MESSAGES, neighbourhood, normIp, parseCidr, SEARCH_MIN_PREFIX, MIN_PREFIX } from "./target.js";
 
 export const MAX_ROWS = 500;
@@ -38,11 +39,17 @@ export const scannable = (c) => c.ok && c.kind !== "text" && c.net.prefix >= MIN
 
 // the indexed addresses plus the top sign-in edges' (the edges also cover runs made before the
 // index existed, and a capped index's omitted addresses when they are among the top edges)
-const ipsOf = (r) => [...new Set([...(r.lookup?.ips || []), ...(r.edges || []).filter((e) => e.ip).map((e) => normIp(e.ip) || e.ip)])];
+// (and a storage session's busiest addresses, its "storage" entry: storage-only sessions have no sign-in edge)
+const ipsOf = (r) => [...new Set([...(r.lookup?.ips || []), ...(r.edges || []).filter((e) => e.ip).map((e) => normIp(e.ip) || e.ip),
+  ...Object.keys(r.storage?.ips || {}).map((ip) => normIp(ip) || ip)])];
 
 /** did the session's index drop values (over a cap) that this kind of query looks at? Such a session
  * may match on an omitted value: the page says the result can be incomplete. */
-export const capped = (r, kind) => (kind === "text" ? (r.lookup?.apps_more || 0) + (r.lookup?.app_ids_more || 0) + (r.lookup?.kv_vaults_more || 0) + (r.lookup?.kv_objects_more || 0) + (r.lookup?.st_accounts_more || 0) + (r.lookup?.st_containers_more || 0) + (r.lookup?.st_objects_more || 0) + (r.lookup?.st_credentials_more || 0) : r.lookup?.ips_more || 0) > 0;
+// A storage session's entry shows its 16 busiest addresses (ip_count: how many it had): an index from before the
+// engine added the storage addresses (no st_ips) cannot be complete for an address search past those
+const stIpsCapped = (r) => !!r.storage && r.lookup?.st_ips === undefined && (r.storage.ip_count || 0) > Object.keys(r.storage.ips || {}).length;
+export const capped = (r, kind) => (kind === "text" ? (r.lookup?.apps_more || 0) + (r.lookup?.app_ids_more || 0) + (r.lookup?.kv_vaults_more || 0) + (r.lookup?.kv_objects_more || 0) + (r.lookup?.st_accounts_more || 0) + (r.lookup?.st_containers_more || 0) + (r.lookup?.st_objects_more || 0) + (r.lookup?.st_credentials_more || 0) > 0
+  : (r.lookup?.ips_more || 0) > 0 || stIpsCapped(r));
 
 /** sign-ins and failures from the matching addresses, from the session's edges (the top 25) */
 function fromEdges(r, match) {
@@ -144,7 +151,7 @@ export function lookup(run, text) {
     probes: new Set(rows.filter((x) => isProbe(x.r)).map((x) => x.r.entity)).size, verdicts: verdicts(rows),
     anomalies: rows.filter((x) => x.r.types.length).length, addresses, neighbours, incomplete,
     threatIps: threatIpRows(run, c),
-    campaigns: findCampaigns(run, c), archetypes: findArchetypes(run, c), vaults: findVaults(run, c),
+    campaigns: findCampaigns(run, c), archetypes: findArchetypes(run, c), vaults: findVaults(run, c), accounts: findAccounts(run, c),
   };
 }
 

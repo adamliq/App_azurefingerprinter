@@ -2357,9 +2357,13 @@ def test_lookup_step_indexes_each_session(tmp_path):
     for r in report["results"]:
         lk = r["lookup"]
         a = by[r["session_id"]]
-        # sign-in edges, plus the Key Vault and storage caller addresses
+        if a.st:   # Azure Storage: its kept caller addresses join the index, the rest of ip_count in ips_more
+            seen = {norm_ip(ip) for ip in list(a.st["_ips_seen"]) + list(a.st.get("ips") or ()) + list(ok_ips(a.st))}
+            assert lk["st_ips"] == len(seen) and seen <= set(lk["ips"]) | {e.ip for e in a.edges}
+            assert lk["ips_more"] == max(0, a.st["ip_count"] - len(seen))
+            continue
+        # sign-in edges, plus the Key Vault caller addresses
         want = {norm_ip(e.ip) for e in a.edges if e.ip} | {norm_ip(ip) for ip in (a.kv or {}).get("ips") or () if ip}
-        want |= {norm_ip(ip) for ip in list((a.st or {}).get("ips") or ()) + list(ok_ips(a.st) if a.st else ()) if ip}
         assert len(lk["ips"]) + lk["ips_more"] == len(want)
     jane = next(r for r in report["results"] if r["entity"] == "jane.citizen@contoso.com.au")
     assert jane["lookup"]["object_ids"] and "192.0.2.77" in jane["lookup"]["ips"]

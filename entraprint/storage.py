@@ -204,6 +204,37 @@ def is_private(ip: str) -> bool:
     return any(a.version == n.version and a in n for n in _PRIVATE)
 
 
+TIMELINE_HOURS_MAX = 336   # hours of an account's timeline by class (the page's account drawer): two weeks
+# account-hours of timeline the whole run keeps (about 220 bytes each, so about 11 MB): the block shows at most
+# streport.ACCOUNTS_MAX accounts, so the run never holds RUN_ACCOUNTS_MAX two-week timelines; an hour that would
+# go over is counted in the account's timeline_dropped (and the run's st_timeline_dropped), never folded
+TIMELINE_RUN_HOURS_MAX = 50_000
+
+
+def timeline_add(tl: dict, hour: int, cls: str, cap: int = TIMELINE_HOURS_MAX, budget: list | None = None) -> int:
+    """Count one request in tl ({epoch hour: {class: n}}), keeping the newest ``cap`` hours whatever the order the
+    records arrive in: an hour older than every kept one is not kept when tl is full, a newer one drops the oldest.
+    ``budget`` ([hours left], shared by the run's accounts) bounds the hours all timelines hold together: a new
+    hour for an account under its own cap takes one, and when none is left the request is not kept.
+    Returns how many requests that left out (0 mostly)."""
+    h = tl.get(hour)
+    if h is None:
+        if len(tl) >= cap:
+            low = min(tl)
+            if hour < low:
+                return 1
+            gone = tl.pop(low)
+            h = tl[hour] = {cls: 1}
+            return sum(gone.values())
+        if budget is not None:
+            if budget[0] <= 0:
+                return 1
+            budget[0] -= 1
+        h = tl[hour] = {}
+    h[cls] = h.get(cls, 0) + 1
+    return 0
+
+
 def _cap_add(c: dict, k, n: int, cap: int) -> bool:
     """c[k] += n when k is kept or there is room; False when dropped."""
     if k in c:
@@ -525,6 +556,7 @@ class StRun:
         self.buckets: dict[tuple[str, int], StBucket] = {}
         self.changes: list = []
         self.accounts: dict[str, dict] = {}
+        self.tl_budget = [TIMELINE_RUN_HOURS_MAX]   # account-hours of timeline left (timeline_add)
         self.stats: dict = {}
         self.requests = 0
         # object hashes: kept exactly up to the budget, then a coordinated sample (Distinct, _raise)
@@ -617,7 +649,8 @@ class StRun:
                 return None
             t = self.accounts[acct] = {"n": 0, "sub": sub, "rg": rg, "svc": {}, "auth": {}, "cls": {}, "out": {},
                                        "bin": 0, "bout": 0, "first": ts, "last": ts, "internal": 0, "internal_agents": {},
-                                       "anon_ok": 0, "anon_fail": 0, "denied": 0, "hours": {}, "callers": {}}
+                                       "anon_ok": 0, "anon_fail": 0, "denied": 0, "hours": {}, "callers": {},
+                                       "tl": {}, "tl_dropped": 0}
         t["sub"] = t["sub"] or sub
         t["rg"] = t["rg"] or rg
         t["first"] = min(t["first"], ts)
@@ -638,6 +671,11 @@ class StRun:
             t["out"][ev.outcome] = t["out"].get(ev.outcome, 0) + 1
             hr = int(ev.ts // 3600)
             _cap_add(t["hours"], hr, 1, 2000)
+            lost = timeline_add(t["tl"], hr, ev.cls, budget=self.tl_budget)
+            if lost:
+                t["tl_dropped"] += lost
+                if self.tl_budget[0] <= 0:
+                    self._bump("st_timeline_dropped", lost)
             if ev.outcome == "ok":
                 t["bin"] += ev.bytes_in
                 t["bout"] += ev.bytes_out
@@ -1107,6 +1145,7 @@ def aggregate_st(items, cfg: Config, hashed: bool = False) -> dict:
         "lists": lists, "notfound": nf,
         "ips": {ip: {"requests": v[0], "ok": v[1]} for ip, v in sorted(shown)}, "ip_count": ip_n,
         "_ips_ok": sorted(ip for ip, v in allips.items() if v[1]), "ips_more": max(0, ip_n - len(shown)),
+        "_ips_seen": sorted(allips),   # every kept address (IPS_SESSION + NEW_IPS_MAX): the search index (lookup)
         "networks": sorted(nets), "clients": dict(sorted(uas.items())), "user_agents": ua_raw,
         "protocols": dict(sorted(proto.items())), "keys": keys, "tokens": tokens, "sas": sas, "sas_count": sas_n,
         "skoids": skoids,

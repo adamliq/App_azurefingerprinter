@@ -595,7 +595,7 @@ def test_first_seen_thresholds_for_a_new_network():
     assert "st_bulk_read" not in sigs, sigs
 
 
-def _silence(span: float, both: bool = False, services=None):
+def _silence(span: float, both: bool = False, services=None, block: bool = False):
     ident = {"type": "AccountKey", "tokenHash": "key1(AAAA1111BBBB2222)"}
     cfg = Config()
     b = Records(st=cfg)
@@ -612,7 +612,23 @@ def _silence(span: float, both: bool = False, services=None):
     aggs = live.aggs(state.cfg, state=state)
     rep = finish(detect(aggs, state, detail=True),
                  Context(state.cfg, state, aggs, live.signins, live.audits, kv=live.kv, kv_stats=live.kv_stats, st=live.st))
+    if block:
+        return rep["blocks"]["storage"]
     return [f for f in rep["blocks"]["storage"]["findings"] if f["kind"] == "st_silence"]
+
+
+def test_silent_account_without_a_request_has_its_row():
+    """An account silent for the whole run has an account row of its own (requests 0, its silence and its
+    baseline), so the page's Silent tile, filter and drawer agree; the busy account's row is unchanged."""
+    b = _silence(6 * 3600, block=True)
+    accts = {a["account"]: a for a in b["accounts"]}
+    gone = accts["stbusy01"]
+    assert gone["requests"] == 0 and gone["silence"]["absent"] and gone["silence"]["hours"] == 6.0
+    assert gone["baseline"] and gone["baseline"]["requests_per_day"] > 0 and gone["timeline"] == []
+    assert "silent" in gone["flags"] and b["totals"]["accounts"] == 2
+    assert accts["stother01"]["requests"] > 0 and not accts["stother01"]["silence"]
+    # the run's storage sessions are all of a credential: no identity session
+    assert b["totals"]["identity_sessions"] == 0 and b["totals"]["st_sessions"] >= 1
 
 
 def test_account_silence():
@@ -645,3 +661,99 @@ def test_order_independent_beyond_the_caps():
     assert outs[0] == outs[1]
     st = json.loads(dict(outs[0])["stcred:stprodaudit01:accountkey:aaaa1111"])
     assert st["containers_more"] > 0 and len(st["ips"]) == 16 and st["ip_count"] > 100
+
+
+# ------------------------------------------------------------------ fields the page reads (Storage tab)
+
+def test_block_fields_for_the_page(tenant):
+    """The account rows carry their hourly timeline by class (anchored by the block's window), the recovery
+    controls turned off, and Defender alerts and malware results told apart."""
+    _, _, (_, _, rep) = tenant
+    b = rep["blocks"]["storage"]
+    assert b["window"]["first"] and b["window"]["last"] >= b["window"]["first"]
+    accts = {a["account"]: a for a in b["accounts"]}
+    for a in accts.values():
+        if a["requests"]:
+            hours = [h for h, _ in a["timeline"]]
+            assert hours == sorted(hours) and len(hours) <= 336
+            assert sum(sum(c.values()) for _, c in a["timeline"]) + a["timeline_dropped"] == a["requests"]
+    app = accts["stappdata01"]   # svc-ops-runner turned soft delete and versioning off
+    assert "deleteRetentionPolicy.enabled" in app["recovery"] and "isVersioningEnabled" in app["recovery"]
+    assert "recovery controls off" in app["flags"]
+    assert not accts["stcdnweb01"]["recovery"]
+    kinds = {d["kind"] for d in accts["stdatalake01"]["defender"]}
+    assert kinds == {"defender", "malware"}
+
+
+def test_account_timeline_keeps_the_newest_hours_in_any_order():
+    from entraprint.storage import timeline_add
+    hours = [(h * 7) % 50 for h in range(50) for _ in range(3)]   # 50 hours, 3 requests each, shuffled
+    outs = []
+    for seq in (hours, list(reversed(hours)), sorted(hours)):
+        tl, dropped = {}, 0
+        for h in seq:
+            dropped += timeline_add(tl, h, "read", cap=10)
+        outs.append((sorted(tl.items()), dropped))
+    assert outs[0] == outs[1] == outs[2]
+    assert [h for h, _ in outs[0][0]] == list(range(40, 50)) and outs[0][1] == 120
+
+
+def test_principal_rows_carry_their_largest_bytes_burst(tenant):
+    """The page compares bursts with the baseline's bursts (read_max, bytes_max): the principal row has both."""
+    _, _, (_, _, rep) = tenant
+    ps = rep["blocks"]["storage"]["principals"]
+    assert ps and all("bytes_burst" in p and 0 <= p["bytes_burst"] <= p["bytes_out"] for p in ps)
+    assert any(p["bytes_burst"] for p in ps)
+    t = rep["blocks"]["storage"]["totals"]
+    assert 0 < t["identity_sessions"] <= t["st_sessions"] and t["identity_anomalous"] <= t["anomalous_sessions"]
+
+
+def test_account_timelines_stay_within_the_run_budget():
+    """Thousands of accounts over two weeks: the run's timelines hold TIMELINE_RUN_HOURS_MAX account-hours at
+    most (bounded memory), every request either kept or counted in timeline_dropped."""
+    from entraprint import storage
+    budget = [20_000]
+    tls = [{} for _ in range(400)]
+    dropped = 0
+    tracemalloc.start()
+    for h in range(336):
+        for tl in tls:
+            for cls in ("read", "write", "list"):
+                dropped += storage.timeline_add(tl, 1_000_000 + h, cls, budget=budget)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    kept = sum(len(tl) for tl in tls)
+    assert kept == 20_000 and budget[0] == 0
+    assert sum(sum(c.values()) for tl in tls for c in tl.values()) + dropped == 400 * 336 * 3
+    assert peak < 12e6, peak   # about 450 bytes an account-hour with three classes; the default budget 50,000
+    # the run's own budget: StRun gives every account the same one
+    run = StRun(Config())
+    assert run.tl_budget == [storage.TIMELINE_RUN_HOURS_MAX] and storage.TIMELINE_RUN_HOURS_MAX <= 50_000
+
+
+def test_storage_addresses_join_the_search_index():
+    """A credential used from 300 addresses: the session's search index holds every address it kept (not only
+    the 16 busiest the entry shows) and counts the rest in ips_more."""
+    from entraprint.lookup import session_lookup
+    ident = {"type": "SAS", "tokenHash": "SasSignature(5A5A3C3C11112222)"}
+    recs = [_r(T0 + i, obj=f"o{i}", ip=f"198.51.{i // 250}.{i % 250}:1", ident=ident) for i in range(300)]
+    cfg = Config()
+    r = Records(st=cfg)
+    r.add(recs)
+    a, = [x for x in r.aggs(cfg) if x.st]
+    lk = session_lookup(a)
+    assert len(a.st["ips"]) == 16 and a.st["ip_count"] >= 290
+    assert lk["st_ips"] == len(a.st["_ips_seen"]) > 16
+    beyond = sorted(set(a.st["_ips_seen"]) - set(a.st["ips"]))
+    assert beyond and set(beyond) <= set(lk["ips"])
+    assert lk["ips_more"] == a.st["ip_count"] - lk["st_ips"] > 0     # the page says the search may miss them
+
+
+def test_recovery_off():
+    from entraprint.streport import recovery_off
+    assert recovery_off("service_write", ["deleteRetentionPolicy.enabled=False", "cors=x",
+                                          "isVersioningEnabled=false"]) == ["deleteRetentionPolicy.enabled",
+                                                                            "isVersioningEnabled"]
+    assert recovery_off("service_write", ["deleteRetentionPolicy.enabled=True"]) == []
+    assert recovery_off("immutability_removed", []) == ["immutability policy deleted"]
+    assert recovery_off("account_write", ["allowBlobPublicAccess=true"]) == []

@@ -545,6 +545,58 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     }
   }
 
+  // Azure Storage (streport.py, views/storage.jsx): the tab reads the run's storage block. As for Key Vault, the
+  // Docker data may or may not carry Storage records: either the tiles and tables, or the empty state
+  {
+    await tab("Storage");
+    await page.waitForSelector("[data-testid=st-view], [data-testid=st-empty]", { timeout: 60000 });
+    if (await page.locator("[data-testid=st-view]").count()) {
+      const st = await page.$$eval("[data-testid=st-tiles] .fp-tile", (ts) => ts.map((t) => t.querySelector(".label").textContent));
+      const na = await page.locator("[data-testid=st-accounts] tbody tr").count();
+      check("Storage tab: tiles, accounts, principals and coverage", ["Accounts", "Principals", "Credentials", "Bytes out", "Silent accounts"].every((k) => st.includes(k)) && na >= 1
+        && (await page.locator("[data-testid=st-principals] tbody tr").count()) >= 1 && (await page.locator("[data-testid=st-coverage] tbody tr").count()) >= 1, `${st.length} tiles, ${na} accounts`);
+      await shot("storage");
+      // without Storage history in the baseline no caller may be called new to Storage
+      if (await page.locator("[data-testid=st-view] > [data-testid=st-no-history], [data-testid=st-view] [data-testid=st-no-history]").count()) {
+        const vs = await page.$$eval("[data-testid=st-volume]", (xs) => xs.map((x) => x.textContent));
+        check("Storage tab: no history, no novelty in the callers' volume", vs.every((t) => !/new to Storage/.test(t)), vs.slice(0, 3).join(" | "));
+      }
+      await page.locator("[data-testid=st-accounts] tbody tr").first().click();
+      await page.waitForSelector("[data-testid=st-account-drawer]", { timeout: 10000 });
+      check("Storage tab: the account drawer opens", (await page.locator("[data-testid=st-account-drawer] [data-testid=st-account-callers]").count()) === 1);
+      await shot("storage-drawer");
+      await page.keyboard.press("Escape");
+      // the run's Storage sessions (the tab's "Open in Anomalies" link names them): with any, the filter must list
+      // rows (synth writes Storage records by default, so load.py sends them to Splunk with the rest)
+      const stSessions = (await page.locator("[data-testid=st-open-anomalies]").count()) > 0;
+      await tab("Storage");
+      await page.waitForSelector("[data-testid=st-view]", { timeout: 20000 });
+      if (stSessions) await page.locator("[data-testid=st-open-anomalies] button").first().click();   // every session, Storage filter on
+      else { await tab("Anomalies"); await page.selectOption("[data-testid=st-filter]", "activity"); }
+      await page.waitForSelector("[data-testid=st-filter]", { timeout: 20000 });
+      await page.waitForTimeout(400);
+      const rowsSt = await page.locator(".fp-table tbody tr.clickable").count();
+      check("Anomalies: the Storage filter lists the run's Storage sessions, each row with its indicator", (stSessions ? rowsSt >= 1 : rowsSt === 0)
+        && (await page.locator(".fp-table [data-testid=st-indicator]").count()) === rowsSt, `${rowsSt} rows, Storage sessions ${stSessions}`);
+      if (rowsSt) {
+        await page.locator(".fp-table tbody tr.clickable").first().click();
+        await page.waitForSelector("[data-testid=session-storage]", { timeout: 20000 });
+        check("session panel: the Storage section", /Azure Storage/i.test(await page.textContent("[data-testid=session-storage]")));
+      }
+      await page.selectOption("[data-testid=st-filter]", "");
+      await tab("Identity graph");
+      await page.locator("[data-preset=storage]").click();
+      await page.waitForTimeout(1500);
+      check("graph: the Storage activity preset, accounts drawn", (await page.getAttribute("[data-preset=storage]", "aria-pressed")) === "true"
+        && (await page.locator("[data-testid=graph-show-storage]").isChecked()));
+      await shot("graph-storage");
+      await page.locator("[data-preset=storage]").click();
+    } else {
+      check("Storage tab: the empty state says what to collect", /No Azure Storage records in this run/.test(await page.textContent("main")) && /StorageRead/.test(await page.textContent("main")));
+      await shot("storage");
+    }
+  }
+
   // IP scan: an attacker's address without and with the baseline, then as a run
   await tab("IP scan");
   await page.getByTestId("ipscan-input").fill("192.0.2.140");

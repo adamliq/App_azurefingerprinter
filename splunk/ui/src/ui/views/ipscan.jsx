@@ -12,8 +12,9 @@ import { targetText } from "../../app/engine.js";
 import { ContextPanel } from "../escontext.jsx";
 import { ClassChip, ClassSection } from "../classify.jsx";
 import { ScanKeyVault } from "../keyvault.jsx";
+import { ScanStorage } from "../storage.jsx";
 
-const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe" };
+const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe", cred: "storage credential", anon: "anonymous storage" };
 const kindsText = (k) => Object.entries(k || {}).map(([x, n]) => `${fmtNum(n)} ${KIND[x] || x}`).join(", ") || "–";
 const listText = (pairs, n = 4) => (pairs || []).slice(0, n).map(([x, c]) => `${x} (${fmtNum(c)})`).join(", ") || "–";
 const SEV = ["context", "low", "medium", "high"];
@@ -143,6 +144,7 @@ function IpResult({ scan, sel, setSel, onOpenRun }) {
           <dt>Error codes</dt><dd>{Object.entries(p.error_codes).map(([c, n]) => `${c} (${fmtNum(n)})`).join(", ") || "none"}</dd>
           <CisaIp cisa={p.cisa} />
           <ScanKeyVault scan={scan} />
+          <ScanStorage scan={scan} />
           <dt>Signals</dt><dd>{Object.entries(scan.signal_sessions || {}).slice(0, 12).map(([k, n]) => `${sigLabel(k)} (${fmtNum(n)})`).join(", ") || "none"}</dd>
         </dl>
         {/* several targets: the addresses seen (the riskiest listed), not the typed label */}
