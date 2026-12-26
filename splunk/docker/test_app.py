@@ -526,7 +526,8 @@ def engine_checks(sp: Splunk, a, check, dispatch, nows: list[int]) -> dict:
 
     # entraprintdetect over the live day, against the engine on the same records
     rows = in_app(f"`entraprint_data` earliest={cut} latest=+10y | fields _raw | entraprintdetect")
-    rep = analyse_all(detect(aggs_from_records(live_recs, state().cfg), state()), "heuristic")
+    st0 = state()
+    rep = analyse_all(detect(aggs_from_records(live_recs, st0.cfg, st0), st0), "heuristic")
     mv = lambda v: tuple(v) if isinstance(v, list) else (v,) if v else ()  # noqa: E731
     got = sorted((r["session_id"], mv(r["types"]), float(r["nn_score"]), int(r["risk_score"]), r["verdict"],
                   mv(r.get("catalogue"))) for r in rows)
@@ -555,7 +556,7 @@ def engine_checks(sp: Splunk, a, check, dispatch, nows: list[int]) -> dict:
         got_rows, msgs, failed, sid = dispatch(ALERT_SS, now)
         errs.update(msgs + (["ERROR: job failed"] if failed else []))
         recs = [r for t_, r in events if now - 25 * 3600 <= t_ < now]
-        exp = [x for x in analyse_all(detect(aggs_from_records(recs, st.cfg), st), "heuristic")["anomalies"]
+        exp = [x for x in analyse_all(detect(aggs_from_records(recs, st.cfg, st), st), "heuristic")["anomalies"]
                if x["end"] > now - 3600 and x["analysis"]["risk_score"] >= 3]
         g = sorted((r["session_id"], int(r["risk_score"])) for r in got_rows)
         e = sorted((x["session_id"], x["analysis"]["risk_score"]) for x in exp)

@@ -141,7 +141,9 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
 
   // anomalies + session panel
   await tab("Anomalies");
-  await page.locator(".fp-table tbody tr.clickable").first().click();
+  // the first session of a signed-in identity: storage credential sessions (stcred:, keys and SAS with no
+  // sign-in) have no sign-ins or AuditLogs of their own
+  await page.locator(".fp-table tbody tr.clickable").filter({ hasNot: page.locator("span[title^='stcred:']") }).first().click();
   await page.waitForSelector("text=Triage (heuristic)", { timeout: 30000 });
   const panel = await page.textContent(".fp-grid.split > .fp-card:nth-child(2)");
   check("anomaly detail: triage, signals, fingerprint, neighbours, sign-ins",
@@ -242,9 +244,15 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
     const ch = await page.$$eval(".fp-table tbody [data-testid=class-chip]", (cs) => cs.map((c) => `${c.dataset.intent}/${c.dataset.outcome}`));
     check("a matrix cell filters Anomalies to that class, in the URL", ch.length === acted && ch.every((c) => c === "attack/acted")
       && /#anomalies\?class=attack\/acted/.test(page.url()), `${ch.length} rows, ${page.url().split("#")[1]}`);
-    await page.locator(".fp-table tbody tr.clickable").first().click();
-    await page.waitForSelector("[data-testid=session-class]", { timeout: 30000 });
-    const sc = await page.textContent("[data-testid=session-class]");
+    // the first attack/acted session that acted through AuditLogs (storage-only sessions act through Azure Storage)
+    let sc = "";
+    const acts = page.locator(".fp-table tbody tr.clickable");
+    for (let i = 0; i < Math.min(await acts.count(), 20); i++) {
+      await acts.nth(i).click();
+      await page.waitForSelector("[data-testid=session-class]", { timeout: 30000 });
+      sc = await page.textContent("[data-testid=session-class]");
+      if (/o_acted/.test(sc)) break;
+    }
     check("session panel: the class and why (rule ids)", /o_acted/.test(sc) && /AuditLogs/.test(sc), sc.replace(/\s+/g, " ").slice(0, 120));
     const cfit = await page.evaluate(() => { const w = document.querySelector(".fp-table-wrap"); return w.scrollWidth <= w.clientWidth + 1; });
     check("the Anomalies table with the class chip still fits", cfit);
@@ -588,7 +596,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok, detail:
       await page.locator("[data-preset=storage]").click();
       await page.waitForTimeout(1500);
       check("graph: the Storage activity preset, accounts drawn", (await page.getAttribute("[data-preset=storage]", "aria-pressed")) === "true"
-        && (await page.locator("[data-testid=graph-show-storage]").isChecked()));
+        && (await page.locator("[data-testid=graph-legend-storage]").count()) === 1);
       await shot("graph-storage");
       await page.locator("[data-preset=storage]").click();
     } else {
