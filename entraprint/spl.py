@@ -60,6 +60,9 @@ def kv_base(index: str = "azure", sourcetype: str = "mscs:azure:eventhub") -> st
     """The Key Vault records: index and sourcetype, then raw terms that select them cheaply
     (spl_kv.KV_TERMS); the app's `entraprint_kv` macro has the same definition."""
     from .spl_kv import KV_TERMS
+    sts = [x.strip() for x in str(sourcetype).split(",") if x.strip()]
+    if len(sts) > 1:   # e.g. "mscs:azure:eventhub,mscs:azure:security:alert" (README, "Azure Key Vault")
+        return f'index={index} sourcetype IN ({", ".join(chr(34) + x + chr(34) for x in sts)}) {KV_TERMS}'
     return f'index={index} sourcetype="{sourcetype}" {KV_TERMS}'
 
 

@@ -861,7 +861,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     // the Activity Log context (kvreport.py defender / health / policy): Defender alerts, policy findings, health events
     check("Key Vault: the Defender alerts card lists every alert with the sessions it names",
       (kvb.defender || []).length >= 1 && (await page.locator("[data-testid=kv-defender] tbody tr").count()) === kvb.defender.length
-      && /Suspicious access to Key Vault/.test(await page.textContent("[data-testid=kv-defender]"))
+      && /Access from a suspicious IP address to a key vault/.test(await page.textContent("[data-testid=kv-defender]"))
       && (await page.locator("[data-testid=kv-defender] .fp-link", { hasText: "Jane Citizen" }).count()) >= 1, String((kvb.defender || []).length));
     check("Key Vault: the Azure Policy card lists the non-compliant vaults, the recovery definition tagged",
       (kvb.policy || []).length >= 2 && (await page.locator("[data-testid=kv-policy] tbody tr").count()) === kvb.policy.length
@@ -879,7 +879,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     await page.locator(".fp-kv-view .fp-seg button", { hasText: /^All$/ }).click();
     await page.evaluate(() => window.scrollTo(0, 0));
     await shot("keyvault");
-    for (const [vault, testid, rx] of [["kv-finance", "kv-vault-defender", /Suspicious access/], ["kv-dev", "kv-vault-policy", /deletion protection/],
+    for (const [vault, testid, rx] of [["kv-finance", "kv-vault-defender", /Access from a suspicious IP address/], ["kv-dev", "kv-vault-policy", /deletion protection/],
       ["kv-reports", "kv-vault-silence-health", /Explained by Azure: Resource Health "Key vault unavailable"/]]) {
       await page.locator("[data-testid=kv-vaults] tbody tr", { hasText: vault }).first().click();
       await page.locator(`[data-testid=kv-vault-drawer][data-vault=${vault}]`).waitFor();
@@ -945,7 +945,7 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("session panel: the Key Vault section (classes, vaults, objects, list then read, signals)", /read 25/.test(ks) && /kv-finance/.test(ks)
       && (await page.locator("[data-testid=kv-list-read]").count()) === 1 && (await page.locator("[data-testid=kv-session-signals] li").count()) >= 2, ks.slice(0, 200));
     const kd = (await page.locator("[data-testid=kv-session-defender]").count()) ? await page.textContent("[data-testid=kv-session-defender]") : "";
-    check("session panel: the Defender alert that names Jane's address, as context", /Suspicious access to Key Vault/.test(kd) && /matches its address 192\.0\.2\.77|matches its principal/.test(kd)
+    check("session panel: the Defender alert that names Jane's address, as context", /Access from a suspicious IP address to a key vault/.test(kd) && /matches its address 192\.0\.2\.77|matches its principal/.test(kd)
       && /does not change this session's verdict/.test(kd), kd.slice(0, 200));
     check("session panel: the Key Vault section after CISA and before the campaign and ES context", await page.evaluate(() => {
       const kv = document.querySelector("[data-testid=session-keyvault]");

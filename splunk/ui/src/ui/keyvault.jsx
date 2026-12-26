@@ -48,7 +48,8 @@ function KvDefender({ alerts, onVault }) {
       <ul class="fp-kv-changes">{alerts.map((d, i) => (
         <li key={i}><span class="fp-muted">{fmtTime(d.ts).slice(5, 16)}</span> <b>{d.title || d.alert_type}</b>
           {d.vault ? <> on {onVault ? <button class="fp-link" type="button" onClick={() => onVault(d.vault)}>{d.vault}</button> : d.vault}</> : null}
-          <span class="fp-muted fp-small"> · {d.alert_type}{d.severity ? ` · ${String(d.severity).toLowerCase()}` : ""}{defenderMatchText(d.match) ? ` · matches ${defenderMatchText(d.match)}` : ""}</span></li>))}</ul>
+          <span class="fp-muted fp-small">{[d.title ? d.alert_type : "", d.severity ? String(d.severity).toLowerCase() : "",
+            defenderMatchText(d.match) ? `matches ${defenderMatchText(d.match)}` : ""].filter(Boolean).map((x) => ` · ${x}`).join("")}</span></li>))}</ul>
       <p class="fp-small fp-muted">Context from Defender for Key Vault: it does not change this session's verdict.</p>
     </div>
   );

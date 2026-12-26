@@ -2122,8 +2122,8 @@ thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
    (`CONTEXT_KIND_MAX`: 500 Defender, 500 Service Health, 500 Resource Health, newest kept, so a
    flood early in the run never pushes out the health event that explains a silence at its end;
    1,000 policy results, one per vault, definition and assignment; `context_dropped` beyond, also
-   when `merge_kv_stats` drops one), de-duplicated (a Defender alert's activate, resolve and
-   dismiss records are one entry with the newest status), in the parse counters under `parser.CONTEXT_KEY`: every
+   when `merge_kv_stats` drops one), de-duplicated (every record of one Defender alert is one entry
+   with the newest status, keyed on the alert id alone), in the parse counters under `parser.CONTEXT_KEY`: every
    path that carries `kv_stats` (`engine.Records`, the CLI through `parser.merge_kv_stats`, collected
    datasets, `enrich.Context`) carries them without a new field to thread through, and
    `Records.kv_context` / `Context.kv_context` read them. They are never `KvEvent`s: no session,
@@ -2153,7 +2153,20 @@ thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
    vault's, so neither is used. A NonCompliant policy on a vault is listed, and a recovery-control
    definition (soft delete, purge or deletion protection, judged on the definition's name or
    built-in id, never on the assignment's name) is the finding `kv_policy_recovery` (severity 1,
-   KV-026). Rejected: making a Defender alert a signal
+   KV-026. Defender alerts come in three shapes (`parser._defender_body`): the Activity Log record
+   Microsoft documents (learn.microsoft.com/azure/defender-for-cloud/alerts-schemas, Azure Activity
+   Log tab: the `resourceId` is the alert, `Microsoft.Security/locations/<loc>/alerts/<systemAlertId>`;
+   `compromisedEntity` the vault's name; the title in `eventName`; no `alertType`; status always
+   Active), continuous export (flat PascalCase, no category: `parser.kv_category` routes it as
+   `security` in the parser, `engine.Records.add` and the Event Hub sink) and the alerts API. A Key
+   Vault alert has a `KV_` type (every documented Defender for Key Vault type: alerts-azure-key-vault),
+   an `attackedResourceType` of Key Vault, a vault resource id, or (naming no other resource type) a
+   display name or description naming Key Vault; the vault is never taken from the alert's own
+   resource id. The lifecycle is keyed on the alert id (systemAlertId, the `.../alerts/<id>` segment,
+   operationId or correlationId): a dismiss / resolve record, which names only the alert id
+   [unverified: community reports], is kept by the sink whatever its alert, and sets the status of
+   the matching Key Vault alert whichever comes first (`_kv_defender_status` in the parse counters,
+   applied by `_ctx_insert` and `merge_kv_stats`). Rejected: making a Defender alert a signal
    (it would make a session anomalous on someone else's verdict, and its field names are
    [unverified]); suppressing a silence on any Service Health event of the subscription (regions
    matter: a Key Vault incident in Southeast Asia says nothing about a vault in Australia East).
@@ -2166,6 +2179,7 @@ class KvContext:          # parser.py; kind: defender | service_health | resourc
     ts: float; id: str; kind: str; op: str = ""; vault: str = ""; sub: str = ""; rg: str = ""
     regions: tuple = (); title: str = ""; status: str = ""; previous: str = ""; severity: str = ""; text: str = ""
     alert_type: str = ""; compromised: str = ""; ips: tuple = (); principals: tuple = ()      # Defender
+    updated: float = 0.0      # Defender: time of the newest dismiss / resolve record applied
     policy: str = ""; assignment: str = ""; recovery: bool = False                            # Policy
     tracking: str = ""; start: float = 0.0; end: float = 0.0                                  # health
     itype: str = ""; impact_known: bool = False               # Service Health incidentType, impactStartTime given
@@ -2174,15 +2188,19 @@ class KvContext:          # parser.py; kind: defender | service_health | resourc
     # Health available again; .closed / .dismissed: a Defender alert resolved or dismissed
 ```
 
-* Context records **[unverified]**: the `extendedProperties` and `entities` field names of a
-  Defender alert (only `alertDisplayName`, `alertType`, `severity`, `description` and
-  `compromisedEntity` are in the supplied sample) and its `alertId` / `startTimeUtc` /
-  `endTimeUtc`, the `KV_` alertType prefix, the built-in recovery policy definition ids, Service Health's
+* Context records **[unverified]**: the key names a Defender for Key Vault alert gives the caller
+  (Microsoft documents only that it names the object id and the UPN or IP address:
+  defender-for-key-vault-introduction), whether the Event Hubs export nests an alert's properties
+  under `properties.eventProperties`, the dismiss / resolve operations (community reports), and
+  whether an Activity Log alert record ever carries an `alertType`. Confirmed by Microsoft's
+  documentation: the `KV_` alert type prefix (alerts-azure-key-vault), the Activity Log alert record's
+  shape (alerts-schemas) and the entity shapes (sentinel entities-reference). Also [unverified]:
+  the built-in recovery policy definition ids, Service Health's
   `impactedServices` JSON string and `stage` / `impactStartTime` / `impactMitigationTime`, a
   Policy record's `policies` JSON string, and that an `audit` / `deny` evaluation without a
   `complianceState` means non-compliance. Counters: `context_events`, `context_<kind>`,
   `context_duplicates`, `context_dropped`, `context_bad_time`, `context_policy_compliant`,
-  `context_rejected_<kind>`.
+  `context_rejected_<kind>`, `context_defender_status` (dismiss / resolve records read).
 * Block additions (kvreport.py): `defender` (each with the `sessions` it names), `health`,
   `policy` (at most `CONTEXT_ROWS_MAX` 100 each), `totals.defender` / `health` / `policy`; per vault
   `region`, `defender`, `health` (its own and its region's Service Health events), `policy` (at most

@@ -265,7 +265,7 @@ test("Key Vault context: Defender alerts, health events and policy findings; an 
   assert.deepEqual(filterVaults(block, { flag: "context" }), []);
   assert.deepEqual(sessionDefender(run.results[0]), []);
   // a block with the context fields (kvreport.py: defender, health, policy; vault rows; kv_defender on sessions)
-  const alert = { kind: "defender", ts: 1797294300, vault: "kv-finance", title: "Suspicious access to Key Vault", alert_type: "KeyVault.SuspiciousAccess", severity: "High",
+  const alert = { kind: "defender", ts: 1797294300, vault: "kv-finance", title: "Access from a suspicious IP address to a key vault", alert_type: "", severity: "Medium",
     status: "Active", ips: ["192.0.2.77"], principals: ["jane@c"], sessions: ["jane@c@20261214T100000Z"] };
   const rh = { kind: "resource_health", ts: 1797312720, vault: "kv-legacy", title: "Key vault unavailable", status: "Unavailable", regions: [],
     text: 'Resource Health "Key vault unavailable" (kv-legacy Unavailable) at 2026-12-15 05:32 UTC' };

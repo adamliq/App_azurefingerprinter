@@ -59,7 +59,7 @@ class Records:
     def add(self, records) -> None:
         from .cisa import matcher
         from .config import ACTIVITY_CATEGORIES, KV_CATEGORIES, KV_CONTEXT_CATEGORIES
-        from .parser import note_last, record_to_audit, record_to_kv, record_to_signin
+        from .parser import kv_category, note_last, record_to_audit, record_to_kv, record_to_signin
         m = matcher(getattr(self, "cisa", True))
         if not hasattr(self, "kv"):   # a Records unpickled from before Key Vault support
             self.kv, self.kv_stats = [], {}
@@ -71,8 +71,10 @@ class Records:
             self.kv_requests = sum(1 for e in self.kv if e.source == "kv")
         for rec in records:
             self.records += 1
-            cat = (rec.get("category") or rec.get("Category")) if isinstance(rec, dict) else None
-            if isinstance(cat, str) and cat.lower() in kv_cats:
+            # a Defender alert of continuous export has no category; an Activity Log record through
+            # Event Hubs may carry its real category in properties.eventCategory (parser.kv_category)
+            cat = kv_category(rec) if isinstance(rec, dict) else None
+            if cat and cat in kv_cats:
                 if not kv_on:
                     st["kv_skipped_off"] = st.get("kv_skipped_off", 0) + 1
                     continue

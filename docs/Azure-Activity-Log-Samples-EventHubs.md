@@ -348,6 +348,25 @@ Sometimes an outer array of such objects appears depending on the consumer.
 
 ## 4. Security Category Example (Alert)
 
+> **Not an official Microsoft sample.** The record below was supplied with these samples; its shape does
+> not match Microsoft's documentation, and entraprint reads it only for compatibility (its `resourceId`
+> is a vault). Microsoft documents no `KeyVault.SuspiciousAccess` alert type: every Defender for Key
+> Vault alert type starts with `KV_` (for example `KV_SuspiciousIPAccess`), and their severities are
+> Medium or Low ([Alerts for Azure Key Vault](https://learn.microsoft.com/azure/defender-for-cloud/alerts-azure-key-vault)).
+> In the documented Activity Log record of an alert ([Alerts schemas, Azure Activity Log tab](https://learn.microsoft.com/azure/defender-for-cloud/alerts-schemas)):
+> `resourceId` is the alert itself (`.../providers/Microsoft.Security/locations/<location>/alerts/<systemAlertId>`),
+> `correlationId` and `operationId` are the alert id, `level` is always `Informational`, the status is
+> always `Active` (`subStatus` empty), the display name is `eventName` and the description is
+> `description`; `properties` always holds `severity`, `compromisedEntity` ("the name of the compromised
+> resource"), `remediationSteps` and `intent` (JSON-encoded string arrays), plus alert-specific keys such
+> as `attackedResourceType`, and no `alertType` or `alertDisplayName`. The second record is that shape
+> as the Event Hubs export maps it (`eventTimestamp` → `time`, `status` → `resultType`, `subStatus` →
+> `resultSignature`, `description` → `resultDescription`, `category` → `properties.eventCategory`,
+> `eventName` → `properties.eventName`: [Activity log schema, storage and Event Hubs](https://learn.microsoft.com/azure/azure-monitor/fundamentals/activity-log-schema));
+> the caller's key names (`Client IP address`, `Client principal name`, `Object ID`) are [unverified]:
+> Microsoft documents that a Key Vault alert names the caller's object id and UPN or IP address, not
+> the keys.
+
 ```json
 {
   "time": "2024-11-12T11:45:00.7778889Z",
@@ -369,6 +388,39 @@ Sometimes an outer array of such objects appears depending on the consumer.
     "description": "A principal accessed secrets from an IP address not previously seen.",
     "compromisedEntity": "mykeyvault",
     "remediationSteps": "Review the caller identity and IP address. Consider enabling firewall or private endpoints."
+  }
+}
+```
+
+Documented shape (Event Hubs mapping of Microsoft's Activity Log alert record; values illustrative):
+
+```json
+{
+  "time": "2024-11-12T11:45:00.7778889Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.Security/locations/australiaeast/alerts/2517362339221111111_0a1b2c3d-1111-2222-3333-444455556666",
+  "operationName": "Microsoft.Security/locations/alerts/activate/action",
+  "category": "Security",
+  "resultType": "Active",
+  "resultSignature": "",
+  "resultDescription": "A key vault was accessed from an IP address that Microsoft Threat Intelligence identifies as suspicious.",
+  "durationMs": 0,
+  "callerIpAddress": "",
+  "correlationId": "2517362339221111111_0a1b2c3d-1111-2222-3333-444455556666",
+  "identity": {},
+  "level": "Informational",
+  "location": "australiaeast",
+  "properties": {
+    "eventCategory": "Security",
+    "eventName": "Access from a suspicious IP address to a key vault",
+    "operationId": "2517362339221111111_0a1b2c3d-1111-2222-3333-444455556666",
+    "severity": "Medium",
+    "intent": "[\"CredentialAccess\"]",
+    "compromisedEntity": "mykeyvault",
+    "remediationSteps": "[\"Review the caller identity and IP address.\"]",
+    "attackedResourceType": "Key Vault",
+    "Client IP address": "203.0.113.50",
+    "Client principal name": "user@contoso.com",
+    "Object ID": "00aa00aa-bb11-cc22-dd33-44ee44ee44ee"
   }
 }
 ```

@@ -897,20 +897,61 @@ make anything anomalous (`parser.KvContext`, kept in the parse counters and on
 Resource Health records, keeping the newest, so a flood early in the run never pushes out the
 health event that explains a silence at its end; 1,000 policy results, one per vault, definition
 and assignment, the newest evaluation kept; the rest counted as `context_dropped`). Keys are read in any letter case, `properties` as an object or a
-JSON string, the time from `time` or `eventTimestamp`.
+JSON string, the time from `time` or `eventTimestamp`. A record whose top-level `category` is
+`Administrative` but whose `properties.eventCategory` names one of these categories is read as that
+category: Microsoft's Event Hubs mapping table gives the top-level category as "Always Administrative"
+and the real one in `properties.eventCategory`
+([Activity log schema](https://learn.microsoft.com/azure/azure-monitor/fundamentals/activity-log-schema),
+storage and Event Hubs section).
 
-* **Microsoft Defender alerts** (`Security`, `Microsoft.Security/locations/alerts/activate/action`):
-  kept when the resource is a vault, the `alertType` starts with `KeyVault.` or `KV_`
-  **[unverified]**, or `compromisedEntity` names a vault (a resource id or a vault URL). One
-  alert's activate, resolve and dismiss records are one entry with the newest status (keyed by its
-  alert id, else correlation id, alert type and vault). The block lists them (`defender`), each
+* **Microsoft Defender alerts.** Three shapes are read. (1) The Activity Log record of an alert
+  (`Security`, `Microsoft.Security/locations/alerts/activate/action`), as Microsoft documents it
+  ([Alerts schemas](https://learn.microsoft.com/azure/defender-for-cloud/alerts-schemas), Azure
+  Activity Log tab): its `resourceId` is the alert itself
+  (`.../providers/Microsoft.Security/locations/<location>/alerts/<systemAlertId>`), never the vault;
+  `compromisedEntity` is "the name of the compromised resource" (for a Key Vault alert, the vault's
+  name); the display name is `eventName` (`properties.eventName` through Event Hubs) and the
+  description `description` (`resultDescription` through Event Hubs); `properties` carries
+  `severity`, `compromisedEntity`, `remediationSteps`, `intent` and alert-specific keys such as
+  `attackedResourceType`, and no `alertType`; the status is always `Active`. Through Event Hubs the
+  alert's keys may also be under `properties.eventProperties` **[unverified]**: they are read there
+  too. (2) Defender for Cloud continuous export to Event Hubs: one flat PascalCase object per alert
+  with no category (`AlertType`, `SystemAlertId`, `AzureResourceId`, `CompromisedEntity`,
+  `Entities`, `ExtendedProperties`, `Status`, `TimeGenerated`, `StartTimeUtc`; the shape of the
+  SecurityAlert table, as real exports have it, though Microsoft says the export uses the alerts API
+  schema). (3) The alerts REST API shape (`type` `Microsoft.Security/Locations/alerts`, the alert
+  under `properties`). An alert is a Key Vault one when its alert type starts with `KV_` (every
+  documented Defender for Key Vault alert type does, for example `KV_SuspiciousIPAccess`; Microsoft
+  notes that recent alerts may be undocumented, so any `KV_` type counts:
+  [Alerts for Azure Key Vault](https://learn.microsoft.com/azure/defender-for-cloud/alerts-azure-key-vault)),
+  or its `attackedResourceType` is Key Vault, or a resource id it names is a vault (`AzureResourceId`,
+  `resourceIdentifiers`, an `azure-resource` entity, a vault URL or resource id as
+  `compromisedEntity`, or, in older samples, a `resourceId` that is the vault), or, when it names no
+  other resource type and no alert type, its display name or description names Key Vault. The vault
+  is the one a resource id names, else `compromisedEntity` as a bare vault name (3-24 letters, digits
+  and hyphens); the subscription and resource group come from that resource id, else from the
+  alert's own resource id (which carries the attacked resource's), else `subscriptionId` and
+  `resourceGroupName`. The alert's `location` is Defender's, never shown as the vault's region.
+  Every record of one alert is one entry with the newest status, keyed by its alert id alone
+  (`systemAlertId`, else the last segment of an `.../alerts/<id>` resource id, else `operationId` or
+  `correlationId`, which Microsoft documents as the alert id). Microsoft documents only the Activate
+  record (status `Active`); a dismissal is reported as a
+  `Microsoft.Security/locations/alerts/dismiss/action` record that names only the alert id
+  **[unverified: community reports]**, so a dismiss or resolve record whose alert id matches a Key
+  Vault alert (read before or after it) sets that alert's status, and continuous export's later
+  records of an alert (`Status` `Resolved`, `Dismissed`) do the same. The block lists them (`defender`), each
   vault row and drawer shows its own, and a session gets them as `kv_defender` (the session panel's
   Key Vault section says why) when it overlaps the alert's time (two hours either side) and either
   its principal is one the alert names or it made Key Vault requests to the alert's vault from an
   address the alert names. A session that only shares the address (NAT, a shared egress) is not
-  linked, nor is any session to a dismissed alert. The addresses and principals are read by key name from `properties`,
-  `properties.extendedProperties` and an `entities` list **[unverified]**: Microsoft documents no
-  fixed field names for the export.
+  linked, nor is any session to a dismissed alert. Microsoft documents that a Key Vault alert names
+  the caller's object id and user principal name or IP address
+  ([Defender for Key Vault](https://learn.microsoft.com/azure/defender-for-cloud/defender-for-key-vault-introduction)),
+  not the keys: the addresses (IPv4 and IPv6) and principals are read by key name from the alert's
+  properties and `extendedProperties` **[unverified]** (`Client IP address`, `Client principal
+  name`, `Object ID` ...), and from its entities in the documented entity shapes (`ip` with
+  `Address`; `account` with `Name` + `UPNSuffix` and `AadUserId`; `$ref` back-references resolved:
+  [entities reference](https://learn.microsoft.com/azure/sentinel/entities-reference)).
 * **Service Health and Resource Health** (`ServiceHealth`: `properties.service` or
   `impactedServices` naming Key Vault, with its regions **[unverified]** shape; `ResourceHealth` of a
   vault: `currentHealthStatus`, `previousHealthStatus`). Only an outage counts: a Service Health
@@ -972,7 +1013,8 @@ logging it turned off falls silent); a sync account refused six times and then l
 reading the production database password; a key manager signing 60 times; 40 unauthenticated
 requests to three vaults; and a low-and-slow reader. The routine workloads around them (polling,
 rotation, a deployment pipeline's list-and-read burst, code signing with app-id-only claims) are
-not flagged. The context: Defender raises "Suspicious access to Key Vault" on kv-finance during
+not flagged. The context: Defender raises "Access from a suspicious IP address to a key vault" (an
+Activity Log record in Microsoft's documented shape) on kv-finance during
 Jane's harvest (shown on the vault and her session, her verdict unchanged); kv-reports falls silent
 while Resource Health reports it unavailable (a low finding naming the event, not a raised one);
 Azure Policy reports kv-dev without deletion protection (`kv_policy_recovery`) and kv-deploy with
@@ -1051,8 +1093,8 @@ authentication logs), application failures after a change (application telemetry
 service-side metrics (Azure Monitor metrics), certificate exportability, criticality and approved
 callers beyond `kv_critical` / `kv_approved` (an inventory), effective permissions after an
 access-model change (configuration snapshots), and Microsoft Defender for Key Vault alerts that
-reach only Defender XDR or Sentinel (those in the Activity Log's Security category are read, as
-context).
+reach only Defender XDR or Sentinel (those in the Activity Log's Security category and from
+Defender for Cloud continuous export to the event hub are read, as context).
 
 #### Key Vault in Splunk
 
@@ -1073,13 +1115,22 @@ Splunk Add-on for Microsoft Cloud Services indexes them with an *Azure Event Hub
    index and sourcetype.
 
 **Collection stays cheap.** `entraprint_kv` is `index=... sourcetype=... (((AuditEvent OR
-Administrative) (keyvault OR roleassignments)) OR ((Security OR Policy OR ResourceHealth) keyvault)
-OR (Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net")) OR (ServiceHealth ("Key Vault"
-OR keyvault)))`: raw terms that the index's lexicon answers before a record is read (`keyvault` is
-a segment of `MICROSOFT.KEYVAULT` in every Key Vault resource id and operation, and of a
-`KeyVault.` alert type; a Defender alert whose resource is not the vault has a `KV_` alert type or
-names the vault's URL; `roleassignments` keeps role assignments made at a parent scope, which may
-hold a Key Vault role; a Service Health event names the service "Key Vault" or KeyVault). Each
+Administrative) (keyvault OR roleassignments)) OR ((Policy OR ResourceHealth) keyvault) OR
+((Security OR SystemAlertId) (keyvault OR keyvaults OR KV_* OR "key vault" OR "key vaults" OR
+"vault.azure.net" OR "managedhsm.azure.net")) OR (Security alerts (dismiss OR resolve)) OR
+(ServiceHealth ("Key Vault" OR keyvault)))`: raw terms that the index's lexicon answers before a
+record is read (`keyvault` is a segment of `MICROSOFT.KEYVAULT` in every Key Vault resource id and
+operation; a Defender alert's Activity Log record has the alert as its resource and names the vault
+only by name, so it is selected by "Key Vault" in its `attackedResourceType` or "key vault" in its
+display name, or by a `KV_` alert type or a vault URL where it has one; a dismiss or resolve record
+names only the alert id, so every one is selected; a continuous-export alert has no category and is
+selected by its `SystemAlertId` key with the same terms; `roleassignments` keeps role assignments
+made at a parent scope, which may hold a Key Vault role; a Service Health event names the service
+"Key Vault" or KeyVault). The Splunk Add-on for Microsoft Cloud Services may give Defender alerts
+from the event hub the sourcetype `mscs:azure:security:alert` (its index-time rules are not
+documented, so this is **[unverified]**): if yours does, give `--kv-sourcetype` both, comma
+separated (`mscs:azure:eventhub,mscs:azure:security:alert` makes `sourcetype IN (...)`), or edit the
+macro. Each
 context category is ANDed with its own term, so a busy subscription's other Security, Policy and
 health records are not read. Other Activity Log records are not read by the Key Vault alerts, and
 the alerts never read the context records. The engine

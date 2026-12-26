@@ -36,7 +36,7 @@ from collections import Counter, defaultdict
 from .config import KV_OP_CLASS_ORDER
 from .enrich import step
 from .keyvault import ACTIVITY_KINDS, NO_HISTORY_NOTE, client_family, diag_state, history
-from .parser import LAST_KEY, kv_context, kv_regions, kv_stats_view
+from .parser import LAST_KEY, ip_norm, kv_context, kv_regions, kv_stats_view
 
 KVREPORT_VERSION = 1
 VAULTS_MAX = 200
@@ -63,8 +63,10 @@ NOT_COVERED = [
     "Certificate exportability, criticality and approved callers: needs an inventory (Config.kv_critical and "
     "Config.kv_approved are its stand-ins)",
     "Effective permissions after an access-model change: needs configuration snapshots",
-    "Microsoft Defender for Key Vault alerts are read only from the Activity Log's Security category, as context "
-    "(no verdict); alerts that reach only Defender XDR or Sentinel are not seen",
+    "Microsoft Defender for Key Vault alerts are read from the Activity Log's Security category and from Defender "
+    "for Cloud continuous export, as context (no verdict); the Activity Log records only an alert's activation "
+    "(status Active), so a dismissal or resolution is seen only when its record reaches the logs; alerts that "
+    "reach only Defender XDR or Sentinel are not seen",
     "Managed HSM local RBAC (role assignments inside the HSM) is read as vault configuration, not judged as a "
     "grant; its operation names are unverified",
 ]
@@ -616,7 +618,7 @@ class SessionIndex:
         self.by_who: dict[str, list] = defaultdict(list)
         for a in aggs:
             kv = getattr(a, "kv", None) or {}
-            for ip in kv.get("ips") or {}:   # an address matches only with Key Vault requests from it
+            for ip in _ips_of(kv):   # an address matches only with Key Vault requests from it
                 self.by_ip[ip].append(a)
             for w in session_principals(a):
                 self.by_who[w].append(a)
@@ -642,12 +644,18 @@ class SessionIndex:
                 if a.session_id in hits or not near(a):
                     continue
                 kv = getattr(a, "kv", None) or {}
-                if ip in (kv.get("ips") or {}) and (not c.vault or c.vault in (kv.get("vaults") or {})):
+                if ip in _ips_of(kv) and (not c.vault or c.vault in (kv.get("vaults") or {})):
                     hits[a.session_id] = (a, f"ip {ip}")
         mid = c.ts
         return sorted(hits.values(), key=lambda x: (0 if x[0].start <= mid <= x[0].end
                                                     else min(abs(x[0].start - mid), abs(x[0].end - mid)),
                                                     x[0].session_id))
+
+
+def _ips_of(kv: dict) -> set:
+    """A session's Key Vault caller addresses in parser.ip_norm's form (the form a Defender alert's are in:
+    IPv6 compressed, lower case)."""
+    return {ip_norm(ip) or str(ip) for ip in kv.get("ips") or ()}
 
 
 def session_principals(a) -> set:
@@ -669,7 +677,7 @@ def session_match(a, ips: set, who: set, vault: str = "") -> str:
         if hit:
             return f"principal {hit[0]}"
     if ips:
-        hit = sorted(ips & set(kv.get("ips") or {}))
+        hit = sorted({ip_norm(i) or i for i in ips} & _ips_of(kv))
         if hit and (not vault or vault in (kv.get("vaults") or {})):
             return f"ip {hit[0]}"
     return ""

@@ -182,7 +182,7 @@ function DefenderTable({ rows, onVault, onOpen, names, testid, canOpen = () => t
     <tbody>{rows.map((d, i) => <tr key={i} data-testid="kv-defender-row">
       <td>{fmtTime(d.ts).slice(5, 16)}</td>
       {onVault && <td>{d.vault ? <VaultLink vault={d.vault} onVault={canOpen(d.vault) ? onVault : null} /> : <span class="fp-muted">–</span>}</td>}
-      <td><b>{d.title || d.alert_type}</b><div class="fp-muted">{d.alert_type}{d.status ? ` · ${d.status}` : ""}</div>{d.text ? <div class="fp-muted" title={d.text}>{String(d.text).slice(0, 140)}</div> : null}</td>
+      <td><b>{d.title || d.alert_type}</b><div class="fp-muted">{[d.title ? d.alert_type : "", d.status].filter(Boolean).join(" · ")}</div>{d.text ? <div class="fp-muted" title={d.text}>{String(d.text).slice(0, 140)}</div> : null}</td>
       <td>{sevWord(d.severity)}</td>
       <td class="fp-mono" style={{ wordBreak: "break-all" }}>{[...(d.ips || []), ...(d.principals || [])].join(", ") || <span class="fp-muted">–</span>}</td>
       {onOpen && <td>{(d.sessions || []).length ? d.sessions.slice(0, 4).map((sid, j) => <span key={sid}>{j ? ", " : ""}<button class="fp-link" type="button" onClick={() => onOpen(sid)}>{sessionWho(sid, names)}</button></span>)

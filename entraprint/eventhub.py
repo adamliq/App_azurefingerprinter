@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .config import ACTIVITY_CATEGORIES, AUDIT_CATEGORIES, KV_CATEGORIES, KV_CONTEXT_CATEGORIES, SIGNIN_CATEGORIES
-from .parser import kv_activity_relevant, kv_context_relevant, parse_time, records_from_body
+from .parser import kv_activity_relevant, kv_category, kv_context_relevant, parse_time, records_from_body
 
 
 class JsonlSink:
@@ -58,7 +58,8 @@ class JsonlSink:
 
     def path_for(self, rec: dict) -> Path:
         props = rec.get("properties") if isinstance(rec.get("properties"), dict) else {}
-        ts = parse_time(props.get("createdDateTime")) or parse_time(rec.get("time")) or time.time()
+        ts = (parse_time(props.get("createdDateTime")) or parse_time(rec.get("time"))
+              or parse_time(rec.get("TimeGenerated")) or time.time())
         hour = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y%m%dT%H")
         return self.out / f"signins-{hour}.jsonl"
 
@@ -73,13 +74,15 @@ class JsonlSink:
                 self.stats["bad_messages"] += 1
                 continue
             for rec in recs:
-                cat = str(rec.get("category") or rec.get("Category") or "").lower() if isinstance(rec, dict) else ""
+                # parser.kv_category: a continuous-export Defender alert has no category (security); an
+                # Activity Log record may carry its real category in properties.eventCategory
+                cat = kv_category(rec) if isinstance(rec, dict) else ""
                 if cat not in self.categories or (cat in ACTIVITY_CATEGORIES and not kv_activity_relevant(rec)) \
                         or (cat in KV_CONTEXT_CATEGORIES and not kv_context_relevant(rec)):
                     self.stats["skipped_records"] += 1
                     continue
                 by_file.setdefault(self.path_for(rec), []).append(json.dumps(rec, separators=(",", ":")))
-                self.stats[rec.get("category") or rec.get("Category")] += 1
+                self.stats[rec.get("category") or rec.get("Category") or cat.capitalize()] += 1
                 kept += 1
         with self.lock:
             for path, lines in by_file.items():

@@ -3372,10 +3372,40 @@ def test_kv_macro_terms_select_what_the_engine_keeps(tmp_path):
         {"time": "2026-12-01T10:05:00Z", "category": "ServiceHealth", "resourceId": "/subscriptions/1111",
          "properties": {"title": "Azure KeyVault - degraded", "incidentType": "Incident"}},
     ]
+    # the documented Defender alert shapes (alerts-schemas): the Activity Log record (its resourceId is the
+    # alert; the vault only by name), through Event Hubs with category Administrative, a continuous-export
+    # alert (no category), an alerts-API alert
+    arid = "/subscriptions/1111/resourceGroups/rg/providers/Microsoft.Security/locations/centralus/alerts/25_abc"
+    extra += [
+        {"time": "2026-12-01T10:10:00Z", "category": "Security", "resourceId": arid,
+         "operationName": "Microsoft.Security/locations/alerts/activate/action", "resultType": "Active",
+         "properties": {"eventCategory": "Security", "eventName": "Unusual user accessed a key vault",
+                        "severity": "Medium", "compromisedEntity": "kv-two"}},
+        {"time": "2026-12-01T10:10:00Z", "category": "Security", "resourceId": arid,
+         "operationName": "Microsoft.Security/locations/alerts/activate/action", "resultType": "Active",
+         "properties": {"severity": "Low", "compromisedEntity": "kv-two", "attackedResourceType": "Key Vault"}},
+        {"time": "2026-12-01T10:10:00Z", "category": "Administrative", "resourceId": arid,
+         "operationName": "Microsoft.Security/locations/alerts/activate/action", "resultType": "Active",
+         "properties": {"eventCategory": "Security", "eventName": "User accessed high volume of key vaults",
+                        "compromisedEntity": "kv-two"}},
+        {"AlertType": "KV_TORAccess", "SystemAlertId": "25_def", "TimeGenerated": "2026-12-01T10:10:00Z",
+         "CompromisedEntity": "kv-two", "AlertDisplayName": "Access from a TOR exit node to a key vault"},
+        {"AlertType": "Unknown", "SystemAlertId": "25_ghi", "TimeGenerated": "2026-12-01T10:10:00Z",
+         "AzureResourceId": "/subscriptions/1111/resourceGroups/rg/providers/Microsoft.KeyVault/vaults/kv-two"},
+        {"id": arid, "type": "Microsoft.Security/Locations/alerts",
+         "properties": {"alertType": "KV_UserAnomaly", "systemAlertId": "25_abc", "compromisedEntity": "kv-two",
+                        "timeGeneratedUtc": "2026-12-01T10:10:00Z"}},
+    ]
     recs.extend(extra)
     for r in extra:
         st: dict = {}
         assert record_to_kv(r, st) is None and st.get(CONTEXT_KEY), r
+    # a dismiss record (the alert id only) is kept when its alert is: the macro selects every one
+    dismiss = {"time": "2026-12-01T11:00:00Z", "category": "Security", "resourceId": arid,
+               "operationName": "Microsoft.Security/locations/alerts/dismiss/action", "resultType": "Succeeded"}
+    assert _spl_terms_match(KV_TERMS, json.dumps(dismiss))
+    assert not _spl_terms_match(KV_TERMS, json.dumps(dict(dismiss, operationName=dismiss["operationName"].replace(
+        "dismiss", "activate"))))
     base, live = generate(tmp_path, seed=7)
     recs.extend(iter_records([live]))
     kept = dropped = ctx_dropped = 0
@@ -3464,8 +3494,10 @@ def test_splunk_app_kv_macros(tmp_path):
     from entraprint.spl_kv import KV_TERMS
     assert macros[KV_MACRO]["definition"] == f'index=kvidx sourcetype="mscs:azure:eventhub" {KV_TERMS}'
     # the macro also selects the Key Vault context of the Activity Log, each category with its own term
-    assert '((Security OR Policy OR ResourceHealth) keyvault)' in KV_TERMS
-    assert '(Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net"))' in KV_TERMS
+    assert '((Policy OR ResourceHealth) keyvault)' in KV_TERMS
+    assert ('((Security OR SystemAlertId) (keyvault OR keyvaults OR KV_* OR "key vault" OR "key vaults" OR '
+            '"vault.azure.net" OR "managedhsm.azure.net"))') in KV_TERMS
+    assert '(Security alerts (dismiss OR resolve))' in KV_TERMS
     assert '(ServiceHealth ("Key Vault" OR keyvault))' in KV_TERMS
     assert macros[DATA_MACRO]["definition"] == f"(`{MACRO}`) OR (`{KV_MACRO}`)"
     conf = _read_conf((root / "default" / "savedsearches.conf").read_text())

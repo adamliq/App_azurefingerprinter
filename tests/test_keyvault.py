@@ -195,13 +195,21 @@ def test_activity_log_sample_records():
     assert {e.outcome for e in got} == {"ok", "failed"}
     assert "activity_rejected_category" not in stats and stats["activity_rejected_operation"] == 1
     from entraprint.parser import kv_context, kv_regions
-    ctx = {c.kind: c for c in kv_context(stats)}
-    assert sorted(ctx) == ["defender", "policy", "resource_health", "service_health"] and stats["context_events"] == 4
-    sh, rh, df, po = ctx["service_health"], ctx["resource_health"], ctx["defender"], ctx["policy"]
+    allctx = kv_context(stats)
+    ctx = {c.kind: c for c in allctx}
+    assert sorted(ctx) == ["defender", "policy", "resource_health", "service_health"] and stats["context_events"] == 5
+    sh, rh, po = ctx["service_health"], ctx["resource_health"], ctx["policy"]
+    # section 4: the supplied (unofficial) alert, whose resourceId is the vault, and the documented shape
+    df, doc = sorted((c for c in allctx if c.kind == "defender"), key=lambda c: c.alert_type, reverse=True)
     assert sh.regions == ("australiaeast",) and sh.bad and sh.tracking == "KV-AUE-20241112" and not sh.vault
     assert rh.vault == "mykeyvault" and rh.status == "Available" and rh.recovered and not rh.bad
     assert df.vault == "mykeyvault" and df.alert_type == "KeyVault.SuspiciousAccess" and df.compromised == "mykeyvault"
-    assert df.regions == ("australiaeast",) and df.severity == "Medium"
+    assert df.regions == () and df.severity == "Medium"   # Defender's location is never the vault's region
+    assert doc.vault == "mykeyvault" and doc.alert_type == "" and doc.rg == "rg-001" and doc.status == "Active"
+    assert doc.title == "Access from a suspicious IP address to a key vault" and doc.severity == "Medium"
+    assert doc.text.startswith("A key vault was accessed") and doc.ips == ("203.0.113.50",)
+    assert doc.principals == ("user@contoso.com", "00aa00aa-bb11-cc22-dd33-44ee44ee44ee")
+    assert doc.id == "ctx|defender|2517362339221111111_0a1b2c3d-1111-2222-3333-444455556666"
     assert po.vault == "mykeyvault" and po.status == "NonCompliant" and po.recovery and po.assignment == "KeyVault-SoftDelete"
     assert kv_regions(stats)["mykeyvault"] == "australiaeast"   # from the vault write's location
 
@@ -1294,11 +1302,14 @@ def test_defender_alert_on_the_vault_and_matching_sessions(tenant):
     b = rep["blocks"]["keyvault"]
     assert b["totals"]["defender"] == 1
     d = b["defender"][0]
-    assert d["vault"] == "kv-finance" and d["alert_type"] == "KeyVault.SuspiciousAccess" and d["ips"] == ["192.0.2.77"]
-    assert d["principals"] == ["jane.citizen@contoso.com.au"] and d["sessions"]
+    # the documented Activity Log shape: the vault is compromisedEntity, the title eventName, no alertType
+    assert d["vault"] == "kv-finance" and d["alert_type"] == "" and d["ips"] == ["192.0.2.77"]
+    assert d["title"] == "Access from a suspicious IP address to a key vault" and d["severity"] == "Medium"
+    assert d["resource_group"] == "rg-finance" and d["status"] == "Active" and d["regions"] == []
+    assert d["principals"][0] == "jane.citizen@contoso.com.au" and d["sessions"]
     v = {x["vault"]: x for x in b["vaults"]}
     # the alert's location is Defender's, not the vault's: it names no region (parser._note_region)
-    assert v["kv-finance"]["defender"][0]["title"].startswith("Suspicious access") and v["kv-finance"]["region"] == ""
+    assert v["kv-finance"]["defender"][0]["title"].startswith("Access from a suspicious IP") and v["kv-finance"]["region"] == ""
     rows = [x for x in rep["results"] if x.get("kv_defender")]
     assert rows and {x["display"] for x in rows} == {"Jane Citizen"}
     assert {x["session_id"] for x in rows} == set(d["sessions"])
@@ -1395,7 +1406,7 @@ def test_defender_alert_on_a_shared_address_links_only_nearby_key_vault_callers(
     tmax = max(r["time"] for r in recs if r.get("category") == "AuditEvent")
     alert = {"time": tmax, "category": "Security", "resourceId": vrid, "location": "australiaeast",
              "operationName": "Microsoft.Security/locations/alerts/activate/action", "resultType": "Active",
-             "properties": {"alertDisplayName": "Access from a suspicious IP", "alertType": "KeyVault.SuspiciousAccess",
+             "properties": {"alertDisplayName": "Access from a suspicious IP", "alertType": "KV_SuspiciousIPAccess",
                             "compromisedEntity": "kv-finance", "extendedProperties": {"Client IP address": ip}}}
     _, aggs2, rep = _run(list(iter_records([base])), recs + [alert])
     d = next(x for x in rep["blocks"]["keyvault"]["defender"] if x["ips"] == [ip])
@@ -1434,7 +1445,7 @@ def test_vault_region_is_not_learned_from_defender_or_policy():
              "identity": {"claims": {"http://schemas.microsoft.com/identity/claims/objectidentifier":
                                      "11111111-1111-1111-1111-111111111111"}}}
     alert = {"time": "2026-12-01T10:00:00Z", "category": "Security", "resourceId": RID, "location": "centralus",
-             "properties": {"alertType": "KeyVault.SuspiciousAccess", "compromisedEntity": "kv-one"}}
+             "properties": {"alertType": "KV_SuspiciousIPAccess", "compromisedEntity": "kv-one"}}
     pol = {"time": "2026-12-01T10:00:00Z", "category": "Policy", "resourceId": RID, "location": "westeurope",
            "properties": {"complianceState": "NonCompliant", "policyDefinitionName": "x"}}
     stats: dict = {}
@@ -1519,3 +1530,203 @@ def test_health_context_never_downgrades_a_severity_3_silence(tenant):
     assert s0["severity"] == s["severity"] == 3
     assert "health" not in s and s["health_context"]["kind"] == "resource_health"
     assert "not telemetry loss" not in s["text"] and "Azure also reported" in s["text"]
+
+
+# ------------------------------------------------------------------ Defender for Cloud alerts: documented shapes
+# learn.microsoft.com/azure/defender-for-cloud/alerts-schemas (Azure Activity Log tab; continuous export uses
+# the alerts API schema, the SecurityAlert table's in practice); alerts-azure-key-vault (KV_* alert types)
+_SUB = "11111111-2222-3333-4444-555555555555"
+_VRID = f"/subscriptions/{_SUB}/resourceGroups/rg-sec/providers/Microsoft.KeyVault/vaults/kv-finance"
+_AID = "2518250008431989649_e7313e05-1111-2222-3333-444455556666"
+_ARID = f"/subscriptions/{_SUB}/resourceGroups/rg-sec/providers/Microsoft.Security/locations/centralus/alerts/{_AID}"
+_ACT = "Microsoft.Security/locations/alerts/activate/action"
+
+
+def _alert_eventhub(aid=_AID, **props) -> dict:
+    """The documented Activity Log alert record as the Event Hubs export maps it."""
+    p = {"eventCategory": "Security", "eventName": "Access from a suspicious IP address to a key vault",
+         "operationId": aid, "severity": "Medium", "intent": "[\"CredentialAccess\"]", "compromisedEntity": "kv-finance",
+         "remediationSteps": "[\"Review the caller\"]", "attackedResourceType": "Key Vault",
+         "Client IP Address": "203.0.113.50", "User Principal Name": "jane@contoso.com",
+         "Object ID": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", **props}
+    return {"time": "2026-12-01T11:25:00.0000000Z", "resourceId": _ARID.replace(_AID, aid), "operationName": _ACT,
+            "category": "Security", "resultType": "Active", "resultSignature": "",
+            "resultDescription": "A key vault was accessed from a suspicious IP address.", "correlationId": aid,
+            "identity": {}, "level": "Informational", "location": "centralus", "properties": p}
+
+
+def _alert_rest() -> dict:
+    """The documented Activity Log alert record as the REST API / portal shows it."""
+    return {"correlationId": _AID, "description": "A key vault was accessed from a suspicious IP address.",
+            "eventDataId": _AID, "eventName": {"value": "Access from a suspicious IP address to a key vault",
+                                               "localizedValue": "Access from a suspicious IP address to a key vault"},
+            "category": {"value": "Security", "localizedValue": "Security"}, "eventTimestamp": "2026-12-01T11:25:00Z",
+            "id": _ARID + "/events/x/ticks/1", "level": "Informational", "operationId": _AID,
+            "operationName": {"value": _ACT, "localizedValue": "Activate Alert"}, "resourceGroupName": "rg-sec",
+            "resourceType": {"value": "Microsoft.Security/locations/alerts"}, "resourceId": _ARID,
+            "status": {"value": "Active", "localizedValue": "Active"}, "subStatus": {"value": ""}, "subscriptionId": _SUB,
+            "properties": {"severity": "Medium", "intent": "[\"CredentialAccess\"]", "compromisedEntity": "kv-finance",
+                           "remediationSteps": "[\"x\"]", "attackedResourceType": "Key Vault"}}
+
+
+def _alert_export(status="New", t="2026-12-01T11:25:00Z") -> dict:
+    """A continuous-export alert (flat PascalCase, the shape Elastic's Defender for Cloud fixture has)."""
+    return {"VendorName": "Microsoft", "AlertType": "KV_SuspiciousIPAccess", "ProductName": "Microsoft Defender for Cloud",
+            "StartTimeUtc": "2026-12-01T11:10:00Z", "EndTimeUtc": "2026-12-01T11:20:00Z", "TimeGenerated": t,
+            "Severity": "Medium", "Status": status, "IsIncident": False, "SystemAlertId": _AID, "Intent": "CredentialAccess",
+            "AzureResourceId": _VRID, "CompromisedEntity": "kv-finance",
+            "AlertDisplayName": "Access from a suspicious IP address to a key vault", "Description": "Suspicious IP.",
+            "Entities": [{"$id": "2", "Address": "2001:DB8::50", "Type": "ip"},
+                         {"$id": "3", "Name": "jane", "UPNSuffix": "contoso.com", "AadUserId":
+                          "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Type": "account"},
+                         {"$id": "4", "ResourceId": _VRID, "Type": "azure-resource"}, {"$ref": "2"}],
+            "ResourceIdentifiers": [{"$id": "1", "AzureResourceId": _VRID, "Type": "AzureResource"}],
+            "ExtendedProperties": {"Client IP address": "203.0.113.50"}}
+
+
+def _ctx_of(recs) -> list:
+    from entraprint.parser import kv_context
+    stats: dict = {}
+    for r in recs:
+        assert record_to_kv(r, stats) is None
+    return kv_context(stats), stats
+
+
+def test_defender_documented_activity_log_alert_is_key_vault_context():
+    """Microsoft's documented alert record (resourceId is the alert, compromisedEntity the vault's name,
+    eventName the title, no alertType) is read in its Event Hubs, nested and REST shapes."""
+    nested = _alert_eventhub()
+    p = nested["properties"]
+    nested["properties"] = {"eventCategory": "Security", "eventName": p.pop("eventName"), "operationId": _AID,
+                            "eventProperties": p}
+    for rec in (_alert_eventhub(), nested, _alert_rest()):
+        got, stats = _ctx_of([rec])
+        assert len(got) == 1 and stats["context_defender"] == 1 and "context_rejected_defender" not in stats
+        c = got[0]
+        assert (c.vault, c.sub, c.rg) == ("kv-finance", _SUB, "rg-sec")   # never the alert's own resource id
+        assert c.title == "Access from a suspicious IP address to a key vault"
+        assert c.text == "A key vault was accessed from a suspicious IP address."
+        assert c.status == "Active" and c.severity == "Medium" and c.alert_type == "" and not c.closed
+        assert c.regions == () and c.id == f"ctx|defender|{_AID.lower()}"   # centralus is Defender's location
+    c = _ctx_of([_alert_eventhub()])[0][0]
+    assert c.ips == ("203.0.113.50",)
+    assert c.principals == ("jane@contoso.com", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    # a KV_ alert type alone, a "key vault" display name alone: Key Vault; another resource type: not
+    no_type = _alert_eventhub(attackedResourceType="")
+    assert len(_ctx_of([no_type])[0]) == 1
+    typed = _alert_eventhub(attackedResourceType="", eventName="Odd", alertType="KV_UserAnomaly")
+    assert _ctx_of([typed])[0][0].alert_type == "KV_UserAnomaly"
+    from entraprint.parser import record_to_kv_context
+    for other in (_alert_eventhub(attackedResourceType="Virtual Machine", eventName="Suspicious PowerShell script",
+                                  compromisedEntity="vm-web-01"),
+                  _alert_eventhub(attackedResourceType="", eventName="Suspicious PowerShell script",
+                                  compromisedEntity="vm-web-01"),
+                  _alert_eventhub(attackedResourceType="Storage", eventName="Key vault keys used on storage")):
+        other["resultDescription"] = "A script with suspicious content ran."
+        st: dict = {}
+        assert record_to_kv_context(other, st) is None and st["context_rejected_defender"] == 1
+    # the Event Hubs mapping may give the top-level category as "Administrative" (eventCategory is Security)
+    from entraprint.parser import kv_category
+    adm = _alert_eventhub()
+    adm["category"] = "Administrative"
+    assert kv_category(adm) == "security" and len(_ctx_of([adm])[0]) == 1
+    adm["properties"].pop("eventCategory")
+    assert kv_category(adm) == "security"   # by its operation
+    assert kv_category({"category": "Administrative", "operationName": "Microsoft.KeyVault/vaults/write",
+                        "properties": {"eventCategory": "Administrative"}}) == "administrative"
+    assert kv_category({"category": "SignInLogs"}) == "signinlogs" and kv_category({"id": "x"}) == ""
+
+
+def test_defender_continuous_export_and_api_alerts():
+    """A continuous-export alert (no category: AlertType + SystemAlertId) and an alerts-API alert (type
+    Microsoft.Security/Locations/alerts) are read: the vault from AzureResourceId / resourceIdentifiers,
+    entities with $ref resolved, IPv6 normalised, the export's later status updates one entry."""
+    from entraprint.parser import kv_category
+    ex = _alert_export()
+    assert kv_category(ex) == "security"
+    got, stats = _ctx_of([ex, _alert_export("Resolved", "2026-12-01T13:00:00Z"), _alert_export()])
+    assert len(got) == 1 and stats["context_duplicates"] == 2
+    c = got[0]
+    assert (c.vault, c.rg, c.alert_type, c.status, c.closed) == ("kv-finance", "rg-sec", "KV_SuspiciousIPAccess", "Resolved", True)
+    assert c.ips == ("203.0.113.50", "2001:db8::50") and c.principals == ("jane@contoso.com", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    assert c.start < c.ts and c.end and c.title.startswith("Access from a suspicious IP")
+    api = {"id": _ARID, "name": _AID, "type": "Microsoft.Security/Locations/alerts",
+           "properties": {"alertType": "KV_TORAccess", "systemAlertId": _AID, "status": "Dismissed",
+                          "alertDisplayName": "Access from a TOR exit node to a key vault", "severity": "Medium",
+                          "compromisedEntity": "kv-finance", "timeGeneratedUtc": "2026-12-01T11:25:00Z",
+                          "resourceIdentifiers": [{"type": "AzureResource", "azureResourceId": _VRID}],
+                          "entities": [{"type": "ip", "address": "198.51.100.9"}]}}
+    got, _ = _ctx_of([api])
+    assert got[0].vault == "kv-finance" and got[0].dismissed and got[0].ips == ("198.51.100.9",)
+    # other alerts of continuous export are not Key Vault
+    vm = dict(_alert_export(), AlertType="VM_SuspiciousPowerShell", AzureResourceId="/subscriptions/1/resourceGroups/r/"
+              "providers/Microsoft.Compute/virtualMachines/vm1", ResourceIdentifiers=[], Entities=[],
+              CompromisedEntity="vm1", AlertDisplayName="Suspicious PowerShell script")
+    got, stats = _ctx_of([vm])
+    assert got == [] and stats["context_rejected_defender"] == 1
+    # through the engine (no category) and the Event Hub sink
+    r = Records()
+    r.add([ex])
+    assert len(r.kv_context) == 1 and not r.signins
+
+
+def test_defender_dismiss_record_updates_the_alert_in_any_order(tmp_path):
+    """A dismiss / resolve record names the alert by id only (its resourceId): it updates the alert's
+    entry whether it comes before or after the alert, and across merged reads; the sink keeps it."""
+    from entraprint.parser import kv_context, kv_context_relevant, merge_kv_stats
+    alert = _alert_eventhub()
+    dismiss = {"time": "2026-12-01T13:00:00Z", "resourceId": _ARID, "category": "Security",
+               "operationName": "MICROSOFT.SECURITY/LOCATIONS/ALERTS/DISMISS/ACTION", "resultType": "Succeeded",
+               "correlationId": "99999999-0000-0000-0000-000000000000", "level": "Informational",
+               "identity": {"claims": {"name": "analyst@contoso.com"}}, "properties": {"eventCategory": "Security"}}
+    for order in ([alert, dismiss], [dismiss, alert]):
+        got, stats = _ctx_of(order)
+        assert len(got) == 1 and got[0].status == "Dismissed" and got[0].dismissed and got[0].closed, order
+        assert stats["context_defender_status"] == 1 and "context_rejected_defender" not in stats
+        assert got[0].ts < got[0].updated
+    # an older activate record redelivered later keeps the dismissal
+    got, _ = _ctx_of([alert, dismiss, alert])
+    assert got[0].dismissed
+    # two reads merged (the CLI path): the dismissal in one, the alert in the other
+    s1, s2 = {}, {}
+    record_to_kv(dismiss, s1)
+    record_to_kv(alert, s2)
+    assert kv_context(s1) == [] and kv_context(merge_kv_stats(merge_kv_stats({}, s1), s2))[0].dismissed
+    assert kv_context(merge_kv_stats(merge_kv_stats({}, s2), s1))[0].dismissed
+    # a dismissal of an alert that is not a Key Vault one changes nothing
+    other = dict(dismiss, resourceId=_ARID.replace(_AID, "1_other"))
+    got, _ = _ctx_of([alert, other])
+    assert got[0].status == "Active"
+    # the Event Hub sink keeps the documented alert, the dismissal and a continuous-export alert
+    from entraprint.eventhub import JsonlSink
+    assert kv_context_relevant(alert) and kv_context_relevant(dismiss) and kv_context_relevant(_alert_export())
+    sink = JsonlSink(tmp_path)
+    vm = _alert_eventhub(attackedResourceType="Virtual Machine", eventName="Suspicious PowerShell script",
+                         compromisedEntity="vm-web-01")
+    assert sink.write_bodies([json.dumps({"records": [alert, dismiss, vm]}), json.dumps(_alert_export())]) == 3
+    assert sink.stats["skipped_records"] == 1 and sink.stats["Security"] == 3
+    r = Records()
+    r.add(list(iter_records(sorted(tmp_path.glob("*.jsonl")))))
+    assert [c.status for c in r.kv_context] == ["Dismissed"]   # one alert: the export's and the log's share the id
+
+
+def test_defender_alert_ipv6_address_links_a_session():
+    """An IPv6 address an alert names matches the session's Key Vault caller address in any letter case
+    or form (kvreport.SessionIndex)."""
+    from types import SimpleNamespace
+    from entraprint.kvreport import SessionIndex, session_match
+    from entraprint.parser import KvContext, ip_norm
+    assert ip_norm("2001:DB8:0:0::50") == "2001:db8::50" and ip_norm("203.0.113.5") == "203.0.113.5" and ip_norm("x") == ""
+    a = SimpleNamespace(session_id="s1", entity="u@c", display="U", start=1000.0, end=2000.0,
+                        kv={"ips": {"2001:DB8::0:50": 3}, "vaults": {"kv-finance": 3}, "oids": []})
+    c = KvContext(ts=1500.0, id="x", kind="defender", vault="kv-finance", ips=("2001:db8::50",))
+    assert [w for _, w in SessionIndex([a]).match(c)] == ["ip 2001:db8::50"]
+    assert session_match(a, {"2001:db8::50"}, set(), "kv-finance") == "ip 2001:db8::50"
+
+
+def test_kv_macro_sourcetypes():
+    from entraprint.spl import kv_base
+    from entraprint.spl_kv import KV_TERMS
+    assert kv_base("azure", "mscs:azure:eventhub, mscs:azure:security:alert") == \
+        f'index=azure sourcetype IN ("mscs:azure:eventhub", "mscs:azure:security:alert") {KV_TERMS}'
+    assert kv_base("azure", "mscs:azure:eventhub").startswith('index=azure sourcetype="mscs:azure:eventhub" (')

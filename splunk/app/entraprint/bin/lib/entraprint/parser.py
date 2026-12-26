@@ -20,9 +20,10 @@ from __future__ import annotations
 
 import gzip
 import io
+import ipaddress
 import json
 import re
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -715,7 +716,7 @@ def record_to_kv(rec: dict, stats: dict | None = None) -> KvEvent | None:
     if not isinstance(rec, dict):
         return None
     from .config import ACTIVITY_CATEGORIES, KV_CATEGORIES, KV_CONTEXT_CATEGORIES
-    cat = _str(_ci(rec, "category", "Category")).lower()
+    cat = kv_category(rec)
     if cat in KV_CATEGORIES:
         return _kv_audit_event(rec, stats)
     if cat in ACTIVITY_CATEGORIES:
@@ -730,6 +731,50 @@ def record_to_kv(rec: dict, stats: dict | None = None) -> KvEvent | None:
     if stats is not None and cat in ("alert", "autoscale", "recommendation"):
         stats["activity_rejected_category"] = stats.get("activity_rejected_category", 0) + 1
     return None
+
+
+_ALERT_OP = "microsoft.security/locations/alerts/"   # a Defender for Cloud alert's Activity Log operations
+
+
+def _alert_object(rec: dict) -> str:
+    """A Microsoft Defender for Cloud alert that is not an Activity Log record: "export" (continuous
+    export to Event Hubs: one flat PascalCase object with AlertType and SystemAlertId, no category;
+    the shape of the Sentinel SecurityAlert table), "api" (the alerts REST API: type
+    Microsoft.Security/Locations/alerts, the alert under properties), else "". Cheap (no key folding)."""
+    if ("SystemAlertId" in rec or "systemAlertId" in rec or "systemalertid" in rec) and \
+            ("AlertType" in rec or "alertType" in rec or "alerttype" in rec):
+        return "export"
+    t = rec.get("type") or rec.get("Type")
+    if isinstance(t, str) and t.lower() == "microsoft.security/locations/alerts":
+        return "api"
+    return ""
+
+
+def kv_category(rec: dict) -> str:
+    """The category a record is routed by, lower case. Its ``category``, except:
+    * a Defender for Cloud alert of continuous export or the alerts API (no category) is "security";
+    * an Activity Log record whose category is "Administrative" but whose properties.eventCategory names
+      a context category (Microsoft's Event Hubs mapping table gives the top-level category as "Always
+      Administrative" and the real one in properties.eventCategory: learn.microsoft.com/azure/azure-monitor/
+      fundamentals/activity-log-schema, "Schema from storage account and event hubs"), or whose
+      operation is a Defender alert's (Microsoft.Security/locations/alerts/...), is that category.
+    Cheap for every other record (one dict lookup)."""
+    from .config import KV_CONTEXT_CATEGORIES
+    cat = _str(_ci(rec, "category", "Category")).lower() if isinstance(rec, dict) else ""
+    if cat and cat != "administrative":
+        return cat
+    if not isinstance(rec, dict):
+        return cat
+    if cat:   # Administrative
+        props = rec.get("properties") or rec.get("Properties")
+        if isinstance(props, dict):
+            ec = _str(props.get("eventCategory") or props.get("EventCategory")).lower()
+            if ec in KV_CONTEXT_CATEGORIES:
+                return ec
+        if _str(_ci(rec, "operationName", "OperationName")).lower().startswith(_ALERT_OP):
+            return "security"
+        return cat
+    return "security" if _alert_object(rec) else cat
 
 
 def _bump(stats, k: str, n: int = 1) -> None:
@@ -1061,7 +1106,7 @@ _HEALTH_RESOLVED = ("resolved", "complete", "completed", "mitigated", "closed", 
 _HEALTH_INCIDENT = ("incident", "serviceissue")
 _HEALTH_MAINTENANCE = ("maintenance", "plannedmaintenance")
 # Key Vault named as a service: "Key Vault", "KeyVault" (the tokens the entraprint_kv macro selects)
-_KEYVAULT_NAMED = re.compile(r"(?<![a-z0-9])key\s*vault(?![a-z0-9])", re.I)
+_KEYVAULT_NAMED = re.compile(r"(?<![a-z0-9])key\s*vaults?(?![a-z0-9])", re.I)
 # a Service Health incident about latency or performance only: it cannot explain zero requests
 _HEALTH_LATENCY = re.compile(r"latenc|slow|performance", re.I)
 _HEALTH_OUTAGE = re.compile(r"unavailab|outage|fail|error|connectivity|unable|timeout|time out|down\b|"
@@ -1073,6 +1118,16 @@ _RECOVERY_POLICY = re.compile(r"soft[\s_-]*delete|purge[\s_-]*protection|deletio
 # deletion protection enabled" [unverified against the current built-in list]
 _RECOVERY_POLICY_IDS = ("1e66c121-a66a-4b1f-9b83-0fd99bf0fc2d", "0b60c0b2-2dc2-4e1c-b5c9-abbed971de53")
 _DEFENDER_CLOSED = ("resolved", "dismissed")
+# A Defender for Cloud alert about Key Vault: Microsoft documents every Defender for Key Vault alert type
+# with the KV_ prefix (KV_SuspiciousIPAccess, KV_TORAccess ...: learn.microsoft.com/azure/defender-for-cloud/
+# alerts-azure-key-vault, which warns that recent alerts may be undocumented, so any KV_ type counts); the
+# Activity Log record of an alert names the attacked resource's type in properties.attackedResourceType
+# ("Key Vault" for these, by analogy with the documented "Kubernetes Service") and has no alertType
+_KV_ALERT_PREFIX = "kv_"
+_KV_RESOURCE_TYPES = ("keyvault", "keyvaults", "microsoft.keyvault/vaults", "azurekeyvault")
+_VAULT_NAME = re.compile(r"[a-z0-9-]{3,24}")   # a vault name (Key Vault naming rules): 3-24 letters, digits, hyphens
+_DEFENDER_STATUS = "_kv_defender_status"        # alert id -> (ts, status) of the newest dismiss / resolve record
+_DEFENDER_STATUS_MAX = 5000
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _TEXT_MAX = 300
 
@@ -1102,6 +1157,7 @@ class KvContext:
     assignment: str = ""     # policy assignment (its last path segment)
     recovery: bool = False   # policy about soft delete / purge protection / retention (KV-026)
     tracking: str = ""       # Service Health trackingId
+    updated: float = 0.0     # defender: time of the newest dismiss / resolve record applied to the alert
     start: float = 0.0       # health: impactStartTime when given, else ts; defender: when the alert was raised
     end: float = 0.0         # health: impactMitigationTime when given [unverified], else 0 (open)
     itype: str = ""          # Service Health incidentType (or eventType): Incident, Maintenance, ActionRequired ...
@@ -1222,17 +1278,50 @@ def _vault_named(s: str) -> str:
     return ""
 
 
-def _defender_entities(props: dict) -> tuple[tuple, tuple]:
-    """(IPs, principals) a Defender alert names [unverified: Microsoft documents no fixed field names
-    for the Activity Log export; read from properties, properties.extendedProperties and the
-    entities list by key name]."""
+def ip_norm(s) -> str:
+    """An IPv4 or IPv6 address in one form (IPv6 compressed, lower case), '' when it is not one."""
+    try:
+        return ipaddress.ip_address(_str(s).strip("[]")).compressed
+    except ValueError:
+        return ""
+
+
+_IPV6_CAND = re.compile(r"[0-9a-f]*:[0-9a-f:.]*[0-9a-f]", re.I)
+
+
+def _resolve_refs(items) -> list:
+    """An alert's Entities with their {"$ref": id} back-references resolved (continuous export,
+    SecurityAlert: each entity is written once with a "$id", later mentions are {"$ref": id})."""
+    items = items if isinstance(items, list) else []
+    by_id = {}
+    for e in items:
+        if isinstance(e, dict) and "$id" in e:
+            by_id[str(e["$id"])] = e
+    out = []
+    for e in items[:200]:
+        if isinstance(e, dict) and "$ref" in e and len(e) == 1:
+            e = by_id.get(str(e["$ref"]))
+        if isinstance(e, dict) and e not in out:
+            out.append(e)
+    return out
+
+
+def _defender_entities(props: dict, ents=None) -> tuple[tuple, tuple]:
+    """(IPs, principals) a Defender alert names. Microsoft documents that a Key Vault alert carries the
+    Object ID and the User Principal Name or IP address of the caller (learn.microsoft.com/azure/
+    defender-for-cloud/defender-for-key-vault-introduction), not the field names: [unverified] they are
+    read by key name from the alert's properties and its extendedProperties, and from its entities
+    (the documented entity shapes: type "ip" with Address, type "account" with Name + UPNSuffix and
+    AadUserId: learn.microsoft.com/azure/sentinel/entities-reference). IPv4 and IPv6, in ip_norm's form."""
     ips: list[str] = []
     who: list[str] = []
 
     def add_ip(v) -> None:
-        for m in _IPV4.findall(_str(v)):
-            if m not in ips and all(0 <= int(x) <= 255 for x in m.split(".")):
-                ips.append(m)
+        s = _str(v)
+        for m in _IPV4.findall(s) + _IPV6_CAND.findall(s):
+            n = ip_norm(m)
+            if n and n not in ips:
+                ips.append(n)
 
     def add_who(v) -> None:
         s = _str(v).lower()
@@ -1255,10 +1344,9 @@ def _defender_entities(props: dict) -> tuple[tuple, tuple]:
     ext = _as_obj(_ci(props, "extendedProperties", "ExtendedProperties"))
     if isinstance(ext, dict):
         scan(ext)
-    ents = _as_obj(_ci(props, "entities", "Entities"))
-    for e in ents if isinstance(ents, list) else ():
-        if not isinstance(e, dict):
-            continue
+    if ents is None:
+        ents = _as_obj(_ci(props, "entities", "Entities"))
+    for e in _resolve_refs(ents):
         typ = _str(_ci(e, "type", "Type")).lower()
         if typ == "ip":
             add_ip(_ci(e, "address", "Address"))
@@ -1267,8 +1355,45 @@ def _defender_entities(props: dict) -> tuple[tuple, tuple]:
             if name and suffix:
                 add_who(f"{name}@{suffix}")
             add_who(_ci(e, "aadUserId", "AadUserId"))
-            add_who(_ci(e, "objectId", "ObjectId"))
+            add_who(_ci(e, "objectId", "ObjectId", "objectGuid", "ObjectGuid"))
     return tuple(ips[:8]), tuple(who[:8])
+
+
+def _defender_body(rec: dict, props: dict) -> tuple[dict, str]:
+    """(the alert's fields, shape) of a Defender for Cloud alert record. Shapes:
+    * "activity": an Activity Log Security record (learn.microsoft.com/azure/defender-for-cloud/
+      alerts-schemas, Azure Activity Log tab): the alert's fields are in properties (through Event Hubs
+      perhaps under properties.eventProperties [unverified], merged here); the display name is in
+      eventName (properties.eventName through Event Hubs), the description in description
+      (resultDescription through Event Hubs);
+    * "export": continuous export (one flat PascalCase object, as the SecurityAlert table);
+    * "api": the alerts REST API (the alert under properties)."""
+    kind = _alert_object(rec)
+    if kind == "export":
+        return rec, kind
+    if kind == "api":
+        return props, kind
+    ep = _as_obj(_ci(props, "eventProperties", "EventProperties"))
+    if isinstance(ep, dict) and ep:
+        return {**props, **ep}, "activity"
+    return props, "activity"
+
+
+def _alert_id(rec: dict, a: dict, props: dict) -> str:
+    """An alert's id (lower case), the same on all its records: systemAlertId (export, API), else the last
+    segment of an .../alerts/<id> resource id (the Activity Log's resourceId is the alert's own), else
+    operationId / correlationId (both the alert id in the Activity Log: alerts-schemas), else ''."""
+    aid = _str(_ci(a, "systemAlertId", "SystemAlertId", "alertId", "AlertId"))
+    if not aid:
+        for r in (_str(_ci(rec, "resourceId", "ResourceId")), _str(_ci(rec, "id"))):
+            low = r.lower()
+            i = low.find("/alerts/")
+            if i >= 0 and "/providers/microsoft.security/" in low:
+                aid = r[i + 8:].split("/", 1)[0]
+                break
+    if not aid:
+        aid = _str(_ci(props, "operationId")) or _str(_ci(rec, "operationId", "correlationId", "CorrelationId"))
+    return aid.lower()
 
 
 def _health_services(props: dict) -> tuple[bool, list[str]]:
@@ -1299,7 +1424,7 @@ def _health_services(props: dict) -> tuple[bool, list[str]]:
 def kv_context_kind(rec: dict) -> str | None:
     """The context kind of an Activity Log record by its category, None when it is not one."""
     from .config import KV_CONTEXT_CATEGORIES
-    cat = _str(_ci(rec, "category", "Category")).lower()
+    cat = kv_category(rec)
     if cat not in KV_CONTEXT_CATEGORIES:
         return None
     return {"security": "defender", "servicehealth": "service_health", "resourcehealth": "resource_health",
@@ -1322,30 +1447,12 @@ def record_to_kv_context(rec: dict, stats: dict | None = None) -> KvContext | No
     rt = _str(_ci(rec, "resultType", "ResultType"))
     level = _str(_ci(rec, "level", "Level"))
     c = KvContext(ts=0.0, id="", kind=kind, op=op, sub=sub, rg=rg, severity=level)
+    ts_alt = None
     if kind == "defender":
-        atype = _str(_ci(props, "alertType", "AlertType"))
-        comp = _str(_ci(props, "compromisedEntity", "CompromisedEntity"))
-        named = _vault_named(comp) or _vault_named(rid)
-        is_kv = (rkind in ("vault", "hsm") or atype.lower().startswith(("keyvault.", "kv_"))
-                 or bool(named))
-        if not is_kv:
-            _bump(stats, "context_rejected_defender")
+        alert = _defender_context(rec, props, c, op, rid, rt, level, stats)
+        if alert is None:
             return None
-        c.vault = vault or named or (comp.lower() if atype.lower().startswith(("keyvault.", "kv_"))
-                                      and re.fullmatch(r"[A-Za-z0-9-]{3,24}", comp or "") else "")
-        c.title = _str(_ci(props, "alertDisplayName", "alertName", "title"))[:200]
-        c.alert_type, c.compromised = atype[:120], comp[:200]
-        c.severity = _str(_ci(props, "severity", "Severity")) or level
-        c.status = rt or _str(_ci(props, "status", "Status"))
-        if not c.status or c.status.lower() in ("succeeded", "success", "updated"):
-            c.status = {"resolve": "Resolved", "dismiss": "Dismissed", "activate": "Active"}.get(
-                op.rsplit("/", 2)[-2] if op.count("/") >= 2 else "", c.status)
-        c.start = parse_time(_str(_ci(props, "startTimeUtc", "StartTimeUtc", "startTime"))) or 0.0
-        c.end = parse_time(_str(_ci(props, "endTimeUtc", "EndTimeUtc", "endTime"))) or 0.0
-        c.text = _str(_ci(props, "description", "Description"))[:_TEXT_MAX]
-        c.ips, c.principals = _defender_entities(props)
-        if comp and "@" in comp and comp.lower() not in c.principals:
-            c.principals = (comp.lower(), *c.principals)[:8]
+        ts_alt = alert or None
     elif kind == "resource_health":
         rtype = _str(_ci(props, "resourceType", "ResourceType")).lower()
         if rkind not in ("vault", "hsm") and not (rtype.startswith("microsoft.keyvault/") and vault):
@@ -1403,13 +1510,14 @@ def record_to_kv_context(rec: dict, stats: dict | None = None) -> KvContext | No
         c.recovery = bool(_RECOVERY_POLICY.search(" ".join([name, *defs]))
                           or any(i.rstrip("/").rsplit("/", 1)[-1] in _RECOVERY_POLICY_IDS for i in def_ids if i))
         c.text = (("deny: " if op.endswith("/deny/action") else "") + ", ".join(d for d in defs if d and d != name))[:_TEXT_MAX]
-    ts = _kv_time(rec)
+    ts = _kv_time(rec) or ts_alt
     if ts is None:
         _bump(stats, "context_bad_time")
         return None
     c.ts = ts
     c.start = c.start or ts
-    if c.vault and not c.regions and loc:
+    if c.vault and not c.regions and loc and kind != "defender":
+        # (a Defender alert's location is Microsoft.Security/locations/<loc>: Defender's, not the vault's)
         c.regions = (loc,)
     if c.vault and loc and kind == "resource_health":
         # a vault's region comes from its own resource's records (Administrative, Resource Health), never
@@ -1417,12 +1525,10 @@ def record_to_kv_context(rec: dict, stats: dict | None = None) -> KvContext | No
         _note_region(stats, c.vault, loc)
     corr = _str(_ci(rec, "correlationId", "CorrelationId"))
     if kind == "defender":
-        # one alert's activate, resolve and dismiss records are one entry (the newest status is kept)
-        aid = _str(_ci(props, "alertId", "AlertId", "systemAlertId", "SystemAlertId", "alertName"))
-        key = aid.lower() or (f"{corr}|{c.alert_type.lower()}|{c.vault}" if corr else "")
+        # one alert's records (activate, resolve, dismiss; continuous export's updates) are one entry,
+        # keyed on the alert id alone (the newest status is kept)
         c.start = c.start or ts
-        if key:
-            c.id = f"ctx|defender|{key}"
+        if c.id:
             return c
     if kind == "policy":
         # repeated evaluations of one definition on one vault are one entry (the newest is kept)
@@ -1432,6 +1538,115 @@ def record_to_kv_context(rec: dict, stats: dict | None = None) -> KvContext | No
     return c
 
 
+def _defender_context(rec: dict, props: dict, c: KvContext, op: str, rid: str, rt: str, level: str,
+                      stats) -> float | None:
+    """Fill ``c`` from a Defender for Cloud alert about Key Vault (any shape: _defender_body); None when
+    the record is not one (counted ``context_rejected_defender``), or when it is a dismiss / resolve
+    record, which names only the alert id: its status is applied to the alert's entry (now or when the
+    alert comes: _defender_status). Else returns the alert's time when the record has no ``time``
+    (export, API), or 0.0.
+    A Key Vault alert is one with a KV_ alert type, or an attacked resource type of Key Vault, or a vault
+    resource id (the record's resourceId in older samples, AzureResourceId, resourceIdentifiers, an
+    azure-resource entity, a vault URL or resource id as compromisedEntity), or, when it names no other
+    resource type, a display name or description that names Key Vault. The vault is the one a resource
+    id names, else compromisedEntity as a bare vault name (the documented Activity Log record:
+    "the name of the compromised resource"); never the alert's own resource id
+    (Microsoft.Security/locations/<loc>/alerts/<id>)."""
+    a, shape = _defender_body(rec, props)
+    aid = _alert_id(rec, a, props)
+    verb = op[len(_ALERT_OP):].split("/", 1)[0] if op.startswith(_ALERT_OP) else ""
+    atype = _str(_ci(a, "alertType", "AlertType"))
+    comp = _str(_ci(a, "compromisedEntity", "CompromisedEntity"))
+    title = (_str(_ci(a, "alertDisplayName", "AlertDisplayName", "displayName", "DisplayName", "eventName",
+                      "alertName", "AlertName", "title"))
+             or _str(_ci(rec, "eventName", "EventName")))
+    text = (_str(_ci(a, "description", "Description"))
+            or _str(_ci(rec, "description", "resultDescription", "ResultDescription")))
+    attacked = re.sub(r"[\s_-]", "", _str(_ci(a, "attackedResourceType", "AttackedResourceType", "resourceType",
+                                             "ResourceType")).lower())
+    ents = _resolve_refs(_as_obj(_ci(a, "entities", "Entities")))
+    rids = [rid, _str(_ci(a, "azureResourceId", "AzureResourceId", "resourceId", "ResourceId"))]
+    rids += [_str(_ci(r, "azureResourceId", "AzureResourceId")) for r in
+             (_as_obj(_ci(a, "resourceIdentifiers", "ResourceIdentifiers")) or []) if isinstance(r, dict)]
+    rids += [_str(_ci(e, "resourceId", "ResourceId")) for e in ents
+             if _str(_ci(e, "type", "Type")).lower() == "azure-resource"]
+    vrid, vault = "", ""
+    for r in rids:
+        if r:
+            p = _rid_parts(r)
+            if p[3] in ("vault", "hsm"):
+                vrid, vault = r, p[2]
+                break
+    named = _vault_named(comp)
+    kv_type = atype.lower().startswith(_KV_ALERT_PREFIX)
+    kv_res = attacked in _KV_RESOURCE_TYPES or attacked.startswith("microsoft.keyvault/")
+    other_res = bool(attacked) and not kv_res
+    kv_text = not other_res and not atype and bool(_KEYVAULT_NAMED.search(title) or _KEYVAULT_NAMED.search(text))
+    is_kv = bool(vault or named or kv_type or kv_res or kv_text)
+    if not is_kv:
+        if verb in ("dismiss", "resolve") and aid and stats is not None:
+            # a dismiss / resolve record names the alert by id only [community-reported operations]
+            st = "Dismissed" if verb == "dismiss" else "Resolved"
+            ts = _kv_time(rec)
+            if ts is not None:
+                _defender_status(stats, f"ctx|defender|{aid}", ts, st)
+                _bump(stats, "context_defender_status")
+                return None
+        _bump(stats, "context_rejected_defender")
+        return None
+    if not vault and not named and _VAULT_NAME.fullmatch(comp.lower()):
+        named = comp.lower()   # the documented record: compromisedEntity is the vault's name
+    c.vault = vault or named
+    if vrid:
+        p = _rid_parts(vrid)
+        c.sub, c.rg = p[0], p[1]
+    if not c.sub:
+        c.sub = _str(_ci(rec, "subscriptionId", "SubscriptionId")).lower()
+    if not c.rg:
+        c.rg = _str(_ci(rec, "resourceGroupName", "ResourceGroupName")).lower()
+    c.title = title[:200]
+    c.alert_type, c.compromised = atype[:120], comp[:200]
+    c.severity = _str(_ci(a, "severity", "Severity")) or level
+    c.status = rt or _str(_ci(a, "status", "Status")) or _str(_ci(rec, "status", "Status"))
+    if not c.status or c.status.lower() in ("succeeded", "success", "updated"):
+        c.status = {"resolve": "Resolved", "dismiss": "Dismissed", "activate": "Active"}.get(verb, c.status)
+    c.start = parse_time(_str(_ci(a, "startTimeUtc", "StartTimeUtc", "startTime", "StartTime"))) or 0.0
+    c.end = parse_time(_str(_ci(a, "endTimeUtc", "EndTimeUtc", "endTime", "EndTime"))) or 0.0
+    c.text = text[:_TEXT_MAX]
+    c.ips, c.principals = _defender_entities(a, ents)
+    if comp and "@" in comp and comp.lower() not in c.principals:
+        c.principals = (comp.lower(), *c.principals)[:8]
+    if aid:
+        c.id = f"ctx|defender|{aid}"
+    if shape != "activity" or _kv_time(rec) is None:
+        return parse_time(_str(_ci(a, "timeGeneratedUtc", "TimeGeneratedUtc", "TimeGenerated", "timeGenerated",
+                                   "startTimeUtc", "StartTimeUtc"))) or 0.0
+    return 0.0
+
+
+def _defender_status(stats: dict, cid: str, ts: float, status: str) -> None:
+    """A dismiss / resolve record of alert ``cid``: kept (newest per alert, bounded) and applied to the
+    alert's entry when it is kept, now or later (_ctx_insert, merge_kv_stats)."""
+    pend = stats.setdefault(_DEFENDER_STATUS, {})
+    old = pend.get(cid)
+    if old is None and len(pend) >= _DEFENDER_STATUS_MAX:
+        return
+    if old is None or ts > old[0]:
+        pend[cid] = (ts, status)
+    keep = stats.get(CONTEXT_KEY) or {}
+    cur = keep.get(cid)
+    if cur is not None:
+        keep[cid] = _with_status(stats, cur)
+
+
+def _with_status(stats: dict, c: KvContext) -> KvContext:
+    """``c`` with the newest dismiss / resolve status of its alert when that is newer than ``c``."""
+    p = (stats.get(_DEFENDER_STATUS) or {}).get(c.id)
+    if p is None or p[0] < c.ts or p[0] <= (getattr(c, "updated", 0.0) or 0.0):
+        return c
+    return replace(c, status=p[1], updated=p[0])
+
+
 def _ctx_insert(stats: dict, c: KvContext) -> str:
     """Keep one context record: 'new', 'dup' (already kept; a newer record of the same alert or policy
     result replaces it), 'dropped' (over its kind's cap) or 'evicted' (kept, older ones of its kind
@@ -1439,10 +1654,15 @@ def _ctx_insert(stats: dict, c: KvContext) -> str:
     keep = stats.setdefault(CONTEXT_KEY, {})
     n = stats.setdefault(_CONTEXT_N, {})
     old = keep.get(c.id)
+    if c.kind == "defender":
+        c = _with_status(stats, c)
     if old is not None:
         if c.ts > old.ts:   # the newest status of an alert / the newest evaluation of a policy result
             if c.kind == "defender":
                 c.start = min(c.start or c.ts, old.start or old.ts)
+                upd = getattr(old, "updated", 0.0) or 0.0
+                if upd > max(c.ts, getattr(c, "updated", 0.0) or 0.0):   # a newer dismiss / resolve applied
+                    c = replace(c, status=old.status, updated=upd)
             keep[c.id] = c
         return "dup"
     cap = CONTEXT_KIND_MAX.get(c.kind, 500)
@@ -1490,13 +1710,20 @@ def kv_context(stats: dict | None) -> list:
 
 
 def kv_context_relevant(rec: dict) -> bool:
-    """A Security, ServiceHealth, ResourceHealth or Policy record entraprint keeps (the Event Hub sink)."""
-    return record_to_kv_context(rec, None) is not None
+    """A Security, ServiceHealth, ResourceHealth or Policy record entraprint keeps (the Event Hub sink), and
+    every dismiss / resolve record of a Defender alert (it names the alert by id only: whether the alert is
+    a Key Vault one is known only when the alert's own record is read)."""
+    if record_to_kv_context(rec, None) is not None:
+        return True
+    op = _str(_ci(rec, "operationName", "OperationName")).lower()
+    return op.startswith(_ALERT_OP) and op[len(_ALERT_OP):].split("/", 1)[0] in ("dismiss", "resolve")
 
 
 def merge_kv_stats(dst: dict, src: dict) -> dict:
     """Fold one set of parse counters into another (counts add; each vault's last request and region,
     and the context records, merge)."""
+    for cid, (ts, st) in sorted(((src or {}).get(_DEFENDER_STATUS) or {}).items(), key=lambda x: x[1][0]):
+        _defender_status(dst, cid, ts, st)   # before the alerts, which _ctx_insert updates
     for k, v in (src or {}).items():
         if isinstance(v, bool):
             continue

@@ -1,5 +1,5 @@
 ``` KV-020 Key replacement or tampering | T1565.001 Data Manipulation: Stored Data Manipulation | severity critical | hourly; 30-day look-back in the search ```
-index=azure sourcetype="mscs:azure:eventhub" (((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR ((Security OR Policy OR ResourceHealth) keyvault) OR (Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net")) OR (ServiceHealth ("Key Vault" OR keyvault))) category=AuditEvent (KeyCreate OR KeyImport OR KeyUpdate OR KeyRotate OR KeyRestore OR KeyRotationPolicySet) earliest=-30d@d latest=now
+index=azure sourcetype="mscs:azure:eventhub" (((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR ((Policy OR ResourceHealth) keyvault) OR ((Security OR SystemAlertId) (keyvault OR keyvaults OR KV_* OR "key vault" OR "key vaults" OR "vault.azure.net" OR "managedhsm.azure.net")) OR (Security alerts (dismiss OR resolve)) OR (ServiceHealth ("Key Vault" OR keyvault))) category=AuditEvent (KeyCreate OR KeyImport OR KeyUpdate OR KeyRotate OR KeyRestore OR KeyRotationPolicySet) earliest=-30d@d latest=now
 | rex field=_raw "\"(?:[^\"]*/objectidentifier|oid)\"\s*:\s*\"(?<caller_oid>[^\"]+)\""
 | rex field=_raw "\"(?:[^\"]*/upn|upn)\"\s*:\s*\"(?<caller_upn>[^\"@]+@[^\"]+)\""
 | rex field=_raw "\"appid\"\s*:\s*\"(?<caller_app>[^\"]+)\""

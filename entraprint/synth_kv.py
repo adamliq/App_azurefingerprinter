@@ -55,9 +55,11 @@ stream of their own; shapes from docs/Azure-Activity-Log-Samples-EventHubs.md se
                         downgraded), not raised
   * Service Health      a Key Vault incident in Southeast Asia (no vault there: explains nothing) and an
                         Azure SQL incident (not Key Vault: a cheap reject)
-  * Defender            "Suspicious access to Key Vault" on kv-finance during jane.citizen's harvest (a),
-                        naming 192.0.2.77 and her UPN: shown on the vault and her sessions, no verdict
-                        change; a virtual machine alert (not Key Vault: a cheap reject)
+  * Defender            "Access from a suspicious IP address to a key vault" on kv-finance during
+                        jane.citizen's harvest (a), in Microsoft's documented Activity Log shape (the
+                        resourceId is the alert, compromisedEntity the vault's name, no alertType), naming
+                        192.0.2.77 and her UPN: shown on the vault and her sessions, no verdict change; a
+                        virtual machine alert (not Key Vault: rejected)
   * Policy              kv-dev non-compliant with "Key vaults should have deletion protection enabled"
                         (a recovery-control finding, severity 1) and kv-deploy with a public network
                         access definition (listed, no finding)
@@ -497,6 +499,22 @@ def _context(w, rng, ts: float, category: str, op: str, rid: str, props, *, resu
         "correlationId": _uuid(rng), "identity": {}, "level": level, "location": location, "properties": props})
 
 
+def _alert(w, rng, ts: float, rg: str, title: str, text: str, props: dict, location: str = "australiaeast") -> None:
+    """A Defender for Cloud alert's Activity Log record (Activate Alert) as the Event Hubs export writes
+    it: resourceId, correlationId and operationId are the alert's id; level is always Informational and
+    the status Active (alerts-schemas); the category may come as properties.eventCategory."""
+    from .synth import _iso, _uuid
+    ticks = int(ts * 10**7) + 621355968000000000   # .NET ticks: the id's first part is DateTime.MaxValue - ticks
+    aid = f"{3155378975999999999 - ticks}_{_uuid(rng)}"
+    w.records.append({
+        "time": _iso(ts) + "Z",
+        "resourceId": f"/subscriptions/{SUB}/resourceGroups/{rg}/providers/Microsoft.Security/locations/{location}/alerts/{aid}",
+        "operationName": "Microsoft.Security/locations/alerts/activate/action", "category": "Security",
+        "resultType": "Active", "resultSignature": "", "resultDescription": text, "durationMs": 0, "callerIpAddress": "",
+        "correlationId": aid, "identity": {}, "level": "Informational", "location": location,
+        "properties": {"eventCategory": "Security", "eventName": title, "operationId": aid, **props}})
+
+
 def reports_day(w, rng, day: datetime, live: bool) -> None:
     """mi-func-reports polls kv-reports every 15 minutes; on the live day it stops at 16:30 local, and
     Resource Health reports the vault unavailable two minutes later."""
@@ -541,24 +559,24 @@ def live_context(w, rng, day: datetime, users: dict) -> None:
         "title": "Azure SQL Database - Connectivity issues in Australia East", "service": "SQL Database",
         "region": "Australia East", "incidentType": "Incident", "trackingId": "SQL-AUE-0612", "stage": "Active"},
         result="Active", level="Warning")
-    # Defender for Key Vault during jane.citizen's harvest (a): [unverified] extendedProperties field names
+    # Defender for Key Vault during jane.citizen's harvest (a), in the documented Activity Log shape of an
+    # alert (learn.microsoft.com/azure/defender-for-cloud/alerts-schemas, Azure Activity Log tab) as the
+    # Event Hubs export maps it: the resourceId is the alert's own, the vault is compromisedEntity (its
+    # name), the display name is properties.eventName; [unverified] the caller's field names
     jane = users["jane.citizen"]
-    _context(w, rng, (day + timedelta(hours=11, minutes=25)).timestamp(), "Security",
-             "Microsoft.Security/locations/alerts/activate/action", _rid("kv-finance"), {
-                 "alertDisplayName": "Suspicious access to Key Vault from unusual location",
-                 "alertType": "KeyVault.SuspiciousAccess", "severity": "High",
-                 "description": "A principal accessed many secrets from an IP address not previously seen.",
-                 "compromisedEntity": "kv-finance",
-                 "remediationSteps": "Review the caller identity and IP address. Consider enabling firewall or private "
-                                     "endpoints.",
-                 "extendedProperties": json.dumps({"Client IP address": EVIL_JANE, "Client principal name": jane.upn,
-                                                   "Operations count": "26"})},
-             result="Active", level="Warning", location="australiaeast")
-    _context(w, rng, utc0 + 9 * 3600, "Security", "Microsoft.Security/locations/alerts/activate/action",
-             f"/subscriptions/{SUB}/resourceGroups/rg-app-prod/providers/Microsoft.Compute/virtualMachines/vm-web-01", {
-                 "alertDisplayName": "Suspicious PowerShell script", "alertType": "VM_SuspiciousPowerShell",
-                 "severity": "Medium", "compromisedEntity": "vm-web-01"},
-             result="Active", level="Warning", location="australiaeast")
+    _alert(w, rng, (day + timedelta(hours=11, minutes=25)).timestamp(), "rg-finance",
+           "Access from a suspicious IP address to a key vault",
+           "A key vault was accessed from an IP address that Microsoft Threat Intelligence identifies as suspicious. "
+           "If the access is not expected, the vault and its secrets may be compromised.", {
+               "severity": "Medium", "intent": json.dumps(["CredentialAccess"]), "compromisedEntity": "kv-finance",
+               "remediationSteps": json.dumps(["Review the caller identity and IP address.",
+                                               "Consider enabling the firewall or private endpoints."]),
+               "attackedResourceType": "Key Vault", "Client IP address": EVIL_JANE,
+               "Client principal name": jane.upn, "Object ID": jane.id})
+    _alert(w, rng, utc0 + 9 * 3600, "rg-app-prod", "Suspicious PowerShell script detected",
+           "A PowerShell script with suspicious content ran on the virtual machine.", {
+               "severity": "Medium", "intent": json.dumps(["Execution"]), "compromisedEntity": "vm-web-01",
+               "remediationSteps": json.dumps(["Review the script."]), "attackedResourceType": "Virtual Machine"})
     # Azure Policy: kv-dev without purge (deletion) protection ([unverified] policies JSON string shape) and
     # kv-deploy with public network access (the samples' flat shape)
     _context(w, rng, utc0 + 12 * 3600, "Policy", "Microsoft.Authorization/policies/audit/action", _rid("kv-dev"), {

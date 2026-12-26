@@ -561,7 +561,7 @@ def main(argv=None) -> int:
     s.add_argument("--index", default="azure")
     s.add_argument("--sourcetype", default="mscs:azure:eventhub")
     s.add_argument("--kv-index", help="index of the Key Vault and Activity Log records (default: --index)")
-    s.add_argument("--kv-sourcetype", help="their sourcetype (default: --sourcetype)")
+    s.add_argument("--kv-sourcetype", help="their sourcetype (default: --sourcetype); several separated by commas")
     s.add_argument("--id", help="only this catalogue id, e.g. COR-012 or KV-004")
     s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
     _cfg_args(s)
@@ -572,7 +572,8 @@ def main(argv=None) -> int:
     s.add_argument("--index", default="azure", help="default of the entraprint_base macro")
     s.add_argument("--sourcetype", default="mscs:azure:eventhub", help="default of the entraprint_base macro")
     s.add_argument("--kv-index", help="default index of the entraprint_kv macro (Key Vault; default: --index)")
-    s.add_argument("--kv-sourcetype", help="default sourcetype of the entraprint_kv macro (default: --sourcetype)")
+    s.add_argument("--kv-sourcetype", help="default sourcetype of the entraprint_kv macro (default: --sourcetype); "
+                                            "several separated by commas")
     s.add_argument("--state", help="use the thresholds and watch lists of this baseline state")
     _cfg_args(s)
     s.set_defaults(func=cmd_splunk_app)
