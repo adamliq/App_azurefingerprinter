@@ -254,6 +254,15 @@ def _objkey(ev, hashed: bool) -> tuple[str, str]:
     return f"{ev.vault}/{ev.obj_kind}/{name}", name
 
 
+def obj_ok(o: dict, cls: str) -> bool:
+    """True when an object of SessionAgg.kv["objects"] had a successful request of class ``cls``
+    (``okops``; an aggregate made before okops existed: any success and any request of the class)."""
+    okops = o.get("okops")
+    if okops is not None:
+        return bool(okops.get(cls))
+    return bool(o.get("ok") and (o.get("ops") or {}).get(cls))
+
+
 def aggregate_kv(events, cfg: Config) -> dict:
     """A session's Key Vault events -> SessionAgg.kv (JSON-ready, bounded). {} when none."""
     if not events:
@@ -313,12 +322,14 @@ def aggregate_kv(events, cfg: Config) -> dict:
                 if len(objects) >= OBJECTS_MAX:
                     dropped["objects"] += 1
                 else:
-                    o = objects[key] = {"vault": e.vault, "kind": e.obj_kind, "name": shown, "ops": {}, "ok": 0,
-                                        "bad": 0, "first": e.ts, "crit": is_critical(e.vault, e.obj, crit_pats)}
+                    o = objects[key] = {"vault": e.vault, "kind": e.obj_kind, "name": shown, "ops": {}, "okops": {},
+                                        "ok": 0, "bad": 0, "first": e.ts,
+                                        "crit": is_critical(e.vault, e.obj, crit_pats)}
             if o is not None:
                 o["ops"][e.cls] = o["ops"].get(e.cls, 0) + 1
                 if e.outcome == "ok":
                     o["ok"] += 1
+                    o["okops"][e.cls] = o["okops"].get(e.cls, 0) + 1
                 else:
                     o["bad"] += 1
         if e.outcome in ("ok", "denied", "firewall") and e.vault and e.cls in DATA_CLASSES:
@@ -604,7 +615,7 @@ class KvStore:
                 continue
             cur = p["objects"].get(key)
             p["objects"][key] = [cur[0] if cur else o["first"], kv["last"],
-                                 1 if (o["ops"].get("read") or (cur and cur[2])) else 0]
+                                 1 if (obj_ok(o, "read") or (cur and cur[2])) else 0]
         if len(p["objects"]) > ID_OBJECTS_MAX:
             for k in sorted(p["objects"], key=lambda k: p["objects"][k][1])[:len(p["objects"]) - ID_OBJECTS_MAX]:
                 del p["objects"][k]
@@ -904,7 +915,7 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
         notes.append(NO_HISTORY_NOTE)
     objs = kv["objects"]
     ok_objs = {k: o for k, o in objs.items() if o["ok"]}
-    read_objs = {k: o for k, o in ok_objs.items() if o["ops"].get("read")}
+    read_objs = {k: o for k, o in ok_objs.items() if obj_ok(o, "read")}
     # what a read can export: a secret (a certificate's backing secret included). KeyGet returns the
     # public key only and CertificateGet the public certificate: neither is key export
     secret_reads = {k: o for k, o in read_objs.items() if o["kind"] == "secrets"}
@@ -998,6 +1009,17 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
                         f"Key Vault used by a principal the baseline never saw (no sign-in, no Key Vault history): "
                         f"{_short(used, 3)}" + (f" ({len(secret_reads)} secrets read)" if secret_reads else ""),
                         used, ["first", "new_principal"], []))
+        # writes by a principal the baseline never saw: credential substitution (KV-016 / KV-020)
+        # must not read as a routine rotation just because there is no history to compare with
+        if kv["writes"]:
+            ws = kv["writes"]
+            strong = any(w["kind"] == "secrets" for w in ws) or any(
+                w["op"].lower() in ("keyimport", "certificateimport", "certificateissuerset", "certificateissuerupdate")
+                for w in ws)
+            out.append(("structure", "kv_tamper", 3 if strong else 2,
+                        f"Key Vault objects written by a principal the baseline never saw (no sign-in, no Key Vault "
+                        f"history): {_short([w['op'] + ' ' + w['obj'] for w in ws], 3)}",
+                        [w["op"] + " " + w["obj"] for w in ws], ["new_principal"], []))
     if hist and not learning:
         if not known:
             used = sorted(v for v, x in kv["vaults"].items() if v and x["ok"])

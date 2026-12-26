@@ -30,7 +30,11 @@ with other methods and may switch to a spoofed browser user agent after reconnai
 Attacks from outside the tenant show up as sign-in attempts for account names that do not \
 exist (enumeration), applications registered in another tenant signing in for the first time \
 (consent phishing, often disguised as AI assistants or note-takers), and B2B guests or \
-partner access paths behaving unlike their history (a compromised supplier). Score risk \
+partner access paths behaving unlike their history (a compromised supplier). When the \
+evidence includes Azure Key Vault requests (AuditEvent) or Azure Activity Log changes to vaults, \
+they are the same identity's activity in the session (tokens are cached, so they often come \
+without a sign-in nearby): judge them as secret access, tampering, destruction or defence \
+evasion against the identity's own history. Score risk \
 from 0 (benign) to 10 (confirmed compromise); risk_score must equal the sum of the \
 risk_factors score_modifiers, clamped to 0-10."""
 
@@ -186,9 +190,43 @@ def build_prompt(anomaly: dict, anomaly_type: str) -> str:
     if isinstance(anomaly.get("cisa"), dict):   # ids, categories and confidence only, never values
         evidence["cisa"] = _cisa.evidence(anomaly["cisa"])
         context += "\n\n" + _cisa.CONTEXT
+    kv = kv_evidence(anomaly)
+    if kv:   # Azure Key Vault: what the session did in Key Vault, never a secret value
+        evidence["keyvault"] = kv
+        if anomaly_type != "KEYVAULT":
+            context += "\n\n" + CONTEXT["KEYVAULT"].replace(
+                "This session was flagged because of its Azure Key Vault activity", "This session includes Azure Key Vault activity", 1)
     return (f"{context}\n\nSESSION EVIDENCE (JSON):\n"
             f"{json.dumps(evidence, indent=1, default=str)}\n\n"
             "Return your assessment in the required JSON format.")
+
+
+def kv_evidence(anomaly: dict) -> dict | None:
+    """The session's Key Vault evidence for the prompt: the aggregate kvreport.py attaches
+    (``keyvault``: operation classes, outcomes, vaults, objects (names, or hashes with
+    Config.kv_hash_names), reads, crypto, deletes, purges, Activity Log changes, grants before use)
+    or, before that step ran, the fingerprint's Key Vault features; and the kv_* signals. Bounded;
+    never a secret value (the logs carry none)."""
+    kv = anomaly.get("keyvault") or ((anomaly.get("features") or {}).get("keyvault"))
+    if not isinstance(kv, dict) or not kv:
+        return None
+    out = {k: kv[k] for k in ("events", "activity", "ops", "outcomes", "vaults", "secrets_read", "read_burst",
+                              "list_then_read", "vault_burst", "crypto", "deletes", "purges", "writes", "backups",
+                              "clients", "changes", "granted_before", "notes") if k in kv and kv[k] not in (None, [], {})}
+    if isinstance(kv.get("objects"), list):
+        out["objects"] = kv["objects"][:20]
+        out["objects_more"] = max(0, len(kv["objects"]) - 20) + int(kv.get("objects_more", 0) or 0)
+    elif kv.get("objects") is not None:
+        out["objects"] = kv["objects"]
+    if isinstance(kv.get("ips"), dict):
+        out["ips"] = dict(list(kv["ips"].items())[:8])
+    elif kv.get("ips"):
+        out["ips"] = list(kv["ips"])[:8]
+    sigs = [{k: s.get(k) for k in ("kind", "severity", "text", "catalogue")} for s in anomaly.get("signals") or ()
+            if str(s.get("kind", "")).startswith("kv_")]
+    if sigs:
+        out["signals"] = sigs
+    return out
 
 
 _CHURN = {"novel_app", "novel_resource", "rare_app", "novel_client", "novel_platform", "dev_tool_client",

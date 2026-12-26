@@ -1579,9 +1579,10 @@ def pattern_report(demo_data):
 
 
 def test_pattern_library_is_valid_data_and_round_trips():
-    from entraprint.catalogue import COVERAGE
+    from entraprint.catalogue import COVERAGE, KV_TITLES
     lib = pt.LIBRARY
-    assert 18 <= len(lib) <= 28 and len({d.id for d in lib}) == len(lib)
+    assert 18 <= len(lib) <= 50 and len({d.id for d in lib}) == len(lib)
+    COVERAGE = {**COVERAGE, **KV_TITLES}   # the Key Vault patterns cite the KV catalogue (KV-001...)
     assert {d.family for d in lib} == {"attack", "abuse", "benign"}
     for d in lib:
         assert pt.PatternDef.from_dict(json.loads(json.dumps(d.to_dict()))) == d
@@ -1591,7 +1592,9 @@ def test_pattern_library_is_valid_data_and_round_trips():
     assert pt.library_version(lib) == pt.LIBRARY_VERSION and re.fullmatch(r"[0-9a-f]{12}", pt.LIBRARY_VERSION)
     # every signal kind the fingerprint can emit is known to the library's validator
     src = (Path(pt.__file__).parent / "fingerprint.py").read_text()
-    assert set(re.findall(r'Signal\("\w+", "(\w+)"', src)) == set(pt.SIGNAL_KINDS)
+    kv_src = (Path(pt.__file__).parent / "keyvault.py").read_text()   # and the Key Vault signals
+    assert (set(re.findall(r'Signal\("\w+", "(\w+)"', src)) | set(re.findall(r'\(\s*"\w+",\s*"(kv_\w+)"', kv_src))
+            == set(pt.SIGNAL_KINDS))
     good = lib[0].to_dict()
     for bad, msg in (({**good, "colour": "red"}, "unknown keys"), ({**good, "family": "evil"}, "family"),
                      ({**good, "id": "Bad Id"}, "lower-case"), ({**good, "kinds": ["host"]}, "kinds"),

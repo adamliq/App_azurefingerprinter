@@ -41,7 +41,7 @@ const ipsOf = (r) => [...new Set([...(r.lookup?.ips || []), ...(r.edges || []).f
 
 /** did the session's index drop values (over a cap) that this kind of query looks at? Such a session
  * may match on an omitted value: the page says the result can be incomplete. */
-export const capped = (r, kind) => (kind === "text" ? (r.lookup?.apps_more || 0) + (r.lookup?.app_ids_more || 0) : r.lookup?.ips_more || 0) > 0;
+export const capped = (r, kind) => (kind === "text" ? (r.lookup?.apps_more || 0) + (r.lookup?.app_ids_more || 0) + (r.lookup?.kv_vaults_more || 0) + (r.lookup?.kv_objects_more || 0) : r.lookup?.ips_more || 0) > 0;
 
 /** sign-ins and failures from the matching addresses, from the session's edges (the top 25) */
 function fromEdges(r, match) {
@@ -63,6 +63,9 @@ function textWhy(r, needle) {
   if (apps.some(has)) why.push("application");
   if ((r.edges || []).some((e) => has(e.resource))) why.push("resource");
   if (ipsOf(r).some(has)) why.push("IP");
+  // Azure Key Vault (lookup.py): the vaults and objects the session used ("h:" hashes with kv_hash_names)
+  if ((r.lookup?.kv_vaults || []).some(has)) why.push("key vault");
+  if ((r.lookup?.kv_objects || []).some(has)) why.push("Key Vault object");
   // a campaign or archetype id, typed whole (campaigns.py, archetypes.py): its sessions
   if (r.campaign && String(r.campaign).toLowerCase() === needle) why.push("campaign");
   if (r.archetype?.id && String(r.archetype.id).toLowerCase() === needle) why.push("archetype");

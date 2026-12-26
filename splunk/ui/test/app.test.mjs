@@ -383,6 +383,10 @@ test("lookup: the open run by address, range, identity, id and application", () 
   assert.deepEqual(lookup(run, "0a1b").rows[0].why, ["app id"]);
   assert.deepEqual(lookup(run, "9f8e").rows[0].why.slice(0, 1), ["service principal id"]);
   assert.deepEqual(lookup(run, "key vault").rows[0].why, ["application"]);
+  // Azure Key Vault (lookup.py kv_vaults / kv_objects): vault and object names find the session
+  const kvRun = { results: [{ ...run.results[2], lookup: { ...run.results[2].lookup, kv_vaults: ["kv-finance"], kv_objects: ["kv-finance/secrets/fin-db-password"] } }] };
+  assert.deepEqual(lookup(kvRun, "kv-fin").rows[0].why, ["key vault", "Key Vault object"]);
+  assert.deepEqual(lookup(kvRun, "fin-db-pass").rows[0].why, ["Key Vault object"]);
   assert.match(lookup(run, "10.0.0.0/7").error, /too broad/);
   assert.match(lookup(run, "1.2.3.999").error, /not an IPv4/);
   assert.ok(checkSearch("a").message);
@@ -487,12 +491,16 @@ test("transfer: JSONL is one session per line; CSV has the key columns and defus
   assert.equal(lines.length, 2);
   assert.equal(JSON.parse(lines[0]).session_id, "a@contoso.com@20261214T100000Z");
   const csv = resultsCsv(openRun.results).trim().split("\r\n");
-  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa,class,archetype,archetype_label,archetype_emerging");
+  assert.equal(csv[0], "start,end,identity,display,kind,types,verdict,risk,nn_score,own_history_score,cluster,summary,signals,catalogue,attack_techniques,ips,session_id,top_pattern,cisa,class,archetype,archetype_label,archetype_emerging,kv_ops,kv_vaults,kv_distinct_objects,kv_signals");
   assert.equal(csv.length, 3);
   assert.match(csv[1], /^2026-12-14T10:00:00Z,2026-12-14T11:00:00Z,a@contoso\.com,X,user,OUTLIER,likely_malicious,9,0\.5,0\.4,,OUTLIER session,'=new IP,SIN-001,T1078 Valid Accounts,192\.0\.2\.1; 198\.51\.100\.7,/);
   assert.match(csv[2], /,,normal,0,/);
   const withArch = resultsCsv([{ ...openRun.results[0], archetype: { id: "N1", label: "user, ROPC", emerging: true } }]).trim().split("\r\n");
-  assert.match(withArch[1], /,N1,"user, ROPC",1$/);
+  assert.match(withArch[1], /,N1,"user, ROPC",1,,,,$/);
+  // Azure Key Vault columns (kvreport.compact on the session): operation classes, vaults, objects, kv_* signals
+  const withKv = resultsCsv([{ ...openRun.results[0], keyvault: { ops: { read: 25, list: 1 }, vaults: { "kv-finance": {} },
+    objects: [{ name: "a" }, { name: "b" }], objects_more: 3 }, signals: [{ kind: "kv_bulk_read", text: "bulk" }, { kind: "novel_ip", text: "ip" }] }]).trim().split("\r\n");
+  assert.match(withKv[1], /,read x25; list x1,kv-finance,5,kv_bulk_read$/);
   assert.match(csv[2], /,,,$/);
   assert.equal(csvCell(-0.5), "-0.5");
   assert.equal(csvCell("-cmd"), "'-cmd");

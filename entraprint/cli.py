@@ -195,8 +195,14 @@ def cmd_patterns(a):
 
 
 def cmd_kv(a):
-    """entraprint kv ops: the Key Vault operation classes (keyvault.py) and the operations in each."""
-    from .keyvault import op_classes_table
+    """entraprint kv ops: the Key Vault operation classes (keyvault.py) and the operations in each;
+    entraprint kv hash NAME...: the "h:" hash Config.kv_hash_names keeps instead of an object name
+    (to search a report or the page for a secret whose name is hashed)."""
+    from .keyvault import name_hash, op_classes_table
+    if a.action == "hash":
+        for n in a.names:
+            print(f"{name_hash(n)}  {n}")
+        return 0
     rows = op_classes_table()
     if a.json:
         print(json.dumps(rows, indent=1))
@@ -597,6 +603,9 @@ def main(argv=None) -> int:
     ks = s.add_subparsers(dest="action", required=True)
     s = ks.add_parser("ops", help="list the Key Vault operation classes and the operations in each")
     s.add_argument("--json", action="store_true", help="the table as JSON")
+    s.set_defaults(func=cmd_kv)
+    s = ks.add_parser("hash", help="the hash kept for an object name when kv_hash_names is on (to search for it)")
+    s.add_argument("names", nargs="+", help="secret, key or certificate names")
     s.set_defaults(func=cmd_kv)
 
     s = sub.add_parser("classify", help="the two-axis classification (intent x outcome)")

@@ -8,7 +8,14 @@ that. This POST step adds ``lookup`` to each entry of ``report["results"]``:
     {"ips": [...], "ips_more": n,           # every distinct IP of the session (normalised text)
      "apps": [...], "apps_more": n,         # application names
      "app_ids": [...], "app_ids_more": n,   # application (client) ids, the service principal's own included
-     "object_ids": [...]}                   # users: the object id (userId) of the identity
+     "object_ids": [...],                   # users: the object id (userId) of the identity; with Key
+                                            # Vault, the caller's object ids (oid claim) too
+     "kv_vaults": [...], "kv_vaults_more": n,    # Azure Key Vault: the vaults the session used
+     "kv_objects": [...], "kv_objects_more": n}  # and its objects, "<vault>/<kind>/<name>" (the name a
+                                                 # "h:" hash when Config.kv_hash_names is on)
+
+The Key Vault keys are present only on a session with Key Vault events, and its Key Vault caller IPs
+join ``ips`` (a token replayed from an IP with no sign-in is still found by that IP).
 
 and ``report["blocks"]["lookup"]``: ``{"version", "sessions", "ips", "capped_sessions", "caps"}``.
 Every list is capped (``CAPS``) and the rest counted, never dropped silently.
@@ -23,7 +30,7 @@ from .target import ip_value
 VERSION = 1
 # ips: a spray session can use hundreds of addresses, and a capped one could fall out of a
 # search, so the cap is high (short strings); the page still flags any session over a cap.
-CAPS = {"ips": 1024, "apps": 32, "app_ids": 32, "object_ids": 4}
+CAPS = {"ips": 1024, "apps": 32, "app_ids": 32, "object_ids": 4, "kv_vaults": 64, "kv_objects": 256}
 
 
 def norm_ip(ip: str) -> str:
@@ -49,11 +56,20 @@ def _capped(values, cap: int) -> tuple[list, int]:
 def session_lookup(agg, object_ids=()) -> dict:
     """The ``lookup`` entry of one SessionAgg."""
     out: dict = {}
-    for key, vals in (("ips", [norm_ip(_text(e.ip)) for e in agg.edges if e.ip]),
+    kv = getattr(agg, "kv", None) or {}
+    ips = [norm_ip(_text(e.ip)) for e in agg.edges if e.ip] + [norm_ip(_text(ip)) for ip in kv.get("ips") or () if ip]
+    for key, vals in (("ips", ips),
                       ("apps", [e.app for e in agg.edges]),
                       ("app_ids", [e.app_id for e in agg.edges])):
         out[key], out[f"{key}_more"] = _capped(vals, CAPS[key])
-    out["object_ids"] = sorted({_text(x) for x in object_ids} - {""})[:CAPS["object_ids"]]
+    out["object_ids"] = sorted({_text(x) for x in list(object_ids) + list(kv.get("oids") or ())} - {""})[:CAPS["object_ids"]]
+    if kv:
+        objs = (kv.get("objects") or {}).values()
+        out["kv_vaults"], out["kv_vaults_more"] = _capped([v for v in kv.get("vaults") or () if v], CAPS["kv_vaults"])
+        out["kv_objects"], out["kv_objects_more"] = _capped(
+            [f"{o.get('vault', '')}/{o.get('kind', '')}/{o.get('name', '')}" for o in objs], CAPS["kv_objects"])
+        # objects beyond the aggregate's own cap (keyvault.OBJECTS_MAX) are counted there
+        out["kv_objects_more"] += int((kv.get("dropped") or {}).get("objects", 0) or 0)
     return out
 
 
@@ -77,6 +93,7 @@ def lookup_step(report: dict, ctx) -> None:
         lk = session_lookup(a, ids.get(r["entity"], ()))
         r["lookup"] = lk
         all_ips.update(lk["ips"])
-        capped += bool(lk["ips_more"] or lk["apps_more"] or lk["app_ids_more"])
+        capped += bool(lk["ips_more"] or lk["apps_more"] or lk["app_ids_more"] or lk.get("kv_vaults_more")
+                       or lk.get("kv_objects_more"))
     report["blocks"]["lookup"] = {"version": VERSION, "sessions": sum(1 for r in results if "lookup" in r),
                                   "ips": len(all_ips), "capped_sessions": capped, "caps": dict(CAPS)}
