@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Sequence
 
-from .catalogue import PRIVILEGED_ROLES, is_pim_activation, privileged_role
+from .catalogue import PRIVILEGED_ROLES, ST_SIGNAL_IDS, is_pim_activation, privileged_role
 from .config import HOSTING_ASNS, LEGACY_CLIENTS, SENSITIVE_RESOURCES, Config, is_scripted
 from .keyvault import obj_ok
 
@@ -34,7 +34,9 @@ FAMILY_ORDER = {f: i for i, f in enumerate(FAMILIES)}
 CONFIDENCES = ("low", "medium", "high")
 PRED_KINDS = ("sig", "f", "kind")
 OPS = (">=", "<=", "==")
-KINDS = ("user", "sp", "mi", "probe")
+# "cred" / "anon": an Azure Storage credential (account key, SAS, local user) or anonymous caller
+# (storage.py; sessions of their own, no sign-in)
+KINDS = ("user", "sp", "mi", "probe", "cred", "anon")
 
 # Every signal kind fingerprint.py emits (a predicate naming another kind is a typo).
 SIGNAL_KINDS = (
@@ -56,6 +58,9 @@ SIGNAL_KINDS = (
     "kv_private_endpoint_change", "kv_logging_disabled", "kv_flood", "kv_key_release",
 )
 KV_SIGNAL_KINDS = tuple(k for k in SIGNAL_KINDS if k.startswith("kv_"))
+# Azure Storage (storage.py; catalogue.ST_SIGNAL_IDS, less the run-level findings of streport.py)
+ST_SIGNAL_KINDS = tuple(k for k in ST_SIGNAL_IDS if k not in ("st_silence", "st_malware"))
+SIGNAL_KINDS = SIGNAL_KINDS + ST_SIGNAL_KINDS
 
 # The features a predicate "f" can test, computed by ``features()`` from the SessionAgg. Stable
 # names; shares are over the session's sign-ins.
@@ -84,7 +89,24 @@ KV_FEATURES: tuple[str, ...] = (
     "kv_changes", "kv_grants", "kv_logging_changes", "kv_config_changes", "kv_granted_before", "kv_history",
     "kv_strong_signals", "kv_no_history",
 )
-PATTERN_FEATURES = PATTERN_FEATURES + KV_FEATURES
+# Azure Storage features (``st_features``: 0 for a session without storage events, so a pattern that
+# needs one never applies to it). Counts are over the session's storage aggregate (SessionAgg.st:
+# data-plane requests folded per caller and window, and its Activity Log changes); sizes in MiB;
+# ``st_history`` is the caller's storage sessions in the baseline (an identity or a credential:
+# storage.StStore) and ``st_no_history`` is 1 when the baseline holds no storage history at all.
+# ``st_hunt_requests`` / ``st_hunt_ok``: the requests and successes of the anonymous blob-hunting sources
+# alone (storage.aggregate_st "hunt"): an account's anonymous callers share one session, so st_anon_ok
+# counts every reader, the CDN visitors included.
+ST_FEATURES: tuple[str, ...] = (
+    "st_requests", "st_ok", "st_accounts", "st_containers", "st_objects_read", "st_objects_written",
+    "st_objects_deleted", "st_mib_out", "st_mib_in", "st_read_burst", "st_mib_burst", "st_lists",
+    "st_list_then_read", "st_acct_burst", "st_delete_burst", "st_overwrite_burst", "st_snapshot_deletes",
+    "st_copies_out", "st_denied", "st_denied_then_success", "st_anonymous", "st_anon_ok", "st_key_requests",
+    "st_sas_requests", "st_exe_uploads", "st_changes", "st_list_keys", "st_sas_issued", "st_grants",
+    "st_logging_changes", "st_protection_changes", "st_config_changes", "st_account_deletes", "st_history",
+    "st_strong_signals", "st_no_history", "st_hunt_requests", "st_hunt_ok",
+)
+PATTERN_FEATURES = PATTERN_FEATURES + KV_FEATURES + ST_FEATURES
 FSET = frozenset(PATTERN_FEATURES)
 # features that need AuditLogs in the run (coverage, see Matcher.match)
 AUDIT_FEATURES = frozenset({"audits", "role_changes", "privileged_role_changes", "consents", "admin_consents", "app_credentials", "mfa_changes", "ca_changes",
@@ -700,6 +722,206 @@ LIBRARY: tuple[PatternDef, ...] = (
         max_confidence="medium",
         note="Network, access-model, logging or recovery settings loosened on a vault (from the Activity Log): the "
              "door opened before secrets are read or destroyed."),
+    # ------------------------------------------------------------------ Azure Storage (storage.py)
+    # Storage requests of an Entra principal are part of its session (sessionize.py); requests with no
+    # principal are sessions of their credential ("cred": an account key, a SAS's signing key, a local
+    # user) or of the account's anonymous caller ("anon"). These read the session's storage features and
+    # st_* signals, with its sign-in signals as support. Catalogue ids are catalogue.ST_TITLES (ST-001 ...
+    # ST-040). Every one requires a storage feature or signal, so a session without storage events
+    # matches none of them.
+    PatternDef(
+        "st_exfil_after_sign_in", "Storage exfiltration after a risky sign-in", "attack", ("user", "sp", "mi"),
+        require=(_f("st_objects_read", ">=", 1, 1, "{v:.0f} distinct storage objects read"),),
+        any_of=(_s("st_bulk_read", 4, 2, "a bulk download: many objects or bytes in minutes"),
+                _s("st_enum_then_read", 4, 2, "containers listed, then their objects read"),
+                _s("st_cross_account", 3, 2, "objects listed or read across several storage accounts")),
+        support=(_s("session_multi_network", 2, text="in a replayed session (stolen token)"),
+                 _s("impossible_travel", 1, text="impossible travel"),
+                 _s("risky_sign_in", 1, text="a risky sign-in (Identity Protection)"),
+                 _s("hosting_network", 1, text="sign-ins from a hosting network"),
+                 _s("novel_network", 1, text="sign-ins from a network new for this identity"),
+                 _s("st_new_account", 1, 2, "a storage account new for this identity"),
+                 _s("st_new_container", 1, 2, "containers new for this identity"),
+                 _s("st_cred_new_network", 1, 2, "storage requests from a network new for it")),
+        against=(_f("st_history", ">=", 5, 1, "this identity reads storage routinely ({v:.0f} sessions)"),
+                 _f("st_no_history", ">=", 1, 3, "the baseline has no Azure Storage history to compare this volume "
+                                                 "with (rebuild it)")),
+        mitre=("T1530 Data from Cloud Storage", VALID),
+        catalogue=("ST-013", "ST-012", "ST-034"),
+        note="A stolen session or credential used to list containers and download their objects in bulk: "
+             "find what was read (the session's samples and containers) and who owns it."),
+    PatternDef(
+        "st_leaked_credential_download", "Leaked SAS or account key: bulk download", "attack", ("cred",),
+        require=(_f("st_ok", ">=", 1, 1, "{v:.0f} successful storage request(s) with the credential"),),
+        any_of=(_s("st_cred_new_network", 4, 2, "the credential used from a network it never came from"),
+                _s("st_cred_spread", 4, 2, "the credential used from many addresses or networks at once"),
+                _s("st_new_sas", 2, 2, "a SAS this credential never presented")),
+        support=(_s("st_bulk_read", 3, 2, "a bulk download"),
+                 _s("st_enum_then_read", 1, 2, "containers listed, then read"),
+                 _f("st_objects_read", ">=", 50, 1, "{v:.0f} distinct objects read"),
+                 _s("st_new_client", 1, text="a storage client new for the credential"),
+                 _f("st_sas_requests", ">=", 1, 1, "a SAS (shared and easily leaked)")),
+        against=(_f("st_history", ">=", 10, 1, "a credential with a long routine ({v:.0f} sessions)"),
+                 # every network is new to a credential the baseline never saw: alone that is no leak, only
+                 # with a download (st_bulk_read, listing then reads, many objects) does it score
+                 _f("st_history", "<=", 0, 3, "a credential the baseline never saw (every network is new to it)"),
+                 _s("st_key_listed_then_used", 1, text="the keys were listed just before (key theft describes it)"),
+                 _f("st_no_history", ">=", 1, 3, "the baseline has no Azure Storage history (rebuild it)")),
+        mitre=("T1550.001 Use Alternate Authentication Material: Application Access Token",
+               "T1530 Data from Cloud Storage"),
+        catalogue=("ST-005", "ST-006", "ST-034", "ST-004", "ST-013"),
+        note="A SAS or an account key copied out of a script, a URL or a repository and used from somewhere it "
+             "never came from: revoke it (rotate the signing key, or the user delegation keys) and check "
+             "what was read."),
+    PatternDef(
+        "st_key_theft_then_use", "Account keys listed, then used", "attack", ("user", "sp", "mi", "cred"),
+        require=(_s("st_key_listed_then_used", 6, 2, "the account keys listed, then the key used from a new address"),),
+        support=(_s("st_list_keys", 2, 2, "listKeys by a caller that never listed keys"),
+                 _s("st_cred_new_network", 1, 2, "the key used from a network it never came from"),
+                 _s("st_bulk_read", 1, 2, "a bulk download with the key"),
+                 _f("st_key_requests", ">=", 1, 1, "{v:.0f} request(s) with the account key"),
+                 _s("hosting_network", 1, text="sign-ins from a hosting network"),
+                 _s("novel_network", 1, text="sign-ins from a network new for this identity"),
+                 _s("st_regenerate_key", 1, text="a key regenerated too")),
+        mitre=("T1552 Unsecured Credentials", VALID, "T1530 Data from Cloud Storage"),
+        catalogue=("ST-001", "ST-002"),
+        note="An identity with Microsoft.Storage/storageAccounts/listKeys/action reads the account keys, and the "
+             "key then works from anywhere, with no identity in the logs: rotate both keys and disable Shared Key "
+             "where the applications allow it."),
+    PatternDef(
+        "st_ransomware", "Cloud ransomware: recovery disabled, then overwrite or delete", "attack",
+        ("user", "sp", "mi", "cred"),
+        any_of=(_s("st_overwrite_burst", 4, 2, "objects read and rewritten in place in a burst (encryption)"),
+                _s("st_delete_burst", 3, 2, "objects deleted in a burst"),
+                _s("st_snapshot_delete", 3, 2, "snapshots or versions deleted"),
+                _s("st_encryption_change", 3, 2, "the account's encryption key or scopes changed")),
+        support=(_s("st_protection_removed", 3, 2, "soft delete, versioning or immutability turned off first"),
+                 _s("st_logging_disabled", 2, 2, "storage logging turned off"),
+                 _s("st_lifecycle_delete", 1, 2, "a lifecycle rule that deletes"),
+                 _s("st_snapshot_delete", 1, 2, "snapshots or versions deleted"),
+                 _f("st_objects_deleted", ">=", 50, 1, "{v:.0f} objects deleted"),
+                 _s("hosting_network", 1, text="from a hosting network"),
+                 _s("unusual_hour", 1, text="at an unusual hour")),
+        against=(_f("st_history", ">=", 5, 1, "a caller with a storage routine ({v:.0f} sessions)"),),
+        mitre=("T1486 Data Encrypted for Impact", "T1485 Data Destruction", "T1490 Inhibit System Recovery"),
+        catalogue=("ST-018", "ST-020", "ST-023", "ST-021", "ST-022"),
+        note="Recovery switched off, then the data rewritten in place or deleted: restore from a copy outside "
+             "the account (point-in-time restore and versions only help while they are on)."),
+    PatternDef(
+        "st_mass_deletion", "Storage mass deletion (data destruction)", "attack", ("user", "sp", "mi", "cred"),
+        any_of=(_s("st_delete_burst", 4, 2, "far more objects deleted in a burst than any of the caller's runs"),
+                _s("st_snapshot_delete", 3, 2, "snapshots or versions deleted beyond the caller's usual")),
+        support=(_f("st_objects_deleted", ">=", 100, 1, "{v:.0f} objects deleted"),
+                 _s("st_delete_burst", 1, 3, "a deletion far beyond the caller's most"),
+                 _s("st_protection_removed", 1, 2, "soft delete, versioning or immutability turned off"),
+                 _s("st_logging_disabled", 1, 2, "storage logging turned off"),
+                 _s("unusual_hour", 1, text="at an unusual hour")),
+        against=(_s("st_overwrite_burst", 4, 2, "objects rewritten in place (the ransomware pattern describes it)"),
+                 _f("st_no_history", ">=", 1, 3, "the baseline has no Azure Storage history to compare these deletes "
+                                                 "with (rebuild it)")),
+        mitre=("T1485 Data Destruction", "T1490 Inhibit System Recovery"),
+        catalogue=("ST-018", "ST-020"),
+        note="A caller (a key, a job's identity) deleting many times what it deletes in any run: with the "
+             "backup key or from the backup host this wipes the copies a recovery needs. Check soft delete "
+             "and versions, and restore what they still hold."),
+    PatternDef(
+        "st_defenses_weakened", "Storage protections weakened", "attack", ("user", "sp", "mi"),
+        any_of=(_s("st_logging_disabled", 3, 3, "storage diagnostic settings or Defender for Storage turned off"),
+                _s("st_network_weakened", 3, 2, "the account's network rules opened"),
+                _s("st_shared_key_enabled", 3, 2, "Shared Key (account key) authorization re-enabled"),
+                _s("st_protection_removed", 3, 2, "soft delete, versioning or immutability turned off"),
+                _s("st_public_access", 2, 2, "public blob access allowed")),
+        support=(_f("st_config_changes", ">=", 2, 1, "{v:.0f} storage configuration changes"),
+                 _s("hosting_network", 1, text="from a hosting network"),
+                 _s("unusual_hour", 1, text="at an unusual hour"),
+                 _s("novel_network", 1, text="from a network new for this identity")),
+        mitre=("T1562.008 Impair Defenses: Disable or Modify Cloud Logs",
+               "T1562.007 Impair Defenses: Disable or Modify Cloud Firewall", "T1490 Inhibit System Recovery"),
+        catalogue=("ST-027", "ST-026", "ST-011", "ST-020", "ST-009"),
+        max_confidence="medium",
+        note="Logging, network, authorization or recovery settings loosened on a storage account (from the "
+             "Activity Log): the door opened before data is read or destroyed."),
+    PatternDef(
+        "st_public_exposure", "Public exposure, then anonymous reads", "attack", ("user", "sp", "mi", "anon"),
+        any_of=(_s("st_public_then_read", 4, 2, "anonymous reads right after the account or container was made public"),
+                _s("st_public_access", 3, 2, "public blob access allowed on an account or container"),
+                _s("st_static_website", 2, 2, "a static website enabled")),
+        support=(_s("st_anonymous", 2, 2, "anonymous reads of an account that never had any"),
+                 _f("st_anon_ok", ">=", 10, 1, "{v:.0f} anonymous reads"),
+                 _s("st_shared_key_enabled", 1, text="Shared Key re-enabled too"),
+                 _s("unusual_hour", 1, text="at an unusual hour")),
+        against=(_f("st_history", ">=", 10, 1, "anonymous reads are this account's routine ({v:.0f} sessions)"),),
+        mitre=("T1530 Data from Cloud Storage", "T1098 Account Manipulation"),
+        catalogue=("ST-009", "ST-010", "ST-008", "ST-025"),
+        note="A container made public (allowBlobPublicAccess, a container access level) and then read by "
+             "anyone: turn public access off and find what was read and from where."),
+    PatternDef(
+        "st_blob_hunting", "Anonymous blob hunting", "attack", ("anon",),
+        require=(_s("st_blob_hunting", 4, 2, "one source guessing many container and blob names, most of them failing"),),
+        support=(_f("st_denied", ">=", 10, 1, "{v:.0f} refused requests"),
+                 _f("st_hunt_ok", ">=", 1, 1, "{v:.0f} of the hunting source's requests succeeded")),
+        mitre=("T1619 Cloud Storage Object Discovery", "T1530 Data from Cloud Storage"),
+        catalogue=("ST-007",),
+        max_confidence="medium",
+        note="Scanners walking public storage endpoints for readable names: harmless while nothing sensitive is "
+             "public; check what succeeded."),
+    PatternDef(
+        "st_permission_probing", "Storage permission probing (denied, then success)", "attack",
+        ("user", "sp", "mi", "cred"),
+        any_of=(_s("st_denied_then_success", 4, 2, "refused several times, then granted"),
+                _s("st_change_denied", 2, 1, "storage changes refused (listKeys, logging, role assignments)")),
+        support=(_f("st_denied", ">=", 5, 1, "{v:.0f} refused requests"),
+                 _s("st_new_account", 1, 2, "a storage account new for this caller"),
+                 _s("st_new_container", 1, 2, "containers new for this caller"),
+                 _s("st_enum", 1, 2, "a discovery burst")),
+        mitre=("T1619 Cloud Storage Object Discovery", VALID),
+        catalogue=("ST-033", "ST-012"),
+        max_confidence="medium",
+        note="A caller trying containers or changes it has no right to, then finding one that works: who "
+             "granted the access, and is the caller still who it says it is?"),
+    PatternDef(
+        "st_external_transfer", "Transfer to an external storage account", "attack", ("user", "sp", "mi", "cred"),
+        any_of=(_s("st_copy_external", 4, 2, "server-side copies to an account outside the tenant's"),
+                _s("st_replication", 4, 2, "object or cross-tenant replication to an account the baseline never saw")),
+        support=(_f("st_copies_out", ">=", 10, 1, "{v:.0f} objects copied out"),
+                 _s("st_bulk_read", 1, 2, "a bulk read too"),
+                 _s("unusual_hour", 1, text="at an unusual hour"),
+                 _s("hosting_network", 1, text="from a hosting network")),
+        mitre=("T1537 Transfer Data to Cloud Account",),
+        catalogue=("ST-016", "ST-017"),
+        note="Data copied straight from the tenant's storage to someone else's (CopyBlob from URL, object "
+             "replication): the bytes never pass the attacker's network, so egress monitoring misses them."),
+    PatternDef(
+        "st_sftp_backdoor", "SFTP / local user backdoor", "attack", ("user", "sp", "mi", "cred"),
+        require=(_s("st_sftp_local_user", 4, 2, "SFTP or a local user enabled, or a local user's access right after"),),
+        support=(_s("st_cred_new_network", 2, 2, "the local user signing in from a new network"),
+                 _s("st_bulk_read", 2, 2, "a bulk download by the local user"),
+                 _s("new_identity", 1, text="a credential the baseline never saw"),
+                 _s("st_public_access", 1, 2, "public access opened too")),
+        mitre=("T1098.001 Account Manipulation: Additional Cloud Credentials",
+               "T1136.003 Create Account: Cloud Account"),
+        catalogue=("ST-032",),
+        note="A local user is a password or SSH key outside Entra ID, Conditional Access and MFA: delete it and "
+             "turn SFTP off unless it is a documented integration."),
+    PatternDef(
+        "st_grant_then_use", "Storage role granted, then used", "attack", ("user", "sp", "mi"),
+        any_of=(_s("st_grant_then_use", 4, 2, "storage data used within minutes of a role grant"),
+                _s("st_access_grant", 3, 2, "a storage data role granted")),
+        support=(_s("st_new_account", 1, 2, "an account new for this identity"),
+                 _s("st_bulk_read", 1, 2, "a bulk read after the grant"),
+                 _f("st_grants", ">=", 1, 1, "{v:.0f} grant(s) made in this session")),
+        mitre=("T1098.003 Account Manipulation: Additional Cloud Roles", "T1530 Data from Cloud Storage"),
+        catalogue=("ST-028",),
+        note="Storage Blob Data Reader / Owner granted, then used at once: was the grant approved?"),
+    PatternDef(
+        "st_low_and_slow", "Low-and-slow storage collection", "attack", ("user", "sp", "mi", "cred"),
+        require=(_s("st_coverage_growth", 3, 2, "objects read over a day far beyond the caller's most"),),
+        support=(_s("st_new_container", 1, text="containers this caller never read"),
+                 _s("st_denied_then_success", 1, text="probing too"),
+                 _f("st_history", ">=", 3, 1, "a caller with a storage routine ({v:.0f} sessions)")),
+        mitre=("T1530 Data from Cloud Storage",),
+        catalogue=("ST-014",),
+        note="Collection paced below every burst threshold, visible only as read coverage growing over a day."),
     # ------------------------------------------------------------------ benign
     PatternDef(
         "scheduled_workload", "Scheduled workload identity", "benign", ("sp", "mi"),
@@ -719,6 +941,7 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _f("failure_ratio", "<=", 0.1, text="few failures"),
                  _f("strong_signals", "<=", 0, 2, "no key signal of severity 2 or more")),
         against=(_f("kv_strong_signals", ">=", 1, 3, "{v:.0f} Key Vault signal(s) of severity 2 or more"),
+                 _f("st_strong_signals", ">=", 1, 3, "{v:.0f} Azure Storage signal(s) of severity 2 or more"),
                  _s("hosting_network", 2, text="a hosting network"), _s("scripted_client", 2, text=_NOT_PERSON),
                  _s("session_multi_network", 3, text="one session from two networks"),
                  _s("impossible_travel", 3, text="impossible travel"),
@@ -735,6 +958,7 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _no("rare_network", text="a network others in the tenant use"),
                  _f("failure_ratio", "<=", 0.1, text="few failures")),
         against=(_f("kv_strong_signals", ">=", 1, 3, "{v:.0f} Key Vault signal(s) of severity 2 or more"),
+                 _f("st_strong_signals", ">=", 1, 3, "{v:.0f} Azure Storage signal(s) of severity 2 or more"),
                  _s("trusted_location_mfa_skip", 4, text="but from an IP of that location this identity never used"),
                  _s("session_multi_network", 3, text="one session from two networks"),
                  _f("strong_signals", ">=", 2, 2, "{v:.0f} key signals of severity 2 or more"),
@@ -747,6 +971,7 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _f("mfa", ">=", 1, text="MFA satisfied"),
                  _f("browser_share", ">=", 0.8, text="browsers and Office apps")),
         against=(_f("kv_strong_signals", ">=", 1, 3, "{v:.0f} Key Vault signal(s) of severity 2 or more"),
+                 _f("st_strong_signals", ">=", 1, 3, "{v:.0f} Azure Storage signal(s) of severity 2 or more"),
                  _s("hosting_network", 3, text="a hosting network"), _s("scripted_client", 2, text=_NOT_PERSON),
                  _s("session_multi_network", 3, text="one session from two networks"),
                  _s("risky_change", 2, text="a change this identity never made"),
@@ -763,6 +988,7 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _no("hosting_network", text="not a hosting network"),
                  _f("mfa", ">=", 1, text="MFA satisfied")),
         against=(_f("kv_strong_signals", ">=", 1, 3, "{v:.0f} Key Vault signal(s) of severity 2 or more"),
+                 _f("st_strong_signals", ">=", 1, 3, "{v:.0f} Azure Storage signal(s) of severity 2 or more"),
                  _s("session_multi_network", 3, text="one session from two networks"),
                  _s("device_code_lineage", 3, text="device-code tokens redeemed elsewhere"),
                  _s("risky_protocol", 2, text="device-code or ROPC flows"),
@@ -829,6 +1055,82 @@ LIBRARY: tuple[PatternDef, ...] = (
         max_confidence="medium",
         note="Terraform, Bicep or ARM re-send a vault's whole definition and its access policies on every apply: "
              "only a change from what the vault already had is a grant or a weakening."),
+    PatternDef(
+        "st_workload_own_blobs", "Workload reading its own blobs", "benign", ("sp", "mi"),
+        require=(_f("st_ok", ">=", 1, 1, "{v:.0f} successful storage request(s)"),
+                 _f("st_history", ">=", 3, 1, "{v:.0f} storage sessions in the baseline"),
+                 _f("strong_signals", "<=", 0, 2, "no key signal of severity 2 or more")),
+        support=(_no("st_new_account", 1, "only accounts it always uses"),
+                 _no("st_new_container", 1, "only containers it always uses"),
+                 _f("st_denied", "<=", 0, text="nothing refused"),
+                 _f("st_accounts", "<=", 2, text="{v:.0f} account(s)")),
+        against=(_s("st_bulk_read", 3, text="a bulk read"), _s("st_cred_new_network", 3, 2, "from a new network"),
+                 _s("st_copy_external", 3, text="copies to an outside account")),
+        catalogue=("ST-013",),
+        note="An application or managed identity reading and writing the containers it always uses, at its "
+             "usual pace: tokens are cached, so most of these requests have no sign-in nearby."),
+    PatternDef(
+        "st_backup_job", "Backup job", "benign", ("cred", "sp", "mi"),
+        require=(_f("st_objects_written", ">=", 1, 1, "{v:.0f} object(s) written"),
+                 _f("st_objects_deleted", ">=", 1, 1, "{v:.0f} old object(s) deleted (retention)"),
+                 _f("st_history", ">=", 3, 1, "{v:.0f} storage sessions in the baseline"),
+                 _no("st_cred_new_network", 2, "from the networks it always uses"),
+                 # st_delete_burst is relative to the caller's own most (storage: del_max): retention deletes
+                 # never raise it, a wipe of the backups does, and that is no backup job (st_mass_deletion)
+                 _no("st_delete_burst", 1, "no more deletes than its usual runs")),
+        support=(_f("st_objects_read", "<=", 0, text="nothing read back"),
+                 _f("strong_signals", "<=", 0, 1, "no key signal of severity 2 or more")),
+        against=(_s("st_overwrite_burst", 3, text="objects rewritten in place"),
+                 _s("st_protection_removed", 3, text="protection turned off"),
+                 _s("st_bulk_read", 3, text="a bulk read"), _s("st_snapshot_delete", 2, 2, "snapshots deleted"),
+                 _s("st_key_listed_then_used", 3, text="the key listed just before"),
+                 _s("st_copy_external", 3, text="copies to an outside account")),
+        catalogue=("ST-018", "ST-004"),
+        note="A nightly job writing its backup files with the account key or its identity and deleting the "
+             "oldest: the same networks, pace and retention every night."),
+    PatternDef(
+        "st_analytics_bulk_read", "Analytics bulk read", "benign", ("sp", "mi", "user"),
+        require=(_f("st_history", ">=", 3, 1, "{v:.0f} storage sessions in the baseline"),
+                 _f("st_objects_read", ">=", 50, 1, "{v:.0f} objects read (as every run)"),
+                 _no("st_bulk_read", 2, "no more than its usual runs")),
+        support=(_no("st_new_container", 1, "only containers it always reads"),
+                 _no("st_new_account", 1, "only accounts it always reads"),
+                 _f("st_denied", "<=", 0, text="nothing refused")),
+        against=(_s("st_enum_then_read", 3, text="a discovery burst first"),
+                 _s("st_copy_external", 3, text="copies to an outside account"),
+                 _s("st_cross_account", 2, 2, "several accounts at once"),
+                 _s("st_coverage_growth", 3, 2, "read coverage far beyond its usual day"),
+                 _s("st_denied_then_success", 2, 2, "refused, then granted"),
+                 _s("session_multi_network", 3, text="a replayed session")),
+        catalogue=("ST-013",),
+        note="A data platform reading thousands of objects of the same curated containers every run: the volume "
+             "is its shape, not an extraction."),
+    PatternDef(
+        "st_partner_sas_upload", "Partner SAS upload", "benign", ("cred",),
+        require=(_f("st_sas_requests", ">=", 1, 1, "{v:.0f} request(s) with a SAS"),
+                 _f("st_objects_written", ">=", 1, 1, "{v:.0f} file(s) uploaded"),
+                 _f("st_history", ">=", 3, 1, "{v:.0f} sessions in the baseline"),
+                 _no("st_cred_new_network", 2, "from the partner's usual network")),
+        support=(_f("st_objects_read", "<=", 0, text="nothing downloaded"),
+                 _no("st_new_client", 1, "its usual client"),
+                 _f("st_denied", "<=", 0, text="nothing refused")),
+        against=(_s("st_bulk_read", 3, text="a bulk download"), _s("st_enum_then_read", 3, text="listing, then reads"),
+                 _s("st_cred_spread", 3, text="from many places"),
+                 _s("st_executable_upload", 2, 2, "an executable or archive uploaded")),
+        catalogue=("ST-005", "ST-006"),
+        note="An external partner dropping files into its inbox container with the SAS it was given, from its "
+             "own network: the expected use of a SAS."),
+    PatternDef(
+        "st_public_cdn", "Public CDN container", "benign", ("anon",),
+        require=(_f("st_anon_ok", ">=", 1, 1, "{v:.0f} anonymous read(s)"),
+                 _f("st_history", ">=", 3, 1, "anonymous reads in {v:.0f} baseline sessions"),
+                 _no("st_anonymous", 2, "an account that is always read anonymously")),
+        support=(_no("st_public_then_read", 2, "no public access change before"),
+                 _f("st_containers", "<=", 3, text="{v:.0f} container(s)")),
+        against=(_s("st_blob_hunting", 3, text="blob hunting from one source"),
+                 _s("st_public_then_read", 3, text="made public just before")),
+        catalogue=("ST-008",),
+        note="A container that is public by design (web assets, downloads), read by anyone, from anywhere."),
 )
 
 
@@ -974,10 +1276,78 @@ def kv_features(agg, kv_prof: dict | None = None, signals: Sequence[dict] = ()) 
     }
 
 
-def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = (), kv_prof: dict | None = None) -> dict[str, float]:
+# Azure Storage Activity Log change kinds (storage.CHANGE_KINDS) per feature
+_ST_LOG_KINDS = ("diag_write", "diag_delete", "defender_settings")
+_ST_PROTECT_KINDS = ("immutability_removed", "legal_hold_cleared", "lock_removed", "lifecycle")
+_ST_CONFIG_KINDS = ("account_write", "container_write", "service_write", "replication", "replication_removed",
+                    "local_user", "encryption", "private_endpoint", "inventory", "failover", "immutability",
+                    "account_other")
+_MIB = 1048576.0
+
+ST_NO_HISTORY = {"sessions": 0, "no_history": True}
+
+
+def st_profile(state, entity: str) -> dict | None:
+    """The caller's Azure Storage profile in the baseline (storage.StStore: an identity or a
+    credential), or None when the baseline has storage history but not for this caller. With no
+    baseline, or a baseline without storage history, ``ST_NO_HISTORY`` (sessions 0, no_history True)."""
+    profiles = getattr(state, "profiles", None) if state is not None else None
+    store = getattr(profiles, "st", None) if profiles is not None else None
+    if store is None or not getattr(store, "history", False):
+        return ST_NO_HISTORY
+    return store.identities.get(entity)
+
+
+def st_features(agg, st_prof: dict | None = None, signals: Sequence[dict] = ()) -> dict[str, float]:
+    """The ST_FEATURES of one SessionAgg (every one 0 without storage events)."""
+    st = getattr(agg, "st", None) or {}
+    if not st:
+        return dict.fromkeys(ST_FEATURES, 0)
+    outs = st.get("outcomes") or {}
+    auth = st.get("auth") or {}
+    ok_changes = [c for c in st.get("changes") or () if c.get("outcome") == "ok"]
+    # [paths, failures, requests] of each blob-hunting source (anonymous sessions only)
+    hunt = [x for x in (st.get("hunt") or {}).values() if isinstance(x, (list, tuple)) and len(x) >= 3]
+
+    def chg(kinds) -> int:
+        return sum(1 for c in ok_changes if c.get("kind") in kinds)
+
+    return {
+        "st_requests": st.get("requests", 0), "st_ok": outs.get("ok", 0),
+        "st_accounts": len([a for a in st.get("accounts") or () if a]),
+        "st_containers": len(st.get("containers") or ()) + int(st.get("containers_more", 0) or 0),
+        "st_objects_read": st.get("objects_read", 0), "st_objects_written": st.get("objects_written", 0),
+        "st_objects_deleted": st.get("objects_deleted", 0),
+        "st_mib_out": round(st.get("bytes_out", 0) / _MIB, 2), "st_mib_in": round(st.get("bytes_in", 0) / _MIB, 2),
+        "st_read_burst": st.get("read_burst", 0), "st_mib_burst": round(st.get("bytes_burst", 0) / _MIB, 2),
+        "st_lists": (st.get("ops") or {}).get("list", 0), "st_list_then_read": st.get("list_then_read", 0),
+        "st_acct_burst": st.get("acct_burst", 0), "st_delete_burst": st.get("delete_burst", 0),
+        "st_overwrite_burst": st.get("overwrite_burst", 0), "st_snapshot_deletes": st.get("snapshot_deletes", 0),
+        "st_copies_out": sum(n for k, n in (st.get("copies") or {}).items() if str(k).startswith("out:")),
+        "st_denied": st.get("denied", 0), "st_denied_then_success": st.get("denied_then_success", 0),
+        "st_anonymous": auth.get("anonymous", 0),
+        "st_anon_ok": outs.get("ok", 0) if auth.get("anonymous") and len(auth) == 1 else 0,
+        "st_key_requests": auth.get("accountkey", 0),
+        "st_sas_requests": auth.get("sas", 0) + auth.get("delegationsas", 0),
+        "st_exe_uploads": st.get("exe_uploads", 0),
+        "st_changes": len(ok_changes), "st_list_keys": chg(("list_keys",)),
+        "st_sas_issued": chg(("sas_issued", "udk_issued")), "st_grants": chg(("role_assignment",)),
+        "st_logging_changes": chg(_ST_LOG_KINDS), "st_protection_changes": chg(_ST_PROTECT_KINDS),
+        "st_config_changes": chg(_ST_CONFIG_KINDS), "st_account_deletes": chg(("account_delete",)),
+        "st_history": int((st_prof or {}).get("sessions", 0) or 0),
+        "st_strong_signals": sum(1 for x in signals if str(x.get("kind", "")).startswith("st_")
+                                 and int(x.get("severity", 1) or 1) >= 2),
+        "st_no_history": 1 if (st_prof or {}).get("no_history") else 0,
+        "st_hunt_requests": sum(int(x[2]) for x in hunt), "st_hunt_ok": sum(max(0, int(x[2]) - int(x[1])) for x in hunt),
+    }
+
+
+def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = (), kv_prof: dict | None = None,
+             st_prof: dict | None = None) -> dict[str, float]:
     """PATTERN_FEATURES of one SessionAgg; ``profile`` is the identity's baseline profile (or None),
     ``signals`` its report signals (dicts with kind and severity), ``kv_prof`` its Key Vault
-    profile in the baseline (``kv_profile``, or None)."""
+    profile in the baseline (``kv_profile``, or None), ``st_prof`` its Azure Storage profile
+    (``st_profile``, or None)."""
     hosting = set(HOSTING_ASNS) | {int(a) for a in cfg.hosting_asns}
     n = agg.events or 0
     succ = fail = inter = interactive = host = legacy = 0
@@ -1054,19 +1424,21 @@ def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = (), kv_pr
         "cluster_identities": 0,   # set by the caller from the report (a CLUSTER's identities)
     }
     f.update(kv_features(agg, kv_prof, signals))
+    f.update(st_features(agg, st_prof, signals))
     return f
 
 
 def build_view(agg, cfg: Config, profile=None, signals: Sequence[dict] = (), audit: bool = True,
-               extra: dict | None = None, kv_prof: dict | None = None) -> PatternView:
+               extra: dict | None = None, kv_prof: dict | None = None, st_prof: dict | None = None) -> PatternView:
     """``extra``: features that come from the report rather than the aggregate
-    (``cluster_identities``); ``kv_prof``: the identity's Key Vault profile (``kv_profile``)."""
+    (``cluster_identities``); ``kv_prof``: the identity's Key Vault profile (``kv_profile``);
+    ``st_prof``: the caller's Azure Storage profile (``st_profile``)."""
     sigs: dict[str, int] = {}
     for s in signals:
         k = s.get("kind")
         if k:
             sigs[k] = max(sigs.get(k, 0), int(s.get("severity", 1) or 1))
-    f = features(agg, cfg, profile, signals, kv_prof)
+    f = features(agg, cfg, profile, signals, kv_prof, st_prof)
     for k, x in (extra or {}).items():
         if k in FSET:
             f[k] = x

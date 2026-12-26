@@ -34,6 +34,23 @@ sign-ins: Key Vault requests never change a row's verdict or what rows are kept.
 bounded (``KV_IPS_MAX`` IPs, ``KV_CALLERS_MAX`` callers and ``KV_VAULTS_MAX`` vaults per IP), and
 what they drop is counted in ``keyvault.dropped``.
 
+**Azure Storage** (DESIGN.md, "Azure Storage"). The same for storage requests (``st_ip_rows``): each row
+whose IP made storage requests gets ``storage``: requests by operation class, successes, refusals (403),
+throttled, anonymous requests (and how many failed), bytes out (read) and in (written), accounts, callers
+(identities, credentials -- account keys, SAS, local users -- and anonymous callers), the sessions with
+storage requests from it and their worst verdict, and ``malicious_bytes_out`` / ``malicious_reads``:
+what was read from the IP inside likely-malicious sessions, with ``flag`` saying so. Storage records are
+never kept (storage.StRun folds them into 5-minute caller buckets), so the per-IP figures come from the
+buckets: exact for an IP alone in its bucket, else shared out by the IP's request and success counts
+(``estimated`` true; anonymous requests are exact). A bucket keeps at most ``storage.IPS_KEEP`` addresses
+(the smallest hashes, plus those new for the caller): the addresses beyond, and their requests, are in no
+row and are counted in ``storage.dropped`` (``bucket_ips``, ``bucket_requests``), and the block's
+``totals`` then say ``estimated``. IPs with storage requests but no row are listed in
+``storage.st_only`` (no sign-in: a key, SAS or anonymous caller, or a token used elsewhere). A run on
+session aggregates alone has the requests per IP only. Bounded (``ST_IPS_MAX`` IPs, ``ST_CALLERS_MAX``
+callers and ``ST_ACCOUNTS_MAX`` accounts per IP), drops counted in ``storage.dropped``; storage requests
+never change a row's verdict or which rows are kept.
+
 Everything is pure Python, bounded and JSON-ready: every cap has a counter.
 """
 from __future__ import annotations
@@ -62,6 +79,10 @@ KV_IPS_MAX = 50_000           # IPs whose Key Vault requests are tallied (more a
 KV_CALLERS_MAX = 1_000        # callers tallied per IP (more are counted, not kept)
 KV_VAULTS_MAX = 1_000         # vaults tallied per IP (more are counted, not kept)
 KV_SECRETS_MAX = 10_000       # distinct secrets tallied per IP
+ST_ONLY_MAX = 200             # storage IPs without a row in the output listed in the block
+ST_IPS_MAX = 50_000           # IPs whose storage requests are tallied (more are counted, not kept)
+ST_CALLERS_MAX = 1_000        # callers tallied per IP
+ST_ACCOUNTS_MAX = 1_000       # storage accounts tallied per IP
 
 # The Entra analogue of a WAF block: the tenant refused a sign-in from the IP. Smart lockout
 # (50053), a disabled account (50057), and Conditional Access or security defaults blocking it.
@@ -512,6 +533,34 @@ def build(report: dict, ctx) -> dict:
             "dropped": {k: n for k, n in sorted(kv_drops.items()) if n},
         }
 
+    # ---- Azure Storage requests per IP (the rows' IPs, and the IPs with no sign-in)
+    st_drops: dict[str, int] = {}
+    sti = st_ip_rows(ctx, anomalies, target, st_drops)
+    st_block = None
+    if sti:
+        kept_ips = {r["ip"] for r in kept}
+        for r in kept:
+            e = sti.get(r["ip"])
+            if e is not None:
+                r["storage"] = e
+        only = sorted(({**e, "sign_ins": ip in by_ip} for ip, e in sti.items() if ip not in kept_ips),
+                      key=lambda e: (-e["malicious_bytes_out"], -VERDICT_RANK.get(e["worst_verdict"] or "", 0),
+                                     -(e["denied"] + e["anonymous_failed"]), -e["requests"], e["ip"]))
+        vals = list(sti.values())
+        st_block = {
+            "ips": len(sti), "rows_with_storage": sum(1 for r in kept if "storage" in r),
+            "st_only": only[:ST_ONLY_MAX], "st_only_total": len(only), "st_only_more": max(0, len(only) - ST_ONLY_MAX),
+            "totals": {k: sum(e[k] for e in vals) for k in ("requests", "ok", "denied", "throttled", "anonymous",
+                                                            "anonymous_failed", "bytes_out", "bytes_in",
+                                                            "malicious_reads", "malicious_bytes_out")},
+            "ips_with_malicious_reads": sum(1 for e in vals if e["malicious_reads"]),
+            "ips_anonymous": sum(1 for e in vals if e["anonymous"]),
+            "estimated_ips": sum(1 for e in vals if e["estimated"]),
+            "totals_complete": not st_drops.get("bucket_requests"),
+            "source": "buckets" if getattr(ctx, "st", None) is not None else "sessions",
+            "dropped": {k: n for k, n in sorted(st_drops.items()) if n},
+        }
+
     # ---- the time lapses, within the points cap, in row order
     points, with_tl, omitted = 0, 0, 0
     for r in kept:
@@ -539,6 +588,7 @@ def build(report: dict, ctx) -> dict:
                      "rows_total": len(kept), "points": points, "omitted_rows": omitted},
         "block_codes": sorted(BLOCK_CODES),
         **({"keyvault": kv_block} if kv_block else {}),
+        **({"storage": st_block} if st_block else {}),
     }
 
 
@@ -647,6 +697,155 @@ def kv_ip_rows(ctx, anomalies: dict, target: str = "", drops: dict | None = None
             "malicious_reads": e["mal"],
             "flag": (f"{e['mal']} successful secret read(s) from this IP in likely-malicious sessions: treat every "
                      f"secret read as exposed and rotate it") if e["mal"] else None,
+        }
+    return rows
+
+
+def st_ip_rows(ctx, anomalies: dict, target: str = "", drops: dict | None = None) -> dict[str, dict]:
+    """ip -> its Azure Storage requests (see the module docstring); {} for a run without storage. From the
+    run's storage buckets (``ctx.st``, a storage.StRun whose buckets carry their resolved caller), else from
+    the sessions' aggregates (requests per IP only). ``drops`` receives what the caps dropped."""
+    drops = drops if drops is not None else {}
+    for k in ("ips", "callers", "accounts"):
+        drops.setdefault(k, 0)
+    st_aggs = [a for a in ctx.aggs if getattr(a, "st", None)]
+    if not st_aggs and getattr(ctx, "st", None) is None:
+        return {}
+    by_entity: dict[str, list] = defaultdict(list)
+    for a in st_aggs:
+        by_entity[a.entity].append(a)
+    verdict = {a.session_id: ((anomalies.get(a.session_id) or {}).get("analysis") or {}).get("verdict") for a in st_aggs}
+    # an account's anonymous callers are one session: a CDN reader is not implicated by a blob hunter in the
+    # same session, so an anonymous session counts for an IP only when the IP hunted, or when the session's
+    # finding is about every anonymous reader (anonymous access new for the account, made public just before)
+    anon_all: dict[str, bool] = {}
+    for a in st_aggs:
+        if a.kind == "anon":
+            sigs = (anomalies.get(a.session_id) or {}).get("signals") or ()
+            anon_all[a.session_id] = any(s.get("kind") in ("st_anonymous", "st_public_then_read") for s in sigs)
+
+    def counts_for(a, ip: str) -> bool:
+        return a.kind != "anon" or anon_all.get(a.session_id, False) or ip in {norm(x) for x in a.st.get("hunt") or ()}
+    out: dict[str, dict] = {}
+    sess: dict[str, set] = defaultdict(set)
+
+    def entry(ip: str) -> dict | None:
+        e = out.get(ip)
+        if e is None:
+            if len(out) >= ST_IPS_MAX:
+                drops["ips"] += 1
+                return None
+            e = out[ip] = {"ip": ip, "requests": 0, "ok": 0.0, "denied": 0.0, "throttled": 0.0, "anonymous": 0,
+                           "anonymous_failed": 0, "bytes_out": 0.0, "bytes_in": 0.0, "ops": Counter(),
+                           "accounts": Counter(), "callers": Counter(), "names": {}, "first": None, "last": None,
+                           "mal_reads": 0.0, "mal_bytes": 0.0, "est": False}
+        return e
+
+    def session_of(entity: str, ts: float):
+        for a in by_entity.get(entity, ()):
+            if a.start <= ts <= a.end:
+                return a
+        return None
+
+    run = getattr(ctx, "st", None)
+    buckets = list(run.buckets.values()) if run is not None else []
+    for b in sorted(buckets, key=lambda b: (b.ts, b.id)):
+        kept = {**b.ips, **b.nips}
+        # a bucket keeps its IPS_KEEP addresses with the smallest hashes (and the new ones): the requests of
+        # the addresses beyond are in no row, counted here (a key or SAS used from many addresses at once)
+        lost_n = max(0, b.n - sum(x[0] for x in kept.values()))
+        if lost_n:
+            drops["bucket_ips"] = drops.get("bucket_ips", 0) + max(1, round(b.ipd.count()) - len(kept))
+            drops["bucket_requests"] = drops.get("bucket_requests", 0) + lost_n
+        if not kept:
+            continue
+        ok_n = sum(b.ok.values())
+        bad_n = max(0, b.n - ok_n)
+        alone = len(kept) == 1 and b.ipd.count() <= 1
+        a0 = session_of(b.entity, b.ts) if b.entity else None
+        for raw, (r, o, _h) in kept.items():
+            ip = norm(raw)
+            if not ip or (target and ip != target):
+                continue
+            e = entry(ip)
+            if e is None:
+                continue
+            a = a0 if a0 is not None and counts_for(a0, ip) else None
+            mal = a is not None and verdict.get(a.session_id) == "likely_malicious"
+            if a is not None:
+                sess[ip].add(a.session_id)
+            share = 1.0 if alone else r / max(1, b.n)
+            ok_share = 1.0 if alone else (o / ok_n if ok_n else 0.0)
+            bad_share = 1.0 if alone else ((r - o) / bad_n if bad_n else 0.0)
+            e["est"] = e["est"] or not alone
+            e["requests"] += r
+            e["ok"] += o
+            e["denied"] += b.den * bad_share
+            e["throttled"] += b.throttled * bad_share
+            e["bytes_out"] += b.bout * ok_share
+            e["bytes_in"] += b.bin * ok_share
+            for c, n in b.cls.items():
+                e["ops"][c] += n * share
+            an = b.anon.get(raw)
+            if an is not None:
+                e["anonymous"] += an[0]
+                e["anonymous_failed"] += an[1]
+            if mal:
+                e["mal_reads"] += b.ok.get("read", 0) * ok_share
+                e["mal_bytes"] += b.bout * ok_share
+            for acct, n in b.accts.items():
+                if acct in e["accounts"] or len(e["accounts"]) < ST_ACCOUNTS_MAX:
+                    e["accounts"][acct] += n * share
+                else:
+                    drops["accounts"] += 1
+            if b.entity:
+                if b.entity in e["callers"] or len(e["callers"]) < ST_CALLERS_MAX:
+                    e["callers"][b.entity] += r
+                    e["names"].setdefault(b.entity, [b.display or b.entity, b.kind])
+                else:
+                    drops["callers"] += 1
+            e["first"] = b.ts if e["first"] is None else min(e["first"], b.ts)
+            e["last"] = b.last if e["last"] is None else max(e["last"], b.last)
+    if run is None:   # a run on session aggregates: requests per IP only
+        for a in st_aggs:
+            for raw, x in (a.st.get("ips") or {}).items():
+                ip = norm(raw)
+                if not ip or (target and ip != target):
+                    continue
+                e = entry(ip)
+                if e is None:
+                    continue
+                if counts_for(a, ip):
+                    sess[ip].add(a.session_id)
+                e["requests"] += int(x.get("requests", 0) or 0)
+                e["ok"] += int(x.get("ok", 0) or 0)
+                if a.entity in e["callers"] or len(e["callers"]) < ST_CALLERS_MAX:
+                    e["callers"][a.entity] += int(x.get("requests", 0) or 0)
+                    e["names"].setdefault(a.entity, [a.display or a.entity, a.kind])
+                else:
+                    drops["callers"] += 1
+                e["first"] = a.st["first"] if e["first"] is None else min(e["first"], a.st["first"])
+                e["last"] = a.st["last"] if e["last"] is None else max(e["last"], a.st["last"])
+    rows = {}
+    for ip, e in out.items():
+        sids = sorted(sess.get(ip, ()))
+        flagged = [verdict[s] for s in sids if s in anomalies]
+        worst = max(flagged, key=lambda v: VERDICT_RANK.get(v or "", 0), default=None)
+        accts = [[x, round(n)] for x, n in sorted(e["accounts"].items(), key=lambda kv: (-kv[1], kv[0]))[:LIST_CAP]]
+        callers = [[e["names"][c][0], c, e["names"][c][1], n] for c, n in e["callers"].most_common(LIST_CAP)]
+        mal_reads, mal_bytes = round(e["mal_reads"]), round(e["mal_bytes"])
+        rows[ip] = {
+            "ip": ip, "requests": e["requests"], "ok": round(e["ok"]), "denied": round(e["denied"]),
+            "throttled": round(e["throttled"]), "anonymous": e["anonymous"], "anonymous_failed": e["anonymous_failed"],
+            "bytes_out": round(e["bytes_out"]), "bytes_in": round(e["bytes_in"]),
+            "ops": {c: round(n) for c, n in sorted(e["ops"].items(), key=lambda kv: (-kv[1], kv[0])) if round(n)},
+            "accounts": [x for x, _ in accts], "accounts_more": max(0, len(e["accounts"]) - LIST_CAP),
+            "callers": callers, "callers_more": max(0, len(e["callers"]) - LIST_CAP),
+            "first": e["first"], "last": e["last"], "estimated": e["est"],
+            "sessions": len(sids), "anomalous_sessions": len(flagged), "worst_verdict": worst,
+            "malicious_reads": mal_reads, "malicious_bytes_out": mal_bytes,
+            "flag": (f"{mal_reads} successful storage read(s) ({mal_bytes / 1048576:.0f} MiB) from this IP in "
+                     "likely-malicious sessions: treat what was read as exposed") if mal_reads else None,
         }
     return rows
 

@@ -392,7 +392,7 @@ The heuristic analyst names the top attack pattern and adds its ATT&CK technique
 change the risk score. On the demo tenant the planted scenarios get their own pattern (Ruby:
 device-code phishing; Mia and the MeetingMind app: consent phishing; the 12 residential sources:
 spray over residential proxies; Jane's stolen token: Key Vault secret harvesting).
-76 of the 91 anomalies match an attack or abuse pattern, and 71 of the 77 sessions nobody flagged
+84 of the 91 anomalies match an attack or abuse pattern, and 74 of the 77 sessions nobody flagged
 match a benign one. The Key Vault patterns (14, `kv_` ids, citing the KV catalogue) need a session
 with Key Vault requests. The benign ones (a workload reading its own secrets, a rotation job, a
 deployment pipeline's burst, infrastructure as code re-applying a vault) keep routine Key Vault work
@@ -1310,6 +1310,26 @@ account opened to public access then read anonymously; a server-side copy to an 
 an object replication policy to an outside account; SFTP enabled and a new local user used; low
 and slow reading with denials then success; blob hunting; a malicious upload (malware scanning)
 and a Defender for Storage alert.
+
+**In the features** (release 0.8.0; DESIGN.md, "How the features use storage"). Storage sessions are
+matched against 18 storage patterns (62 in the library): exfiltration after a risky sign-in, a leaked SAS bulk download,
+account keys listed then used, cloud ransomware, mass deletion, defences weakened, public exposure then anonymous
+reads, blob hunting, permission probing, transfer to an external account, an SFTP backdoor, a grant
+then its use, low and slow; and the benign ones -- a workload reading its own blobs, a backup job,
+an analytics bulk read, a partner's SAS upload, a public CDN container. The classification says what
+a session did in storage (acted, refused, destructive) and treats a key or SAS with nothing flagged
+as automation. Campaigns link a credential used right after its keys were listed (or SFTP enabled)
+to the identity that listed them, anonymous reads to whoever opened the account to public access, a
+grantee to the grant; the kill chain shows reads (T1530) and copies out (T1537, marked as
+Exfiltration) in the collection stage, deletes and overwrites in Impact, logging off in Defence
+evasion, keys and SFTP in Persistence -- there is no separate exfiltration stage. Threat IPs shows
+per IP its storage requests, operations, bytes read, anonymous and refused requests, callers and
+what was read in likely-malicious sessions, and lists the addresses with storage requests but no
+sign-in (a stolen key from an unknown host). Archetypes use the operation classes, accounts and
+authentication type; the search box finds storage accounts, containers, the sample objects (only a
+few per session: a search says when other objects were not indexed) and the hash of a key or SAS; the results CSV has `st_ops`, `st_accounts`, `st_objects`, `st_bytes_out`,
+`st_signals`; the analyst's prompt carries the storage evidence. A session without storage events
+is matched, classified and grouped exactly as before.
 
 ## Tests
 
