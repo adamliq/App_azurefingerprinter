@@ -1065,6 +1065,19 @@ ST_SIGNAL_IDS: dict[str, tuple[str, ...]] = {
 SIGNAL_IDS.update({k: v for k, v in ST_SIGNAL_IDS.items()})
 
 
+# Azure Storage behaviours without a Splunk search of their own (spl_st.py has one for every other row), and why.
+ST_NO_SPL: dict[str, str] = {
+    "ST-029": "the AuditLogs credential activity names the application object, not the service principal the "
+              "storage requests name; the engine joins them in the identity's session",
+    "ST-034": "countries, ASNs and Tor need IP enrichment of storage addresses; a credential's new network is in "
+              "the ST-002 and ST-006 searches, a new tool in ST-015",
+    "ST-036": "needs the Cloud Shell file shares' owners",
+    "ST-037": "needs the function and Event Grid trigger containers' inventory",
+    "ST-038": "periodic metadata polling is not followed",
+    "ST-039": "queue and table reads and deletes count in the ST-013 and ST-018 searches like blobs",
+}
+
+
 def st_coverage_markdown() -> str:
     """The Azure Storage coverage table (appended to docs/CATALOGUE.md)."""
     n = {"yes": 0, "partial": 0, "no": 0}
@@ -1075,11 +1088,13 @@ def st_coverage_markdown() -> str:
            "(docs/Azure-Storage-Attacks-Behaviours-Patterns.md), from Storage resource logs (StorageRead, StorageWrite, "
            "StorageDelete) and the Azure Activity Log joined to the identities' sign-in sessions, or to the credential "
            "(account key, SAS, local user) or anonymous caller when there is no identity (README, \"Azure Storage\"). "
-           "They are not among the 120 scenarios above.", "",
+           "They are not among the 120 scenarios above. Every row has a Splunk search of its own (`entraprint spl`, "
+           "spl/ST-0NN.spl, and the app's alerts), except " + ", ".join(ST_NO_SPL) + " (the Search column says why).", "",
            f"**{n['yes']} covered, {n['partial']} partly covered, {n['no']} not covered.**", "",
-           "| ID | Behaviour | Priority | Covered | How |", "|---|---|---|---|---|"]
+           "| ID | Behaviour | Priority | Covered | How | Search |", "|---|---|---|---|---|---|"]
     mark = {"yes": "yes", "partial": "partly", "no": "no"}
     for i, (title, prio) in ST_TITLES.items():
         st, how = ST_COVERAGE[i]
-        out.append(f"| {i} | {title} | {prio} | {mark[st]} | {how} |")
+        out.append(f"| {i} | {title} | {prio} | {mark[st]} | {how} | "
+                   f"{('no: ' + ST_NO_SPL[i]) if i in ST_NO_SPL else 'yes'} |")
     return "\n".join(out) + "\n"

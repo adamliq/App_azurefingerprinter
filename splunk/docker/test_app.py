@@ -5,9 +5,9 @@
 
 Assumes the app is installed and the demo tenant is loaded (test_app.sh does both).
 
-1. Objects: the app, its version, the saved searches (the 120 Entra ID ones and the Key Vault
-   ones; shipped disabled, hourly, alerting on rows), the entraprint_base, entraprint_kv and
-   entraprint_data macros, the dashboard and the nav.
+1. Objects: the app, its version, the saved searches (the 120 Entra ID ones, the Key Vault and
+   the Azure Storage ones; shipped disabled, hourly, alerting on rows), the entraprint_base,
+   entraprint_kv, entraprint_storage and entraprint_data macros, the dashboard and the nav.
 2. Enables every alert. Then it dispatches each saved search once per hour over the
    last --hours hours, with dispatch.now and trigger_actions=1, as the scheduler would.
 3. Compares each alert's rows with replay.py's results for the plain .spl files (--plain).
@@ -21,6 +21,9 @@ Assumes the app is installed and the demo tenant is loaded (test_app.sh does bot
 7. Azure Key Vault: the KV alerts find what the demo tenant planted (kv_expected: computed from the
    demo's own records with the same thresholds), and the engine's collection search counts the
    Key Vault records (entraprintcollect's kv_events and kv_changes).
+8. Azure Storage: the ST alerts find what the demo tenant planted (st_expected, computed the same way),
+   ST-013 leaves the daily analytics read alone, and entraprintcollect counts the Storage records
+   (st_requests, st_changes).
 
 Writes results.json and APP_RESULTS.md. Exits 1 if any check fails. Standard library only.
 """
@@ -43,7 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from entraprint.spl import build as build_spl, regex_literals  # noqa: E402
 
 APP = "entraprint"
-N_SEARCHES = len(build_spl())   # the 120 Entra ID searches and the Key Vault ones
+N_SEARCHES = len(build_spl())   # the 120 Entra ID searches, the Key Vault and the Storage ones
 
 
 def kv_expected(records, cfg=None) -> dict[str, set[str]]:
@@ -112,6 +115,190 @@ def kv_expected(records, cfg=None) -> dict[str, set[str]]:
             out["KV-024"].add(p)
     # KV-025: any purge attempt
     out["KV-025"] = {e.vault for e in kv if e.cls == "purge"}
+    return out
+
+
+def spl_credential(e) -> str:
+    """The credential the Storage searches name (spl_st: StBuilder.fields): the requester, else the signing key's
+    hash, the key slot, a user delegation SAS's principal, the local user, the client family."""
+    if e.oid or e.upn or e.appid:
+        return e.oid or e.upn or e.appid
+    a = e.auth or "other"
+    if a == "anonymous":
+        return f"stanon:{e.account}"
+    if e.token and a not in ("localuser", "kerberos"):
+        return f"stcred:{e.account}:{a}:{e.token}"
+    if a == "accountkey":
+        return f"stcred:{e.account}:accountkey:{e.key}"
+    if e.skoid:
+        return f"stcred:{e.account}:{a}:{e.skoid}"
+    # (an SFTP local user: the searches name it, "stcred:<account>:localuser:<user name>"; the parse keeps only its
+    # hash, so the oracle names it by client family and expects it nowhere)
+    fam = (e.ua or "").lower()
+    for c in "/ (;\t":
+        fam = fam.split(c, 1)[0]
+    return f"stcred:{e.account}:{a}:{fam or '-'}"
+
+
+def st_expected(records, cfg=None) -> dict[str, set[str]]:
+    """What the Azure Storage alerts must report on these records (the demo tenant's), from the engine's own
+    parse with the same thresholds: {detection id: values that must appear in its rows (credentials,
+    principal object ids, storage accounts, addresses, local users)}. The live day is the records' last
+    25 hours, as the hourly replay covers; anything before it is history. Independent of the SPL."""
+    from entraprint.config import Config
+    from entraprint.parser import record_to_st
+    from entraprint.storage import internal
+    cfg = cfg or Config()
+    evs = []
+    for r in records:
+        if str(r.get("category", "")) in ("StorageRead", "StorageWrite", "StorageDelete"):
+            e = record_to_st(r)
+            if e is not None and not internal(e, cfg.st_internal_agents):
+                evs.append(e)
+    evs.sort(key=lambda e: e.ts)
+    if not evs:
+        return {}
+    live = evs[-1].ts - 25 * 3600
+    cred = {id(e): spl_credential(e) for e in evs}
+    c = lambda e: cred[id(e)]  # noqa: E731
+    objkey = lambda e: f"{e.account}/{e.container}/{e.obj}" if e.container else ""  # noqa: E731
+    out: dict[str, set[str]] = {k: set() for k in ("ST-001", "ST-002", "ST-007", "ST-008", "ST-009", "ST-012",
+                                                   "ST-013", "ST-016", "ST-017", "ST-018", "ST-020", "ST-023",
+                                                   "ST-027", "ST-032", "ST-033")}
+
+    def per(xs, key):
+        d: dict = {}
+        for e in xs:
+            d.setdefault(key(e), []).append(e)
+        return d
+
+    def burst(xs, window, value):
+        """The most distinct ``value`` of the events within ``window`` seconds ending at any event."""
+        best, j = 0, 0
+        for i, e in enumerate(xs):
+            while xs[j].ts < e.ts - window:
+                j += 1
+            best = max(best, len({value(x) for x in xs[j:i + 1]} - {""}))
+        return best
+    # ST-007: blob hunting: st_hunt_paths anonymous paths from one address, most failing (80 minutes)
+    for ip, xs in per([e for e in evs if e.auth == "anonymous" and e.ts >= live], lambda e: e.ip).items():
+        for i, e in enumerate(xs):
+            w = [x for x in xs if e.ts <= x.ts <= e.ts + 4800]
+            if (len({objkey(x) for x in w}) >= cfg.st_hunt_paths
+                    and 2 * sum(1 for x in w if x.outcome != "ok") > len(w)):
+                out["ST-007"].add(ip)
+    # ST-008: an account's first anonymous success in the look-back
+    first_anon = {}
+    for e in evs:
+        if e.auth == "anonymous" and e.outcome == "ok":
+            first_anon.setdefault(e.account, e.ts)
+    out["ST-008"] = {a for a, t in first_anon.items() if t >= live}
+    # ST-012: st_enum_lists lists or st_enum_containers containers listed within st_enum_window
+    ok = [e for e in evs if e.outcome == "ok"]
+    for k, xs in per([e for e in ok if e.cls == "list" and e.ts >= live], c).items():
+        if (burst(xs, cfg.st_enum_window, lambda e: e.container or e.account + "/") >= cfg.st_enum_containers
+                or burst(xs, cfg.st_enum_window, lambda e: f"{e.ts}{e.id}") >= cfg.st_enum_lists):
+            out["ST-012"].add(k)
+    # ST-013: bulk read: a credential with history above st_bulk_factor x its most in a slot; a new one over
+    # the first-seen thresholds
+    reads = per([e for e in ok if e.cls == "read"], c)
+    for k, xs in reads.items():
+        old, new = [e for e in xs if e.ts < live], [e for e in xs if e.ts >= live]
+        if not new:
+            continue
+        objs = burst(new, cfg.st_bulk_window, objkey)
+        if not old:
+            if objs >= cfg.st_bulk_new_objects:
+                out["ST-013"].add(k)
+            continue
+        slots = per(old, lambda e: int(e.ts // cfg.st_bulk_window))
+        usual = max(len({objkey(x) for x in v}) for v in slots.values())
+        if objs >= cfg.st_bulk_objects and objs >= cfg.st_bulk_factor * usual:
+            out["ST-013"].add(k)
+    # ST-016: st_copy_min server-side copies to an account never a copy destination before
+    peers_before = {e.peer for e in evs if e.cls == "copy" and e.peer and e.ts < live}
+    for k, xs in per([e for e in ok if e.cls == "copy" and e.peer and e.peer_dir == "out" and e.ts >= live
+                      and e.peer not in peers_before], lambda e: (c(e), e.peer)).items():
+        if burst(xs, cfg.st_copy_window, lambda e: f"{e.ts}{e.id}") >= cfg.st_copy_min:
+            out["ST-016"].add(k[1])
+    # ST-018: st_delete_min objects (or st_delete_containers containers) deleted within st_delete_window
+    for k, xs in per([e for e in ok if e.cls == "delete" and e.ts >= live], c).items():
+        if (burst(xs, cfg.st_delete_window, objkey) >= cfg.st_delete_min
+                or burst(xs, cfg.st_delete_window, lambda e: e.container) >= cfg.st_delete_containers):
+            out["ST-018"].add(k)
+    # ST-023: st_overwrite_min objects read, then rewritten by the same credential within st_overwrite_window
+    for k, xs in per([e for e in ok if e.cls in ("read", "write") and e.obj and e.ts >= live], c).items():
+        last_read: dict = {}
+        rewritten = []
+        for e in xs:
+            if e.cls == "read":
+                last_read[objkey(e)] = e.ts
+            elif objkey(e) in last_read and e.ts - last_read[objkey(e)] <= cfg.st_overwrite_window:
+                rewritten.append(e)
+        if burst(rewritten, cfg.st_overwrite_window, objkey) >= cfg.st_overwrite_min:
+            out["ST-023"].add(k)
+    # ST-033: st_denied_min refusals, then success on what was refused, within st_denied_window
+    for k, xs in per([e for e in evs if e.ts >= live - cfg.st_denied_window],
+                     lambda e: (c(e), objkey(e) or f"{e.account}/{e.op.lower()}")).items():
+        for e in xs:
+            if e.outcome == "ok" and e.ts >= live and sum(
+                    1 for d in xs if d.outcome == "denied" and e.ts - cfg.st_denied_window <= d.ts <= e.ts) \
+                    >= cfg.st_denied_min:
+                out["ST-033"].add(k[0])
+    # ST-002: listKeys, then the account key from an address it never used, within st_listkeys_window
+    acts = [r for r in records if str(r.get("category", "")).lower() == "administrative"]
+    op = lambda r: str(r.get("operationName", "")).lower()  # noqa: E731
+    rid = lambda r: str(r.get("resourceId", "")).lower()  # noqa: E731
+    acct = lambda r: (rid(r).split("/storageaccounts/", 1) + [""])[1].split("/")[0]  # noqa: E731
+    rt = lambda r: str(r.get("resultType", "")).lower()  # noqa: E731
+    from entraprint.parser import parse_time
+    ts = lambda r: parse_time(r.get("time"))  # noqa: E731
+    claims = lambda r: ((r.get("identity") or {}).get("claims") or {})  # noqa: E731
+    oid = lambda r: str(claims(r).get("http://schemas.microsoft.com/identity/claims/objectidentifier", "")).lower()  # noqa: E731
+    listk = [r for r in acts if op(r) == "microsoft.storage/storageaccounts/listkeys/action" and rt(r) != "failure"]
+    seen_ip: dict = {}
+    for e in ok:
+        if e.auth == "accountkey":
+            seen_ip.setdefault((c(e), e.ip), e.ts)
+    for r in listk:
+        t = ts(r)
+        for (k, ip), first in seen_ip.items():
+            if k.startswith(f"stcred:{acct(r)}:") and t <= first <= t + cfg.st_listkeys_window and first >= live \
+                    and ip != r.get("callerIpAddress"):
+                out["ST-002"].add(k)
+    # ST-001: an account's first listKeys by the caller in the look-back
+    first_list: dict = {}
+    for r in sorted(listk, key=ts):
+        first_list.setdefault((oid(r), acct(r)), ts(r))
+    out["ST-001"] = {w for (w, _), t in first_list.items() if t >= live and w}
+    body = {str(r.get("correlationId", "")).lower(): (r.get("properties") or {}).get("requestbody")
+            for r in acts if (r.get("properties") or {}).get("requestbody")}
+    b = lambda r: str(body.get(str(r.get("correlationId", "")).lower()) or "")  # noqa: E731
+    res = sorted([r for r in acts if rt(r) in ("success", "succeeded") and "/storageaccounts/" in rid(r)], key=ts)
+    import re
+    for r in res:
+        if ts(r) < live:
+            continue
+        o = op(r)
+        # ST-009: allowBlobPublicAccess turned on, then anonymous reads within st_public_window
+        if o == "microsoft.storage/storageaccounts/write" and re.search(r'(?i)"allowBlobPublicAccess"\s*:\s*true', b(r)):
+            if any(e.account == acct(r) and e.auth == "anonymous" and 0 <= e.ts - ts(r) <= cfg.st_public_window
+                   for e in ok):
+                out["ST-009"].add(acct(r))
+        # ST-017: an object replication policy to an account new in the look-back
+        if o.endswith("/objectreplicationpolicies/write"):
+            out["ST-017"].add(acct(r))
+        # ST-020: soft delete or versioning turned off
+        if o == "microsoft.storage/storageaccounts/blobservices/write" and re.search(
+                r'(?i)"(deleteRetentionPolicy|containerDeleteRetentionPolicy)"\s*:\s*\{[^{}]*"enabled"\s*:\s*false|'
+                r'"isVersioningEnabled"\s*:\s*false', b(r)):
+            out["ST-020"].add(acct(r))
+        # ST-027: a storage account's diagnostic setting deleted
+        if o == "microsoft.insights/diagnosticsettings/delete":
+            out["ST-027"].add(acct(r))
+        # ST-032: a local user written
+        if "/localusers/" in o and o.endswith("/write"):
+            out["ST-032"].add(rid(r).split("/localusers/", 1)[1].split("/")[0])
     return out
 
 
@@ -417,7 +604,8 @@ def main() -> None:
     ss = [e for e in ss if e["name"].startswith(f"{APP} - ")]
     names = sorted(e["name"] for e in ss)
     check(f"{N_SEARCHES} saved searches", len(ss) == N_SEARCHES,
-          f"{len(ss)} found ({sum(1 for n in names if n.split(' ')[2].startswith('KV-'))} Key Vault)")
+          f"{len(ss)} found ({sum(1 for n in names if n.split(' ')[2].startswith('KV-'))} Key Vault, "
+          f"{sum(1 for n in names if n.split(' ')[2].startswith('ST-'))} Storage)")
     c = [e["content"] for e in ss]
     check("all shipped disabled", all(x.get("disabled") in (True, "1", 1) for x in c))
     check("all scheduled hourly", all(x.get("is_scheduled") in (True, "1", 1)
@@ -425,17 +613,22 @@ def main() -> None:
     check("all alert when rows > 0", all(x.get("alert_type") == "number of events" and x.get("alert_comparator")
                                          == "greater than" and str(x.get("alert_threshold")) == "0"
                                          and x.get("alert.track") in (True, "1", 1) for x in c))
-    check("searches use the entraprint_base or (Key Vault) entraprint_kv macro",
-          all("`entraprint_base`" in e["content"]["search"] or (" KV-" in e["name"] and "`entraprint_kv`" in
-                                                                 e["content"]["search"]) for e in ss))
+    check("searches use the entraprint_base, (Key Vault) entraprint_kv or (Storage) entraprint_storage macro",
+          all("`entraprint_base`" in e["content"]["search"]
+              or (" KV-" in e["name"] and "`entraprint_kv`" in e["content"]["search"])
+              or (" ST-" in e["name"] and "`entraprint_storage`" in e["content"]["search"]) for e in ss))
     m = sp.call("GET", f"/servicesNS/-/{APP}/admin/macros/entraprint_base")["entry"][0]["content"]
     check("entraprint_base macro", "index=" in m.get("definition", ""), m.get("definition", ""))
     m = sp.call("GET", f"/servicesNS/-/{APP}/admin/macros/entraprint_kv")["entry"][0]["content"]
     check("entraprint_kv macro (Key Vault, raw-term selection)",
           "index=" in m.get("definition", "") and "keyvault" in m.get("definition", ""), m.get("definition", ""))
+    m = sp.call("GET", f"/servicesNS/-/{APP}/admin/macros/entraprint_storage")["entry"][0]["content"]
+    check("entraprint_storage macro (Azure Storage, raw-term selection)",
+          "index=" in m.get("definition", "") and "StorageRead" in m.get("definition", ""), m.get("definition", ""))
     m = sp.call("GET", f"/servicesNS/-/{APP}/admin/macros/entraprint_data")["entry"][0]["content"]
     check("entraprint_data macro (what the engine reads)",
-          m.get("definition", "") == "(`entraprint_base`) OR (`entraprint_kv`)", m.get("definition", ""))
+          m.get("definition", "") == "(`entraprint_base`) OR (`entraprint_kv`) OR (`entraprint_storage`)",
+          m.get("definition", ""))
     views = [e["name"] for e in sp.call("GET", f"/servicesNS/-/{APP}/data/ui/views",
                                         {"count": 0, "search": f"eai:acl.app={APP}"})["entry"]]
     check("views: the page, its classic fallback, the overview dashboard",
@@ -577,6 +770,24 @@ def main() -> None:
               int(coll[0].get("kv_events") or 0) > 0 and int(coll[0].get("kv_changes") or 0) > 0,
               f"{coll[0].get('kv_events')} Key Vault requests (demo: {n_kv} AuditEvent records), "
               f"{coll[0].get('kv_changes')} Activity Log changes")
+
+    # ---------------------------------------------------------------- 8. Azure Storage
+    if a.demo:
+        for did, want in sorted(st_expected(demo_recs).items()):
+            got = row_values(results.get(did, {}).get("rows", []))
+            check(f"{did} finds what the demo tenant planted", want and want <= got,
+                  f"expected {', '.join(sorted(want)) or 'nothing (the demo plants nothing: check st_expected)'}; "
+                  f"{len(results.get(did, {}).get('rows', []))} rows" + (f", missing {', '.join(sorted(want - got))}"
+                                                                         if want - got else ""))
+        lake = "3a4b5c6d-7e8f-4a92-8b3c-4d5e6f7a8b92"   # svc-lake-analytics: 250 reads every morning
+        got13 = {str(r.get("credential", "")).lower() for r in results.get("ST-013", {}).get("rows", [])}
+        check("ST-013 leaves a credential's usual bulk read alone (the daily analytics read)", lake not in got13,
+              f"{len(got13)} credentials")
+        n_st = sum(1 for r in demo_recs if str(r.get("category", "")) in ("StorageRead", "StorageWrite", "StorageDelete"))
+        check("entraprintcollect counts the Storage records (st_requests, st_changes)",
+              int(coll[0].get("st_requests") or 0) > 0 and int(coll[0].get("st_changes") or 0) > 0,
+              f"{coll[0].get('st_requests')} Storage requests (demo: {n_st} resource-log records), "
+              f"{coll[0].get('st_changes')} Activity Log changes")
 
     # ---------------------------------------------------------------- 6. the real scheduler
     # the alerts' own hourly schedules (minutes spread over the hour) run while the test does;

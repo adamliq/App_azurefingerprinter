@@ -1004,13 +1004,22 @@ def test_spl_covers_the_catalogue_and_is_well_formed(demo_data):
     # documented Activity Log fields that no fixture carries: the result record's responseBody (the
     # role-assignment body when the Start record has none; [unverified] in Event Hub exports)
     prefixes |= {"properties.responseBody"}
+    # documented storage resource-log fields the parser reads (parser.record_to_st) and no fixture carries:
+    # Microsoft's documented requestUrl (the samples have url), a copy's destination ARM id
+    prefixes |= {"properties.requestUrl", "properties.copyDestinationArmId"}
     dets = build_spl(Config())
     from entraprint.catalogue import KV_COVERAGE, KV_TITLES
     from entraprint.spl_kv import ENGINE_ONLY
     assert [x.id for x in dets[:120]] == list(TITLES)
     # every Key Vault behaviour entraprint covers has a search, except those that need what SPL lacks
-    assert [x.id for x in dets[120:]] == [i for i in KV_TITLES if i not in ENGINE_ONLY]
+    kv_ids = [i for i in KV_TITLES if i not in ENGINE_ONLY]
+    assert [x.id for x in dets[120:120 + len(kv_ids)]] == kv_ids
     assert all(KV_COVERAGE[i][0] != "no" for i in KV_TITLES if i not in ENGINE_ONLY)
+    # every Azure Storage behaviour entraprint covers has a search, except those that need what SPL lacks
+    from entraprint.catalogue import ST_COVERAGE, ST_NO_SPL, ST_TITLES
+    assert [x.id for x in dets[120 + len(kv_ids):]] == [i for i in ST_TITLES if i not in ST_NO_SPL]
+    assert all(ST_COVERAGE[i][0] != "no" for i in ST_TITLES if i not in ST_NO_SPL)
+    assert all(i in ST_NO_SPL for i in ST_TITLES if ST_COVERAGE[i][0] == "no")
     commands = {"eval", "where", "search", "stats", "eventstats", "streamstats", "table", "spath", "mvexpand",
                 "rex", "convert", "bin", "join", "append", "sort", "fields", "lookup"}
     for x in dets:
@@ -1021,7 +1030,7 @@ def test_spl_covers_the_catalogue_and_is_well_formed(demo_data):
             assert cmd in commands, (x.id, cmd)
         assert re.match(r'\(*index=azure sourcetype="mscs:azure:eventhub"', x.spl), x.id
         assert x.severity in ("low", "medium", "high", "critical") and x.mitre.startswith("T")
-        assert x.severity != "critical" or x.id.startswith("KV-")
+        assert x.severity != "critical" or x.id.startswith(("KV-", "ST-"))
 
 
 def test_spl_follows_entraprint_config():
@@ -1076,7 +1085,7 @@ def _read_conf(text: str) -> dict:
 def test_splunk_app_saved_searches(tmp_path):
     root, pkg = write_app(tmp_path)
     conf = _read_conf((root / "default" / "savedsearches.conf").read_text())
-    dets = build_spl(base=f"`{MACRO}`", kv="`entraprint_kv`")
+    dets = build_spl(base=f"`{MACRO}`", kv="`entraprint_kv`", st="`entraprint_storage`")
     assert list(conf) == [search_name(d) for d in dets] + ["entraprint engine - Baseline",
                                                            "entraprint engine - Anomaly detection"]
     eng = conf["entraprint engine - Anomaly detection"]
@@ -1092,11 +1101,12 @@ def test_splunk_app_saved_searches(tmp_path):
         # the search survives the .conf round trip (trailing spaces aside) and reads through the macro
         assert s["search"].replace(" \n", "\n") == "\n".join(x.rstrip() for x in d.spl.strip().splitlines())
         assert "index=" not in s["search"]
-        assert f"`{MACRO}`" in s["search"] or (d.id.startswith("KV-") and "`entraprint_kv`" in s["search"])
+        assert (f"`{MACRO}`" in s["search"] or (d.id.startswith("KV-") and "`entraprint_kv`" in s["search"])
+                or (d.id.startswith("ST-") and "`entraprint_storage`" in s["search"]))
         assert s["disabled"] == "1" and s["enableSched"] == "1" and s["quantity"] == "0"
         assert re.fullmatch(r"\d{1,2} \* \* \* \*", s["cron_schedule"])
         assert s["alert.severity"] == {"low": "3", "medium": "4", "high": "5", "critical": "6"}[d.severity]
-        if d.id.startswith("KV-"):   # the job's range covers the search's own look-back
+        if d.id.startswith(("KV-", "ST-")):   # the job's range covers the search's own look-back
             m = re.search(r"earliest=(-\d+d@d)", d.spl)
             assert s["dispatch.earliest_time"] == (m.group(1) if m else "-26h"), d.id
         assert d.id in s["description"] and "\n" not in s["description"]
@@ -3513,7 +3523,7 @@ def test_splunk_app_kv_macros(tmp_path):
             '"vault.azure.net" OR "managedhsm.azure.net"))') in KV_TERMS
     assert '(Security alerts (dismiss OR resolve))' in KV_TERMS
     assert '(ServiceHealth ("Key Vault" OR "key vaults" OR keyvault OR keyvaults))' in KV_TERMS
-    assert macros[DATA_MACRO]["definition"] == f"(`{MACRO}`) OR (`{KV_MACRO}`)"
+    assert macros[DATA_MACRO]["definition"] == f"(`{MACRO}`) OR (`{KV_MACRO}`) OR (`entraprint_storage`)"
     conf = _read_conf((root / "default" / "savedsearches.conf").read_text())
     for name in ("entraprint engine - Anomaly detection", "entraprint engine - Baseline"):
         assert conf[name]["search"].startswith(f"`{DATA_MACRO}` | fields _raw | "), name

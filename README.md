@@ -1311,6 +1311,68 @@ an object replication policy to an outside account; SFTP enabled and a new local
 and slow reading with denials then success; blob hunting; a malicious upload (malware scanning)
 and a Defender for Storage alert.
 
+#### Storage in Splunk
+
+**Getting the records into Splunk.** Storage diagnostic settings stream to an event hub like the
+others; the Splunk Add-on for Microsoft Cloud Services indexes them with an *Azure Event Hub* input
+(sourcetype `mscs:azure:eventhub`, one record per event):
+
+1. On each storage account, a diagnostic setting per service you use (*blobServices*,
+   *fileServices*, *queueServices*, *tableServices*): categories `StorageRead`, `StorageWrite` and
+   `StorageDelete` to an event hub (Azure Policy's built-ins deploy them at scale). The subscription's
+   Activity Log export (`Administrative`, and `Security`, `ServiceHealth`, `ResourceHealth`, `Policy`
+   for the context) is the one Key Vault uses.
+2. Storage logs are 10 to 1000 times the sign-in volume: give them an event hub, an add-on input
+   (*Azure Event Hub*, the MSCS input) and an index of their own (say `azure_storage`) with its own
+   retention, so they never delay sign-ins or crowd the Entra ID index.
+3. Point the app's `entraprint_storage` macro there, or build the app with `entraprint splunk-app
+   --st-index azure_storage [--st-sourcetype ...]` (and the plain searches with `entraprint spl
+   --st-index ...`). By default it is the `entraprint_base` index and sourcetype.
+
+**Collection stays cheap.** `entraprint_storage` is `index=... sourcetype=...` and raw terms: the
+three resource-log categories by name; `Administrative` with `storageaccounts` (Microsoft.Storage
+operations, and diagnostic settings, role assignments and locks on an account) or `roleassignments`
+(a storage data role granted at a parent scope names no account); `Policy` or `ResourceHealth` with
+`storageaccounts`; Defender for Storage alerts (`Security` or a continuous-export `SystemAlertId` with
+`storage`, `storageaccount(s)`, `azurestorage`, `blobstorage` or "azure files"), every alert dismiss or
+resolve record; `ServiceHealth` naming Storage; malware scanning results. A test runs the parser over
+the supplied samples, Microsoft's documented shapes and the demo tenant and checks that every record
+the engine keeps has the terms (`tests/test_spl_st.py`). The engine reads `entraprint_data` =
+`` (`entraprint_base`) OR (`entraprint_kv`) OR (`entraprint_storage`) ``. Requests are judged per
+credential: the requester for OAuth, else the credential (`stcred:<account>:<auth>:<first 8 hex of
+the signing key's hash>` for an account key or a key-signed SAS, as the engine names them;
+`stanon:<account>` for anonymous requests). Where the engine names a credential by a hash Splunk
+cannot compute (a key without `tokenHash`, a user delegation SAS, an SFTP local user, the client
+family), the searches use the readable value instead. Microsoft internal callers
+(`st_internal_agents`: object replication, Defender's malware scanner, Backup, Data Factory,
+Purview ...) are left out by the engine's rule. The progress lines and `entraprintcollect`'s row and
+summary show the Storage requests and changes kept (`st_requests`, `st_changes`, `st_dropped`,
+`st_accounts`).
+
+**Turning it off.** `| entraprintstate action=set st=f` makes the baseline's commands skip Storage
+records unparsed (a rebuild with the page's Build keeps it; `st=t` turns it back on). To stop
+searching them at all, set `entraprint_data` to `` (`entraprint_base` NOT (StorageRead OR StorageWrite
+OR StorageDelete)) OR (`entraprint_kv`) `` (what `entraprint splunk-app --no-st-data` writes); the
+Storage alerts keep reading `entraprint_storage`. `--no-storage` leaves the Storage searches out.
+
+**The searches.** `entraprint spl` and the app add a search for each Storage behaviour SPL can
+express (34 of the 40; ST-029, ST-034 and ST-036 to ST-039 need what Splunk alone does not have,
+and [docs/CATALOGUE.md](docs/CATALOGUE.md)'s Search column says why), as hourly alerts shipped
+disabled, severities from the catalogue priorities. Thresholds are the engine's (`st_bulk_objects`,
+`st_bulk_bytes`, `st_bulk_window`, `st_bulk_factor`, `st_bulk_new_objects`, `st_enum_lists`,
+`st_enum_containers`, `st_delete_min`, `st_overwrite_min`, `st_denied_min`, `st_listkeys_window`,
+`st_copy_min`, `st_public_window`, `st_hunt_paths`, `st_spread_ips`, `st_sas_networks`,
+`st_coverage_factor`, `st_throttle_min`, ...), written into each search. Novelty looks back 30 days;
+comparisons with a credential's usual volume (bulk read, mass deletion, low and slow) read 8 days of
+the operation class and say how to keep them cheap (a summary index) in a TUNE comment. Activity Log
+changes are read from the `Start` record's request body and judged against the scope's previous
+logged value ([unverified], as for Key Vault). `tests/test_spl_st.py` runs every Storage search with a
+small SPL interpreter (`tests/spl_mini.py`) over the demo tenant, hour by hour as the scheduler
+would, and checks that ST-001, ST-002, ST-007, ST-008, ST-009, ST-012, ST-013, ST-016, ST-017, ST-018,
+ST-020, ST-023, ST-027, ST-032 and ST-033 find what `splunk/docker/test_app.py`'s `st_expected` says
+was planted, and that ST-013 leaves the daily analytics read alone; `test_app.py --demo` checks the
+same in Splunk, but has not been run with the Storage searches yet.
+
 ## Tests
 
 ```bash

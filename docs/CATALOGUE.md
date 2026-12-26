@@ -191,49 +191,49 @@ The 31 behaviours of *Azure Key Vault: attacks, behaviours and patterns to monit
 
 ## Azure Storage (ST)
 
-The 40 behaviours of *Azure Storage: attacks, behaviours and patterns to monitor* (docs/Azure-Storage-Attacks-Behaviours-Patterns.md), from Storage resource logs (StorageRead, StorageWrite, StorageDelete) and the Azure Activity Log joined to the identities' sign-in sessions, or to the credential (account key, SAS, local user) or anonymous caller when there is no identity (README, "Azure Storage"). They are not among the 120 scenarios above.
+The 40 behaviours of *Azure Storage: attacks, behaviours and patterns to monitor* (docs/Azure-Storage-Attacks-Behaviours-Patterns.md), from Storage resource logs (StorageRead, StorageWrite, StorageDelete) and the Azure Activity Log joined to the identities' sign-in sessions, or to the credential (account key, SAS, local user) or anonymous caller when there is no identity (README, "Azure Storage"). They are not among the 120 scenarios above. Every row has a Splunk search of its own (`entraprint spl`, spl/ST-0NN.spl, and the app's alerts), except ST-029, ST-034, ST-036, ST-037, ST-038, ST-039 (the Search column says why).
 
 **25 covered, 12 partly covered, 3 not covered.**
 
-| ID | Behaviour | Priority | Covered | How |
-|---|---|---|---|---|
-| ST-001 | Account key listed (credential access) | High | yes | `st_list_keys` (severity 2 for a caller that never listed keys, 1 when routine; a Start-only record counts) |
-| ST-002 | Listed key then used from a new place | Critical | yes | `st_key_listed_then_used`: listKeys by one caller, then the account key (`AccountKey`) from an address new for that key within `st_listkeys_window`, on both sessions; `st_cred_new_network` |
-| ST-003 | Account key regenerated | High | yes | `st_regenerate_key` (severity 2 for a caller that never regenerated a key) |
-| ST-004 | Account key leaked / used widely | Critical | partly | `st_cred_spread`: one key from `st_spread_ips` addresses in a session; countries are not in storage logs (networks by /24) |
-| ST-005 | One SAS used from many places | High | partly | `st_cred_spread`: one SAS from `st_sas_networks` /24 networks in a session (no countries) |
-| ST-006 | SAS first used from a public IP / used for unusual operations | High | yes | `st_cred_new_network` for a SAS (public address new for the SAS's signing key and the account), with `st_bulk_read` at the first-seen thresholds when it reads in bulk; `st_new_sas` when a credential that always used one SAS presents another |
-| ST-007 | Public container enumeration / blob hunting | High | yes | `st_blob_hunting`: an anonymous source with `st_hunt_paths` distinct paths, most failing |
-| ST-008 | Anonymous read of data | High | yes | `st_anonymous`: anonymous success on an account with no anonymous success in the baseline |
-| ST-009 | Account opened to public blob access | Critical | yes | `st_public_access` (allowBlobPublicAccess true in the Activity Log), then `st_public_then_read` on the anonymous session within `st_public_window`; a finding in the block |
-| ST-010 | Container access level changed to public | High | yes | `st_public_access` (container publicAccess Blob / Container; SetContainerACL by a new caller: the level is not logged), `st_public_then_read` |
-| ST-011 | Shared Key re-enabled | High | partly | `st_shared_key_enabled` and a finding; the first key / SAS use after it is followed by `st_cred_new_network`, not joined |
-| ST-012 | Authenticated discovery burst | Medium | yes | `st_enum` (`st_enum_lists` list calls or `st_enum_containers` containers within `st_enum_window`, 3x the caller's most), `st_enum_then_read`, `st_cross_account` |
-| ST-013 | Bulk read / exfiltration | Critical | yes | `st_bulk_read`: `st_bulk_objects` distinct objects, `st_bulk_bytes` bytes or `st_bulk_containers` containers within `st_bulk_window`, `st_bulk_factor` x the caller's most; the first-seen thresholds (`st_bulk_new_objects`, `st_bulk_new_bytes`) for a caller or credential new to the account or reading from a new network, once the baseline is past its warm-up (a rotated key inherits its client family's most) |
-| ST-014 | Low-and-slow read coverage | High | yes | `st_coverage_growth`: distinct objects read over 24 h (this run and the baseline's last days) `st_coverage_factor` x the caller's most in a day |
-| ST-015 | AzCopy / bulk tool from a new identity | Medium | yes | `st_new_client` (AzCopy, Storage Explorer, rclone new for the caller: severity 2; scripted clients 1) |
-| ST-016 | Server-side copy to another account | High | yes | `st_copy_external`: server-side copies to an account outside the run's and the baseline's (`st_copy_min` within `st_copy_window`: severity 3) |
-| ST-017 | Cross-tenant object replication | Critical | yes | `st_replication`: an object replication policy to an account the baseline never saw, or allowCrossTenantReplication enabled |
-| ST-018 | Mass deletion | Critical | yes | `st_delete_burst` (`st_delete_min` objects or `st_delete_containers` containers within `st_delete_window`), `st_snapshot_delete` |
-| ST-019 | Account deleted | Critical | yes | `st_account_deleted` (severity 3 for two or more in a session) |
-| ST-020 | Data protection removed before impact | Critical | yes | `st_protection_removed`: soft delete, container soft delete, versioning, change feed or point-in-time restore off; immutability policy deleted, legal hold cleared, lock deleted |
-| ST-021 | Lifecycle-triggered deletion | High | yes | `st_lifecycle_delete`: a lifecycle rule deleting after 0-1 days (severity 3), tier to Archive (1) |
-| ST-022 | Ransom by customer-managed key / encryption scope | Critical | partly | `st_encryption_change` (keySource to a customer-managed key, encryption scopes); the key's deletion is in the Key Vault records |
-| ST-023 | Mass overwrite / encrypt in place | Critical | yes | `st_overwrite_burst`: objects read and rewritten in place within `st_overwrite_window` (exact while the run's object-hash budget lasts, then a coordinated hash sample of the reads and writes, scaled up); renames to one extension are not counted |
-| ST-024 | Malware upload / hosting | High | partly | `st_executable_upload` (an executable or archive uploaded by a caller that never did); malware scanning results and Defender alerts as context in the block |
-| ST-025 | Static website / phishing hosting | High | partly | `st_static_website` (static website enabled in the Activity Log, uploads to $web); page content is not seen |
-| ST-026 | Network controls weakened | High | yes | `st_network_weakened`: public network access, firewall default Allow, broad IP rules, resource instance rules, lower TLS |
-| ST-027 | Storage logging or Defender disabled | Critical | yes | `st_logging_disabled` (diagnostic setting deleted or written without storage categories, Defender for Storage settings changed) and `st_silence` in the block |
-| ST-028 | Privilege grant then data access | Critical | yes | `st_access_grant` (storage data roles at the account or, for storage roles, a parent scope), then `st_grant_then_use` within `st_grant_window` |
-| ST-029 | New credential on an app then storage access | High | partly | the existing `changed_then_used` / `novel_credential` signals (AuditLogs and sign-ins) in the same session as the application's storage requests |
-| ST-030 | User delegation key minted | Medium | partly | `st_sas_issued` for GetUserDelegationKey by a caller that never minted one and the ARM action; requests with a user delegation SAS are a credential of their delegating principal (`skoid`), whose object id is listed with the session, not joined to that principal's own sessions |
-| ST-031 | SAS issued through ARM / SAS policy violated | Medium | partly | `st_sas_issued` (listAccountSas / listServiceSas); SAS policy violations are not in the Event Hub schema |
-| ST-032 | SFTP / local-user persistence | High | yes | `st_sftp_local_user` (SFTP / local users enabled, a local user written) and its use by the local user credential afterwards (severity 3) |
-| ST-033 | Denied then successful access (probing) | Medium | yes | `st_denied_then_success` (`st_denied_min` refusals then success within `st_denied_window`) |
-| ST-034 | New country / ASN / app / Tor for a credential | High | partly | `st_cred_new_network` (a network new for the credential or identity and for the account), `st_new_client`; countries, ASNs and Tor need IP enrichment of storage addresses |
-| ST-035 | Geo-replica read / failover | Medium | partly | `st_failover` (an account failover); reads of the -secondary endpoint are not told apart |
-| ST-036 | Cloud Shell profile access | Medium | no | needs the Cloud Shell file shares' owners |
-| ST-037 | Code injection via storage triggers | High | no | needs the function and Event Grid trigger containers' inventory |
-| ST-038 | C2 over blob metadata | Low | no | periodic metadata polling is not followed |
-| ST-039 | Queue / table bulk read or destroy | Medium | partly | queue and table reads and deletes count in `st_bulk_read` and `st_delete_burst` like blobs |
-| ST-040 | Request flooding / throttling | Medium | yes | `st_flood`: `st_throttle_min` throttled requests (429 / 503 ServerBusy) in a session |
+| ID | Behaviour | Priority | Covered | How | Search |
+|---|---|---|---|---|---|
+| ST-001 | Account key listed (credential access) | High | yes | `st_list_keys` (severity 2 for a caller that never listed keys, 1 when routine; a Start-only record counts) | yes |
+| ST-002 | Listed key then used from a new place | Critical | yes | `st_key_listed_then_used`: listKeys by one caller, then the account key (`AccountKey`) from an address new for that key within `st_listkeys_window`, on both sessions; `st_cred_new_network` | yes |
+| ST-003 | Account key regenerated | High | yes | `st_regenerate_key` (severity 2 for a caller that never regenerated a key) | yes |
+| ST-004 | Account key leaked / used widely | Critical | partly | `st_cred_spread`: one key from `st_spread_ips` addresses in a session; countries are not in storage logs (networks by /24) | yes |
+| ST-005 | One SAS used from many places | High | partly | `st_cred_spread`: one SAS from `st_sas_networks` /24 networks in a session (no countries) | yes |
+| ST-006 | SAS first used from a public IP / used for unusual operations | High | yes | `st_cred_new_network` for a SAS (public address new for the SAS's signing key and the account), with `st_bulk_read` at the first-seen thresholds when it reads in bulk; `st_new_sas` when a credential that always used one SAS presents another | yes |
+| ST-007 | Public container enumeration / blob hunting | High | yes | `st_blob_hunting`: an anonymous source with `st_hunt_paths` distinct paths, most failing | yes |
+| ST-008 | Anonymous read of data | High | yes | `st_anonymous`: anonymous success on an account with no anonymous success in the baseline | yes |
+| ST-009 | Account opened to public blob access | Critical | yes | `st_public_access` (allowBlobPublicAccess true in the Activity Log), then `st_public_then_read` on the anonymous session within `st_public_window`; a finding in the block | yes |
+| ST-010 | Container access level changed to public | High | yes | `st_public_access` (container publicAccess Blob / Container; SetContainerACL by a new caller: the level is not logged), `st_public_then_read` | yes |
+| ST-011 | Shared Key re-enabled | High | partly | `st_shared_key_enabled` and a finding; the first key / SAS use after it is followed by `st_cred_new_network`, not joined | yes |
+| ST-012 | Authenticated discovery burst | Medium | yes | `st_enum` (`st_enum_lists` list calls or `st_enum_containers` containers within `st_enum_window`, 3x the caller's most), `st_enum_then_read`, `st_cross_account` | yes |
+| ST-013 | Bulk read / exfiltration | Critical | yes | `st_bulk_read`: `st_bulk_objects` distinct objects, `st_bulk_bytes` bytes or `st_bulk_containers` containers within `st_bulk_window`, `st_bulk_factor` x the caller's most; the first-seen thresholds (`st_bulk_new_objects`, `st_bulk_new_bytes`) for a caller or credential new to the account or reading from a new network, once the baseline is past its warm-up (a rotated key inherits its client family's most) | yes |
+| ST-014 | Low-and-slow read coverage | High | yes | `st_coverage_growth`: distinct objects read over 24 h (this run and the baseline's last days) `st_coverage_factor` x the caller's most in a day | yes |
+| ST-015 | AzCopy / bulk tool from a new identity | Medium | yes | `st_new_client` (AzCopy, Storage Explorer, rclone new for the caller: severity 2; scripted clients 1) | yes |
+| ST-016 | Server-side copy to another account | High | yes | `st_copy_external`: server-side copies to an account outside the run's and the baseline's (`st_copy_min` within `st_copy_window`: severity 3) | yes |
+| ST-017 | Cross-tenant object replication | Critical | yes | `st_replication`: an object replication policy to an account the baseline never saw, or allowCrossTenantReplication enabled | yes |
+| ST-018 | Mass deletion | Critical | yes | `st_delete_burst` (`st_delete_min` objects or `st_delete_containers` containers within `st_delete_window`), `st_snapshot_delete` | yes |
+| ST-019 | Account deleted | Critical | yes | `st_account_deleted` (severity 3 for two or more in a session) | yes |
+| ST-020 | Data protection removed before impact | Critical | yes | `st_protection_removed`: soft delete, container soft delete, versioning, change feed or point-in-time restore off; immutability policy deleted, legal hold cleared, lock deleted | yes |
+| ST-021 | Lifecycle-triggered deletion | High | yes | `st_lifecycle_delete`: a lifecycle rule deleting after 0-1 days (severity 3), tier to Archive (1) | yes |
+| ST-022 | Ransom by customer-managed key / encryption scope | Critical | partly | `st_encryption_change` (keySource to a customer-managed key, encryption scopes); the key's deletion is in the Key Vault records | yes |
+| ST-023 | Mass overwrite / encrypt in place | Critical | yes | `st_overwrite_burst`: objects read and rewritten in place within `st_overwrite_window` (exact while the run's object-hash budget lasts, then a coordinated hash sample of the reads and writes, scaled up); renames to one extension are not counted | yes |
+| ST-024 | Malware upload / hosting | High | partly | `st_executable_upload` (an executable or archive uploaded by a caller that never did); malware scanning results and Defender alerts as context in the block | yes |
+| ST-025 | Static website / phishing hosting | High | partly | `st_static_website` (static website enabled in the Activity Log, uploads to $web); page content is not seen | yes |
+| ST-026 | Network controls weakened | High | yes | `st_network_weakened`: public network access, firewall default Allow, broad IP rules, resource instance rules, lower TLS | yes |
+| ST-027 | Storage logging or Defender disabled | Critical | yes | `st_logging_disabled` (diagnostic setting deleted or written without storage categories, Defender for Storage settings changed) and `st_silence` in the block | yes |
+| ST-028 | Privilege grant then data access | Critical | yes | `st_access_grant` (storage data roles at the account or, for storage roles, a parent scope), then `st_grant_then_use` within `st_grant_window` | yes |
+| ST-029 | New credential on an app then storage access | High | partly | the existing `changed_then_used` / `novel_credential` signals (AuditLogs and sign-ins) in the same session as the application's storage requests | no: the AuditLogs credential activity names the application object, not the service principal the storage requests name; the engine joins them in the identity's session |
+| ST-030 | User delegation key minted | Medium | partly | `st_sas_issued` for GetUserDelegationKey by a caller that never minted one and the ARM action; requests with a user delegation SAS are a credential of their delegating principal (`skoid`), whose object id is listed with the session, not joined to that principal's own sessions | yes |
+| ST-031 | SAS issued through ARM / SAS policy violated | Medium | partly | `st_sas_issued` (listAccountSas / listServiceSas); SAS policy violations are not in the Event Hub schema | yes |
+| ST-032 | SFTP / local-user persistence | High | yes | `st_sftp_local_user` (SFTP / local users enabled, a local user written) and its use by the local user credential afterwards (severity 3) | yes |
+| ST-033 | Denied then successful access (probing) | Medium | yes | `st_denied_then_success` (`st_denied_min` refusals then success within `st_denied_window`) | yes |
+| ST-034 | New country / ASN / app / Tor for a credential | High | partly | `st_cred_new_network` (a network new for the credential or identity and for the account), `st_new_client`; countries, ASNs and Tor need IP enrichment of storage addresses | no: countries, ASNs and Tor need IP enrichment of storage addresses; a credential's new network is in the ST-002 and ST-006 searches, a new tool in ST-015 |
+| ST-035 | Geo-replica read / failover | Medium | partly | `st_failover` (an account failover); reads of the -secondary endpoint are not told apart | yes |
+| ST-036 | Cloud Shell profile access | Medium | no | needs the Cloud Shell file shares' owners | no: needs the Cloud Shell file shares' owners |
+| ST-037 | Code injection via storage triggers | High | no | needs the function and Event Grid trigger containers' inventory | no: needs the function and Event Grid trigger containers' inventory |
+| ST-038 | C2 over blob metadata | Low | no | periodic metadata polling is not followed | no: periodic metadata polling is not followed |
+| ST-039 | Queue / table bulk read or destroy | Medium | partly | queue and table reads and deletes count in `st_bulk_read` and `st_delete_burst` like blobs | no: queue and table reads and deletes count in the ST-013 and ST-018 searches like blobs |
+| ST-040 | Request flooding / throttling | Medium | yes | `st_flood`: `st_throttle_min` throttled requests (429 / 503 ServerBusy) in a session | yes |
