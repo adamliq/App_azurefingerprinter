@@ -83,6 +83,9 @@ CLASS_FEATURES = (
 # Azure Storage Activity Log changes (storage.CHANGE_KINDS) that destroy data or its recovery
 ST_DESTRUCTIVE_CHANGES = ("account_delete", "container_delete", "immutability_removed", "legal_hold_cleared",
                           "lock_removed")
+# the storage signals that say a session destroyed data or its recovery beyond the caller's usual
+ST_DESTRUCTIVE_SIGNALS = ("st_delete_burst", "st_snapshot_delete", "st_overwrite_burst", "st_account_deleted",
+                          "st_protection_removed")
 # Key Vault operation classes (config.KV_OP_CLASSES) counted as actions besides secret reads, which
 # count too (a read secret is exposed: "succeeded and acted"); lists and metadata gets do not
 KV_ACT_CLASSES = ("crypto", "write", "backup", "restore", "delete", "purge", "recover")
@@ -208,7 +211,8 @@ RULES: tuple[dict, ...] = (
        all_=(_p("kind", "sp,mi"),)),
     _r("i_st_credential", "intent", "automation", "medium",
        "A {kind}: software holding a key, SAS or password, not a person",
-       all_=(_p("kind", "cred"),), none=(_p("type", "any"), _p("verdict", "likely_malicious,suspicious"))),
+       all_=(_p("kind", "cred"),),
+       none=(_p("type", "any"), _p("verdict", "likely_malicious,suspicious"), _p("family", "attack", ">=", 0.75))),
     _r("i_unflagged_attack", "intent", "attack", "low",
        "Not flagged, but it matches the attack pattern {attack_pattern} strongly",
        all_=(_p("verdict", "none,benign"), _p("family", "attack", ">=", 0.75)), none=(_p("type", "any"),)),
@@ -233,12 +237,23 @@ RULES: tuple[dict, ...] = (
     _r("o_acted", "outcome", "acted", "high",
        "{successes} successful sign-in(s), then {audits} change(s) in AuditLogs: {acts}",
        all_=(_f("successes", ">=", 1), _f("audits_ok", ">=", 1))),
+    # a successful Activity Log change is an action on its own: an ARM token is cached like any other
+    # (a workload, a script), so a session of changes alone may have no sign-in and no data-plane request
     _r("o_kv_acted", "outcome", "acted", "high",
        "{kv_token}, then used Key Vault: {kv_acts}",
-       any_=(_f("successes", ">=", 1), _f("kv_ok", ">=", 1)), all_=(_f("kv_acted", ">=", 1),)),
+       any_=(_f("successes", ">=", 1), _f("kv_ok", ">=", 1), _f("kv_changes", ">=", 1)),
+       all_=(_f("kv_acted", ">=", 1),)),
+    # destructive (deletes, snapshot deletes, rewrites in place, recovery removed) with a destruction signal
+    # (beyond the caller's own most); a routine job's retention deletes, a single delete, are o_st_acted
+    _r("o_st_destroyed", "outcome", "acted", "high",
+       "{st_token}, then destroyed data or its recovery in Azure Storage ({st_destructive} object(s) or "
+       "setting(s)): {st_acts}",
+       any_=(_f("successes", ">=", 1), _f("st_ok", ">=", 1), _f("st_changes", ">=", 1)),
+       all_=(_f("st_acted", ">=", 1), _f("st_destructive", ">=", 1), _sig(ST_DESTRUCTIVE_SIGNALS, 2))),
     _r("o_st_acted", "outcome", "acted", "high",
        "{st_token}, then used Azure Storage: {st_acts}",
-       any_=(_f("successes", ">=", 1), _f("st_ok", ">=", 1)), all_=(_f("st_acted", ">=", 1),)),
+       any_=(_f("successes", ">=", 1), _f("st_ok", ">=", 1), _f("st_changes", ">=", 1)),
+       all_=(_f("st_acted", ">=", 1),)),
     _r("o_succeeded_denied", "outcome", "succeeded", "high",
        "{successes} successful sign-in(s); its {denied} change(s) in AuditLogs failed: {denied_acts}",
        all_=(_f("successes", ">=", 1), _f("audits_failed", ">=", 1))),

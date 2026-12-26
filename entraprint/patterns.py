@@ -94,6 +94,9 @@ KV_FEATURES: tuple[str, ...] = (
 # data-plane requests folded per caller and window, and its Activity Log changes); sizes in MiB;
 # ``st_history`` is the caller's storage sessions in the baseline (an identity or a credential:
 # storage.StStore) and ``st_no_history`` is 1 when the baseline holds no storage history at all.
+# ``st_hunt_requests`` / ``st_hunt_ok``: the requests and successes of the anonymous blob-hunting sources
+# alone (storage.aggregate_st "hunt"): an account's anonymous callers share one session, so st_anon_ok
+# counts every reader, the CDN visitors included.
 ST_FEATURES: tuple[str, ...] = (
     "st_requests", "st_ok", "st_accounts", "st_containers", "st_objects_read", "st_objects_written",
     "st_objects_deleted", "st_mib_out", "st_mib_in", "st_read_burst", "st_mib_burst", "st_lists",
@@ -101,7 +104,7 @@ ST_FEATURES: tuple[str, ...] = (
     "st_copies_out", "st_denied", "st_denied_then_success", "st_anonymous", "st_anon_ok", "st_key_requests",
     "st_sas_requests", "st_exe_uploads", "st_changes", "st_list_keys", "st_sas_issued", "st_grants",
     "st_logging_changes", "st_protection_changes", "st_config_changes", "st_account_deletes", "st_history",
-    "st_strong_signals", "st_no_history",
+    "st_strong_signals", "st_no_history", "st_hunt_requests", "st_hunt_ok",
 )
 PATTERN_FEATURES = PATTERN_FEATURES + KV_FEATURES + ST_FEATURES
 FSET = frozenset(PATTERN_FEATURES)
@@ -759,6 +762,9 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _s("st_new_client", 1, text="a storage client new for the credential"),
                  _f("st_sas_requests", ">=", 1, 1, "a SAS (shared and easily leaked)")),
         against=(_f("st_history", ">=", 10, 1, "a credential with a long routine ({v:.0f} sessions)"),
+                 # every network is new to a credential the baseline never saw: alone that is no leak, only
+                 # with a download (st_bulk_read, listing then reads, many objects) does it score
+                 _f("st_history", "<=", 0, 3, "a credential the baseline never saw (every network is new to it)"),
                  _s("st_key_listed_then_used", 1, text="the keys were listed just before (key theft describes it)"),
                  _f("st_no_history", ">=", 1, 3, "the baseline has no Azure Storage history (rebuild it)")),
         mitre=("T1550.001 Use Alternate Authentication Material: Application Access Token",
@@ -802,6 +808,23 @@ LIBRARY: tuple[PatternDef, ...] = (
         note="Recovery switched off, then the data rewritten in place or deleted: restore from a copy outside "
              "the account (point-in-time restore and versions only help while they are on)."),
     PatternDef(
+        "st_mass_deletion", "Storage mass deletion (data destruction)", "attack", ("user", "sp", "mi", "cred"),
+        any_of=(_s("st_delete_burst", 4, 2, "far more objects deleted in a burst than any of the caller's runs"),
+                _s("st_snapshot_delete", 3, 2, "snapshots or versions deleted beyond the caller's usual")),
+        support=(_f("st_objects_deleted", ">=", 100, 1, "{v:.0f} objects deleted"),
+                 _s("st_delete_burst", 1, 3, "a deletion far beyond the caller's most"),
+                 _s("st_protection_removed", 1, 2, "soft delete, versioning or immutability turned off"),
+                 _s("st_logging_disabled", 1, 2, "storage logging turned off"),
+                 _s("unusual_hour", 1, text="at an unusual hour")),
+        against=(_s("st_overwrite_burst", 4, 2, "objects rewritten in place (the ransomware pattern describes it)"),
+                 _f("st_no_history", ">=", 1, 3, "the baseline has no Azure Storage history to compare these deletes "
+                                                 "with (rebuild it)")),
+        mitre=("T1485 Data Destruction", "T1490 Inhibit System Recovery"),
+        catalogue=("ST-018", "ST-020"),
+        note="A caller (a key, a job's identity) deleting many times what it deletes in any run: with the "
+             "backup key or from the backup host this wipes the copies a recovery needs. Check soft delete "
+             "and versions, and restore what they still hold."),
+    PatternDef(
         "st_defenses_weakened", "Storage protections weakened", "attack", ("user", "sp", "mi"),
         any_of=(_s("st_logging_disabled", 3, 3, "storage diagnostic settings or Defender for Storage turned off"),
                 _s("st_network_weakened", 3, 2, "the account's network rules opened"),
@@ -836,7 +859,7 @@ LIBRARY: tuple[PatternDef, ...] = (
         "st_blob_hunting", "Anonymous blob hunting", "attack", ("anon",),
         require=(_s("st_blob_hunting", 4, 2, "one source guessing many container and blob names, most of them failing"),),
         support=(_f("st_denied", ">=", 10, 1, "{v:.0f} refused requests"),
-                 _f("st_anon_ok", ">=", 1, 1, "{v:.0f} anonymous read(s) succeeded")),
+                 _f("st_hunt_ok", ">=", 1, 1, "{v:.0f} of the hunting source's requests succeeded")),
         mitre=("T1619 Cloud Storage Object Discovery", "T1530 Data from Cloud Storage"),
         catalogue=("ST-007",),
         max_confidence="medium",
@@ -1051,9 +1074,11 @@ LIBRARY: tuple[PatternDef, ...] = (
         require=(_f("st_objects_written", ">=", 1, 1, "{v:.0f} object(s) written"),
                  _f("st_objects_deleted", ">=", 1, 1, "{v:.0f} old object(s) deleted (retention)"),
                  _f("st_history", ">=", 3, 1, "{v:.0f} storage sessions in the baseline"),
-                 _no("st_cred_new_network", 2, "from the networks it always uses")),
-        support=(_no("st_delete_burst", 1, "no more deletes than its usual runs"),
-                 _f("st_objects_read", "<=", 0, text="nothing read back"),
+                 _no("st_cred_new_network", 2, "from the networks it always uses"),
+                 # st_delete_burst is relative to the caller's own most (storage: del_max): retention deletes
+                 # never raise it, a wipe of the backups does, and that is no backup job (st_mass_deletion)
+                 _no("st_delete_burst", 1, "no more deletes than its usual runs")),
+        support=(_f("st_objects_read", "<=", 0, text="nothing read back"),
                  _f("strong_signals", "<=", 0, 1, "no key signal of severity 2 or more")),
         against=(_s("st_overwrite_burst", 3, text="objects rewritten in place"),
                  _s("st_protection_removed", 3, text="protection turned off"),
@@ -1281,6 +1306,8 @@ def st_features(agg, st_prof: dict | None = None, signals: Sequence[dict] = ()) 
     outs = st.get("outcomes") or {}
     auth = st.get("auth") or {}
     ok_changes = [c for c in st.get("changes") or () if c.get("outcome") == "ok"]
+    # [paths, failures, requests] of each blob-hunting source (anonymous sessions only)
+    hunt = [x for x in (st.get("hunt") or {}).values() if isinstance(x, (list, tuple)) and len(x) >= 3]
 
     def chg(kinds) -> int:
         return sum(1 for c in ok_changes if c.get("kind") in kinds)
@@ -1311,6 +1338,7 @@ def st_features(agg, st_prof: dict | None = None, signals: Sequence[dict] = ()) 
         "st_strong_signals": sum(1 for x in signals if str(x.get("kind", "")).startswith("st_")
                                  and int(x.get("severity", 1) or 1) >= 2),
         "st_no_history": 1 if (st_prof or {}).get("no_history") else 0,
+        "st_hunt_requests": sum(int(x[2]) for x in hunt), "st_hunt_ok": sum(max(0, int(x[2]) - int(x[1])) for x in hunt),
     }
 
 

@@ -21,9 +21,11 @@ Azure Storage (only on a session with storage events; its storage caller IPs joi
 
      "st_accounts": [...], "st_accounts_more": n,      # storage accounts the session called or changed
      "st_containers": [...], "st_containers_more": n,  # "<account>/<container>" it touched
-     "st_objects": [...], "st_objects_more": n,        # sample object paths "<account>/<container>/<blob>"
-                                                       # (a "h:" hash when Config.st_hash_names is on)
-     "st_credentials": [...]                           # 8-hex hashes of the account keys / SAS signatures
+     "st_objects": [...], "st_objects_more": n,        # SAMPLE object paths "<account>/<container>/<blob>"
+                                                       # (a "h:" hash when Config.st_hash_names is on); the
+                                                       # objects read, written or deleted that are not among
+                                                       # the samples are counted in st_objects_more
+     "st_credentials": [...], "st_credentials_more": n # 8-hex hashes of the account keys / SAS signatures
                                                        # it used (never a key): search a hash from a log
 
 and ``report["blocks"]["lookup"]``: ``{"version", "sessions", "ips", "capped_sessions", "caps"}``.
@@ -95,9 +97,15 @@ def session_lookup(agg, object_ids=()) -> dict:
         # containers beyond the aggregate's own cap (storage.CONTAINERS_MAX) are counted there
         out["st_containers_more"] += int(st.get("containers_more", 0) or 0)
         objs = [x for xs in (st.get("samples") or {}).values() for x in xs] + list(st.get("exe_names") or ())
-        out["st_objects"], out["st_objects_more"] = _capped(objs, ST_CAPS["st_objects"])
-        out["st_credentials"] = _capped(list(st.get("tokens") or ()) + list(st.get("sas") or ()),
-                                        ST_CAPS["st_credentials"])[0]
+        out["st_objects"], more = _capped(objs, ST_CAPS["st_objects"])
+        # the aggregate keeps a few sample paths per operation class only: every object read, written or
+        # deleted that is not among them is counted as not indexed (an upper bound: an object read and then
+        # deleted counts twice), so a search for it says the result may be incomplete
+        touched = sum(int(st.get(k, 0) or 0) for k in ("objects_read", "objects_written", "objects_deleted"))
+        out["st_objects_more"] = max(more, touched - len(out["st_objects"]))
+        creds = list(st.get("tokens") or ()) + list(st.get("sas") or ())
+        out["st_credentials"], more = _capped(creds, ST_CAPS["st_credentials"])
+        out["st_credentials_more"] = more + max(0, int(st.get("sas_count", 0) or 0) - len(st.get("sas") or ()))
     return out
 
 
@@ -123,7 +131,8 @@ def lookup_step(report: dict, ctx) -> None:
         r["lookup"] = lk
         all_ips.update(lk["ips"])
         capped += bool(lk["ips_more"] or lk["apps_more"] or lk["app_ids_more"] or lk.get("kv_vaults_more")
-                       or lk.get("kv_objects_more") or lk.get("st_accounts_more") or lk.get("st_containers_more"))
+                       or lk.get("kv_objects_more") or lk.get("st_accounts_more") or lk.get("st_containers_more")
+                       or lk.get("st_objects_more") or lk.get("st_credentials_more"))
         has_st = has_st or "st_accounts" in lk
     report["blocks"]["lookup"] = {"version": VERSION, "sessions": sum(1 for r in results if "lookup" in r),
                                   "ips": len(all_ips), "capped_sessions": capped,

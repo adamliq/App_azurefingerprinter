@@ -74,7 +74,7 @@ def _ids(r):
 # ------------------------------------------------------------------ the pattern library
 
 def test_storage_patterns_are_data_and_need_storage():
-    assert len(ST_PATTERNS) == 17
+    assert len(ST_PATTERNS) == 18
     assert {d.family for d in ST_PATTERNS} == {"attack", "benign"}
     for d in ST_PATTERNS:
         assert d.name and d.note, d.id
@@ -354,3 +354,176 @@ def test_storage_attack_sessions_are_the_planted_ones(tenant):
                   and m["score"] >= 0.7]
         if attack:
             assert r["entity"] in ST_ATTACKS or "jane" in r["entity"], (r["display"], attack)
+
+
+
+# ------------------------------------------------------------------ review regressions (edge scenarios)
+# One run of the synthetic tenant with extra storage records: a wipe of the backups with the backup key
+# from the backup host, an Activity-Log-only weakening by a workload with a cached ARM token, the
+# anonymous hunter's reads all failing while CDN visitors succeed, the backup key used from 300
+# addresses at once, and the user's three sample records (docs/Azure-Storage-EventHub-Samples.md).
+
+class _W:
+    def __init__(self, seed):
+        import random
+        self.records, self.rng = [], random.Random(seed)
+
+
+def _samples():
+    import re
+    from pathlib import Path
+    txt = (Path(__file__).resolve().parents[1] / "docs" / "Azure-Storage-EventHub-Samples.md").read_text()
+    m = re.search(r"```json\s*(\{\s*\"records\".*?)```", txt, re.S)
+    recs = json.loads(m.group(1))["records"]
+    for r in recs:  # into the live window
+        r["time"] = r["time"].replace("2026-12-26", "2026-12-15")
+    return recs
+
+
+WIPE_T = 1797285600.0      # 2026-12-14T22:00:00Z
+WEAKEN_T = 1797278400.0 + 600   # 2026-12-14T20:10:00Z
+SPREAD_T = 1797303600.0    # 2026-12-15T03:00:00Z
+
+
+@pytest.fixture(scope="module")
+def edge(world):
+    from entraprint import synth_st as S
+    base, live = world
+    w = _W(11)
+    sw = S.StWriter(w)
+    t = WIPE_T
+    for i in range(10):   # tonight's backup files, then every backup deleted
+        t += 2
+        sw.req(t, "stbackup01", "PutBlob", auth="AccountKey", key="key1", token=S.BACKUP_KEY, ip=S.BACKUP_IP,
+               path=f"nightly/999/db-{i:02d}.bak", status=201, inn=2 ** 20, ua=S.UA_AZCOPY)
+    for d in range(30):
+        for i in range(40):
+            t += 0.05
+            sw.req(t, "stbackup01", "DeleteBlob", auth="AccountKey", key="key1", token=S.BACKUP_KEY,
+                    ip=S.BACKUP_IP, path=f"nightly/{d:03d}/db-{i:02d}.bak", status=202, ua=S.UA_AZCOPY)
+    t = WEAKEN_T          # Activity Log only: no sign-in, no data-plane request
+    sw.act(t, "Microsoft.Insights/diagnosticSettings/delete",
+           S._rid("stdatalake01", "/blobServices/default/providers/microsoft.insights/diagnosticSettings/audit"),
+           who=S.STADMIN, ip="192.0.2.99")
+    sw.act(t + 20, "Microsoft.Storage/storageAccounts/blobServices/write", S._rid("stdatalake01", "/blobServices/default"),
+           who=S.STADMIN, ip="192.0.2.99",
+           body={"properties": {"deleteRetentionPolicy": {"enabled": False}, "isVersioningEnabled": False}})
+    sw.act(t + 40, "Microsoft.Storage/storageAccounts/write", S._rid("stdatalake01"), who=S.STADMIN, ip="192.0.2.99",
+           body={"properties": {"allowBlobPublicAccess": True}})
+    for i in range(300):  # the backup key from 300 addresses within 150 s
+        ip = f"100.{64 + i // 250}.{i % 250}.7"
+        for j in range(2):
+            sw.req(SPREAD_T + i * 0.5 + j * 0.1, "stbackup01", "GetBlob", auth="AccountKey", key="key1",
+                   token=S.BACKUP_KEY, ip=ip, path=f"nightly/005/db-{(i * 2 + j) % 40:02d}.bak", out=5 * 2 ** 20,
+                   ua=S.UA_AZCOPY)
+    live2 = []
+    for r in live:          # the hunter gets nothing
+        if str(r.get("callerIpAddress", "")).startswith(S.HUNT_IP + ":") and r.get("statusCode") == 200:
+            r = json.loads(json.dumps(r))
+            r["statusCode"], r["statusText"] = 404, "BlobNotFound"
+            r["properties"]["responseBodySize"] = 215
+        live2.append(r)
+    return _run(base, live2 + w.records + _samples())
+
+
+def _at(rep, entity_prefix, t0, t1):
+    an = {a["session_id"]: a for a in rep["anomalies"]}
+    out = [(r, an.get(r["session_id"]) or r) for r in rep["results"]
+           if r["entity"].startswith(entity_prefix) and r["start"] <= t1 and r["end"] >= t0]
+    assert out, entity_prefix
+    return out
+
+
+def test_backup_key_mass_deletion_is_no_backup_job(edge):
+    _, _, rep, _ = edge
+    (r, a), = _at(rep, KEY, WIPE_T, WIPE_T + 600)
+    assert r["storage"]["objects_deleted"] >= 1000
+    assert any(s["kind"] == "st_delete_burst" for s in a["signals"])
+    ids = _ids(a)
+    assert "st_backup_job" not in ids
+    assert ids[0] == "st_mass_deletion"
+    assert r["class"]["intent"] == "attack" and r["class"]["rules"]["outcome"] == "o_st_destroyed"
+    # the backup job's own nights are still the backup job (test_routine_storage_work_matches_a_benign_pattern)
+
+
+def test_activity_log_only_weakening_is_acted(edge):
+    _, _, rep, _ = edge
+    (r, a), = _at(rep, "sp:" + "5a6b7c8d-9e0f-4bc4-8d5e-6f7a8b9c0dc4", WEAKEN_T, WEAKEN_T + 60)
+    assert "st_defenses_weakened" in _ids(a)
+    assert r["class"]["outcome"] == "acted" and r["class"]["rules"]["outcome"] == "o_st_acted"
+    assert "cached Azure Resource Manager token" in r["class"]["why"][-1]
+    assert "No successful sign-in" not in r["class"]["why"]
+
+
+def test_hunter_with_no_success_is_attempted_whatever_the_cdn_readers_did(edge):
+    from entraprint.synth_st import HUNT_IP
+    _, _, rep, _ = edge
+    hunted = [(r, a) for r, a in _at(rep, "stanon:stcdnweb01", 0, 4e9)
+              if any(s["kind"] == "st_blob_hunting" for s in a.get("signals") or ())]
+    assert hunted
+    r, a = hunted[0]
+    assert r["storage"]["objects_read"] > 0          # the CDN visitors read in the same session
+    assert r["class"]["outcome"] == "attempted", r["class"]
+    assert HUNT_IP in " ".join(r["class"]["why"]) or "none succeeded" in r["class"]["why"][-1]
+    m = next(m for m in a["patterns"] if m["id"] == "st_blob_hunting")
+    assert not any("succeeded" in b for b in m["because"])
+    row = rep["blocks"]["ips"]
+    ent = next(e for e in [*(x.get("storage") for x in row["rows"]), *row["storage"]["st_only"]]
+               if e and e["ip"] == HUNT_IP)
+    assert ent["ok"] == 0 and ent["malicious_reads"] == 0
+
+
+def test_threat_ips_count_addresses_beyond_the_bucket_cap(edge):
+    _, _, rep, _ = edge
+    st = rep["blocks"]["ips"]["storage"]
+    listed = [e for e in st["st_only"] if e["ip"].startswith(("100.64.", "100.65."))]
+    assert listed and len(listed) < 300
+    lost = st["dropped"]
+    assert lost.get("bucket_ips", 0) + len(listed) >= 290
+    assert lost.get("bucket_requests", 0) + sum(e["requests"] for e in listed) >= 580
+    assert st["totals_complete"] is False
+
+
+def test_threat_ips_complete_without_crowded_buckets(tenant):
+    st = tenant[2]["blocks"]["ips"]["storage"]
+    assert st["totals_complete"] is True and "bucket_requests" not in st["dropped"]
+
+
+def test_object_search_counts_what_the_samples_leave_out(tenant):
+    _, _, rep, _ = tenant
+    for r in rep["results"]:
+        st, lk = r.get("storage") or {}, r.get("lookup") or {}
+        if not st:
+            continue
+        touched = st.get("objects_read", 0) + st.get("objects_written", 0) + st.get("objects_deleted", 0)
+        assert len(lk["st_objects"]) + lk["st_objects_more"] >= touched, r["entity"]
+        assert "st_credentials_more" in lk
+    big = [r for r in rep["results"] if (r.get("storage") or {}).get("objects_read", 0) >= 100]
+    assert big and all(r["lookup"]["st_objects_more"] > 0 for r in big)
+    assert rep["blocks"]["lookup"]["capped_sessions"] >= len(big)
+
+
+def test_never_seen_credential_is_no_leaked_credential_without_a_download(edge):
+    _, _, rep, _ = edge
+    rows = _at(rep, "stcred:stprodaudit01:", 0, 4e9)
+    assert {r["entity"].split(":")[2] for r, _ in rows} == {"sas", "accountkey"}
+    for r, a in rows:
+        assert "st_leaked_credential_download" not in _ids(a), (r["entity"], a["patterns"])
+        assert r["class"]["rules"]["outcome"] != "o_st_destroyed"   # one delete is no destruction
+
+
+def test_campaign_change_evidence_is_dated_at_its_change():
+    """Each Activity Log item of the kill chain at the first successful change its signal is raised for,
+    not at the session's first change (a failed one included)."""
+    from types import SimpleNamespace
+    t = WEAKEN_T
+    st = {"first": t - 600, "accounts": {"stdatalake01": 3}, "changes": [
+        {"ts": t - 600, "kind": "list_keys", "outcome": "denied", "account": "stdatalake01"},
+        {"ts": t, "kind": "diag_delete", "outcome": "ok", "account": "stdatalake01"},
+        {"ts": t + 40, "kind": "account_write", "outcome": "ok", "account": "stdatalake01"}]}
+    sigs = [{"kind": "st_logging_disabled", "severity": 3, "text": "Diagnostic setting deleted"},
+            {"kind": "st_public_access", "severity": 2, "text": "Public blob access allowed"}]
+    c = SimpleNamespace(g=SimpleNamespace(st=st), a={"signals": sigs}, sid="s1", entity="sp:x", start=t - 600,
+                        ok_ips=())
+    ev = {e["signal"]: e["ts"] for _, e in campaigns._st_evidence(c, "svc", {}) if e.get("signal")}
+    assert ev == {"st_logging_disabled": t, "st_public_access": t + 40}

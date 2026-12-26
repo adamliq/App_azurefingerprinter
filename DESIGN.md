@@ -2696,17 +2696,23 @@ has no `ips.storage` block and no `st_*` search caps.
   `st_exe_uploads`, the Activity Log change counts by group: `st_list_keys`, `st_sas_issued`,
   `st_grants`, `st_logging_changes`, `st_protection_changes`, `st_config_changes`,
   `st_account_deletes`; `st_history` from the caller's storage profile, `st_strong_signals`,
-  `st_no_history`) are all 0 without storage, and the session-level `st_*` signals are known to the
+  `st_no_history`; `st_hunt_requests` / `st_hunt_ok`, the requests and successes of an anonymous
+  session's blob-hunting sources alone) are all 0 without storage, and the session-level `st_*` signals are known to the
   validator (not the run-level findings `st_silence`, `st_malware`). The pattern kinds gain `cred`
-  and `anon`. 17 `st_` patterns, as data, each requiring storage evidence: attacks -- exfiltration
-  after a risky sign-in (T1530), a leaked credential bulk download (cred, from a new network), account
+  and `anon`. 18 `st_` patterns, as data, each requiring storage evidence: attacks -- exfiltration
+  after a risky sign-in (T1530), a leaked credential bulk download (cred, from a new network; a
+  credential the baseline never saw has every network new, so it needs the download itself: it
+  scores only with a bulk read, listing then reads or many objects), account
   keys listed then used (`st_key_listed_then_used`), cloud ransomware (overwrite / delete / snapshot
-  delete bursts, with recovery disabled as support), defences weakened (logging, firewall, soft
+  delete bursts, with recovery disabled as support), mass deletion (a delete burst beyond the
+  caller's own most, or snapshot deletes: T1485 / T1490, so a wipe of the backups with the backup key
+  is an attack, not the backup job), defences weakened (logging, firewall, soft
   delete, Shared Key, public access), public exposure then anonymous reads, blob hunting (anon),
   permission probing (denied then success), transfer to an external account (copy out,
   replication: T1537), the SFTP backdoor (T1098.001), a role grant then its use, low and slow
   (coverage growth); benign -- a workload reading its own blobs, the backup job (writes and deletes
-  with history, from known networks), analytics bulk read (with history, no coverage growth or
+  with history, from known networks, and no delete burst: a burst is relative to the caller's own
+  most, so retention deletes never raise it), analytics bulk read (with history, no coverage growth or
   probing), the partner's SAS upload and the public CDN container. `st_strong_signals` is evidence
   against the generic benign patterns (interactive user, office egress, traveller, new device),
   which a session without storage never has.
@@ -2716,8 +2722,16 @@ has no `ips.storage` block and no `st_*` search caps.
   copies out, replication, delete burst, logging / network / protection / public / Shared Key changes,
   grants, lifecycle deletes, listKeys and SAS issued; novelty for new accounts, containers, clients
   and SAS; attempt for blob hunting. Rules `i_st_automation` (a storage automation pattern),
-  `i_st_credential` (a key, SAS or local user with nothing flagged is automation), `o_st_acted`,
-  `o_st_succeeded`, `o_st_blocked`, `o_st_attempted`. The facts say what the session did in storage
+  `i_st_credential` (a key, SAS or local user with nothing flagged and no attack pattern at 0.75 or
+  more is automation; with one, `i_unflagged_attack`), `o_st_destroyed` (a flagged session that
+  deleted, rewrote in place or removed recovery: `st_destructive`), `o_st_acted`, `o_st_succeeded`,
+  `o_st_blocked`, `o_st_attempted`. A successful Activity Log change is an action on its own
+  (`o_st_acted` and `o_kv_acted` accept `st_changes` / `kv_changes`): an ARM token is cached, so a
+  session of changes alone (diagnostic setting deleted, soft delete off) is `acted`, not "no
+  successful sign-in". An anonymous session whose finding is blob hunting (not anonymous access new
+  for the account or made public just before) is classified on the hunting sources' own requests
+  (`storage.aggregate_st` "hunt"), as Threat IPs counts them: a hunter that got nothing is
+  `attempted` even when CDN visitors read in the same session. The facts say what the session did in storage
   ("read 400 objects (3.2 GiB) from stdatalake01", refusals, the credential used).
 * **Campaigns** (`campaigns.py`). Links: `st_account` (two sessions of one principal or credential
   on one account within the link window, `sta:` keys), `st_key` (an identity listed or regenerated
@@ -2725,7 +2739,8 @@ has no `ips.storage` block and no `st_*` search caps.
   within the window: the credential joins the identity's campaign), `st_grant` (a role assignment on
   the account, then the grantee's storage session), `st_public` (public access enabled, then the
   account's anonymous session), `st_identity` (the storage sessions of a compromised identity).
-  A likely-malicious storage caller not otherwise in a campaign starts one (`stp:` key). Kill-chain
+  A likely-malicious storage caller not otherwise in a campaign starts one (`stp:` key). Activity Log
+  evidence is dated at the first successful change of the kinds its signal is raised for. Kill-chain
   evidence: reads -- `lateral_movement` with T1530 (collection); copies and replication out --
   T1537 in the same stage, each item carrying `"tactic": "TA0010 Exfiltration"`; deletes, snapshot
   deletes, overwrites -- `impact` (T1485, T1486, T1490); logging off -- `defense_evasion`
@@ -2736,7 +2751,10 @@ has no `ips.storage` block and no `st_*` search caps.
   by its tactic. The campaign's `storage` key sums its members: sessions, requests, accounts,
   credentials, objects read, bytes out, objects deleted, overwritten, copied out, changes, stages.
 * **Threat IPs** (`ipstats.st_ip_rows`). Storage records are not kept, so per IP the figures come
-  from the run's 5-minute caller buckets: requests and successes per IP are exact, bucket-level
+  from the run's 5-minute caller buckets: requests and successes per IP are exact while the bucket kept
+  every address (`storage.IPS_KEEP`, 64 per bucket; the addresses beyond and their requests are counted
+  in `storage.dropped` as `bucket_ips` / `bucket_requests`, and the block's `totals_complete` is
+  false: a key used from hundreds of addresses at once), bucket-level
   operation classes, bytes, refusals and throttling are shared out by the IP's share (exact when the
   IP is alone in its bucket, else `estimated`), anonymous requests are exact. A row gets `storage`
   (requests, ok, denied, throttled, anonymous and failed, bytes out / in, ops, accounts, callers,
@@ -2752,8 +2770,10 @@ has no `ips.storage` block and no `st_*` search caps.
   only when every member has them. Kinds `cred` and `anon` read "storage credential" and
   "anonymous storage access".
 * **Search** (`lookup.py`, `lookup.js`): `st_accounts`, `st_containers` ("account/container"),
-  `st_objects` (sample paths, hashed with `st_hash_names`) and `st_credentials` (the 8-hex hashes of
-  keys and SAS signatures, never a key), capped (`ST_CAPS`, in the block only when the run has
+  `st_objects` (SAMPLE paths only, hashed with `st_hash_names`: the objects read, written or deleted
+  beyond the samples are counted in `st_objects_more`, so a search for another object reports the
+  session as possibly incomplete) and `st_credentials` (the 8-hex hashes of keys and SAS signatures,
+  never a key; `st_credentials_more`), capped (`ST_CAPS`, in the block only when the run has
   storage); the session's storage IPs join `ips`. The page says why: "storage account", "storage
   container", "storage object", "storage key or SAS hash".
 * **Export**: the report JSON keeps the `storage` block and entries; the results CSV

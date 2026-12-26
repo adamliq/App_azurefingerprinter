@@ -393,6 +393,11 @@ test("lookup: the open run by address, range, identity, id and application", () 
   assert.deepEqual(lookup(stRun, "stdatalake").rows[0].why, ["storage account", "storage container", "storage object"]);
   assert.deepEqual(lookup(stRun, "q4.xlsx").rows[0].why, ["storage object"]);
   assert.deepEqual(lookup(stRun, "5a5a3c3c").rows[0].why, ["storage key or SAS hash"]);
+  // only sample objects are indexed: the objects beyond them make a text search say it may be incomplete
+  assert.equal(lookup(stRun, "q3.xlsx").incomplete, 0);
+  const stMore = { results: [{ ...stRun.results[0], lookup: { ...stRun.results[0].lookup, st_objects_more: 395 } }] };
+  assert.equal(lookup(stMore, "q3.xlsx").incomplete, 1);
+  assert.equal(lookup({ results: [{ ...stRun.results[0], lookup: { ...stRun.results[0].lookup, st_credentials_more: 2 } }] }, "deadbeef").incomplete, 1);
   assert.deepEqual(lookup({ results: [{ ...run.results[2], storage: { accounts: { stbackup01: 3 }, containers: { "stbackup01/nightly": {} } } }] }, "nightly").rows[0].why, ["storage container"]);
   assert.match(lookup(run, "10.0.0.0/7").error, /too broad/);
   assert.match(lookup(run, "1.2.3.999").error, /not an IPv4/);

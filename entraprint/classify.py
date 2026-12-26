@@ -226,12 +226,46 @@ def view(agg, cfg, row: dict, profile=None, audit: bool = True, kv_prof: dict | 
         k = s.get("kind")
         if k:
             sigs[k] = max(sigs.get(k, 0), int(s.get("severity", 1) or 1))
+    st_outcomes = dict(st.get("outcomes") or {})
+    hunt = _st_hunters(agg, st, sigs)
+    if hunt is not None:
+        # an account's anonymous callers share one session: when the finding is the blob hunting of a few
+        # sources (not anonymous access new for the account, or made public just before, which are about
+        # every reader), what the session did is what those sources did, as Threat IPs counts it
+        ips, h_req, h_fail = hunt
+        h_ok = max(0, h_req - h_fail)
+        st_acts = [f"the hunting source(s) {', '.join(ips[:3])}: {h_ok} of {h_req} request(s) succeeded"]
+        reads = int(st.get("objects_read", 0) or 0)
+        if reads:
+            st_acts.append(f"{reads} object(s) read by the account's anonymous callers as a whole")
+        f.update({"st_ok": h_ok, "st_requests": h_req, "st_acted": h_ok, "st_refused": min(st_refused, h_fail),
+                  "st_destructive": 0})
+        st_outcomes = {"ok": h_ok, "failed": h_fail} if h_ok else {"failed": h_fail}
     return {"kind": agg.kind, "f": f, "sigs": sigs, "errs": errs, "patterns": list(row.get("patterns") or ()),
             "verdict": an.get("verdict") or "none", "types": list(row.get("types") or ()),
             "cisa": (row.get("cisa") or {}).get("strength") or "", "audits": [a.get("activity", "") for a in ok],
             "audits_failed": [a.get("activity", "") for a in agg.audits if not _audit_ok(a)],
             "kv_acts": kv_acts, "kv_outcomes": dict(kv.get("outcomes") or {}), "kv_ops": dict(kv.get("ops") or {}),
-            "st_acts": st_acts, "st_outcomes": dict(st.get("outcomes") or {}), "st_ops": dict(st.get("ops") or {})}
+            "st_acts": st_acts, "st_outcomes": st_outcomes, "st_ops": dict(st.get("ops") or {})}
+
+
+# signals about every anonymous reader of an account, not about the hunting sources (ipstats.st_ip_rows)
+_ST_ANON_ALL = ("st_anonymous", "st_public_then_read")
+
+
+def _st_hunters(agg, st: dict, sigs: dict) -> tuple[list[str], int, int] | None:
+    """(the blob-hunting sources, their requests, their failures) of an anonymous session whose storage
+    finding is the hunting alone; else None."""
+    if agg.kind != "anon" or not st.get("hunt") or not sigs.get("st_blob_hunting") \
+            or any(sigs.get(k) for k in _ST_ANON_ALL):
+        return None
+    ips, req, fail = [], 0, 0
+    for ip, x in (st.get("hunt") or {}).items():
+        if isinstance(x, (list, tuple)) and len(x) >= 3:
+            ips.append(str(ip))
+            req += int(x[2] or 0)
+            fail += int(x[1] or 0)
+    return (ips, req, fail) if ips else None
 
 
 def _cmp(x: float, op: str, v: float) -> bool:
@@ -320,14 +354,19 @@ def facts(v: dict) -> dict:
         # Key Vault (SessionAgg.kv)
         "kv_ok": _num(f.get("kv_ok", 0)),
         "kv_token": (f"{_num(f.get('successes', 0))} successful sign-in(s)" if f.get("successes")
-                     else f"{_num(f.get('kv_ok', 0))} Key Vault request(s) with a cached token (no sign-in in the session)"),
+                     else f"{_num(f.get('kv_ok', 0))} Key Vault request(s) with a cached token (no sign-in in the session)"
+                     if f.get("kv_ok") or not f.get("kv_changes")
+                     else "A cached Azure Resource Manager token (no sign-in and no vault request in the session)"),
         "kv_acts": "; ".join((v.get("kv_acts") or [])[:3]) or "none",
         "kv_looks": ", ".join(f"{c} x{n}" for c, n in (v.get("kv_ops") or {}).items()) or "none",
         "kv_refusals": ", ".join(f"{o} x{n}" for o, n in (v.get("kv_outcomes") or {}).items()
                                  if o in ("denied", "firewall")) or "none",
         # Azure Storage (SessionAgg.st)
         "st_ok": _num(f.get("st_ok", 0)), "st_requests": _num(f.get("st_requests", 0)),
+        "st_destructive": _num(f.get("st_destructive", 0)),
         "st_token": (f"{_num(f.get('successes', 0))} successful sign-in(s)" if f.get("successes")
+                     else "A cached Azure Resource Manager token (no sign-in and no data-plane request in the session)"
+                     if not f.get("st_ok") and f.get("st_changes")
                      else f"{_num(f.get('st_ok', 0))} storage request(s) with "
                           + ("a key, SAS or local user (no Entra sign-in)" if v["kind"] == "cred"
                              else "no credential (anonymous)" if v["kind"] == "anon"

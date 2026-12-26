@@ -318,6 +318,19 @@ _ST_CHANGE_SIGNALS = ("st_list_keys", "st_regenerate_key", "st_sas_issued", "st_
                       "st_network_weakened", "st_shared_key_enabled", "st_public_access", "st_protection_removed",
                       "st_lifecycle_delete", "st_replication", "st_account_deleted", "st_encryption_change",
                       "st_static_website", "st_failover")
+# the Activity Log change kinds (storage.CHANGE_KINDS) each change signal is raised for: its kill-chain
+# evidence is dated at the first successful change of those kinds
+_ST_CHANGE_SIGNAL_KINDS = {
+    "st_list_keys": ("list_keys",), "st_regenerate_key": ("regenerate_key",),
+    "st_sas_issued": ("sas_issued", "udk_issued"),
+    "st_logging_disabled": ("diag_write", "diag_delete", "defender_settings"),
+    "st_network_weakened": ("account_write", "private_endpoint"), "st_shared_key_enabled": ("account_write",),
+    "st_public_access": ("account_write", "container_write"),
+    "st_protection_removed": ("service_write", "immutability_removed", "legal_hold_cleared", "lock_removed",
+                              "account_write", "immutability"),
+    "st_lifecycle_delete": ("lifecycle",), "st_replication": ("replication",), "st_account_deleted": ("account_delete",),
+    "st_encryption_change": ("encryption", "account_write"), "st_static_website": ("service_write",),
+    "st_failover": ("failover",)}
 # techniques of a signal in its kill-chain stage, where the stage needs another than analyst's
 ST_SIGNAL_TECH = {"st_cross_account": "T1619 Cloud Storage Object Discovery",
                   "st_denied_then_success": "T1619 Cloud Storage Object Discovery",
@@ -920,6 +933,14 @@ def _st_evidence(c: _Cand, who: str, names: dict) -> list[tuple[str, dict]]:
                               "technique": "T1098.003 Account Manipulation: Additional Cloud Roles",
                               "account": ch.get("account") or ""}))
     chg_ts = min((ch["ts"] for ch in st.get("changes") or ()), default=t0)
+    ok_chg = [ch for ch in st.get("changes") or () if ch.get("outcome") == "ok" and ch.get("ts") is not None]
+
+    def sig_ts(k: str) -> float:
+        """When the change behind signal k was made: its first successful change of the kinds it is
+        raised for, else the first successful change, else the session's first change."""
+        kinds = _ST_CHANGE_SIGNAL_KINDS.get(k, ())
+        return min((ch["ts"] for ch in ok_chg if ch.get("kind") in kinds),
+                   default=min((ch["ts"] for ch in ok_chg), default=chg_ts))
     for k in sorted(strong & set(ST_SIGNAL_STAGE)):
         stg = ST_SIGNAL_STAGE[k]
         tech = ST_SIGNAL_TECH.get(k) or SIGNAL_TECHNIQUES.get(k, "")
@@ -931,7 +952,7 @@ def _st_evidence(c: _Cand, who: str, names: dict) -> list[tuple[str, dict]]:
                 if s.get("kind") != k or int(s.get("severity", 1) or 1) < ST_SIG_MIN or t in seen:
                     continue
                 seen.add(t)
-                out.append((stg, {**base, "source": "activity", "ts": chg_ts, "text": f"{who}: {t}"[:240],
+                out.append((stg, {**base, "source": "activity", "ts": sig_ts(k), "text": f"{who}: {t}"[:240],
                                   "technique": tech, "signal": k, **extra}))
             continue
         out.append((stg, {**base, "ts": t0, "text": f"{who}: {text[k]}"[:240], "technique": tech, "signal": k,

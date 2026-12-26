@@ -1312,8 +1312,8 @@ and slow reading with denials then success; blob hunting; a malicious upload (ma
 and a Defender for Storage alert.
 
 **In the features** (release 0.8.0; DESIGN.md, "How the features use storage"). Storage sessions are
-matched against 17 storage patterns (61 in the library): exfiltration after a risky sign-in, a leaked SAS bulk download,
-account keys listed then used, cloud ransomware, defences weakened, public exposure then anonymous
+matched against 18 storage patterns (62 in the library): exfiltration after a risky sign-in, a leaked SAS bulk download,
+account keys listed then used, cloud ransomware, mass deletion, defences weakened, public exposure then anonymous
 reads, blob hunting, permission probing, transfer to an external account, an SFTP backdoor, a grant
 then its use, low and slow; and the benign ones -- a workload reading its own blobs, a backup job,
 an analytics bulk read, a partner's SAS upload, a public CDN container. The classification says what
@@ -1326,8 +1326,8 @@ evasion, keys and SFTP in Persistence -- there is no separate exfiltration stage
 per IP its storage requests, operations, bytes read, anonymous and refused requests, callers and
 what was read in likely-malicious sessions, and lists the addresses with storage requests but no
 sign-in (a stolen key from an unknown host). Archetypes use the operation classes, accounts and
-authentication type; the search box finds storage accounts, containers, sample objects and the hash
-of a key or SAS; the results CSV has `st_ops`, `st_accounts`, `st_objects`, `st_bytes_out`,
+authentication type; the search box finds storage accounts, containers, the sample objects (only a
+few per session: a search says when other objects were not indexed) and the hash of a key or SAS; the results CSV has `st_ops`, `st_accounts`, `st_objects`, `st_bytes_out`,
 `st_signals`; the analyst's prompt carries the storage evidence. A session without storage events
 is matched, classified and grouped exactly as before.
 

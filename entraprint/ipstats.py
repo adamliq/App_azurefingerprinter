@@ -42,7 +42,10 @@ storage requests from it and their worst verdict, and ``malicious_bytes_out`` / 
 what was read from the IP inside likely-malicious sessions, with ``flag`` saying so. Storage records are
 never kept (storage.StRun folds them into 5-minute caller buckets), so the per-IP figures come from the
 buckets: exact for an IP alone in its bucket, else shared out by the IP's request and success counts
-(``estimated`` true; anonymous requests are exact). IPs with storage requests but no row are listed in
+(``estimated`` true; anonymous requests are exact). A bucket keeps at most ``storage.IPS_KEEP`` addresses
+(the smallest hashes, plus those new for the caller): the addresses beyond, and their requests, are in no
+row and are counted in ``storage.dropped`` (``bucket_ips``, ``bucket_requests``), and the block's
+``totals`` then say ``estimated``. IPs with storage requests but no row are listed in
 ``storage.st_only`` (no sign-in: a key, SAS or anonymous caller, or a token used elsewhere). A run on
 session aggregates alone has the requests per IP only. Bounded (``ST_IPS_MAX`` IPs, ``ST_CALLERS_MAX``
 callers and ``ST_ACCOUNTS_MAX`` accounts per IP), drops counted in ``storage.dropped``; storage requests
@@ -553,6 +556,7 @@ def build(report: dict, ctx) -> dict:
             "ips_with_malicious_reads": sum(1 for e in vals if e["malicious_reads"]),
             "ips_anonymous": sum(1 for e in vals if e["anonymous"]),
             "estimated_ips": sum(1 for e in vals if e["estimated"]),
+            "totals_complete": not st_drops.get("bucket_requests"),
             "source": "buckets" if getattr(ctx, "st", None) is not None else "sessions",
             "dropped": {k: n for k, n in sorted(st_drops.items()) if n},
         }
@@ -747,6 +751,12 @@ def st_ip_rows(ctx, anomalies: dict, target: str = "", drops: dict | None = None
     buckets = list(run.buckets.values()) if run is not None else []
     for b in sorted(buckets, key=lambda b: (b.ts, b.id)):
         kept = {**b.ips, **b.nips}
+        # a bucket keeps its IPS_KEEP addresses with the smallest hashes (and the new ones): the requests of
+        # the addresses beyond are in no row, counted here (a key or SAS used from many addresses at once)
+        lost_n = max(0, b.n - sum(x[0] for x in kept.values()))
+        if lost_n:
+            drops["bucket_ips"] = drops.get("bucket_ips", 0) + max(1, round(b.ipd.count()) - len(kept))
+            drops["bucket_requests"] = drops.get("bucket_requests", 0) + lost_n
         if not kept:
             continue
         ok_n = sum(b.ok.values())

@@ -42,7 +42,7 @@ const ipsOf = (r) => [...new Set([...(r.lookup?.ips || []), ...(r.edges || []).f
 
 /** did the session's index drop values (over a cap) that this kind of query looks at? Such a session
  * may match on an omitted value: the page says the result can be incomplete. */
-export const capped = (r, kind) => (kind === "text" ? (r.lookup?.apps_more || 0) + (r.lookup?.app_ids_more || 0) + (r.lookup?.kv_vaults_more || 0) + (r.lookup?.kv_objects_more || 0) + (r.lookup?.st_accounts_more || 0) + (r.lookup?.st_containers_more || 0) : r.lookup?.ips_more || 0) > 0;
+export const capped = (r, kind) => (kind === "text" ? (r.lookup?.apps_more || 0) + (r.lookup?.app_ids_more || 0) + (r.lookup?.kv_vaults_more || 0) + (r.lookup?.kv_objects_more || 0) + (r.lookup?.st_accounts_more || 0) + (r.lookup?.st_containers_more || 0) + (r.lookup?.st_objects_more || 0) + (r.lookup?.st_credentials_more || 0) : r.lookup?.ips_more || 0) > 0;
 
 /** sign-ins and failures from the matching addresses, from the session's edges (the top 25) */
 function fromEdges(r, match) {
