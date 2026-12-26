@@ -37,6 +37,7 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `detect` with ES context in feed mode | first `\| entraprintstate action=ips`, the `ip_intel` lookups and the guard (`guardFeed`), then `\| entraprintstate action=detect threat_ips="<entries>"` (this run only; not with learn) |
 | `graph` in Dim mode, presets, Table view | `graph` with `structFilter(filter)` (only the IP / app / shared-by options), then on the page `graphMatch` (which nodes and links to highlight), `statusText`, `PRESETS` / `applyPreset` / `presetActive`, `filterCounts` (the panel's counts), `nodeRows` / `linkRows` / `toCsv` (the Table view), all in `src/app/graph.js`; no new search |
 | Archetypes (`run.x.archetypes`) | no call: the `archetypes` block of the last run (`_x:archetypes` rows, `entraprintstate action=detect` / `entraprintdetect output=ui`) and each session's `archetype`; `src/app/archetypes.js` (section rows, an archetype's sessions from `run.results`, summary), `views/archetypes.jsx` (the Patterns tab's Emerging, Vanished and Drift sections); *Show in graph* is the graph filter `archetype` (`filterSessions`, `filterCounts().archetypes`) |
+| Key Vault tab (`run.x.keyvault`) | no call: the `keyvault` block of the last run (`_x:keyvault` rows, `entraprintstate action=detect` / `entraprintdetect output=ui`) and each result row's `keyvault` entry; `src/app/keyvault.js` (tiles, vaults, drawer data, principals, filters), `views/keyvault.jsx` (the tab and the vault drawer), `src/ui/keyvault.jsx` (`KvSection` in the session panel, `KvLine` in Anomalies and Search, `IpKeyVault` in the Threat IPs drawer, `ScanKeyVault` in the IP scan); the graph's vault nodes are `showVaults` / `keyvault` in `src/app/graph.js` (preset *Key Vault activity*); the search box's vaults are `findVaults` (`lookup` result `vaults`) |
 
 | Path | What |
 |---|---|
@@ -48,12 +49,13 @@ progress event; `app.jsx` shows its step, count, rate, time left and finished st
 | `src/app/patterns.js` | the known-pattern library's rows, sessions and definitions for the Patterns tab |
 | `src/app/classify.js` | two-axis classification: labels, the class filter and its URL hash, the matrix rows |
 | `src/app/archetypes.js` | archetypes (emerging, vanished, drift) for the Patterns tab's sections |
+| `src/app/keyvault.js` | Azure Key Vault: tiles, vault flags and filters, a vault's sessions, objects and timeline, principal breadth, the session section's view, the Anomalies filter and row indicator, an IP's Key Vault calls, the search's vaults, coverage counts; `src/ui/views/keyvault.jsx` is the tab, `src/ui/keyvault.jsx` the shared pieces |
 | `src/app/crosslinks.js` | where campaigns, classes and archetypes meet: a campaign's member classes and worst class, an archetype's campaigns, the campaigns of an IP, what the header search finds among campaigns and archetypes |
 | `src/app/project.js` | PCA, exact cosine kNN and UMAP for the embedding map; store statistics |
 | `src/app/transfer.js` | export and import formats: Report JSON (`entraprint-run` v1, the Python twin is `entraprint/transfer.py`), JSONL, CSV, config JSON and its diff, baseline JSON; `src/ui/views/transfer.jsx` is the Data tab's card and the read-only banner |
 | `src/splunk/rest.js` | Splunk REST search client (fortiprint's, unchanged) |
 | `build.mjs` | esbuild: `dist/entraprint.js` (one ASCII IIFE) and `dist/THIRD-PARTY-NOTICES.txt` |
-| `test/` | `node --test` tests of the graph, kNN, PCA and store statistics; `demo_site.cjs` drives the demo in `docs/` in headless Chromium |
+| `test/` | `node --test` tests of the graph, kNN, PCA, store statistics and Key Vault (`keyvault.test.mjs`); `demo_site.cjs` drives the demo in `docs/` in headless Chromium |
 | `licenses/` | upstream licence texts for packages that ship none (as in fortiprint) |
 
 ```bash

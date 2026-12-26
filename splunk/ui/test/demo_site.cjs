@@ -816,6 +816,131 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       && presetCounts.attack > 0 && presetCounts.pattern > 0, JSON.stringify(presetCounts));
   }
 
+  // ---- Azure Key Vault (kvreport.py, src/app/keyvault.js): the tab, a vault drawer, a principal, the session
+  // panel's section, the Anomalies filter and indicator, the graph's vaults, the Threat IPs drawer, the search box
+  {
+    const kvb = await page.evaluate(async () => {
+      const d = await (await fetch("demo/data.json")).json();
+      const r = d.run.find((x) => x.session_id === "_x:keyvault");
+      return r?.block || null;
+    });
+    await tab("Key Vault");
+    await page.waitForSelector("[data-testid=kv-view]", { timeout: 20000 });
+    check("Key Vault: the tab sits after Campaigns", await page.evaluate(() => {
+      const t = [...document.querySelectorAll(".fp-tab")].map((b) => b.textContent);
+      return t.findIndex((x) => x.startsWith("Key Vault")) === t.findIndex((x) => x.startsWith("Campaigns")) + 1;
+    }));
+    const kt = await page.$$eval("[data-testid=kv-tiles] .fp-tile", (ts) => Object.fromEntries(ts.map((t) => [t.querySelector(".label").textContent, t.querySelector(".value").textContent])));
+    check("Key Vault: tiles (vaults, principals, reads, lists, crypto, denied, firewall, unauthenticated, destructive, changes, silent)",
+      ["Vaults seen", "Principals", "Reads", "Lists", "Crypto ops", "Denied", "Firewall-denied", "Unauthenticated", "Destructive", "Config changes", "Silent vaults"].every((k) => kt[k] !== undefined)
+      && kt["Vaults seen"] === String(kvb.totals.vaults) && kt["Principals"] === String(kvb.totals.principals) && kt["Unauthenticated"] === String(kvb.totals.unauthenticated)
+      && Number(kt["Silent vaults"]) >= 1, JSON.stringify(kt));
+    check("Key Vault: every vault and principal listed; run findings shown", (await page.locator("[data-testid=kv-vaults] tbody tr").count()) === kvb.vaults.length
+      && (await page.locator("[data-testid=kv-principals] tbody tr").count()) === kvb.principals.length
+      && (await page.locator("[data-testid=kv-findings] li").count()) === kvb.findings.length);
+    check("Key Vault: the silent vault is flagged first, logging disabled named", /silent/.test(await page.locator("[data-testid=kv-vaults] tbody tr").first().textContent())
+      && (await page.locator("[data-testid=kv-vaults] .kv-flag-log").count()) >= 1);
+    const jane = page.locator("[data-testid=kv-principals] tbody tr", { hasText: "Jane Citizen" });
+    check("Key Vault: a principal row has its vaults, breadth and signals", /kv-finance/.test(await jane.textContent()) && /25 objects · burst 25/.test(await jane.textContent())
+      && /bulk secret read/.test(await jane.textContent()), (await jane.textContent()).slice(0, 160));
+    check("Key Vault: Activity Log changes and probing listed", (await page.locator("[data-testid=kv-changes] tbody tr").count()) === kvb.changes.length
+      && (await page.locator("[data-testid=kv-probing] tbody tr").count()) === kvb.probing.length);
+    const cov = await page.locator("[data-testid=kv-coverage] tbody tr").count();
+    check("Key Vault: the coverage card lists the 31 catalogue rows", cov === 31 && /21 covered, 9 partly, 1 not covered/.test(await page.textContent(".fp-kv-view")), `${cov} rows`);
+    await page.locator(".fp-kv-view .fp-seg button", { hasText: "Not covered" }).click();
+    check("Key Vault: coverage filter (not covered: KV-029)", (await page.locator("[data-testid=kv-coverage] tbody tr").count()) === 1 && /KV-029/.test(await page.textContent("[data-testid=kv-coverage]")));
+    await page.locator(".fp-kv-view .fp-seg button", { hasText: "All rows" }).click();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot("keyvault");
+    await page.locator("[data-testid=kv-vaults] tbody tr", { hasText: "kv-app-prod" }).click();
+    const dr = page.locator("[data-testid=kv-vault-drawer]");
+    await dr.waitFor();
+    await page.waitForTimeout(600);
+    check("Key Vault: the vault drawer (callers, objects with critical flags, timeline, sessions)", (await dr.getAttribute("data-vault")) === "kv-app-prod"
+      && (await dr.locator("[data-testid=kv-vault-callers] tbody tr").count()) >= 4 && (await dr.locator("[data-testid=kv-vault-objects] .kv-crit").count()) >= 1
+      && (await dr.locator("canvas").count()) >= 1 && (await dr.locator("[data-testid=kv-vault-sessions] tbody tr").count()) >= 4);
+    await shot("keyvault-drawer");
+    await dr.locator("[data-testid=kv-vault-sessions] tbody tr").first().click();
+    await page.waitForSelector("[data-testid=session-keyvault]");
+    check("Key Vault: a drawer session opens with its Key Vault section", /kv-app-prod/.test(await page.textContent("[data-testid=session-keyvault]")));
+    await tab("Key Vault");
+    await page.locator("[data-testid=kv-vaults] tbody tr", { hasText: "kv-legacy" }).click();
+    await page.waitForSelector("[data-testid=kv-vault-silence]");
+    check("Key Vault: a silent vault's drawer explains the silence and its logging change", /silent|No request for/.test(await page.textContent("[data-testid=kv-vault-silence]"))
+      && (await page.locator("[data-testid=kv-vault-changes] tbody tr").count()) >= 1);
+    await page.keyboard.press("Escape");
+
+    // Anomalies: the Key Vault filter and the compact indicator (the table still fits its card)
+    await tab("Anomalies");
+    await page.selectOption("[data-testid=kv-filter]", "signals");
+    await page.waitForTimeout(300);
+    const nSig = await page.locator("main .fp-grid.split .fp-table tbody tr.clickable").count();
+    const nInd = await page.locator("main .fp-grid.split [data-testid=kv-indicator]").count();
+    const fitKv = await page.evaluate(() => { const w = document.querySelector(".fp-table-wrap"); return w.scrollWidth <= w.clientWidth + 1; });
+    check("Anomalies: the Key Vault filter keeps sessions with Key Vault signals, each with its indicator; the table fits", nSig >= 5 && nInd === nSig && fitKv, `${nSig} rows, ${nInd} indicators`);
+    await page.locator("main .fp-grid.split .fp-table tbody tr.clickable", { hasText: "Jane Citizen" }).first().click();
+    await page.waitForFunction(() => /kv-finance/.test(document.querySelector("[data-testid=session-keyvault]")?.textContent || ""), null, { timeout: 10000 });
+    const ks = await page.textContent("[data-testid=session-keyvault]");
+    check("session panel: the Key Vault section (classes, vaults, objects, list then read, signals)", /read 25/.test(ks) && /kv-finance/.test(ks)
+      && (await page.locator("[data-testid=kv-list-read]").count()) === 1 && (await page.locator("[data-testid=kv-session-signals] li").count()) >= 2, ks.slice(0, 200));
+    check("session panel: the Key Vault section after CISA and before the campaign and ES context", await page.evaluate(() => {
+      const kv = document.querySelector("[data-testid=session-keyvault]");
+      const es = document.querySelector("[data-testid=es-ctx-demo]");
+      return !!kv && !!es && !!(kv.compareDocumentPosition(es) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }));
+    await page.locator("[data-testid=session-keyvault]").scrollIntoViewIfNeeded();
+    await shot("anomalies-keyvault");
+    await page.locator("[data-testid=kv-session-vaults] .fp-link", { hasText: "kv-finance" }).click();
+    await page.waitForSelector("[data-testid=kv-vault-drawer][data-vault=kv-finance]");
+    check("session panel: a vault opens its drawer on the Key Vault tab", true);
+    await page.keyboard.press("Escape");
+    await tab("Anomalies");
+    await page.selectOption("[data-testid=kv-filter]", "activity");
+    await page.waitForTimeout(300);
+    check("Anomalies: with Key Vault activity keeps more than with signals", (await page.locator("main .fp-grid.split .fp-table tbody tr.clickable").count()) >= nSig);
+    await page.selectOption("[data-testid=kv-filter]", "");
+
+    // the graph: the Key Vault activity preset draws the vaults
+    await tab("Identity graph");
+    await page.waitForSelector("[data-preset=keyvault]");
+    await idle();
+    await page.locator("[data-preset=keyvault]").click();
+    await page.waitForTimeout(800); await idle();
+    await page.waitForTimeout(800);
+    const km = (await page.textContent(".fp-gf-status")).match(/([\d,]+) of ([\d,]+) sessions match/);
+    const vm = (await page.textContent("main")).match(/· (\d+) vaults ·/);
+    check("graph: the Key Vault activity preset keeps the Key Vault sessions and draws their vaults", km && Number(km[1]) > 0 && Number(km[1]) <= kvb.totals.kv_sessions
+      && vm && Number(vm[1]) >= 2 && Number(vm[1]) <= kvb.totals.vaults, `${km?.[0]} · ${vm?.[0]}`);
+    check("graph: vault legend and counts", (await page.locator("[data-testid=graph-legend-vault]").count()) === 1 && /\d+ vaults/.test(await page.textContent("main")));
+    await shot("graph-keyvault");
+    await page.locator("[data-preset=keyvault]").click();
+    await page.waitForTimeout(600); await idle();
+
+    // Threat IPs drawer: Key Vault calls from the IP
+    await tab("Threat IPs");
+    await page.fill(".fp-ips input[type=search]", "192.0.2.77");
+    await page.waitForTimeout(300);
+    if (await page.locator(".fp-ips .fp-table tbody tr.clickable").count()) {
+      await page.locator(".fp-ips .fp-table tbody tr.clickable").first().click();
+      await page.getByRole("dialog").waitFor();
+      check("Threat IPs drawer: Key Vault calls from the IP", /26 authenticated requests/.test(await page.textContent("[data-testid=ip-keyvault]")), await page.textContent("[data-testid=ip-keyvault]"));
+      await shot("threat-ips-keyvault");
+      await page.keyboard.press("Escape");
+    } else check("Threat IPs drawer: Key Vault calls from the IP", false, "192.0.2.77 not listed");
+    await page.fill(".fp-ips input[type=search]", "");
+
+    // the search box: a vault name finds the vault, and the row opens its drawer
+    await page.fill("[data-testid=search-box]", "kv-payroll");
+    await page.press("[data-testid=search-box]", "Enter");
+    await page.waitForSelector("[data-testid=search-vaults] tbody tr");
+    check("search: a vault name finds the vault and the sessions that used it", /kv-payroll/.test(await page.textContent("[data-testid=search-vaults]"))
+      && Number(await page.getAttribute("[data-search-total]", "data-search-total")) >= 2);
+    await page.locator("[data-testid=search-vaults] tbody tr").first().click();
+    await page.waitForSelector("[data-testid=kv-vault-drawer][data-vault=kv-payroll]");
+    check("search: the vault opens its drawer", true);
+    await page.keyboard.press("Escape");
+  }
+
   await tab("Data & baseline");
   await page.waitForSelector("text=Copy alert SPL");
   check("demo explained", /About this demo/.test(await page.textContent("main")));
@@ -925,6 +1050,37 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
       await tab("Data & baseline");
     }
 
+    // a report made before Key Vault support: the Key Vault tab says what to collect;
+    // a run against a baseline without Key Vault history says to rebuild it
+    {
+      const old = JSON.parse(JSON.stringify(doc));
+      delete old.run.blocks.keyvault;
+      for (const r of old.run.results) delete r.keyvault;
+      const oldFile = path.join(OUT, "old-report-kv.json");
+      fs.writeFileSync(oldFile, JSON.stringify(old));
+      await page.setInputFiles("[data-testid=import-file]", oldFile);
+      await page.waitForFunction(() => /old-report-kv\.json/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
+      await tab("Key Vault");
+      await page.waitForSelector("[data-testid=kv-empty]");
+      check("an old report without Key Vault: the empty state says what to collect", /No Key Vault records in this run/.test(await page.textContent("main"))
+        && /AuditEvent/.test(await page.textContent("main")) && /Activity Log/.test(await page.textContent("main")));
+      await shot("import-old-keyvault");
+      await tab("Anomalies");
+      check("an old report without Key Vault: no Key Vault filter on Anomalies", !(await page.locator("[data-testid=kv-filter]").count()));
+      const nohist = JSON.parse(JSON.stringify(doc));
+      nohist.run.blocks.keyvault.history = false;
+      nohist.run.blocks.keyvault.notes = ["the baseline has no Key Vault history: rebuild it with the Key Vault records (no vault silence, and no novelty in the sessions' signals)"];
+      const nhFile = path.join(OUT, "nohist-report-kv.json");
+      fs.writeFileSync(nhFile, JSON.stringify(nohist));
+      await tab("Data & baseline");
+      await page.setInputFiles("[data-testid=import-file]", nhFile);
+      await page.waitForFunction(() => /nohist-report-kv\.json/.test(document.querySelector("[data-testid=import-banner]")?.textContent || ""), null, { timeout: 30000 });
+      await tab("Key Vault");
+      await page.waitForSelector("[data-testid=kv-view]");
+      check("a baseline without Key Vault history: the tab says to rebuild it", /rebuild it/.test(await page.textContent("[data-testid=kv-no-history]")));
+      await tab("Data & baseline");
+    }
+
     // leave the imported report: the demo run is back
     await page.getByRole("button", { name: "Leave imported report" }).click();
     await page.waitForFunction(() => !document.querySelector("[data-testid=import-banner]"));
@@ -996,6 +1152,16 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
   await page.waitForTimeout(800);
   check("Threat IPs drawer in dark", (await page.getByRole("dialog").count()) === 1);
   await shot("threat-ips-drawer-dark");
+  await page.keyboard.press("Escape");
+  await tab("Key Vault");
+  await page.waitForSelector("[data-testid=kv-view]");
+  await page.waitForTimeout(400);
+  await shot("keyvault-dark");
+  await page.locator("[data-testid=kv-vaults] tbody tr", { hasText: "kv-app-prod" }).click();
+  await page.waitForSelector("[data-testid=kv-vault-drawer] canvas");
+  await page.waitForTimeout(600);
+  check("Key Vault drawer in dark", (await page.getByRole("dialog").count()) === 1);
+  await shot("keyvault-drawer-dark");
   await page.keyboard.press("Escape");
   await tab("Campaigns");
   await page.waitForSelector(".fp-camps .fp-table tbody tr");
@@ -1090,6 +1256,17 @@ const check = (name, ok, detail = "") => { checks.push({ name, ok: !!ok }); cons
     check("1024 px: one-line header, the tab bar below it when scrolled, a fade when tabs overflow",
       geo.hh < 60 && Math.abs(geo.tt - geo.hb) <= 1.5 && (!geo.over || geo.fade), JSON.stringify(geo));
     await shot("header-1024");
+    await page.selectOption("[data-testid=kv-filter]", "signals");
+    await page.waitForTimeout(300);
+    check("1024 px: the Anomalies table with Key Vault indicators fits its card", await page.evaluate(() => { const w = document.querySelector(".fp-table-wrap"); return w.scrollWidth <= w.clientWidth + 1; }));
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await shot("anomalies-keyvault-1024");
+    await page.selectOption("[data-testid=kv-filter]", "");
+    await tab("Key Vault");
+    await page.waitForSelector("[data-testid=kv-view]");
+    await page.waitForTimeout(300);
+    check("1024 px: the Key Vault tables fit their cards", await page.evaluate(() => [...document.querySelectorAll(".fp-kv-view .fp-table-wrap")].every((w) => w.scrollWidth <= w.clientWidth + 1)));
+    await shot("keyvault-1024");
     await tab("Settings");
     await page.waitForTimeout(200);
     check("1024 px: the selected tab is scrolled into view", await page.evaluate(() => {

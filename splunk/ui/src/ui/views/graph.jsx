@@ -105,11 +105,19 @@ function GraphFilters({ f, set, c, onClear }) {
         {VERDICTS.map(([v, l]) => <label key={v} class="fp-check"><input type="checkbox" checked={vShown(v)} onChange={() => toggleVerdict(v)} /> {l}{cnt(c.verdicts[v])}</label>)}
         <label class="fp-check" style={{ marginLeft: "8px" }}><input type="checkbox" checked={f.failedOnly} onChange={(e) => set({ failedOnly: e.target.checked })} /> with failed sign-ins{cnt(c.failed)}</label>
         <label class="fp-check" title="the session's known-pattern matches include an attack or abuse pattern"><input type="checkbox" checked={!!f.patternMatched} onChange={(e) => set({ patternMatched: e.target.checked })} /> known attack pattern{cnt(c.patternMatched || 0)}</label>
+        <label class="fp-check" style={{ marginLeft: "8px" }}>Key Vault
+          <select class="fp-input" aria-label="Key Vault" data-testid="graph-kv-filter" value={f.keyvault || ""} onChange={(e) => set({ keyvault: e.target.value })}>
+            <option value="">any session</option>
+            <option value="activity">with Key Vault activity{cnt(c.kvActivity || 0)}</option>
+            <option value="signals">with Key Vault signals{cnt(c.kvSignals || 0)}</option>
+          </select>
+        </label>
       </div>
       <div class="fp-row">
         <span class="fp-small fp-muted">Show:</span>
         <label class="fp-check"><input type="checkbox" checked={f.showIps} onChange={(e) => set({ showIps: e.target.checked })} /> IP addresses</label>
         <label class="fp-check"><input type="checkbox" checked={f.showApps} onChange={(e) => set({ showApps: e.target.checked })} /> apps and resources</label>
+        <label class="fp-check" title="the key vaults the sessions called or changed (Key Vault AuditEvent and Activity Log)"><input type="checkbox" data-testid="graph-show-vaults" checked={!!f.showVaults} onChange={(e) => set({ showVaults: e.target.checked })} /> vaults</label>
         <label class="fp-check">shared by ≥ <input class="fp-input" type="number" min="1" max="100" value={f.minShared} style={{ width: "56px" }} onInput={(e) => set({ minShared: Math.max(1, Number(e.target.value) || 1) })} /> identities</label>
         <span style={{ flex: 1 }} />
         <span class="fp-small fp-muted">Counts are sessions in scope before filtering.</span>
@@ -181,16 +189,18 @@ function toGraphology(data, t) {
     } else if (n.kind === "session") {
       const k = kindOf(n.types);
       attrs = { size: k === "normal" ? 4 : 7, color: seriesColor[k], shape: SHAPE[k], label: k === "normal" ? n.label : `${k} ${n.label}`, forceLabel: false, z: k === "normal" ? 1 : 4 }; // shown on hover, pin or zoom: forced, they pile up
+    } else if (n.kind === "vault") {
+      attrs = { size: Math.min(9, 4 + Math.log2(1 + n.fanIn)), color: t.vault, shape: "square", label: n.label, forceLabel: true, z: 2 };
     } else {
       attrs = { size: Math.min(6, 2 + Math.log2(1 + n.fanIn)), color: n.kind === "app" ? t.peerInt : t.peerExt, shape: n.kind === "app" ? "square" : "circle", label: n.label, forceLabel: false, z: 0 };
     }
     g.addNode(n.key, { ...attrs, z0: attrs.z, dimmed: false, x, y, data: n });
   }
-  const edgeColor = { owns: t.axis, flow: t.grid, similar: t.s3 };
+  const edgeColor = { owns: t.axis, flow: t.grid, similar: t.s3, kv: t.vault };
   data.edges.forEach((e, i) => {
     if (!g.hasNode(e.source) || !g.hasNode(e.target) || g.hasEdge(e.source, e.target)) return;
     const size = e.kind === "similar" ? 1.6 : e.kind === "owns" ? 0.8 : Math.min(3, 0.4 + (e.weight || 1) * 0.5);
-    g.addEdge(e.source, e.target, { size, color: e.kind === "flow" && e.failed ? t.serious : edgeColor[e.kind], kind: e.kind, data: e, i, dimmed: false });
+    g.addEdge(e.source, e.target, { size, color: (e.kind === "flow" || e.kind === "kv") && e.failed ? t.serious : edgeColor[e.kind], kind: e.kind, data: e, i, dimmed: false });
   });
   return g;
 }
@@ -201,17 +211,17 @@ function applyDim(g, match) {
   g.updateEachEdgeAttributes((k, a) => { const d = !!match && !match.edges.has(a.i); return d === a.dimmed ? a : { ...a, dimmed: d }; });
 }
 
-function NodeInfo({ graph, node, onOpen, onEntity, onClose }) {
+function NodeInfo({ graph, node, onOpen, onEntity, onClose, onVault }) {
   if (!node || !graph.hasNode(node)) return null;
   const a = graph.getNodeAttributes(node).data;
   const links = graph.edges(node).map((e) => ({ e: graph.getEdgeAttributes(e), other: graph.opposite(node, e) }))
     .filter((x) => x.e.kind !== "owns" || a.kind !== "session")
-    .sort((x, y) => (y.e.data.signIns || 0) - (x.e.data.signIns || 0)).slice(0, 25);
+    .sort((x, y) => (y.e.data.signIns || y.e.data.requests || 0) - (x.e.data.signIns || x.e.data.requests || 0)).slice(0, 25);
   return (
     <div class="fp-graph-info" role="dialog" aria-label="Node details">
       <div class="fp-card-head"><b class="fp-mono" style={{ wordBreak: "break-all" }}>{a.kind === "session" ? a.session_id : a.label}</b><button class="fp-iconbtn" type="button" onClick={onClose} aria-label="Close">✕</button></div>
       <dl class="fp-kv" style={{ marginTop: "6px" }}>
-        <dt>Kind</dt><dd>{a.kind === "ip" ? "IP address" : a.kind === "app" ? "application / resource" : a.kind}</dd>
+        <dt>Kind</dt><dd>{a.kind === "ip" ? "IP address" : a.kind === "app" ? "application / resource" : a.kind === "vault" ? "key vault" : a.kind}</dd>
         {a.kind === "identity" && <><dt>Identity</dt><dd class="fp-mono">{a.entity}</dd><dt>Sessions shown</dt><dd>{a.sessions}</dd><dt>Anomalous</dt><dd>{a.anomalous ? "yes" : "no"}</dd></>}
         {a.kind === "session" && <>
           <dt>Identity</dt><dd>{a.display || a.entity}</dd>
@@ -227,9 +237,11 @@ function NodeInfo({ graph, node, onOpen, onEntity, onClose }) {
           <dt>Sessions here</dt><dd>{a.fanIn} from {a.identities} identit{a.identities === 1 ? "y" : "ies"}</dd>
         </>}
         {a.kind === "app" && <><dt>Sessions here</dt><dd>{a.fanIn} from {a.identities} identit{a.identities === 1 ? "y" : "ies"}</dd></>}
+        {a.kind === "vault" && <><dt>Sessions here</dt><dd>{a.fanIn} from {a.identities} identit{a.identities === 1 ? "y" : "ies"}, {fmtNum(a.requests)} requests</dd></>}
       </dl>
       <div class="fp-row" style={{ margin: "8px 0" }}>
         {a.kind === "session" && <button class="fp-btn sm primary" type="button" onClick={() => onOpen(a.session_id)}>Open session</button>}
+        {a.kind === "vault" && onVault && <button class="fp-btn sm primary" type="button" onClick={() => onVault(a.vault)}>Open vault</button>}
         {(a.kind === "identity" || a.kind === "session") && <button class="fp-btn sm" type="button" onClick={() => onEntity(a.entity)}>Only this identity</button>}
       </div>
       {links.length > 0 && <>
@@ -240,7 +252,8 @@ function NodeInfo({ graph, node, onOpen, onEntity, onClose }) {
             return (
               <tr key={other}>
                 <td class="fp-mono" style={{ wordBreak: "break-all" }}>{o.kind === "session" ? o.session_id : o.label}</td>
-                <td class="num">{e.kind === "flow" ? `${fmtNum(e.data.signIns)} sign-ins${e.data.failed ? `, ${e.data.failed} failed` : ""}` : e.kind === "similar" ? "similar" : ""}</td>
+                <td class="num">{e.kind === "flow" ? `${fmtNum(e.data.signIns)} sign-ins${e.data.failed ? `, ${e.data.failed} failed` : ""}`
+                  : e.kind === "kv" ? `${fmtNum(e.data.requests)} requests${e.data.failed ? `, ${e.data.failed} failed` : ""}${e.data.changes ? `, ${e.data.changes} changes` : ""}` : e.kind === "similar" ? "similar" : ""}</td>
                 <td class="fp-small fp-muted">{e.kind === "flow" ? e.data.via.slice(0, 3).join(", ") : ""}</td>
               </tr>
             );
@@ -268,6 +281,7 @@ function sessionFilterText(f) {
   if (f.from != null || f.to != null) out.push("start window");
   if (f.campaign) out.push(f.campaign === ANY_CAMPAIGN ? "campaign members" : `campaign ${f.campaign}`);
   if (f.patternMatched) out.push("known attack pattern");
+  if (f.keyvault) out.push(f.keyvault === "signals" ? "Key Vault signals" : "Key Vault activity");
   return out.join(", ");
 }
 function structFilterText(f) {
@@ -275,6 +289,7 @@ function structFilterText(f) {
   if (!f.showIps) out.push("no IPs");
   if (!f.showApps) out.push("no apps");
   if (f.minShared > 1) out.push(`shared by ≥ ${f.minShared}`);
+  if (f.showVaults) out.push("vaults");
   return out.join(", ");
 }
 
@@ -297,13 +312,14 @@ function ExportImage({ sigma, run, scope, entity, filter, counts, dimmed, droppe
       const parts = [fs && (dimmed ? `dimmed outside ${fs}` : fs), ft].filter(Boolean).join(", ");
       const caption = o.caption ? [
         `entraprint identity graph · ${SCOPE_TEXT[scope]}${scope === "entity" && entity ? ` ${entity}` : ""}${parts ? ` · ${parts}` : ""}`,
-        `${fmtNum(counts.identity || 0)} identities · ${fmtNum(counts.session || 0)} sessions · ${fmtNum(counts.ip || 0)} IPs · ${fmtNum(counts.app || 0)} apps · baseline ${run.baseline} · run ${fmtWhen(run.at)}${run.summary?.ip ? ` · sessions from IP ${run.summary.ip}` : ""}`,
+        `${fmtNum(counts.identity || 0)} identities · ${fmtNum(counts.session || 0)} sessions · ${fmtNum(counts.ip || 0)} IPs · ${fmtNum(counts.app || 0)} apps${counts.vault ? ` · ${fmtNum(counts.vault)} vaults` : ""} · baseline ${run.baseline} · run ${fmtWhen(run.at)}${run.summary?.ip ? ` · sessions from IP ${run.summary.ip}` : ""}`,
         ...(dimmed ? [statusText(dimmed, { mode: "dim", dropped, fmt: fmtNum })] : []),
       ] : [];
       const legend = o.caption ? [
         { label: "Identity", color: t.host, shape: "square" }, { label: "Normal session", color: t.s1 },
         { label: "OUTLIER session", color: t.s2, shape: "diamond" }, { label: "CLUSTER session", color: t.s3, shape: "triangle" },
         { label: "Application / resource", color: t.peerInt, shape: "square" }, { label: "IP address", color: t.peerExt },
+        ...(counts.vault ? [{ label: "Key vault", color: t.vault, shape: "square" }, { label: "Key Vault requests", color: t.vault, shape: "line" }] : []),
         { label: "Failed sign-ins", color: t.serious, shape: "line" }, { label: "Same cluster", color: t.s3, shape: "line" },
         ...(dimmed ? [{ label: "Filtered out (dimmed)", color: t.grid }] : []),
       ] : [];
@@ -341,7 +357,7 @@ function ExportImage({ sigma, run, scope, entity, filter, counts, dimmed, droppe
 }
 
 export function GraphView() {
-  const { run, runOp, focus, setFocus, openSession, toast, setTab, theme } = useContext(Ctx);
+  const { run, runOp, focus, setFocus, openSession, toast, setTab, theme, openVault } = useContext(Ctx);
   const [scope, setScope] = useState(focus.graphEntity ? "entity" : focus.graphScope || "anomalies");
   const [entity, setEntity] = useState(focus.graphEntity || "");
   const [layout, setLayout] = useState("force");
@@ -499,7 +515,7 @@ export function GraphView() {
   const statusLine = status ? statusText(status, { mode: match ? "dim" : "hide", dropped: data.dropped, fmt: fmtNum }) : "";
   const fileBase = `entraprint-graph-${run.baseline}-${new Date(run.at).toISOString().slice(0, 16).replace(/[-:]/g, "")}`;
   return (
-    <Card title="Identity graph" sub="Identities (dark squares) own sessions; sessions connect to the IP addresses they signed in from (circles) and the applications and resources they used (light squares); red links carry failed sign-ins. OUTLIER sessions are diamonds, CLUSTER sessions triangles, joined to their look-alikes on other identities. Hover to trace, click to pin, double-click a session to open it. Scroll zooms inside the graph. The Table view lists the same nodes and links.">
+    <Card title="Identity graph" sub="Identities (dark squares) own sessions; sessions connect to the IP addresses they signed in from (circles) and the applications and resources they used (light squares); red links carry failed sign-ins. With Show: vaults, the key vaults the sessions called or changed are purple squares. OUTLIER sessions are diamonds, CLUSTER sessions triangles, joined to their look-alikes on other identities. Hover to trace, click to pin, double-click a session to open it. Scroll zooms inside the graph. The Table view lists the same nodes and links.">
       <div class="fp-row" style={{ marginBottom: "10px" }}>
         <Seg label="Scope" value={scope} options={[["anomalies", "Anomalous identities"], ["all", "All identities"], ["entity", "One identity"]]} onChange={(v) => { setScope(v); if (v !== "entity") draw({ scope: v }); else if (entity) draw({ scope: v }); }} />
         {scope === "entity" && (
@@ -544,7 +560,7 @@ export function GraphView() {
         {exporting && sigma.current && <ExportImage sigma={sigma.current} run={run} scope={scope} entity={entity} filter={filter} counts={counts} dimmed={dimmedCounts} dropped={data.dropped}
           onClose={() => setExporting(false)} toast={toast} />}
         {graphRef.current && selected && <NodeInfo graph={graphRef.current} node={selected} onOpen={openSession}
-          onClose={() => { selectedRef.current = null; setSelected(null); highlightRef.current?.(null); }}
+          onClose={() => { selectedRef.current = null; setSelected(null); highlightRef.current?.(null); }} onVault={openVault}
           onEntity={(h) => { setScope("entity"); setEntity(h); draw({ scope: "entity", entity: h }); }} />}
       </div>)}
       <div class="fp-row" style={{ justifyContent: "space-between", marginTop: "8px" }}>
@@ -555,11 +571,12 @@ export function GraphView() {
           <span class="k"><span class="sw" style={{ background: "var(--series-3)", borderRadius: 0, clipPath: "polygon(50% 0, 100% 100%, 0 100%)" }} />CLUSTER session</span>
           <span class="k"><span class="sw sq" style={{ background: "var(--peer-int)", width: "8px", height: "8px" }} />Application / resource</span>
           <span class="k"><span class="sw" style={{ background: "var(--peer-ext)", width: "8px", height: "8px" }} />IP address</span>
+          {counts.vault > 0 && <span class="k" data-testid="graph-legend-vault"><span class="sw sq" style={{ background: "var(--vault-node)" }} />Key vault</span>}
           <span class="k"><span class="sw line" style={{ background: "var(--serious)" }} />Failed sign-ins</span>
           <span class="k"><span class="sw line" style={{ background: "var(--series-3)" }} />Same cluster</span>
           {dimmedCounts && <span class="k"><span class="sw" style={{ background: "var(--grid)" }} />Filtered out (dimmed)</span>}
         </div> : <span />}
-        {data && <span class="fp-small fp-muted">{fmtNum(counts.identity || 0)} identities · {fmtNum(counts.session || 0)} sessions · {fmtNum(counts.ip || 0)} IPs · {fmtNum(counts.app || 0)} apps · {fmtNum(data.edges.length)} edges</span>}
+        {data && <span class="fp-small fp-muted">{fmtNum(counts.identity || 0)} identities · {fmtNum(counts.session || 0)} sessions · {fmtNum(counts.ip || 0)} IPs · {fmtNum(counts.app || 0)} apps{counts.vault ? ` · ${fmtNum(counts.vault)} vaults` : ""} · {fmtNum(data.edges.length)} edges</span>}
       </div>
     </Card>
   );

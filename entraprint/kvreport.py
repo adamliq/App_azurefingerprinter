@@ -38,6 +38,7 @@ CHANGES_MAX = 200
 PROBES_MAX = 50
 LIST_CAP = 8
 SESSION_OBJECTS_MAX = 50       # objects listed in a session's "keyvault" entry
+TIMELINE_HOURS_MAX = 336       # hours of a vault's timeline (the page's vault drawer): two weeks
 
 NOT_COVERED = [
     "Secret use after the read (lateral movement to a database, storage account or another subscription): needs "
@@ -103,7 +104,7 @@ def build(report: dict, ctx) -> dict | None:
             vaults[name] = {"vault": name, "subscription": sub, "resource_group": rg, "events": 0, "activity": 0,
                             "system": 0, "unauthenticated": 0, "ops": Counter(), "outcomes": Counter(),
                             "callers": Counter(), "clients": Counter(), "first": None, "last": None,
-                            "anomalous_sessions": [], "changes": [], "silence": None}
+                            "anomalous_sessions": [], "changes": [], "silence": None, "hours": defaultdict(Counter)}
         r = vaults[name]
         r["subscription"] = r["subscription"] or sub
         r["resource_group"] = r["resource_group"] or rg
@@ -136,6 +137,10 @@ def build(report: dict, ctx) -> dict | None:
             r["events"] += 1
             r["ops"][e.cls] += 1
             r["outcomes"][e.outcome] += 1
+            if len(r["hours"]) < TIMELINE_HOURS_MAX or int(e.ts // 3600) in r["hours"]:
+                r["hours"][int(e.ts // 3600)][e.cls] += 1
+            else:
+                caps["timeline"] += 1
             r["first"] = e.ts if r["first"] is None else min(r["first"], e.ts)
             r["last"] = e.ts if r["last"] is None else max(r["last"], e.ts)
             if e.client:
@@ -183,6 +188,12 @@ def build(report: dict, ctx) -> dict | None:
                     vaults[v]["anomalous_sessions"].append(a.session_id)
     for e, pr in principals.items():
         ss = sess_of.get(e, [])
+        # breadth for the page: distinct objects in the run, its largest burst, and the baseline's
+        prof = store.identities.get(e) if hist else None
+        pr["objects"] = len({k for a in ss for k in a.kv["objects"]})
+        pr["read_burst"] = max((a.kv["read_burst"] for a in ss), default=0)
+        pr["baseline"] = ({"breadth": prof["breadth"], "objects": len(prof["objects"]), "vaults": len(prof["vaults"]),
+                           "sessions": prof["sessions"]} if prof else None)
         flagged = [by_sid[a.session_id] for a in ss if a.session_id in by_sid]
         worst = max(flagged, key=lambda x: (_sev_rank(x["analysis"]["verdict"]), x["analysis"]["risk_score"]),
                     default=None)
@@ -304,13 +315,14 @@ def build(report: dict, ctx) -> dict | None:
                       "callers_more": max(0, len(callers) - LIST_CAP),
                       "clients": dict(r["clients"].most_common(LIST_CAP)),
                       "changes": r["changes"][:20],
+                      "timeline": [[h, dict(c)] for h, c in sorted(r["hours"].items())],
                       "baseline_callers": len(store.vaults[r["vault"]]["callers"]) if hist and r["vault"] in store.vaults else 0,
                       "new_vault": bool(hist and r["vault"] not in store.vaults)})
     prows = []
     for pr in sorted(principals.values(), key=lambda p: (-_sev_rank(p["worst_verdict"]), -(p["max_risk"] or 0),
                                                         -p["events"], p["entity"])):
-        prows.append({**{k: pr[k] for k in ("entity", "display", "kind", "events", "sessions", "anomalous_sessions",
-                                            "worst_verdict", "max_risk", "signals")},
+        prows.append({**{k: pr.get(k) for k in ("entity", "display", "kind", "events", "sessions", "anomalous_sessions",
+                                                "worst_verdict", "max_risk", "signals", "objects", "read_burst", "baseline")},
                       "vaults": dict(pr["vaults"].most_common(LIST_CAP)),
                       "ops": {c: pr["ops"][c] for c in KV_OP_CLASS_ORDER if pr["ops"].get(c)},
                       "outcomes": dict(sorted(pr["outcomes"].items())),
@@ -330,9 +342,30 @@ def build(report: dict, ctx) -> dict | None:
         "findings": findings[:100],
         "vaults": vrows, "principals": prows, "changes": chg_rows, "probing": probes,
         "notes": notes, "not_covered": NOT_COVERED,
+        "coverage": coverage_rows(report, findings),
         "parse": kv_stats_view(ctx.kv_stats),
         "caps": dict(caps),
     }
+
+
+def coverage_rows(report: dict, findings: list) -> list[dict]:
+    """The catalogue's Key Vault rows (catalogue.KV_TITLES, KV_COVERAGE) for the page's coverage card, each
+    with the signal kinds that cover it and how many of the run's sessions and findings carry one."""
+    from .catalogue import KV_COVERAGE, KV_SIGNAL_IDS, KV_TITLES
+    kinds: dict[str, list[str]] = defaultdict(list)
+    for k, ids in KV_SIGNAL_IDS.items():
+        for i in ids:
+            kinds[i].append(k)
+    hits: Counter = Counter()
+    for r in report.get("results") or report.get("anomalies") or []:
+        for k in {s["kind"] for s in r.get("signals", []) if isinstance(s, dict) and s.get("kind", "").startswith("kv_")}:
+            for i in KV_SIGNAL_IDS.get(k, ()):
+                hits[i] += 1
+    for f in findings:
+        for i in f.get("catalogue", ()):
+            hits[i] += 1
+    return [{"id": i, "title": t, "priority": prio, "status": KV_COVERAGE[i][0], "how": KV_COVERAGE[i][1],
+             "signals": sorted(kinds.get(i, [])), "hits": hits.get(i, 0)} for i, (t, prio) in KV_TITLES.items()]
 
 
 @step("post", "keyvault")

@@ -13,6 +13,7 @@ import { IpScanView } from "./views/ipscan.jsx";
 import { PatternsView } from "./views/patterns.jsx";
 import { ThreatIpsView } from "./views/ips.jsx";
 import { CampaignsView } from "./views/campaigns.jsx";
+import { KeyVaultView } from "./views/keyvault.jsx";
 import { SearchView } from "./views/search.jsx";
 import { SearchBox, TargetBanner } from "./searchbox.jsx";
 import { ImportBanner } from "./views/transfer.jsx";
@@ -23,7 +24,7 @@ import { archetypeSection } from "../app/crosslinks.js";
 export const Ctx = createContext(null);
 
 const TABS = [
-  ["overview", "Overview"], ["anomalies", "Anomalies"], ["patterns", "Patterns"], ["ips", "Threat IPs"], ["campaigns", "Campaigns"], ["graph", "Identity graph"], ["map", "Embedding map"],
+  ["overview", "Overview"], ["anomalies", "Anomalies"], ["patterns", "Patterns"], ["ips", "Threat IPs"], ["campaigns", "Campaigns"], ["keyvault", "Key Vault"], ["graph", "Identity graph"], ["map", "Embedding map"],
   ["vdb", "Vector DB"], ["data", "Data & baseline"], ["ipscan", "IP scan"],
   ["search", "Search"],
   ["settings", "Settings"],
@@ -235,11 +236,13 @@ export function App({ engine, env }) {
   useEffect(() => { if (tab !== "graph") setFocus((f) => (f.graphFilter ? { ...f, graphFilter: null } : f)); }, [tab]);
 
   const search = useCallback((q) => { setSearchQuery(q); setTab("search"); }, []);
+  // a vault (session panel, graph node, search result, Threat IPs drawer): its drawer on the Key Vault tab
+  const openVault = useCallback((vault) => { setFocus((f) => ({ ...f, kvVault: vault })); setTab("keyvault"); }, []);
   // the Overview's class matrix: a cell opens Anomalies filtered to that class (intent and/or outcome)
   // (a selected session the filter would hide is closed, so the panel never shows a row the table hides)
   const openClass = useCallback((cls, scope = "anomalies") => { setFocus((f) => ({ ...f, cls, anScope: scope, session: null })); setTab("anomalies"); }, []);
 
-  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, openArchetype, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search, openClass };
+  const ctx = { engine, env, status, run, refresh, runOp, toast, openSession, showGraph, openPattern, openArchetype, scanIp, graphText, focus, setFocus, setTab, logs, theme, searchQuery, search, openClass, openVault };
   const anomalies = run?.anomalies?.length || 0;
 
   return (
@@ -284,6 +287,7 @@ export function App({ engine, env }) {
             {tab === "patterns" && <PatternsView />}
             {tab === "ips" && <ThreatIpsView />}
             {tab === "campaigns" && <CampaignsView />}
+            {tab === "keyvault" && <KeyVaultView />}
             {tab === "graph" && <GraphView />}
             {tab === "map" && <MapView />}
             {tab === "vdb" && <VectorDbView />}

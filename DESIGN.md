@@ -2155,7 +2155,7 @@ class KvEvent:            # parser.py; source "kv" (AuditEvent) or "activity" (A
   macro must add `category IN (AuditEvent, Administrative)`; no SPL detection or command option
   is added yet. `splunk_app.ENGINE_MODULES` ships `keyvault` and `kvreport`.
 * **The page**: the block arrives as the `_x:keyvault` row (`uidata.block_rows`), the session
-  aggregate as `keyvault` on result rows. A Key Vault tab is not built yet.
+  aggregate as `keyvault` on result rows. See [Key Vault on the page](#key-vault-on-the-page).
 
 ### What differs from webprint, and why
 
@@ -2168,3 +2168,81 @@ purges and crypto are attacks of their own here), the Activity Log is read for t
 and the app id map ties app-id-only claims to the service principal. Shared with webprint: the
 claim names and their long forms, the `/VAULTS/` resource test, object names hashed on request,
 versions and values never kept.
+
+## Key Vault on the page
+
+The page reads two things and computes the rest: the run's `keyvault` block (`run.x.keyvault`,
+kvreport.py) and each result row's `keyvault` entry (`kvreport.compact`, at most 50 objects). The
+model is `splunk/ui/src/app/keyvault.js` (pure functions, unit-tested in `test/keyvault.test.mjs`);
+`src/ui/views/keyvault.jsx` is the tab, `src/ui/keyvault.jsx` the shared pieces (row indicator,
+session section, an IP's Key Vault calls, the IP scan line).
+
+### Decisions
+
+* **A tab after Campaigns.** Key Vault is a source with its own objects (vaults, principals,
+  changes, probing addresses) that no other tab lists. Tiles first (as Threat IPs and Campaigns),
+  then the run findings (what no session holds), vaults, principals, Activity Log changes,
+  probing and the catalogue coverage. The silent-vaults and principals tiles are filters.
+* **The vault drawer is built on the page** from the sessions: callers come from the block, but
+  object coverage and the vault's sessions are the union of the sessions' entries (`vaultObjects`,
+  `vaultSessions`), so the block does not repeat what the sessions already carry. Coverage is
+  therefore bounded by the 50 objects each session lists; the drawer says how many the sessions
+  left out. Callers are shown by display name (the principals' rows), the entity in the title.
+* **Small engine additions, for the page only.** kvreport adds `coverage` (the 31 catalogue rows
+  from `catalogue.KV_TITLES` / `KV_COVERAGE`, the signal kinds behind each and how many of the
+  run's sessions and findings hit it: one table, not a copy in JavaScript), each vault's
+  `timeline` (`[[epoch hour, {class: n}]]`, at most 336 hours, counted in `caps.timeline`) and
+  each principal's `objects`, `read_burst` and `baseline` (`breadth`, `objects`, `vaults`,
+  `sessions` of its Key Vault profile, or null). None changes a session, a signal or a verdict.
+  A block without them (an older report) still renders: the coverage card and the timeline say so.
+* **Breadth against the normal**: "25 objects · burst 25 (usual 3)" is the run's distinct objects,
+  the largest number of distinct secrets read within `kv_bulk_window`, and the identity's largest
+  burst in the baseline; "new to Key Vault" when the baseline has no Key Vault profile for it.
+* **Indicator without a column.** The engine already adds the `KEYVAULT` type (a purple square in
+  the Type badge). The Top signal cell gets one more line, `KV 26 req · 3 sig` (truncated at
+  128 px, the request, change and signal texts in its title), as the pattern line does: a column
+  pushed the table out of its card at 1024 px. The Anomalies filter (*with Key Vault activity* /
+  *with Key Vault signals*) appears only when the run has the block.
+* **Session panel order**: triage, class, known patterns, CISA, **Key Vault**, then campaign and
+  ES context. Key Vault is the session's own activity (as patterns and CISA are judgments of it);
+  campaign and ES context are context from outside it. The section lists classes and outcomes,
+  vaults (each opens its drawer), objects with critical flags, list then read, denied then
+  success, purges, backups (with "protected blobs: movement, not plaintext"), grants used, the
+  Activity Log changes the session made, its notes (the old-baseline note) and its Key Vault
+  signals with their texts.
+* **Graph**: a fifth node kind `vault` (purple square, `--vault-node`), drawn only with
+  *Show: vaults* (`NO_FILTER.showVaults`, a structural key, so Dim mode keeps it): a graph without
+  it is exactly the graph of before, and the README's Dim line stays true. Links `kv` go from a
+  session to each vault it called (requests, failed) or changed (Activity Log). The session filter
+  `keyvault` ("activity" / "signals") and the text filter (vault names) pick sessions; the preset
+  *Key Vault activity* sets both `keyvault: "activity"` and `showVaults`. The Table view names
+  vault nodes "key vault" and their links "used vault" / "changed vault" (requests in the
+  Sign-ins column).
+* **Threat IPs and IP scan, read defensively.** `kvForIp` prefers a Threat IPs row's own
+  `keyvault` field ({events, identities, vaults: {name: n}, ops, outcomes, unauthenticated}),
+  should ipstats add one; without it, it derives the calls from the sessions' entries (requests
+  per IP are not split by vault there, so the vaults are those of the sessions that called from
+  the IP) and the block's probing rows. The IP scan shows a Key Vault line when the scan
+  (`scan.keyvault`) or its sessions (`keyvault`) carry one; entraprintipscan adds neither yet.
+* **Search**: `lookup` matches a session on its vaults (`keyvault.vaults`, its changes' vaults,
+  and a lookup index's `vaults` should lookup.py add one) and lists the block's vaults the query
+  names (`findVaults`: by name, subscription or resource group; for an address or range, the
+  vaults called from it). A row opens the vault drawer (`openVault`, `focus.kvVault`).
+* **Empty states**: no block (an old report, or no Key Vault records and no Key Vault history):
+  "No Key Vault records in this run" with what to collect (AuditEvent diagnostic logs and the
+  Activity Log to the Event Hub). A block with `history: false`: the rebuild note, on the tab and
+  in each session section whose notes carry it.
+
+### Tests
+
+`test/keyvault.test.mjs`: filters, indicator, tiles, vault flags and filters, breadth, a vault's
+sessions, objects, timeline and changes, the session view, an IP's calls (both sources), the
+search, coverage counts, and the graph's vault nodes, links, columns, table rows, filter counts,
+preset and Dim mode. `demo_site.cjs` drives the tab (tiles against the block, every vault and
+principal, findings, coverage and its filter, two drawers), the Anomalies filter and indicator (the
+table fits at 1440 and 1024 px), the session section and its position, the graph preset, the
+Threat IPs drawer, the search box, an imported report without the block (empty state) and one
+with `history: false` (rebuild note), in light and dark. `splunk/docker/page.cjs` checks the tab
+or its empty state, the drawer, the filter, the section and the preset in a real Splunk.
+`tests/test_keyvault.py::test_keyvault_block_for_the_page` checks the engine additions.
+

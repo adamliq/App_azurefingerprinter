@@ -840,8 +840,22 @@ per vault (subscription and resource group, callers, operations by class and out
 sessions, silence), per principal, the Activity Log changes with their sessions, unauthenticated
 probing per IP, findings (`kv_silence`: a busy vault with no request for `kv_silence_gap` 3 h at
 the end of the run while its callers keep signing in; `kv_logging_disabled`; `kv_unauth_probing`;
-`kv_unapproved_caller`), what is not covered, the parse counters and the caps. Every anomaly with
-Key Vault events carries its compact Key Vault aggregate (`keyvault`). The CLI prints a summary.
+`kv_unapproved_caller`), what is not covered, the catalogue's 31 rows with this run's hits
+(`coverage`), each vault's hourly timeline by class, each principal's distinct objects and its
+baseline breadth, the parse counters and the caps. Every anomaly with Key Vault events carries its
+compact Key Vault aggregate (`keyvault`). The CLI prints a summary.
+
+**On the page.** The **Key Vault** tab (after Campaigns) has tiles (vaults, principals, reads,
+lists, crypto, denied, firewall-denied, unauthenticated, destructive, configuration changes, silent
+vaults), the run findings, the vaults (flags: silent, logging disabled or changed, new) with a
+drawer per vault (callers, object coverage with critical flags, requests per hour by class,
+Activity Log changes, sessions), the principals (distinct objects against their normal breadth,
+Key Vault signals, worst verdict), the Activity Log changes, unauthenticated probing and the
+catalogue coverage. A run without Key Vault records says what to collect; a baseline without Key
+Vault history says to rebuild it. The session panel has a Key Vault section (after CISA), Anomalies
+a Key Vault filter and a `KV … req` line under the top signal, the identity graph a *Show: vaults*
+toggle and a *Key Vault activity* preset, the Threat IPs drawer the Key Vault calls from the IP,
+and the search box finds vaults by name (and the vaults an address called).
 
 **Upgrading.** A baseline built before Key Vault support (or without the Key Vault records) has
 no Key Vault history. Until it is rebuilt: novelty and silence are suppressed; Key Vault stays out
@@ -903,9 +917,7 @@ Not covered without other sources: a secret's use after the read (KV-029: the de
 authentication logs), application failures after a change (application telemetry), latency and
 service-side metrics (Azure Monitor metrics), certificate exportability, criticality and approved
 callers beyond `kv_critical` / `kv_approved` (an inventory), effective permissions after an
-access-model change (configuration snapshots), and Microsoft Defender for Key Vault alerts. The
-Splunk searches and the page's Key Vault tab are later work: the engine and the report block are
-in place.
+access-model change (configuration snapshots), and Microsoft Defender for Key Vault alerts.
 
 ## Tests
 

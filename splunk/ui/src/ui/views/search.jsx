@@ -9,6 +9,8 @@ import { lookup, rawSearch, scannable } from "../../app/lookup.js";
 import { CisaBadge } from "../cisa.jsx";
 import { StageChips } from "../killchain.jsx";
 import { ContextPanel, sessionValues } from "../escontext.jsx";
+import { KvLine, VaultMark } from "../keyvault.jsx";
+import { opsText } from "../../app/keyvault.js";
 
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "probe", source: "source network" };
 const KIND_LABEL = { ip: "IP address", cidr: "CIDR range", text: "text" };
@@ -32,7 +34,7 @@ function graphText(found) {
  * for an address, the other sessions of its /24 (/64). Nothing is computed: it reads the run.
  */
 export function SearchView() {
-  const { engine, env, run, status, toast, setFocus, setTab, searchQuery, search, openPattern, openArchetype } = useContext(Ctx);
+  const { engine, env, run, status, toast, setFocus, setTab, searchQuery, search, openPattern, openArchetype, openVault } = useContext(Ctx);
   const found = useMemo(() => (searchQuery ? lookup(run, searchQuery) : null), [run, searchQuery]);
   const [sel, setSel] = useState(null);
   const [detail, setDetail] = useState(null);
@@ -79,7 +81,8 @@ export function SearchView() {
     { key: "verdict", label: "Verdict · pattern", sort: (x) => x.r.analysis?.risk_score ?? -1, render: (x) => {
       const m = x.r.patterns?.[0];
       return <>{x.r.analysis ? <Verdict verdict={x.r.analysis.verdict} /> : <span class="fp-muted">normal</span>}
-        {m && <div class="fp-pat-line" data-testid="search-pattern" title={(x.r.patterns || []).map((p) => `${p.name} (${p.family}, ${Number(p.score).toFixed(2)}, ${p.confidence})`).join("\n")}><FamilyIcon family={m.family} /> {m.name}</div>}</>;
+        {m && <div class="fp-pat-line" data-testid="search-pattern" title={(x.r.patterns || []).map((p) => `${p.name} (${p.family}, ${Number(p.score).toFixed(2)}, ${p.confidence})`).join("\n")}><FamilyIcon family={m.family} /> {m.name}</div>}
+        <KvLine r={x.r} /></>;
     } },
   ];
   const rowKey = (x) => x.r.session_id;
@@ -150,6 +153,19 @@ export function SearchView() {
             ]} />{found.archetypes.more > 0 && <p class="fp-small fp-muted">{fmtNum(found.archetypes.more)} more not listed.</p>}</div>}
         </Card>
       )}
+      {found.vaults?.rows.length > 0 && (
+        <Card title={<><VaultMark /> Key vaults</>} sub={found.kind === "text" ? "The run's key vaults the query names (vault, subscription or resource group). Click one to open it on the Key Vault tab." : "The key vaults called from the query's addresses (requests and unauthenticated probing). Click one to open it."}>
+          <div data-testid="search-vaults"><DataTable rows={found.vaults.rows} rowKey={(v) => v.vault} maxHeight={240} onRowClick={(v) => openVault(v.vault)} columns={[
+            { key: "vault", label: "Vault", render: (v) => <b>{v.vault}</b> },
+            { key: "resource_group", label: "Resource group" },
+            { key: "callers", label: "Callers", num: true },
+            { key: "events", label: "Requests", num: true, render: (v) => fmtNum(v.events) },
+            { key: "ops", label: "By class", sort: (v) => v.ops?.read || 0, render: (v) => <span class="fp-small">{opsText(v.ops)}</span> },
+            { key: "anomalous", label: "Anomalous sessions", num: true, sort: (v) => (v.anomalous_sessions || []).length, render: (v) => fmtNum((v.anomalous_sessions || []).length) },
+          ]} /></div>
+          {found.vaults.more > 0 && <p class="fp-small fp-muted">{fmtNum(found.vaults.more)} more not listed.</p>}
+        </Card>
+      )}
       <div class="fp-grid cols-2" style={{ gridTemplateColumns: "minmax(0, 3fr) minmax(0, 2fr)" }}>
         <div class="fp-steps">
           <Card title="Matching sessions" sub="Most risky first. Click a session to open it.">
@@ -164,7 +180,7 @@ export function SearchView() {
           )}
         </div>
         <Card style={{ position: "sticky", top: "calc(var(--fp-header-h, 49px) + var(--fp-tabs-h, 41px) + 10px)", maxHeight: "calc(100vh - var(--fp-header-h, 49px) - var(--fp-tabs-h, 41px) - 26px)", overflow: "auto" }}>
-          <SessionPanel onArchetype={openArchetype} detail={detail} env={env} toast={toast} engine={engine} onOpen={setSel} onPattern={openPattern} cisaTable={run.x?.cisa?.table}
+          <SessionPanel onArchetype={openArchetype} onVault={openVault} detail={detail} env={env} toast={toast} engine={engine} onOpen={setSel} onPattern={openPattern} cisaTable={run.x?.cisa?.table}
             onShowGraph={(entity) => { setFocus((f) => ({ ...f, graphEntity: entity })); setTab("graph"); }}>
             {detail?.collection === "live" && <SessionCampaign sessionId={detail.doc.session_id} />}
             {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}

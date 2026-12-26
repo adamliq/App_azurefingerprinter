@@ -3,6 +3,7 @@ import { fmtNum, fmtScore, fmtTime, fmtDur, copyText } from "./format.js";
 import { sigLabel, SIGNAL_HELP } from "./signals.js";
 import { CisaSection } from "./cisa.jsx";
 import { ClassSection } from "./classify.jsx";
+import { KvSection } from "./keyvault.jsx";
 
 export const Card = ({ title, sub, actions, children, style }) => (
   <section class="fp-card" style={style}>
@@ -133,7 +134,7 @@ function Neighbours({ title, hits, onOpen }) {
 const KIND = { user: "user", sp: "service principal", mi: "managed identity", probe: "unknown account (probe)", source: "source network" };
 
 /** Everything about one session: verdict, signals, fingerprint, vector-store neighbours, sign-in edges. */
-export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, onPattern, onArchetype, cisaTable, children }) {
+export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, onPattern, onArchetype, onVault, cisaTable, children }) {
   if (!detail) return <Empty title="Select a session">Pick a row to see its fingerprint, key signals and nearest baseline sessions.</Empty>;
   const { doc, anomaly, neighbours, spl, collection } = detail;
   const a = anomaly?.analysis || doc?.analysis;
@@ -181,6 +182,8 @@ export function SessionPanel({ detail, onOpen, env, toast, engine, onShowGraph, 
         <PatternMatches matches={doc.patterns} onPattern={onPattern} />
       </>}
       {doc.cisa && <CisaSection cisa={doc.cisa} table={cisaTable} />}
+      {/* Azure Key Vault (kvreport.compact): the session's own activity, before the context of its campaign and Splunk ES */}
+      <KvSection doc={doc} onVault={onVault} />
       {children}
       <h3>Key signals</h3>
       {signals.length ? signals.map((s, i) => (

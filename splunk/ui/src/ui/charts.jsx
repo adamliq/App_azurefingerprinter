@@ -24,7 +24,7 @@ export function themeVars() {
     surface: v("--surface-1"), text: v("--text-primary"), text2: v("--text-secondary"), grid: v("--grid"), axis: v("--axis"),
     s1: v("--series-1"), s2: v("--series-2"), s3: v("--series-3"), base: v("--baseline-pt"),
     critical: v("--critical"), serious: v("--serious"), warning: v("--warning"), good: v("--good"),
-    host: v("--host-node"), peerInt: v("--peer-int"), peerExt: v("--peer-ext"),
+    host: v("--host-node"), peerInt: v("--peer-int"), peerExt: v("--peer-ext"), vault: v("--vault-node"),
   };
 }
 

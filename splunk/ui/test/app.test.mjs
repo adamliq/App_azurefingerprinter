@@ -56,7 +56,7 @@ test("graph presets toggle their keys; Clear resets; active filters are counted"
   assert.ok(presetActive(f, "workload"));
   assert.equal(activeCount({ ...f, from: 1, to: 2 }), 2); // a time window counts once
   assert.ok(presetActive(applyPreset(f, "clear"), "clear"));
-  assert.deepEqual(PRESETS.map((p) => p[1]), ["Likely malicious", "Suspicious or worse", "Anomalous", "CLUSTER members", "Failed sign-ins", "Workload identities", "Campaign members", "Intent: attack", "Known pattern matched", "Clear"]);
+  assert.deepEqual(PRESETS.map((p) => p[1]), ["Likely malicious", "Suspicious or worse", "Anomalous", "CLUSTER members", "Failed sign-ins", "Workload identities", "Campaign members", "Intent: attack", "Known pattern matched", "Key Vault activity", "Clear"]);
   assert.deepEqual(structFilter({ ...f, showApps: false }), { ...NO_FILTER, showApps: false });
   // the Verdict checkboxes build the array in their own order: the preset still shows as on, and pressing it turns it off
   const byBoxes = { ...NO_FILTER, verdicts: ["likely_malicious", "suspicious"] };

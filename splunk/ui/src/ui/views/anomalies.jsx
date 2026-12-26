@@ -7,10 +7,12 @@ import { sigLabel } from "../signals.js";
 import { CisaBadge, cisaMatch, cisaRunText } from "../cisa.jsx";
 import { ContextPanel, EsCell, FeedLine, esSortKey, sessionValues } from "../escontext.jsx";
 import { ClassChip } from "../classify.jsx";
+import { KvLine } from "../keyvault.jsx";
+import { KV_FILTERS, kvFilterMatch } from "../../app/keyvault.js";
 import { INTENTS, OUTCOMES, NO_CLASS, classMatch, classSortKey, classFilterActive, intentLabel, outcomeLabel } from "../../app/classify.js";
 
 export function AnomaliesView() {
-  const { engine, env, run, status, focus, setFocus, toast, showGraph, openPattern, openArchetype, setTab } = useContext(Ctx);
+  const { engine, env, run, status, focus, setFocus, toast, showGraph, openPattern, openArchetype, setTab, openVault } = useContext(Ctx);
   // the scope and the class filter live in the app's focus, so the URL keeps them (#anomalies?class=…&scope=…)
   const scope = focus.anScope || "anomalies";
   const setScope = (v) => setFocus((f) => ({ ...f, anScope: v }));
@@ -18,6 +20,9 @@ export function AnomaliesView() {
   const setCls = (patch) => setFocus((f) => ({ ...f, cls: { ...NO_CLASS, ...(f.cls || {}), ...patch } }));
   const [type, setType] = useState("all");
   const [cisa, setCisa] = useState("any");
+  // Azure Key Vault: "" any, "activity" sessions with Key Vault requests or changes, "signals" with a Key Vault signal
+  const [kv, setKv] = useState(() => focus.anKv || "");
+  useEffect(() => { if (focus.anKv) { setKv(focus.anKv); setFocus((f) => ({ ...f, anKv: null })); } }, [focus.anKv]);
   const [q, setQ] = useState("");
   const [minRisk, setMinRisk] = useState(0);
   const [detail, setDetail] = useState(null);
@@ -47,11 +52,11 @@ export function AnomaliesView() {
     const anomalyById = new Map(run.anomalies.map((a) => [a.session_id, a]));
     const base = scope === "anomalies" ? run.anomalies : run.results.map((r) => anomalyById.get(r.session_id) || r);
     const needle = q.trim().toLowerCase();
-    return base.filter((r) => (type === "all" || r.types.includes(type)) && cisaMatch(r, cisa) && classMatch(r, cls)
+    return base.filter((r) => (type === "all" || r.types.includes(type)) && cisaMatch(r, cisa) && classMatch(r, cls) && kvFilterMatch(r, kv)
       && ((r.analysis?.risk_score ?? r.risk ?? 0) >= minRisk)
       && (!needle || r.entity.toLowerCase().includes(needle) || r.session_id.toLowerCase().includes(needle)
           || (r.display || "").toLowerCase().includes(needle) || (r.signals || []).some((sg) => (typeof sg === "string" ? sg : `${sg.kind} ${sg.text}`).toLowerCase().includes(needle))));
-  }, [run, scope, type, cisa, q, minRisk, cls.intent, cls.outcome]);
+  }, [run, scope, type, cisa, q, minRisk, cls.intent, cls.outcome, kv]);
 
   if (!run) return <Empty title="No detection run yet">Analyse recent sign-ins on <button class="fp-link" type="button" onClick={() => setTab("data")}>Data &amp; baseline</button>.</Empty>;
 
@@ -86,6 +91,7 @@ export function AnomaliesView() {
               <FamilyIcon family={m.family} /> {m.name}
             </div>
           )}
+          <KvLine r={r} />
         </>
       );
     } },
@@ -106,6 +112,9 @@ export function AnomaliesView() {
           <label class="fp-check">CISA <select class="fp-input" value={cisa} onChange={(e) => setCisa(e.target.value)} aria-label="CISA indicators">
             <option value="any">any</option><option value="hit">any hit</option><option value="strong">strong</option><option value="medium">medium</option><option value="weak">weak (context)</option>
           </select></label>
+          {run.x?.keyvault && <label class="fp-check">Key Vault <select class="fp-input" value={kv} onChange={(e) => setKv(e.target.value)} aria-label="Key Vault" data-testid="kv-filter">
+            {KV_FILTERS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+          </select></label>}
           <span class="fp-class-filter" data-testid="class-filter">
             <label class="fp-check">Intent <select class="fp-input" value={cls.intent} onChange={(e) => setCls({ intent: e.target.value })} aria-label="Class intent">
               <option value="">any</option>{INTENTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
@@ -130,7 +139,7 @@ export function AnomaliesView() {
       </Card>
       <Card style={{ position: "sticky", top: "calc(var(--fp-header-h, 49px) + var(--fp-tabs-h, 41px) + 10px)", maxHeight: "calc(100vh - var(--fp-header-h, 49px) - var(--fp-tabs-h, 41px) - 26px)", overflow: "auto" }}>
         {loading && !detail ? <div class="fp-muted">Loading…</div> : (
-          <SessionPanel onArchetype={openArchetype} detail={detail} cisaTable={run.x?.cisa?.table} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
+          <SessionPanel onArchetype={openArchetype} onVault={openVault} detail={detail} cisaTable={run.x?.cisa?.table} env={env} toast={toast} engine={engine} onShowGraph={showGraph}
                         onOpen={(sid) => setFocus((f) => ({ ...f, session: sid }))} onPattern={openPattern}>
             {detail?.collection === "live" && <SessionCampaign sessionId={detail.doc.session_id} />}
             {detail?.collection === "live" && <ContextPanel {...sessionValues(detail.doc)} esTi={detail.doc.es_ti || []} runScoped />}

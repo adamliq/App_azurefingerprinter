@@ -725,3 +725,21 @@ def test_identity_profile_caps():
         assert SimpleNamespace  # noqa
     finally:
         K.ID_VAULTS_MAX, K.ID_CRYPTO_KEYS_MAX, K.ID_VOPS_MAX = old
+
+
+def test_keyvault_block_for_the_page(tenant):
+    # what the page's Key Vault tab reads beyond the findings: the catalogue's coverage rows with this run's
+    # hits, each vault's hourly timeline by class, each principal's breadth against its baseline profile
+    _, _, (_, _, rep) = tenant
+    b = rep["blocks"]["keyvault"]
+    cov = {r["id"]: r for r in b["coverage"]}
+    assert len(cov) == 31 and list(cov)[0] == "KV-001" and cov["KV-029"]["status"] == "no"
+    assert cov["KV-004"]["hits"] >= 1 and "kv_bulk_read" in cov["KV-004"]["signals"]
+    assert cov["KV-015"]["hits"] >= 2          # the silence and logging findings count too
+    v = {x["vault"]: x for x in b["vaults"]}
+    tl = v["kv-app-prod"]["timeline"]
+    assert tl and all(isinstance(h, int) for h, _ in tl) and [h for h, _ in tl] == sorted(h for h, _ in tl)
+    assert sum(sum(c.values()) for _, c in tl) == v["kv-app-prod"]["events"]
+    p = {x["display"]: x for x in b["principals"]}
+    assert p["Jane Citizen"]["objects"] == 25 and p["Jane Citizen"]["read_burst"] == 25
+    assert p["mi-app-web"]["baseline"]["breadth"] >= 1 and p["mi-app-web"]["baseline"]["sessions"] >= 1

@@ -11,6 +11,7 @@
 // and its `lookup` entry (entraprint/lookup.py: every IP, application name and app id, and a
 // user's object id), falling back on the top sign-in edges for runs made before that existed.
 import { findArchetypes, findCampaigns } from "./crosslinks.js";
+import { findVaults } from "./keyvault.js";
 import { inCidr, MESSAGES, neighbourhood, normIp, parseCidr, SEARCH_MIN_PREFIX, MIN_PREFIX } from "./target.js";
 
 export const MAX_ROWS = 500;
@@ -63,6 +64,8 @@ function textWhy(r, needle) {
   if (apps.some(has)) why.push("application");
   if ((r.edges || []).some((e) => has(e.resource))) why.push("resource");
   if (ipsOf(r).some(has)) why.push("IP");
+  // Azure Key Vault: a vault the session called or changed (its "keyvault" entry; a lookup index's "vaults" when it has one)
+  if ([...(r.lookup?.vaults || []), ...Object.keys(r.keyvault?.vaults || {}), ...(r.keyvault?.changes || []).map((c) => c.vault)].some(has)) why.push("key vault");
   // a campaign or archetype id, typed whole (campaigns.py, archetypes.py): its sessions
   if (r.campaign && String(r.campaign).toLowerCase() === needle) why.push("campaign");
   if (r.archetype?.id && String(r.archetype.id).toLowerCase() === needle) why.push("archetype");
@@ -132,7 +135,7 @@ export function lookup(run, text) {
     probes: new Set(rows.filter((x) => isProbe(x.r)).map((x) => x.r.entity)).size, verdicts: verdicts(rows),
     anomalies: rows.filter((x) => x.r.types.length).length, addresses, neighbours, incomplete,
     threatIps: threatIpRows(run, c),
-    campaigns: findCampaigns(run, c), archetypes: findArchetypes(run, c),
+    campaigns: findCampaigns(run, c), archetypes: findArchetypes(run, c), vaults: findVaults(run, c),
   };
 }
 

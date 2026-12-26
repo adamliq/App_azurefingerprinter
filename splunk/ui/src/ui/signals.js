@@ -17,6 +17,17 @@ const LABEL = {
   unusual_hour: "unusual hour", config_weakening: "security config weakened", credential_validation: "credential validation",
   novel_resource: "new resource", risky_change: "risky directory change", risky_sign_in: "Entra risky sign-in",
   cisa_ioc: "CISA ARTEX indicator",
+  // Azure Key Vault (entraprint/keyvault.py; the run-level findings of kvreport.py)
+  kv_bulk_read: "Key Vault bulk secret read", kv_enum_then_read: "Key Vault list, then reads", kv_new_vault: "new key vault",
+  kv_new_object: "new Key Vault object", kv_coverage_growth: "Key Vault coverage growth (low and slow)", kv_first_critical: "first read of a critical secret",
+  kv_cross_vault: "many vaults in a short time", kv_cert_key_read: "certificate private key read", kv_denied_then_success: "Key Vault denied, then success",
+  kv_access_probing: "Key Vault access probing", kv_firewall_denied: "Key Vault firewall denial", kv_from_new_ip: "Key Vault from a new IP",
+  kv_new_client: "new Key Vault client", kv_crypto_unusual: "unusual key crypto use", kv_tamper: "Key Vault object written (tamper)",
+  kv_backup: "Key Vault backup", kv_delete_burst: "Key Vault delete burst", kv_purge: "Key Vault purge", kv_recover_ctrl: "vault recovery controls weakened",
+  kv_access_grant: "Key Vault access granted", kv_grant_then_use: "Key Vault grant, then use", kv_rbac_model_change: "vault access model changed",
+  kv_network_weakened: "vault network weakened", kv_private_endpoint_change: "vault private endpoint change", kv_logging_disabled: "Key Vault logging disabled",
+  kv_flood: "Key Vault request flood", kv_silence: "key vault silent", kv_unauth_probing: "unauthenticated Key Vault probing",
+  kv_unapproved_caller: "caller outside the vault's inventory",
 };
 export const SIGNAL_HELP = {};
 export const sigLabel = (k) => LABEL[k] || String(k).replace(/_/g, " ");
