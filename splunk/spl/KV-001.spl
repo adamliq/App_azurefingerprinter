@@ -1,0 +1,47 @@
+``` KV-001 Stolen credentials used to access a vault | T1078.004 Valid Accounts: Cloud Accounts; T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores | severity critical | hourly, last 26 hours ```
+((index=azure sourcetype="mscs:azure:eventhub" (((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR ((Security OR Policy OR ResourceHealth) keyvault) OR (Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net")) OR (ServiceHealth ("Key Vault" OR keyvault))) category=AuditEvent) OR (index=azure sourcetype="mscs:azure:eventhub" (category=SignInLogs OR category=NonInteractiveUserSignInLogs OR category=ServicePrincipalSignInLogs OR category=ManagedIdentitySignInLogs))) earliest=-26h latest=now
+| rex field=_raw "\"(?:[^\"]*/objectidentifier|oid)\"\s*:\s*\"(?<caller_oid>[^\"]+)\""
+| rex field=_raw "\"(?:[^\"]*/upn|upn)\"\s*:\s*\"(?<caller_upn>[^\"@]+@[^\"]+)\""
+| rex field=_raw "\"appid\"\s*:\s*\"(?<caller_app>[^\"]+)\""
+| eval rid=lower(coalesce(resourceId, 'identity.authorization.scope')), op=lower(operationName),
+       rt=lower(resultType), sig=lower(replace(mvindex(split(resultSignature, "."), -1), "[\s_-]", ""))
+``` sig: "Failed.Conflict" -> conflict; a numeric signature is the status (parser._status) ```
+| rex field=rid "/providers/microsoft\.keyvault/(?:vaults|managedhsms)/(?<vault>[^/]+)"
+| eval principal=lower(coalesce(caller_oid, caller_app)), caller=lower(coalesce(caller_upn, caller_oid, caller_app)),
+       ip=if(match(callerIpAddress, "^[0-9.]+:[0-9]+$"), replace(callerIpAddress, ":[0-9]+$", ""), callerIpAddress),
+       uri=coalesce('properties.id', 'properties.requestUri'), client='properties.clientInfo',
+       status=coalesce(tonumber('properties.httpStatusCode'), tonumber('properties.statusCode'), if(match(sig, "^[1-5][0-9][0-9]$"), tonumber(sig), null()), case(sig="ok", 200, sig="success", 200, sig="succeeded", 200, sig="created", 201, sig="accepted", 202, sig="nocontent", 204, sig="badrequest", 400, sig="unauthorized", 401, sig="forbidden", 403, sig="notfound", 404, sig="conflict", 409, sig="toomanyrequests", 429, sig="throttled", 429, sig="internalservererror", 500, sig="serviceunavailable", 503))
+| rex field=uri "(?i)^https?://[^/]+/(?<obj_kind>secrets|keys|certificates)/(?<obj>[^/?#]+)"
+| eval obj_kind=lower(obj_kind), objkey=vault."/".obj_kind."/".obj,
+       cls=case(in(op, "certificateget", "keyget", "secretget"), "read", in(op, "certificatecontactsget", "certificategetdeleted", "certificateissuerget", "certificatependingget", "certificatepolicyget", "keygetdeleted", "keyrandom", "keyrotationpolicyget", "secretgetdeleted", "vaultget"), "meta", in(op, "certificateissuerslist", "certificatelist", "certificatelistdeleted", "certificatelistversions", "keylist", "keylistdeleted", "keylistversions", "secretlist", "secretlistdeleted", "secretlistversions"), "list", in(op, "keydecrypt", "keyencrypt", "keysign", "keyunwrap", "keyverify", "keywrap"), "crypto", in(op, "certificatecontactsdelete", "certificatecontactsset", "certificatecreate", "certificateenroll", "certificateimport", "certificateissuerdelete", "certificateissuerset", "certificateissuerupdate", "certificatependingdelete", "certificatependingmerge", "certificatependingupdate", "certificatepolicyset", "certificatepolicyupdate", "certificaterenew", "certificateupdate", "keycreate", "keyimport", "keyrotate", "keyrotateifdue", "keyrotationpolicyset", "keyupdate", "secretset", "secretupdate"), "write", in(op, "certificatebackup", "keybackup", "secretbackup", "securitydomaindownload"), "backup", in(op, "certificaterestore", "keyrestore", "secretrestore", "securitydomainupload"), "restore", in(op, "certificatedelete", "keydelete", "secretdelete"), "delete", in(op, "certificatepurge", "keypurge", "secretpurge"), "purge", in(op, "certificaterecover", "keyrecover", "secretrecover"), "recover", in(op, "roleassignmentcreate", "roleassignmentdelete", "roleassignmentget", "roleassignmentlist", "roledefinitiondelete", "roledefinitionget", "roledefinitionlist", "roledefinitionset", "securitydomainstatus", "vaultdelete", "vaultpatch", "vaultput", "vaultrecover"), "vault", in(op, "keyexport", "keyrelease"), "export", in(op, "authentication"), "auth", match(op, "eventgridnotification$"), "system", match(op, "purge$"), "purge", match(op, "recover$"), "recover", match(op, "backup$"), "backup", match(op, "restore$"), "restore", match(op, "delete$"), "delete", match(op, "list(deleted|versions)?$"), "list", match(op, "get(deleted)?$"), "meta", match(op, "(set|update|create|import)$"), "write", match(op, "(decrypt|unwrap|sign|encrypt|wrap|verify)$"), "crypto", true(), "other"),
+       outcome=case(match(lower(coalesce(resultDescription, "")), "client address is not authorized|forbiddenbyfirewall|not authorized and caller is not a trusted service|forbiddenbyconnection|public network access is disabled"), "firewall",
+                    status=401 OR op="authentication", "unauth",
+                    status=403 AND match(lower(coalesce(resultDescription, "")), "disabled"), "disabled",
+                    status=403, "denied", status=429, "throttled",
+                    status=404, "notfound", status>=200 AND status<400, "ok",
+                    isnull(status) AND in(coalesce(rt, ""), "success", "succeeded", ""), "ok", true(), "failed")
+| eval src=if(category="AuditEvent", "kv", "signin")
+| eval who=if(src="kv", lower(caller_oid), lower(coalesce('properties.userId', 'properties.servicePrincipalId'))),
+       sip=if(src="kv", ip, 'properties.ipAddress'), asn='properties.autonomousSystemNumber',
+       client_app='properties.clientAppUsed', protocol='properties.authenticationProtocol',
+       risk='properties.riskLevelDuringSignIn', risk_agg='properties.riskLevelAggregated',
+       risk_events=mvjoin('properties.riskEventTypes_v2{}', ",")
+| eval hosting=if(in(asn, "132203", "13335", "14061", "14618", "15169", "16276", "16509", "20473", "212238", "24940", "31898", "36352", "396982", "45102", "51167", "53667", "60068", "62240", "63949", "8075", "9009"), 1, 0), legacy=if(in(client_app, "Authenticated SMTP", "AutoDiscover", "Exchange ActiveSync", "Exchange Online PowerShell", "Exchange Web Services", "IMAP4", "MAPI Over HTTP", "Offline Address Book", "Other clients", "Outlook Anywhere (RPC over HTTP)", "POP3", "SMTP", "Universal Outlook"), 1, 0),
+       suspicious=if(in(risk, "medium", "high") OR in(risk_agg, "medium", "high") OR hosting=1 OR legacy=1 OR in(protocol, "deviceCode", "ropc") OR match(risk_events, "(?i)anonymized|malicious|unfamiliar|tokenIssuerAnomaly|anomalousToken|attackerinTheMiddle"), 1, 0)
+``` workloads: Azure-hosted service principals and managed identities sign in from hosting networks all
+    the time; for them only risk, or a hosting network new for the workload in the look-back, counts ```
+| eval workload=if(src="signin" AND in(category, "ServicePrincipalSignInLogs", "ManagedIdentitySignInLogs"), 1, 0),
+       wl_t=if(workload=1, _time, null())
+| eventstats min(wl_t) as wl_first by who
+| eventstats min(wl_t) as asn_first by who asn
+| eval suspicious=if(workload=1, if(in(risk, "medium", "high") OR in(risk_agg, "medium", "high") OR (hosting=1 AND asn_first>wl_first+3600), 1, 0), suspicious)
+``` correlate by principal object id and address: IP alone is weak (shared NAT) ```
+| eval bad=if(src="signin" AND suspicious=1, _time, null()),
+       used=if(src="kv" AND outcome="ok" AND _time>=relative_time(now(), "-65m@m"), _time, null())
+| where isnotnull(who) AND isnotnull(sip)
+| stats min(bad) as suspicious_signin values(eval(if(isnotnull(bad), asn, null()))) as signin_asns count(used) as kv_requests min(used) as first_kv
+        values(eval(if(isnotnull(used), vault, null()))) as vaults values(eval(if(isnotnull(used), op, null()))) as operations
+        values(eval(if(src="kv", caller, null()))) as caller by who sip
+| where kv_requests>0 AND isnotnull(suspicious_signin) AND suspicious_signin<=first_kv
+| convert ctime(suspicious_signin) ctime(first_kv)
+| table who caller sip suspicious_signin signin_asns first_kv kv_requests vaults operations

@@ -1,0 +1,30 @@
+``` KV-025 Permanent destruction / purge attempts | T1485 Data Destruction; T1490 Inhibit System Recovery | severity critical | hourly, last 65 minutes ```
+index=azure sourcetype="mscs:azure:eventhub" (((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR ((Security OR Policy OR ResourceHealth) keyvault) OR (Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net")) OR (ServiceHealth ("Key Vault" OR keyvault))) ((category=AuditEvent (SecretPurge OR KeyPurge OR CertificatePurge OR SecretDelete OR KeyDelete OR CertificateDelete)) OR (category=Administrative purge)) earliest=-80m@m latest=now
+| rex field=_raw "\"(?:[^\"]*/objectidentifier|oid)\"\s*:\s*\"(?<caller_oid>[^\"]+)\""
+| rex field=_raw "\"(?:[^\"]*/upn|upn)\"\s*:\s*\"(?<caller_upn>[^\"@]+@[^\"]+)\""
+| rex field=_raw "\"appid\"\s*:\s*\"(?<caller_app>[^\"]+)\""
+| eval rid=lower(coalesce(resourceId, 'identity.authorization.scope')), op=lower(operationName),
+       rt=lower(resultType), sig=lower(replace(mvindex(split(resultSignature, "."), -1), "[\s_-]", ""))
+``` sig: "Failed.Conflict" -> conflict; a numeric signature is the status (parser._status) ```
+| rex field=rid "/providers/microsoft\.keyvault/(?:vaults|managedhsms)/(?<vault>[^/]+)"
+| eval principal=lower(coalesce(caller_oid, caller_app)), caller=lower(coalesce(caller_upn, caller_oid, caller_app)),
+       ip=if(match(callerIpAddress, "^[0-9.]+:[0-9]+$"), replace(callerIpAddress, ":[0-9]+$", ""), callerIpAddress),
+       uri=coalesce('properties.id', 'properties.requestUri'), client='properties.clientInfo',
+       status=coalesce(tonumber('properties.httpStatusCode'), tonumber('properties.statusCode'), if(match(sig, "^[1-5][0-9][0-9]$"), tonumber(sig), null()), case(sig="ok", 200, sig="success", 200, sig="succeeded", 200, sig="created", 201, sig="accepted", 202, sig="nocontent", 204, sig="badrequest", 400, sig="unauthorized", 401, sig="forbidden", 403, sig="notfound", 404, sig="conflict", 409, sig="toomanyrequests", 429, sig="throttled", 429, sig="internalservererror", 500, sig="serviceunavailable", 503))
+| rex field=uri "(?i)^https?://[^/]+/(?<obj_kind>secrets|keys|certificates)/(?<obj>[^/?#]+)"
+| eval obj_kind=lower(obj_kind), objkey=vault."/".obj_kind."/".obj,
+       cls=case(in(op, "certificateget", "keyget", "secretget"), "read", in(op, "certificatecontactsget", "certificategetdeleted", "certificateissuerget", "certificatependingget", "certificatepolicyget", "keygetdeleted", "keyrandom", "keyrotationpolicyget", "secretgetdeleted", "vaultget"), "meta", in(op, "certificateissuerslist", "certificatelist", "certificatelistdeleted", "certificatelistversions", "keylist", "keylistdeleted", "keylistversions", "secretlist", "secretlistdeleted", "secretlistversions"), "list", in(op, "keydecrypt", "keyencrypt", "keysign", "keyunwrap", "keyverify", "keywrap"), "crypto", in(op, "certificatecontactsdelete", "certificatecontactsset", "certificatecreate", "certificateenroll", "certificateimport", "certificateissuerdelete", "certificateissuerset", "certificateissuerupdate", "certificatependingdelete", "certificatependingmerge", "certificatependingupdate", "certificatepolicyset", "certificatepolicyupdate", "certificaterenew", "certificateupdate", "keycreate", "keyimport", "keyrotate", "keyrotateifdue", "keyrotationpolicyset", "keyupdate", "secretset", "secretupdate"), "write", in(op, "certificatebackup", "keybackup", "secretbackup", "securitydomaindownload"), "backup", in(op, "certificaterestore", "keyrestore", "secretrestore", "securitydomainupload"), "restore", in(op, "certificatedelete", "keydelete", "secretdelete"), "delete", in(op, "certificatepurge", "keypurge", "secretpurge"), "purge", in(op, "certificaterecover", "keyrecover", "secretrecover"), "recover", in(op, "roleassignmentcreate", "roleassignmentdelete", "roleassignmentget", "roleassignmentlist", "roledefinitiondelete", "roledefinitionget", "roledefinitionlist", "roledefinitionset", "securitydomainstatus", "vaultdelete", "vaultpatch", "vaultput", "vaultrecover"), "vault", in(op, "keyexport", "keyrelease"), "export", in(op, "authentication"), "auth", match(op, "eventgridnotification$"), "system", match(op, "purge$"), "purge", match(op, "recover$"), "recover", match(op, "backup$"), "backup", match(op, "restore$"), "restore", match(op, "delete$"), "delete", match(op, "list(deleted|versions)?$"), "list", match(op, "get(deleted)?$"), "meta", match(op, "(set|update|create|import)$"), "write", match(op, "(decrypt|unwrap|sign|encrypt|wrap|verify)$"), "crypto", true(), "other"),
+       outcome=case(match(lower(coalesce(resultDescription, "")), "client address is not authorized|forbiddenbyfirewall|not authorized and caller is not a trusted service|forbiddenbyconnection|public network access is disabled"), "firewall",
+                    status=401 OR op="authentication", "unauth",
+                    status=403 AND match(lower(coalesce(resultDescription, "")), "disabled"), "disabled",
+                    status=403, "denied", status=429, "throttled",
+                    status=404, "notfound", status>=200 AND status<400, "ok",
+                    isnull(status) AND in(coalesce(rt, ""), "success", "succeeded", ""), "ok", true(), "failed")
+| where NOT in(coalesce(rt, ""), "start", "started", "accept", "accepted")
+| eval purge=if(cls="purge" OR match(op, "purge"), 1, 0), deleted_t=if(cls="delete" AND outcome="ok", _time, null())
+| eventstats min(deleted_t) as deleted_before by principal
+| where purge=1
+| where _time>=relative_time(now(), "-65m@m")
+| eval delete_then_purge=if(deleted_before<=_time, "yes", "no"),
+       note=if(outcome="ok", "purged: permanent", "attempt ".outcome." (purge protection, once on, cannot be turned off)")
+| table _time caller principal ip vault objkey op outcome status delete_then_purge note

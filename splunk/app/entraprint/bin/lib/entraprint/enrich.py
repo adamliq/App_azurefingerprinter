@@ -37,6 +37,7 @@ STEP_MODULES: tuple[str, ...] = (
     "patternrun",      # known-pattern library (PRE: the analyst reads the top attack pattern)
     "cisa_report",
     "ipstats",
+    "kvreport",        # Azure Key Vault: per vault / principal, silence, probing, Activity Log changes (POST)
     "lookup",
     "escontext",
     "campaigns",       # campaigns and the audit-log kill chain (POST: reads the verdicts)
@@ -58,6 +59,15 @@ class Context:
     target: dict | None = None     # mode "ipscan": {"ip": label, "cidrs": [...]} (target.Target)
     learn: bool = False            # the run folds clean sessions into the baseline
     data: dict = field(default_factory=dict)      # scratch space shared between steps
+    kv: list = field(default_factory=list)        # parser.KvEvent of the analysed records (callers resolved)
+    kv_stats: dict = field(default_factory=dict)  # Key Vault parse counters (engine.Records.kv_stats)
+
+    @property
+    def kv_context(self) -> list:
+        """Key Vault context records (parser.KvContext: Defender alerts, Service Health, Resource Health,
+        Policy) of the analysed records, kept in kv_stats: context only, never a session's activity."""
+        from .parser import kv_context
+        return kv_context(self.kv_stats)
 
 
 def step(stage: str, name: str):

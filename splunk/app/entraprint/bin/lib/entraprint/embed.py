@@ -80,6 +80,27 @@ class HashingEmbedder:
         return _normalise(m)
 
 
+    def kv_ratio(self, fp: Fingerprint) -> float | None:
+        """||v|| / ||v without its Key Vault tokens|| of a fingerprint's raw (unnormalised) vector, or
+        None when it has no Key Vault token. A session without Key Vault events is scored against a
+        baseline row as if the row had none either: its cosine with the stored (normalised) row,
+        times this ratio (the Key Vault tokens occupy slots the session does not use, so they only
+        add to the row's norm). Stored per baseline row (engine._embed_into, meta "kvr")."""
+        from .keyvault import is_kv_token
+        if not any(is_kv_token(t) for t in fp.tokens):
+            return None
+        full: dict[int, float] = {}
+        rest: dict[int, float] = {}
+        for tok in sorted(fp.tokens):
+            j, sign = self._slot(tok)
+            full[j] = full.get(j, 0.0) + sign * fp.tokens[tok]
+            if not is_kv_token(tok):
+                rest[j] = rest.get(j, 0.0) + sign * fp.tokens[tok]
+        nf = sum(v * v for v in full.values()) ** 0.5
+        nr = sum(v * v for v in rest.values()) ** 0.5
+        return round(nf / nr, 6) if nr > 0 and nf > 0 else None
+
+
 class SentenceTransformerEmbedder:
     name = "sentence-transformers"
 

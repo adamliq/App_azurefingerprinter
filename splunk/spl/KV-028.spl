@@ -1,0 +1,61 @@
+``` KV-028 New identity granted vault access | T1136.003 Create Account: Cloud Account; T1098.003 Account Manipulation: Additional Cloud Roles | severity critical | hourly; 8-day look-back in the search ```
+((index=azure sourcetype="mscs:azure:eventhub" (((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR ((Security OR Policy OR ResourceHealth) keyvault) OR (Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net")) OR (ServiceHealth ("Key Vault" OR keyvault))) category=Administrative (roleassignments OR (accesspolicies OR "MICROSOFT.KEYVAULT/VAULTS/WRITE"))) OR (index=azure sourcetype="mscs:azure:eventhub" (((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR ((Security OR Policy OR ResourceHealth) keyvault) OR (Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net")) OR (ServiceHealth ("Key Vault" OR keyvault))) category=AuditEvent (certificatebackup OR certificateget OR keybackup OR keydecrypt OR keyencrypt OR keyget OR keysign OR keyunwrap OR keyverify OR keywrap OR secretbackup OR secretget OR securitydomaindownload)) OR (index=azure sourcetype="mscs:azure:eventhub" category=AuditLogs ("Add service principal" OR "Add application" OR "Add user" OR "Add managed identity")) OR (index=azure sourcetype="mscs:azure:eventhub" (category=ServicePrincipalSignInLogs OR category=ManagedIdentitySignInLogs))) earliest=-8d@d latest=now
+``` TUNE: 8 days of the Key Vault reads, backups and crypto operations (the grantee's prior use), AuditLogs principal creations and service principal and managed identity sign-ins (a new principal's id by its name); on busy vaults keep first-use dates in a summary index ```
+| rex field=_raw "\"(?:[^\"]*/objectidentifier|oid)\"\s*:\s*\"(?<caller_oid>[^\"]+)\""
+| rex field=_raw "\"(?:[^\"]*/upn|upn)\"\s*:\s*\"(?<caller_upn>[^\"@]+@[^\"]+)\""
+| rex field=_raw "\"appid\"\s*:\s*\"(?<caller_app>[^\"]+)\""
+| eval rid=lower(coalesce(resourceId, 'identity.authorization.scope')), op=lower(operationName),
+       rt=lower(resultType), sig=lower(replace(mvindex(split(resultSignature, "."), -1), "[\s_-]", ""))
+``` sig: "Failed.Conflict" -> conflict; a numeric signature is the status (parser._status) ```
+| rex field=rid "/providers/microsoft\.keyvault/(?:vaults|managedhsms)/(?<vault>[^/]+)"
+| eval principal=lower(coalesce(caller_oid, caller_app)), caller=lower(coalesce(caller_upn, caller_oid, caller_app)),
+       ip=if(match(callerIpAddress, "^[0-9.]+:[0-9]+$"), replace(callerIpAddress, ":[0-9]+$", ""), callerIpAddress),
+       uri=coalesce('properties.id', 'properties.requestUri'), client='properties.clientInfo',
+       status=coalesce(tonumber('properties.httpStatusCode'), tonumber('properties.statusCode'), if(match(sig, "^[1-5][0-9][0-9]$"), tonumber(sig), null()), case(sig="ok", 200, sig="success", 200, sig="succeeded", 200, sig="created", 201, sig="accepted", 202, sig="nocontent", 204, sig="badrequest", 400, sig="unauthorized", 401, sig="forbidden", 403, sig="notfound", 404, sig="conflict", 409, sig="toomanyrequests", 429, sig="throttled", 429, sig="internalservererror", 500, sig="serviceunavailable", 503))
+| rex field=uri "(?i)^https?://[^/]+/(?<obj_kind>secrets|keys|certificates)/(?<obj>[^/?#]+)"
+| eval obj_kind=lower(obj_kind), objkey=vault."/".obj_kind."/".obj,
+       cls=case(in(op, "certificateget", "keyget", "secretget"), "read", in(op, "certificatecontactsget", "certificategetdeleted", "certificateissuerget", "certificatependingget", "certificatepolicyget", "keygetdeleted", "keyrandom", "keyrotationpolicyget", "secretgetdeleted", "vaultget"), "meta", in(op, "certificateissuerslist", "certificatelist", "certificatelistdeleted", "certificatelistversions", "keylist", "keylistdeleted", "keylistversions", "secretlist", "secretlistdeleted", "secretlistversions"), "list", in(op, "keydecrypt", "keyencrypt", "keysign", "keyunwrap", "keyverify", "keywrap"), "crypto", in(op, "certificatecontactsdelete", "certificatecontactsset", "certificatecreate", "certificateenroll", "certificateimport", "certificateissuerdelete", "certificateissuerset", "certificateissuerupdate", "certificatependingdelete", "certificatependingmerge", "certificatependingupdate", "certificatepolicyset", "certificatepolicyupdate", "certificaterenew", "certificateupdate", "keycreate", "keyimport", "keyrotate", "keyrotateifdue", "keyrotationpolicyset", "keyupdate", "secretset", "secretupdate"), "write", in(op, "certificatebackup", "keybackup", "secretbackup", "securitydomaindownload"), "backup", in(op, "certificaterestore", "keyrestore", "secretrestore", "securitydomainupload"), "restore", in(op, "certificatedelete", "keydelete", "secretdelete"), "delete", in(op, "certificatepurge", "keypurge", "secretpurge"), "purge", in(op, "certificaterecover", "keyrecover", "secretrecover"), "recover", in(op, "roleassignmentcreate", "roleassignmentdelete", "roleassignmentget", "roleassignmentlist", "roledefinitiondelete", "roledefinitionget", "roledefinitionlist", "roledefinitionset", "securitydomainstatus", "vaultdelete", "vaultpatch", "vaultput", "vaultrecover"), "vault", in(op, "keyexport", "keyrelease"), "export", in(op, "authentication"), "auth", match(op, "eventgridnotification$"), "system", match(op, "purge$"), "purge", match(op, "recover$"), "recover", match(op, "backup$"), "backup", match(op, "restore$"), "restore", match(op, "delete$"), "delete", match(op, "list(deleted|versions)?$"), "list", match(op, "get(deleted)?$"), "meta", match(op, "(set|update|create|import)$"), "write", match(op, "(decrypt|unwrap|sign|encrypt|wrap|verify)$"), "crypto", true(), "other"),
+       outcome=case(match(lower(coalesce(resultDescription, "")), "client address is not authorized|forbiddenbyfirewall|not authorized and caller is not a trusted service|forbiddenbyconnection|public network access is disabled"), "firewall",
+                    status=401 OR op="authentication", "unauth",
+                    status=403 AND match(lower(coalesce(resultDescription, "")), "disabled"), "disabled",
+                    status=403, "denied", status=429, "throttled",
+                    status=404, "notfound", status>=200 AND status<400, "ok",
+                    isnull(status) AND in(coalesce(rt, ""), "success", "succeeded", ""), "ok", true(), "failed")
+| eval src=case(category="AuditEvent", "kv", category="Administrative", "act", category="AuditLogs", "audit", true(), "sp"),
+       corr=lower(correlationId), body=if(src="act", coalesce('properties.requestbody', 'properties.responseBody'), null())
+``` an app-id-only caller is the object id its other requests carry with that app id (the engine resolves it through the app id map) ```
+| eval kv_oid=if(src="kv", lower(caller_oid), null())
+| eventstats values(kv_oid) as app_oids by caller_app
+| eventstats values(body) as body by corr op rid
+| where src!="act" OR (in(rt, "success", "succeeded") AND (op="microsoft.authorization/roleassignments/write" OR (match(op, "^microsoft\.keyvault/vaults/accesspolicies/") OR op="microsoft.keyvault/vaults/write")))
+| eval body=mvindex(body, 0)
+``` body keys in any letter case (camelCase or PascalCase), as the parser reads them ```
+| rex field=body "(?i)\"principalId\"\s*:\s*\"?(?<ra_oid>[^]\",}\s]+)"
+| rex field=body "(?i)\"roleDefinitionId\"\s*:\s*\"?(?<ra_role>[^]\",}\s]+)"
+| rex field=body max_match=0 "(?i)\"objectId\"\s*:\s*\"?(?<ap_oid>[^]\",}\s]+)"
+| eval role_id=lower(replace(ra_role, "^.*/", "")), granted=coalesce(ra_oid, ap_oid)
+``` a role at a parent scope counts when it grants Key Vault access ```
+| where src!="act" OR isnotnull(vault) OR in(role_id, "00482a5a-887f-4fb3-b363-3b7fe8e74483", "12338af0-0e69-4776-bea7-57ae8d297424", "14b46e9e-c2b7-41b4-b07b-48a6ebf60603", "18d7d88d-d35e-4fb5-a5c3-7773c6a72d9d", "21090545-7ca7-4776-b22c-e363652d74d2", "4633458b-17de-408a-b874-0445c86b69e6", "8b54135c-b56d-4d72-a534-26097cfdc8d8", "8e3af657-a8ff-443c-a75c-2fe8c4bcb635", "a4417e6f-fecd-4de8-b567-7b0420556985", "b24988ac-6180-42a0-ab88-20f7382dd24c", "b86a8fe4-44ce-4948-aee5-eccb2c155cd7", "db79e9a7-68ee-4b58-9aeb-b90e7c24fcba", "e147488a-f6f5-4113-8e2d-b22465e65bf6", "f25e0fa2-a7c8-4377-a976-54943a77a395")
+| eval who=case(src="act", granted, src="kv", coalesce(kv_oid, if(mvcount(app_oids)=1, app_oids, null()), principal), src="audit", mvindex('properties.targetResources{}.id', 0),
+                true(), coalesce('properties.servicePrincipalId', 'properties.appId'))
+| mvexpand who
+| eval who=lower(who)
+| eval name=lower(case(src="audit", mvindex('properties.targetResources{}.displayName', 0), src="sp", 'properties.servicePrincipalName'))
+| eval created_t=if(src="audit" AND lower('properties.result')="success", _time, null())
+``` created: AuditLogs names the new principal by id or, for a service principal, by name ```
+| eventstats min(created_t) as created_by_name by name
+| eventstats min(created_t) as created_by_id min(created_by_name) as created_by_sp by who
+| eval created=case(isnull(created_by_id), created_by_sp, isnull(created_by_sp), created_by_id, true(), min(created_by_id, created_by_sp))
+| eval grant_t=if(src="act", _time, null()),
+       use_t=if(src="kv" AND outcome="ok" AND in(cls, "read", "backup", "crypto"), _time, null()),
+       grant=if(src="act", op." on ".coalesce(vault, rid)." by ".caller.if(isnotnull(role_id), " (role ".role_id.")", ""), null())
+| stats max(grant_t) as grant_time values(grant) as grants values(use_t) as uses min(created) as created values(eval(if(src="kv", vault, null()))) as vaults_used values(eval(if(src="kv", ip, null()))) as src_ips by who
+| eval follow=mvmap(uses, if(uses>=grant_time AND uses<=grant_time+1800, uses, null())),
+       prior=mvmap(uses, if(uses<grant_time, uses, null()))
+``` the grantee's first Key Vault use in the look-back: routine re-applies of a grant to a principal that already uses the vault are not reported ```
+| where isnotnull(grant_time) AND isnotnull(follow) AND isnull(prior) AND created<=grant_time AND created>=grant_time-86400
+| eval first_use=tonumber(mvindex(mvsort(follow), 0)), minutes_after=round((first_use-grant_time)/60)
+| where first_use>=relative_time(now(), "-65m@m")
+| eval catalogue="KV-028"
+| convert ctime(created) ctime(grant_time) ctime(first_use)
+| table who grants grant_time first_use minutes_after vaults_used src_ips created catalogue

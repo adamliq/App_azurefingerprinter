@@ -27,6 +27,7 @@ from typing import Sequence
 
 from .catalogue import PRIVILEGED_ROLES, is_pim_activation, privileged_role
 from .config import HOSTING_ASNS, LEGACY_CLIENTS, SENSITIVE_RESOURCES, Config, is_scripted
+from .keyvault import obj_ok
 
 FAMILIES = ("attack", "abuse", "benign")
 FAMILY_ORDER = {f: i for i, f in enumerate(FAMILIES)}
@@ -47,7 +48,14 @@ SIGNAL_KINDS = (
     "bulk_change", "trusted_location_mfa_skip", "scripted_client", "client_switch", "ip_churn",
     "high_failure_ratio", "disabled_account", "break_glass_use", "threat_intel_ip", "dormant_identity",
     "volume_spike", "changed_then_used",
+    # Azure Key Vault (keyvault.py; catalogue.KV_SIGNAL_IDS)
+    "kv_bulk_read", "kv_enum_then_read", "kv_new_vault", "kv_new_object", "kv_coverage_growth", "kv_first_critical",
+    "kv_cross_vault", "kv_cert_key_read", "kv_denied_then_success", "kv_access_probing", "kv_firewall_denied",
+    "kv_from_new_ip", "kv_new_client", "kv_crypto_unusual", "kv_tamper", "kv_backup", "kv_delete_burst", "kv_purge",
+    "kv_recover_ctrl", "kv_access_grant", "kv_grant_then_use", "kv_rbac_model_change", "kv_network_weakened",
+    "kv_private_endpoint_change", "kv_logging_disabled", "kv_flood", "kv_key_release",
 )
+KV_SIGNAL_KINDS = tuple(k for k in SIGNAL_KINDS if k.startswith("kv_"))
 
 # The features a predicate "f" can test, computed by ``features()`` from the SessionAgg. Stable
 # names; shares are over the session's sign-ins.
@@ -64,6 +72,19 @@ PATTERN_FEATURES: tuple[str, ...] = (
     "ca_changes", "user_changes", "accounts_created", "deletions", "device_changes",
     "history", "signals", "strong_signals", "cluster_identities",
 )
+# Azure Key Vault features (``kv_features``: 0 for a session without Key Vault events, so a pattern
+# that needs one never applies to it). Counts are over the session's data-plane requests and its
+# Activity Log changes; ``kv_history`` is the identity's Key Vault sessions in the baseline and
+# ``kv_no_history`` is 1 when the baseline holds no Key Vault history at all (an old baseline, or
+# none): breadth and novelty cannot be compared, so attack patterns that rest on them hold back.
+KV_FEATURES: tuple[str, ...] = (
+    "kv_events", "kv_ok", "kv_vaults", "kv_objects", "kv_secrets_read", "kv_read_burst", "kv_lists",
+    "kv_list_then_read", "kv_vault_burst", "kv_critical", "kv_crypto", "kv_sign", "kv_writes", "kv_deletes",
+    "kv_delete_burst", "kv_purges", "kv_backups", "kv_restores", "kv_denied", "kv_firewall", "kv_throttled",
+    "kv_changes", "kv_grants", "kv_logging_changes", "kv_config_changes", "kv_granted_before", "kv_history",
+    "kv_strong_signals", "kv_no_history",
+)
+PATTERN_FEATURES = PATTERN_FEATURES + KV_FEATURES
 FSET = frozenset(PATTERN_FEATURES)
 # features that need AuditLogs in the run (coverage, see Matcher.match)
 AUDIT_FEATURES = frozenset({"audits", "role_changes", "privileged_role_changes", "consents", "admin_consents", "app_credentials", "mfa_changes", "ca_changes",
@@ -501,6 +522,184 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _s("unusual_hour", text="at an unusual hour")),
         mitre=("T1199 Trusted Relationship", VALID), catalogue=("SIN-012",),
         note="A supplier's account behaving unlike its history: the supplier was breached."),
+    # ------------------------------------------------------------------ Azure Key Vault (keyvault.py)
+    # Key Vault requests are part of the caller's session (sessionize.py): these read the session's
+    # Key Vault features and kv_* signals, with its sign-in signals as support. Catalogue ids are
+    # catalogue.KV_TITLES (KV-001 ... KV-031). Every one requires a Key Vault feature or signal, so a
+    # session without Key Vault events matches none of them.
+    PatternDef(
+        "kv_secret_harvest", "Secret harvesting after a risky sign-in", "attack", ("user", "sp", "mi"),
+        require=(_f("kv_secrets_read", ">=", 1, 1, "{v:.0f} distinct secrets read"),),
+        any_of=(_s("kv_bulk_read", 4, 2, "many distinct secrets read in minutes (bulk extraction)"),
+                _s("kv_enum_then_read", 4, 2, "secrets listed, then read one after the other"),
+                _s("kv_cross_vault", 3, 2, "secrets listed or read across several vaults")),
+        support=(_s("kv_enum_then_read", 1, 2, "a list first, then the reads"),
+                 _s("kv_new_vault", 1, 2, "a vault new for this identity"),
+                 _s("session_multi_network", 2, text="in a replayed session (stolen token)"),
+                 _s("hosting_network", 1, text="sign-ins from a hosting network"),
+                 _s("novel_network", 1, text="sign-ins from a network new for this identity"),
+                 _s("impossible_travel", 1, text="impossible travel")),
+        against=(_f("kv_history", ">=", 5, 1, "this identity reads Key Vault routinely ({v:.0f} sessions)"),
+                 # an old baseline cannot say whether this breadth is the identity's routine (a
+                 # pipeline reads its whole vault every run): only sign-in evidence accuses then
+                 _f("kv_no_history", ">=", 1, 3, "the baseline has no Key Vault history to compare this breadth with "
+                                                 "(rebuild it)")),
+        mitre=("T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores", VALID),
+        catalogue=("KV-001", "KV-003", "KV-004", "KV-007"),
+        note="Stolen credentials or a stolen token used to list a vault and read its secrets in a burst: "
+             "every secret read must be treated as exposed and rotated."),
+    PatternDef(
+        "kv_identity_new_vault", "Compromised managed identity reading a new vault", "attack", ("mi", "sp"),
+        require=(_s("kv_new_vault", 3, 2, "a vault this workload never used"),
+                 _f("kv_ok", ">=", 1, 1, "{v:.0f} successful Key Vault request(s)")),
+        support=(_f("kv_secrets_read", ">=", 1, 2, "{v:.0f} secret(s) read in it"),
+                 _s("kv_new_object", 1, text="objects this workload never read"),
+                 _f("kv_lists", ">=", 1, 1, "the vault was listed first"),
+                 _f("kv_history", ">=", 3, 1, "a workload with a Key Vault routine ({v:.0f} sessions)"),
+                 _s("kv_from_new_ip", 1, text="from an IP this workload never used"),
+                 _s("novel_network", 1, text="sign-ins from a network new for this workload")),
+        mitre=("T1078.004 Valid Accounts: Cloud Accounts",
+               "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores"),
+        catalogue=("KV-002", "KV-001"),
+        note="A workload's token is only as safe as its host: a VM, Function or App Service that is compromised "
+             "lets its managed identity read every vault it can reach, from its usual address."),
+    PatternDef(
+        "kv_grant_then_use", "Grant then use (access policy / RBAC)", "attack", ("user", "sp", "mi"),
+        any_of=(_s("kv_grant_then_use", 4, 2, "used Key Vault access granted minutes earlier"),
+                _s("kv_access_grant", 3, 3, "granted vault access to itself or to a principal with no history")),
+        support=(_s("kv_new_vault", 1, text="a vault new for this identity"),
+                 _f("kv_secrets_read", ">=", 1, 1, "{v:.0f} secret(s) read"),
+                 _f("kv_grants", ">=", 1, 1, "{v:.0f} grant(s) made in this session"),
+                 _s("risky_change", 1, text="a change this identity never made before (AuditLogs)"),
+                 _s("new_identity", 1, text="an identity the baseline never saw")),
+        mitre=("T1098.003 Account Manipulation: Additional Cloud Roles",
+               "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores"),
+        catalogue=("KV-010", "KV-011", "KV-028"),
+        note="An access policy or role assignment that gives a principal secret access, used within minutes: "
+             "privilege escalation through the vault's access model (the Activity Log has the grant)."),
+    PatternDef(
+        "kv_logging_then_destruction", "Logging disabled then destruction", "attack", ("user", "sp", "mi"),
+        require=(_s("kv_logging_disabled", 3, 2, "Key Vault diagnostic settings deleted or audit logging turned off"),),
+        any_of=(_s("kv_delete_burst", 3, 2, "Key Vault objects deleted"),
+                _s("kv_purge", 3, 2, "a purge attempted (permanent destruction)"),
+                _f("kv_deletes", ">=", 1, 2, "{v:.0f} object(s) deleted")),
+        support=(_s("kv_purge", 2, 2, "a purge attempted after the deletes"),
+                 _s("hosting_network", 1, text="from a hosting network"),
+                 _s("novel_network", 1, text="from a network new for this identity"),
+                 _s("kv_new_client", 1, text="a Key Vault client new for this identity"),
+                 _s("kv_recover_ctrl", 1, text="recovery settings weakened")),
+        mitre=("T1562.008 Impair Defenses: Disable or Modify Cloud Logs", "T1485 Data Destruction",
+               "T1490 Inhibit System Recovery"),
+        catalogue=("KV-015", "KV-024", "KV-025", "KV-026"),
+        note="Audit logging turned off first, then secrets deleted and purged: sabotage or ransom. Purge "
+             "protection, once on, cannot be turned off and stops the purge."),
+    PatternDef(
+        "kv_destruction", "Secret destruction (delete / purge)", "attack", ("user", "sp", "mi"),
+        any_of=(_s("kv_delete_burst", 3, 2, "Key Vault objects deleted in a burst or by a non-maintenance identity"),
+                _s("kv_purge", 3, 3, "a purge attempt by an identity that never purged")),
+        support=(_f("kv_deletes", ">=", 3, 1, "{v:.0f} objects deleted"),
+                 _f("kv_purges", ">=", 1, 1, "{v:.0f} purge attempt(s)"),
+                 _s("novel_network", 1, text="from a network new for this identity"),
+                 _s("hosting_network", 1, text="from a hosting network")),
+        against=(_s("kv_logging_disabled", 2, 2, "logging turned off first (the logging-then-destruction pattern "
+                                                 "describes it)"),),
+        mitre=("T1485 Data Destruction", "T1490 Inhibit System Recovery"),
+        catalogue=("KV-024", "KV-025", "KV-017"),
+        note="Deleting or purging secrets, keys or certificates breaks every application that uses them; a "
+             "soft-deleted object can be recovered until it is purged."),
+    PatternDef(
+        "kv_permission_probing", "Permission probing (denied then success)", "attack", ("user", "sp", "mi"),
+        any_of=(_s("kv_denied_then_success", 4, 2, "refused several times, then granted on the same object"),
+                _s("kv_access_probing", 3, 2, "refused on many objects (permission discovery)")),
+        support=(_f("kv_denied", ">=", 5, 1, "{v:.0f} refused requests"),
+                 _s("kv_new_vault", 1, 2, "a vault new for this identity"),
+                 _s("kv_new_object", 1, text="objects this identity never read"),
+                 _s("kv_firewall_denied", 1, text="firewall refusals too")),
+        mitre=("T1580 Cloud Infrastructure Discovery", "T1078.004 Valid Accounts: Cloud Accounts"),
+        catalogue=("KV-008", "KV-009"),
+        note="Repeated 403s on a vault or object, then a success: someone tried until a permission arrived (or "
+             "was granted to them) - check who changed the vault's access in the meantime."),
+    PatternDef(
+        "kv_low_and_slow", "Low-and-slow secret collection", "attack", ("user", "sp", "mi"),
+        require=(_s("kv_coverage_growth", 3, 2, "objects first read on several days, growing coverage"),),
+        support=(_s("kv_new_object", 1, text="more objects this identity never read"),
+                 _f("kv_secrets_read", ">=", 3, 1, "{v:.0f} secrets read in this session"),
+                 _f("kv_history", ">=", 3, 1, "an identity with a Key Vault routine ({v:.0f} sessions)")),
+        mitre=("T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",),
+        catalogue=("KV-006",),
+        note="A few new secrets a day stay under every burst threshold; the identity's growing coverage of the "
+             "vault across runs is what gives it away."),
+    PatternDef(
+        "kv_signing_abuse", "Signing key abuse", "attack", ("user", "sp", "mi"),
+        require=(_s("kv_crypto_unusual", 3, 2, "unusual Key Vault crypto use (a new caller, a new key or unusual volume)"),
+                 _f("kv_crypto", ">=", 1, 1, "{v:.0f} crypto operation(s)")),
+        support=(_f("kv_sign", ">=", 1, 2, "{v:.0f} sign operation(s)"),
+                 _s("kv_new_client", 1, text="a Key Vault client new for this identity"),
+                 _s("kv_from_new_ip", 1, text="from an IP this identity never used"),
+                 _s("novel_network", 1, text="sign-ins from a network new for this identity")),
+        mitre=("T1553.002 Subvert Trust Controls: Code Signing",
+               "T1588.003 Obtain Capabilities: Code Signing Certificates"),
+        catalogue=("KV-018", "KV-019"),
+        note="The private key never leaves the vault, so an attacker signs or decrypts through it instead: "
+             "malware signed with the release key, or data unwrapped with the application's key."),
+    PatternDef(
+        "kv_secret_tampering", "Secret tampering / credential substitution", "attack", ("user", "sp", "mi"),
+        require=(_s("kv_tamper", 3, 2, "secrets, keys or certificates written by an identity that never wrote to the vault"),),
+        support=(_f("kv_writes", ">=", 2, 1, "{v:.0f} objects written"),
+                 _s("kv_new_vault", 1, text="a vault new for this identity"),
+                 _s("novel_network", 1, text="from a network new for this identity"),
+                 _s("kv_from_new_ip", 1, text="from an IP this identity never used"),
+                 _s("hosting_network", 1, text="from a hosting network")),
+        mitre=("T1565.001 Data Manipulation: Stored Data Manipulation",
+               "T1098.001 Account Manipulation: Additional Cloud Credentials"),
+        catalogue=("KV-016", "KV-020", "KV-023"),
+        note="A new secret version, key or certificate set by an unusual identity: applications that read it next "
+             "use the attacker's credential, key or certificate (application logs show which)."),
+    PatternDef(
+        "kv_backup_exfiltration", "Backup exfiltration of protected material", "attack", ("user", "sp", "mi"),
+        require=(_s("kv_backup", 3, 2, "Key Vault backups by an identity that never made one"),),
+        support=(_f("kv_backups", ">=", 3, 1, "{v:.0f} objects backed up"),
+                 _f("kv_restores", ">=", 1, 1, "{v:.0f} restore(s)"),
+                 _s("kv_new_vault", 1, text="a vault new for this identity"),
+                 _s("novel_network", 1, text="from a network new for this identity"),
+                 _s("kv_from_new_ip", 1, text="from an IP this identity never used")),
+        mitre=("T1530 Data from Cloud Storage",),
+        catalogue=("KV-021", "KV-022"),
+        max_confidence="medium",
+        note="A backup blob is encrypted and restores only into a vault of the same tenant and geography: this is "
+             "movement of protected material, not plaintext theft (watch for a restore elsewhere)."),
+    PatternDef(
+        "kv_targeted_secret", "Targeted read of a critical secret", "attack", ("user", "sp", "mi"),
+        any_of=(_s("kv_first_critical", 4, 3, "a critical secret read for the first time"),
+                _s("kv_cert_key_read", 3, 2, "a certificate's backing secret (its private key) read")),
+        support=(_s("kv_new_vault", 1, text="a vault new for this identity"),
+                 _s("kv_new_object", 1, text="objects this identity never read"),
+                 _s("kv_from_new_ip", 1, text="from an IP this identity never used"),
+                 _s("novel_network", 1, text="sign-ins from a network new for this identity"),
+                 _s("kv_new_client", 1, text="a Key Vault client new for this identity")),
+        mitre=("T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+               "T1552.004 Unsecured Credentials: Private Keys"),
+        catalogue=("KV-005", "KV-022"),
+        max_confidence="medium",
+        note="Even one read of a production password or signing credential matters; confirm with the identity's "
+             "owner that the read was needed, and rotate the secret if not."),
+    PatternDef(
+        "kv_protection_weakened", "Vault protections weakened", "attack", ("user", "sp", "mi"),
+        any_of=(_s("kv_network_weakened", 3, 2, "public access or the vault firewall opened"),
+                _s("kv_rbac_model_change", 3, 2, "the vault's access model switched (RBAC / access policies)"),
+                _s("kv_recover_ctrl", 3, 2, "soft delete or purge protection weakened"),
+                _s("kv_logging_disabled", 3, 3, "Key Vault audit logging turned off"),
+                _s("kv_private_endpoint_change", 2, 2, "a private endpoint connection changed")),
+        support=(_f("kv_config_changes", ">=", 2, 1, "{v:.0f} vault configuration changes"),
+                 _s("novel_network", 1, text="from a network new for this identity"),
+                 _s("hosting_network", 1, text="from a hosting network"),
+                 _s("kv_grant_then_use", 1, text="followed by new access")),
+        mitre=("T1562.007 Impair Defenses: Disable or Modify Cloud Firewall",
+               "T1562.008 Impair Defenses: Disable or Modify Cloud Logs", "T1490 Inhibit System Recovery"),
+        catalogue=("KV-012", "KV-013", "KV-014", "KV-015", "KV-026"),
+        max_confidence="medium",
+        note="Network, access-model, logging or recovery settings loosened on a vault (from the Activity Log): the "
+             "door opened before secrets are read or destroyed."),
     # ------------------------------------------------------------------ benign
     PatternDef(
         "scheduled_workload", "Scheduled workload identity", "benign", ("sp", "mi"),
@@ -519,7 +718,8 @@ LIBRARY: tuple[PatternDef, ...] = (
                  _f("mfa", ">=", 1, text="MFA satisfied"),
                  _f("failure_ratio", "<=", 0.1, text="few failures"),
                  _f("strong_signals", "<=", 0, 2, "no key signal of severity 2 or more")),
-        against=(_s("hosting_network", 2, text="a hosting network"), _s("scripted_client", 2, text=_NOT_PERSON),
+        against=(_f("kv_strong_signals", ">=", 1, 3, "{v:.0f} Key Vault signal(s) of severity 2 or more"),
+                 _s("hosting_network", 2, text="a hosting network"), _s("scripted_client", 2, text=_NOT_PERSON),
                  _s("session_multi_network", 3, text="one session from two networks"),
                  _s("impossible_travel", 3, text="impossible travel"),
                  _s("trusted_location_mfa_skip", 2, text="MFA skipped from an IP this identity never used"),
@@ -534,7 +734,8 @@ LIBRARY: tuple[PatternDef, ...] = (
         support=(_no("hosting_network", text="not a hosting network (or a known one)"),
                  _no("rare_network", text="a network others in the tenant use"),
                  _f("failure_ratio", "<=", 0.1, text="few failures")),
-        against=(_s("trusted_location_mfa_skip", 4, text="but from an IP of that location this identity never used"),
+        against=(_f("kv_strong_signals", ">=", 1, 3, "{v:.0f} Key Vault signal(s) of severity 2 or more"),
+                 _s("trusted_location_mfa_skip", 4, text="but from an IP of that location this identity never used"),
                  _s("session_multi_network", 3, text="one session from two networks"),
                  _f("strong_signals", ">=", 2, 2, "{v:.0f} key signals of severity 2 or more"),
                  _s("risky_change", 3, 3, text="a high-risk change this identity never made")),
@@ -545,7 +746,8 @@ LIBRARY: tuple[PatternDef, ...] = (
         support=(_f("known_devices", ">=", 1, 2, "a device this identity used before"),
                  _f("mfa", ">=", 1, text="MFA satisfied"),
                  _f("browser_share", ">=", 0.8, text="browsers and Office apps")),
-        against=(_s("hosting_network", 3, text="a hosting network"), _s("scripted_client", 2, text=_NOT_PERSON),
+        against=(_f("kv_strong_signals", ">=", 1, 3, "{v:.0f} Key Vault signal(s) of severity 2 or more"),
+                 _s("hosting_network", 3, text="a hosting network"), _s("scripted_client", 2, text=_NOT_PERSON),
                  _s("session_multi_network", 3, text="one session from two networks"),
                  _s("risky_change", 2, text="a change this identity never made"),
                  _s("impossible_travel", 1, text="impossible travel")),
@@ -560,13 +762,73 @@ LIBRARY: tuple[PatternDef, ...] = (
         support=(_f("history", ">=", 3, text="known identity"),
                  _no("hosting_network", text="not a hosting network"),
                  _f("mfa", ">=", 1, text="MFA satisfied")),
-        against=(_s("session_multi_network", 3, text="one session from two networks"),
+        against=(_f("kv_strong_signals", ">=", 1, 3, "{v:.0f} Key Vault signal(s) of severity 2 or more"),
+                 _s("session_multi_network", 3, text="one session from two networks"),
                  _s("device_code_lineage", 3, text="device-code tokens redeemed elsewhere"),
                  _s("risky_protocol", 2, text="device-code or ROPC flows"),
                  _s("risky_change", 3, 3, text="a high-risk change this identity never made"),
                  _f("consents", ">=", 1, 3, "a consent granted to an application")),
         max_confidence="medium",
         note="A new laptop or a first Azure CLI sign-in from the office: everyday churn."),
+    PatternDef(
+        "kv_workload_own_secrets", "Workload reading its own secrets", "benign", ("sp", "mi"),
+        require=(_f("kv_ok", ">=", 1, 1, "{v:.0f} successful Key Vault request(s)"),
+                 _f("kv_history", ">=", 3, 1, "{v:.0f} Key Vault sessions in the baseline"),
+                 _f("strong_signals", "<=", 0, 2, "no key signal of severity 2 or more")),
+        support=(_no("kv_new_vault", 1, "only vaults it always uses"),
+                 _no("kv_new_object", 1, "only secrets it always reads"),
+                 _f("kv_denied", "<=", 0, text="nothing refused"),
+                 _f("kv_vaults", "<=", 2, text="{v:.0f} vault(s)")),
+        against=(_s("kv_bulk_read", 3, text="a bulk read"), _s("kv_first_critical", 3, 3, text="a critical secret read for the first time"),
+                 _s("kv_grant_then_use", 2, 2, text="access granted just before")),
+        catalogue=("KV-001", "KV-002"),
+        note="An application or managed identity fetching the secrets it always fetches, from the vault it always "
+             "uses: tokens are cached, so most of these calls have no sign-in nearby."),
+    PatternDef(
+        "kv_rotation_job", "Secret rotation job", "benign", ("sp", "mi", "user"),
+        require=(_f("kv_writes", ">=", 1, 1, "{v:.0f} secret(s) written"),
+                 _f("kv_history", ">=", 3, 1, "{v:.0f} Key Vault sessions in the baseline"),
+                 _no("kv_tamper", 2, "no write new for this identity")),
+        support=(_f("kv_lists", ">=", 1, text="a list first"),
+                 _f("strong_signals", "<=", 0, 1, "no key signal of severity 2 or more"),
+                 _f("kv_deletes", "<=", 0, text="nothing deleted")),
+        against=(_s("kv_purge", 3, text="a purge"), _s("kv_delete_burst", 2, text="deletes"),
+                 _s("kv_bulk_read", 2, text="a bulk read"),
+                 _s("kv_new_vault", 3, text="a vault new for this identity"),
+                 _s("new_identity", 3, text="an identity the baseline never saw")),
+        catalogue=("KV-016", "KV-020"),
+        note="A scheduled rotation lists a vault and sets new versions of the same secrets every run."),
+    PatternDef(
+        "kv_pipeline_burst", "Deployment pipeline burst", "benign", ("sp", "mi", "user"),
+        require=(_f("kv_history", ">=", 3, 1, "{v:.0f} Key Vault sessions in the baseline"),
+                 _no("kv_new_vault", 2, "a vault it always reads"),
+                 _no("kv_bulk_read", 2, "no more secrets than its usual runs")),
+        any_of=(_f("kv_list_then_read", ">=", 5, 2, "a list, then {v:.0f} secrets read (as every run)"),
+                _f("kv_read_burst", ">=", 8, 2, "{v:.0f} secrets read within minutes (as every run)")),
+        support=(_no("kv_new_object", 1, "only secrets it always reads"),
+                 _no("kv_first_critical", 1, "no critical secret new to it"),
+                 _f("kv_denied", "<=", 0, text="nothing refused")),
+        against=(_s("kv_enum_then_read", 3, text="more secrets than any of its runs"),
+                 _s("session_multi_network", 3, text="a replayed session"),
+                 _s("kv_cross_vault", 2, 2, text="several vaults at once")),
+        catalogue=("KV-003", "KV-004"),
+        note="A CI/CD pipeline lists its vault and reads every deployment secret at each run, often from a new "
+             "hosted runner address: the burst is its shape, not an extraction."),
+    PatternDef(
+        "kv_iac_reapply", "Infrastructure as code re-applying vault settings", "benign", ("user", "sp", "mi"),
+        require=(_f("kv_changes", ">=", 1, 1, "{v:.0f} Activity Log change(s) to vaults"),
+                 _f("kv_history", ">=", 3, 1, "{v:.0f} Key Vault sessions in the baseline"),
+                 _f("strong_signals", "<=", 0, 2, "no key signal of severity 2 or more")),
+        support=(_f("history", ">=", 3, text="known identity ({v:.0f} baseline sessions)"),
+                 _no("kv_access_grant", 1, "no grant beyond what the vault already had")),
+        against=(_s("new_identity", 3, text="an identity the baseline never saw"),
+                 _s("kv_logging_disabled", 3, text="logging turned off"), _s("kv_network_weakened", 3, text="the network opened"),
+                 _s("kv_rbac_model_change", 3, text="the access model changed"),
+                 _s("kv_access_grant", 2, 2, text="a new grant")),
+        catalogue=("KV-010", "KV-011"),
+        max_confidence="medium",
+        note="Terraform, Bicep or ARM re-send a vault's whole definition and its access policies on every apply: "
+             "only a change from what the vault already had is a grant or a weakening."),
 )
 
 
@@ -659,9 +921,63 @@ class PatternView:
         return {"kind": self.kind, "feats": self.feats, "sigs": self.sigs, "audit": self.audit}
 
 
-def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = ()) -> dict[str, float]:
+_KV_LOG_KINDS = ("diag_write", "diag_delete")
+_KV_GRANT_KINDS = ("access_policy", "role_assignment")
+_KV_CONFIG_KINDS = ("vault_write", "private_endpoint", "vault_delete", "vault_purge", "vault_other", "role_removal")
+
+
+KV_NO_HISTORY = {"sessions": 0, "no_history": True}
+
+
+def kv_profile(state, entity: str) -> dict | None:
+    """The identity's Key Vault profile in the baseline (keyvault.KvStore), or None when the
+    baseline has Key Vault history but not for this identity. With no baseline, or a baseline
+    without Key Vault history, ``KV_NO_HISTORY`` (sessions 0, no_history True)."""
+    profiles = getattr(state, "profiles", None) if state is not None else None
+    store = getattr(profiles, "kv", None) if profiles is not None else None
+    if store is None or not getattr(store, "history", False):
+        return KV_NO_HISTORY
+    return store.identities.get(entity)
+
+
+def kv_features(agg, kv_prof: dict | None = None, signals: Sequence[dict] = ()) -> dict[str, float]:
+    """The KV_FEATURES of one SessionAgg (every one 0 without Key Vault events)."""
+    kv = getattr(agg, "kv", None) or {}
+    if not kv:
+        return dict.fromkeys(KV_FEATURES, 0)
+    outs = kv.get("outcomes") or {}
+    ok_changes = [c for c in kv.get("changes") or () if c.get("outcome") == "ok"]
+    crypto = kv.get("crypto") or {}
+    return {
+        "kv_events": kv.get("events", 0), "kv_ok": outs.get("ok", 0),
+        "kv_vaults": len([v for v in kv.get("vaults") or () if v]),
+        "kv_objects": len(kv.get("objects") or ()), "kv_secrets_read": kv.get("secrets_read", 0),
+        "kv_read_burst": kv.get("read_burst", 0), "kv_lists": kv.get("lists", 0),
+        "kv_list_then_read": kv.get("list_then_read", 0), "kv_vault_burst": kv.get("vault_burst", 0),
+        "kv_critical": sum(1 for o in (kv.get("objects") or {}).values() if o.get("crit") and obj_ok(o, "read")),
+        "kv_crypto": sum(sum(x.values()) for x in crypto.values()),
+        "kv_sign": sum(x.get("sign", 0) for x in crypto.values()),
+        "kv_writes": len(kv.get("writes") or ()), "kv_deletes": len(kv.get("deletes") or ()),
+        "kv_delete_burst": kv.get("delete_burst", 0), "kv_purges": len(kv.get("purges") or ()),
+        "kv_backups": len(kv.get("backups") or ()), "kv_restores": kv.get("restores", 0),
+        "kv_denied": outs.get("denied", 0), "kv_firewall": outs.get("firewall", 0),
+        "kv_throttled": outs.get("throttled", 0),
+        "kv_changes": len(ok_changes),
+        "kv_grants": sum(1 for c in ok_changes if c.get("kind") in _KV_GRANT_KINDS),
+        "kv_logging_changes": sum(1 for c in ok_changes if c.get("kind") in _KV_LOG_KINDS),
+        "kv_config_changes": sum(1 for c in ok_changes if c.get("kind") in _KV_CONFIG_KINDS),
+        "kv_granted_before": len(kv.get("granted_before") or ()),
+        "kv_history": int((kv_prof or {}).get("sessions", 0) or 0),
+        "kv_strong_signals": sum(1 for x in signals if str(x.get("kind", "")).startswith("kv_")
+                                 and int(x.get("severity", 1) or 1) >= 2),
+        "kv_no_history": 1 if (kv_prof or {}).get("no_history") else 0,
+    }
+
+
+def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = (), kv_prof: dict | None = None) -> dict[str, float]:
     """PATTERN_FEATURES of one SessionAgg; ``profile`` is the identity's baseline profile (or None),
-    ``signals`` its report signals (dicts with kind and severity)."""
+    ``signals`` its report signals (dicts with kind and severity), ``kv_prof`` its Key Vault
+    profile in the baseline (``kv_profile``, or None)."""
     hosting = set(HOSTING_ASNS) | {int(a) for a in cfg.hosting_asns}
     n = agg.events or 0
     succ = fail = inter = interactive = host = legacy = 0
@@ -737,19 +1053,20 @@ def features(agg, cfg: Config, profile=None, signals: Sequence[dict] = ()) -> di
         "signals": sum(1 for s in signals if s.get("kind") != "new_identity"), "strong_signals": strong,
         "cluster_identities": 0,   # set by the caller from the report (a CLUSTER's identities)
     }
+    f.update(kv_features(agg, kv_prof, signals))
     return f
 
 
 def build_view(agg, cfg: Config, profile=None, signals: Sequence[dict] = (), audit: bool = True,
-               extra: dict | None = None) -> PatternView:
+               extra: dict | None = None, kv_prof: dict | None = None) -> PatternView:
     """``extra``: features that come from the report rather than the aggregate
-    (``cluster_identities``)."""
+    (``cluster_identities``); ``kv_prof``: the identity's Key Vault profile (``kv_profile``)."""
     sigs: dict[str, int] = {}
     for s in signals:
         k = s.get("kind")
         if k:
             sigs[k] = max(sigs.get(k, 0), int(s.get("severity", 1) or 1))
-    f = features(agg, cfg, profile, signals)
+    f = features(agg, cfg, profile, signals, kv_prof)
     for k, x in (extra or {}).items():
         if k in FSET:
             f[k] = x

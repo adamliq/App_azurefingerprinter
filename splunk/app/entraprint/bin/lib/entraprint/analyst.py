@@ -30,7 +30,11 @@ with other methods and may switch to a spoofed browser user agent after reconnai
 Attacks from outside the tenant show up as sign-in attempts for account names that do not \
 exist (enumeration), applications registered in another tenant signing in for the first time \
 (consent phishing, often disguised as AI assistants or note-takers), and B2B guests or \
-partner access paths behaving unlike their history (a compromised supplier). Score risk \
+partner access paths behaving unlike their history (a compromised supplier). When the \
+evidence includes Azure Key Vault requests (AuditEvent) or Azure Activity Log changes to vaults, \
+they are the same identity's activity in the session (tokens are cached, so they often come \
+without a sign-in nearby): judge them as secret access, tampering, destruction or defence \
+evasion against the identity's own history. Score risk \
 from 0 (benign) to 10 (confirmed compromise); risk_score must equal the sum of the \
 risk_factors score_modifiers, clamped to 0-10."""
 
@@ -60,6 +64,20 @@ CONTEXT["CISA"] = (
     "goal is to judge whether the match is an attack, an authorized test, or a coincidence. Focus "
     "on what corroborates it: new networks, scripted clients, refusals and retries, and changes "
     "made in the session.")
+
+# an anomaly flagged for a strong Key Vault signal (engine.detect, keyvault.py)
+CONTEXT["KEYVAULT"] = (
+    "CONTEXT FOR THIS ANALYSIS: This session was flagged because of its Azure Key Vault activity "
+    "(AuditEvent data-plane requests and Activity Log changes joined to the identity's session), "
+    "not only because it is unlike the baseline. Judge whether it is secret extraction, tampering, "
+    "destruction or defence evasion versus sanctioned automation (deployments, rotation, backups). "
+    "Interpret carefully: a KeyGet returns public key material and is not a key export; a "
+    "certificate get is not private-key theft unless the certificate's backing secret is read and "
+    "its key is exportable; a backup is a protected blob only restorable into the same geography "
+    "and tenant; purge protection cannot be disabled once enabled, so an attempt to purge a "
+    "protected object fails; Entra ID AuditLogs do not record vault configuration changes (the "
+    "Activity Log does). Focus on breadth and pace of reads, first access to vaults and critical "
+    "objects, grants followed by use, refused requests that then succeed, and logging changes.")
 
 RESPONSE_SCHEMA = {
     "type": "object",
@@ -127,7 +145,51 @@ _TECHNIQUES = {
     "new_device_prt": "T1550.001 Use Alternate Authentication Material: Application Access Token",
     "dev_tool_client": "T1059.009 Command and Scripting Interpreter: Cloud API",
     "risky_change": "T1098 Account Manipulation",
+    # Azure Key Vault (keyvault.py)
+    "kv_bulk_read": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+    "kv_enum_then_read": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+    "kv_new_vault": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+    "kv_new_object": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+    "kv_coverage_growth": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+    "kv_first_critical": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+    "kv_cross_vault": "T1580 Cloud Infrastructure Discovery",
+    "kv_cert_key_read": "T1552.004 Unsecured Credentials: Private Keys",
+    "kv_denied_then_success": "T1078.004 Valid Accounts: Cloud Accounts",
+    "kv_access_probing": "T1580 Cloud Infrastructure Discovery",
+    "kv_firewall_denied": "T1580 Cloud Infrastructure Discovery",
+    "kv_from_new_ip": "T1078.004 Valid Accounts: Cloud Accounts",
+    "kv_new_client": "T1059.009 Command and Scripting Interpreter: Cloud API",
+    # decrypt / unwrap volume and new keys; signing abuse is T1553.002 (signal_techniques)
+    "kv_crypto_unusual": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+    "kv_key_release": "T1552.004 Unsecured Credentials: Private Keys",
+    "kv_tamper": "T1565.001 Data Manipulation: Stored Data Manipulation",
+    "kv_backup": "T1555.006 Credentials from Password Stores: Cloud Secrets Management Stores",
+    "kv_delete_burst": "T1485 Data Destruction",
+    "kv_purge": "T1485 Data Destruction",
+    "kv_recover_ctrl": "T1490 Inhibit System Recovery",
+    "kv_access_grant": "T1098.003 Account Manipulation: Additional Cloud Roles",
+    "kv_grant_then_use": "T1098.003 Account Manipulation: Additional Cloud Roles",
+    "kv_rbac_model_change": "T1098 Account Manipulation",
+    "kv_network_weakened": "T1562.007 Impair Defenses: Disable or Modify Cloud Firewall",
+    "kv_private_endpoint_change": "T1599 Network Boundary Bridging",
+    "kv_logging_disabled": "T1562.008 Impair Defenses: Disable or Modify Cloud Logs",
+    "kv_flood": "T1499.003 Endpoint Denial of Service: Application Exhaustion Flood",
 }
+# a second technique for some signals (the same as the Splunk search of their catalogue row, spl_kv.py)
+_TECHNIQUES_MORE = {"kv_purge": ("T1490 Inhibit System Recovery",)}
+_CODE_SIGNING = "T1553.002 Subvert Trust Controls: Code Signing"
+
+
+def signal_techniques(s: dict) -> set[str]:
+    """The ATT&CK techniques of one signal ({kind, text, ...}): _TECHNIQUES, plus _TECHNIQUES_MORE;
+    Key Vault crypto misuse is code signing only when the operations are signing."""
+    k = s.get("kind", "")
+    if k == "kv_crypto_unusual" and "sign" in str(s.get("text", "")).lower():
+        return {_CODE_SIGNING}
+    out = {_TECHNIQUES[k]} if k in _TECHNIQUES else set()
+    return out | set(_TECHNIQUES_MORE.get(k, ()))
+
+
 _TAKEOVER = {"impossible_travel", "novel_country", "hosting_network", "rare_network", "scripted_client",
              "resource_burst", "risky_protocol", "risky_sign_in", "legacy_auth", "client_switch",
              "auth_cycling", "ca_evasion", "ca_gap_client", "trusted_location_mfa_skip", "session_multi_network",
@@ -145,9 +207,43 @@ def build_prompt(anomaly: dict, anomaly_type: str) -> str:
     if isinstance(anomaly.get("cisa"), dict):   # ids, categories and confidence only, never values
         evidence["cisa"] = _cisa.evidence(anomaly["cisa"])
         context += "\n\n" + _cisa.CONTEXT
+    kv = kv_evidence(anomaly)
+    if kv:   # Azure Key Vault: what the session did in Key Vault, never a secret value
+        evidence["keyvault"] = kv
+        if anomaly_type != "KEYVAULT":
+            context += "\n\n" + CONTEXT["KEYVAULT"].replace(
+                "This session was flagged because of its Azure Key Vault activity", "This session includes Azure Key Vault activity", 1)
     return (f"{context}\n\nSESSION EVIDENCE (JSON):\n"
             f"{json.dumps(evidence, indent=1, default=str)}\n\n"
             "Return your assessment in the required JSON format.")
+
+
+def kv_evidence(anomaly: dict) -> dict | None:
+    """The session's Key Vault evidence for the prompt: the aggregate kvreport.py attaches
+    (``keyvault``: operation classes, outcomes, vaults, objects (names, or hashes with
+    Config.kv_hash_names), reads, crypto, deletes, purges, Activity Log changes, grants before use)
+    or, before that step ran, the fingerprint's Key Vault features; and the kv_* signals. Bounded;
+    never a secret value (the logs carry none)."""
+    kv = anomaly.get("keyvault") or ((anomaly.get("features") or {}).get("keyvault"))
+    if not isinstance(kv, dict) or not kv:
+        return None
+    out = {k: kv[k] for k in ("events", "activity", "ops", "outcomes", "vaults", "secrets_read", "read_burst",
+                              "list_then_read", "vault_burst", "crypto", "deletes", "purges", "writes", "backups",
+                              "clients", "changes", "granted_before", "notes") if k in kv and kv[k] not in (None, [], {})}
+    if isinstance(kv.get("objects"), list):
+        out["objects"] = kv["objects"][:20]
+        out["objects_more"] = max(0, len(kv["objects"]) - 20) + int(kv.get("objects_more", 0) or 0)
+    elif kv.get("objects") is not None:
+        out["objects"] = kv["objects"]
+    if isinstance(kv.get("ips"), dict):
+        out["ips"] = dict(list(kv["ips"].items())[:8])
+    elif kv.get("ips"):
+        out["ips"] = list(kv["ips"])[:8]
+    sigs = [{k: s.get(k) for k in ("kind", "severity", "text", "catalogue")} for s in anomaly.get("signals") or ()
+            if str(s.get("kind", "")).startswith("kv_")]
+    if sigs:
+        out["signals"] = sigs
+    return out
 
 
 _CHURN = {"novel_app", "novel_resource", "rare_app", "novel_client", "novel_platform", "dev_tool_client",
@@ -194,7 +290,7 @@ def heuristic_analysis(anomaly: dict, anomaly_type: str) -> dict:
         score = 6
     verdict = "likely_malicious" if score >= 7 else "suspicious" if score >= 3 else "benign"
     kinds = {s["kind"] for s in anomaly["signals"]}
-    techniques = {_TECHNIQUES[k] for k in kinds if k in _TECHNIQUES}
+    techniques = {t for s in anomaly["signals"] for t in signal_techniques(s)}
     if "cisa_ioc" in kinds and isinstance(anomaly.get("cisa"), dict):
         techniques |= _cisa.techniques(anomaly)
     pattern = _pattern_factor(anomaly, factors, techniques)
@@ -351,6 +447,42 @@ def _actions(kinds: set[str], a: dict) -> list[str]:
         acts.append("Block the listed IPs and review everything else signed in from them")
     if "cisa_ioc" in kinds and isinstance(a.get("cisa"), dict):
         acts.extend(_cisa.actions(a))
+    if any(k.startswith("kv_") for k in kinds):
+        acts.extend(_kv_actions(kinds, a))
+    return acts
+
+
+def _kv_actions(kinds: set[str], a: dict) -> list[str]:
+    """Key Vault response (keyvault.py signals): modest, specific, never a secret value."""
+    kv = (a.get("features") or {}).get("keyvault") or {}
+    vaults = ", ".join(list(kv.get("vaults") or ())[:3]) or "the vaults listed"
+    acts = []
+    if kinds & {"kv_bulk_read", "kv_enum_then_read", "kv_new_vault", "kv_first_critical", "kv_cross_vault",
+                "kv_coverage_growth", "kv_denied_then_success", "kv_grant_then_use", "kv_cert_key_read",
+                "kv_key_release"}:
+        acts.append(f"Treat the secrets read in {vaults} as exposed: rotate them (the session's Key Vault objects "
+                    "list names them), starting with credentials to production data stores, and look for their use "
+                    "from new places in the destinations' own logs")
+        acts.append("Remove access this identity does not need (Key Vault access policies or Key Vault Secrets User "
+                    "role assignments), and limit the vault's network access to private endpoints")
+    if kinds & {"kv_access_grant", "kv_grant_then_use", "kv_rbac_model_change"}:
+        acts.append("Review the access change in the Activity Log (who, which principal, which permissions) and "
+                    "revert it unless a change request covers it")
+    if "kv_logging_disabled" in kinds:
+        acts.append("Restore the vault's diagnostic setting (AuditEvent to the Event Hub; an Azure Policy "
+                    "DeployIfNotExists assignment re-creates it) and treat the gap as unmonitored access")
+    if kinds & {"kv_delete_burst", "kv_purge", "kv_recover_ctrl"}:
+        acts.append("Recover deleted objects while they are soft-deleted (Recover...), confirm purge protection is "
+                    "on (it cannot be turned off once on), and stop the identity's sessions")
+    if "kv_crypto_unusual" in kinds:
+        acts.append("Find what was signed or decrypted with the key in this session; if code signing, consider the "
+                    "signatures untrusted and rotate the key")
+    if "kv_tamper" in kinds:
+        acts.append("Compare the written secret, key or certificate versions with the previous ones and restore the "
+                    "previous version if the change is not expected")
+    if "kv_backup" in kinds:
+        acts.append("A backup is a protected blob, restorable only in the same Azure geography and tenant: check "
+                    "where it was taken and whether it was restored elsewhere")
     return acts
 
 

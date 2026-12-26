@@ -19,35 +19,77 @@ from .store import NumpyStore
 from .vectors import SparseStore, load_store, make_store, np, percentile, take
 
 
-def to_aggs(sessions: list[Session], cfg: Config, audits=None) -> list[SessionAgg]:
+def to_aggs(sessions: list[Session], cfg: Config, audits=None, kv=None, kv_store=None) -> list[SessionAgg]:
     """Aggregate sessions; AuditLogs events (parser.read_audits), if given, join the session of
-    the identity that made each change."""
+    the identity that made each change. ``kv`` (the run's resolved Key Vault events) links grants
+    to their first use (keyvault.link_grants); ``kv_store`` is the baseline's KvStore (which
+    grants are re-applies, which grantees already used the vault), None while building one."""
     aggs = [aggregate(s, cfg) for s in sessions]
     if audits:
         attach_audits(aggs, audits, cfg)
         link_targets(aggs, audits, cfg)
+    if kv and getattr(cfg, "kv", True):
+        from .keyvault import link_grants, mark_fresh
+        link_grants(aggs, kv, cfg, kv_store, audits)
+        mark_fresh(aggs, kv, cfg)
     aggs = drop_typos(aggs, cfg) if cfg.sources else aggs
     mark_spray(aggs, cfg)
     return aggs
 
 
 class Records:
-    """Diagnostic records (sign-ins and AuditLogs, any order, in any number of batches) parsed as
-    they arrive, so only the parsed sign-ins and audit events are kept, not the JSON."""
+    """Diagnostic records (sign-ins, AuditLogs, Key Vault AuditEvent and Key Vault relevant Activity
+    Log records, any order, in any number of batches) parsed as they arrive, so only the parsed
+    sign-ins, audit events and Key Vault events are kept, not the JSON."""
 
-    def __init__(self, cisa=True) -> None:
+    def __init__(self, cisa=True, kv=True, kv_max=None) -> None:
         self.signins: list = []
         self.audits: list = []
+        self.kv: list = []            # parser.KvEvent (keyvault.py); callers resolved by aggs()
+        self.kv_stats: dict = {}      # Key Vault parse counters: kept, cheap rejects, duplicates
         self.records = 0
         self._seen: set = set()
         self.cisa = cisa              # match the CISA indicator table (cisa.py) while parsing
+        # Key Vault: False skips its records unparsed (Config.kv off); kv_max caps the data-plane
+        # requests kept (Config.kv_max_events: Key Vault is high volume), counted in kv_stats["kv_dropped"]
+        self.kv_on = bool(kv)
+        self.kv_max = kv_max
+        self.kv_requests = 0          # data-plane requests kept (len of the "kv" source in self.kv)
 
     def add(self, records) -> None:
         from .cisa import matcher
-        from .parser import record_to_audit, record_to_signin
+        from .config import ACTIVITY_CATEGORIES, KV_CATEGORIES, KV_CONTEXT_CATEGORIES
+        from .parser import note_last, record_to_audit, record_to_kv, record_to_signin
         m = matcher(getattr(self, "cisa", True))
+        if not hasattr(self, "kv"):   # a Records unpickled from before Key Vault support
+            self.kv, self.kv_stats = [], {}
+        # Key Vault context (Defender, Service Health, Resource Health, Policy) goes to record_to_kv
+        # too, which keeps it in kv_stats (parser.CONTEXT_KEY); it never reaches the sign-in parsers
+        kv_cats = KV_CATEGORIES | ACTIVITY_CATEGORIES | KV_CONTEXT_CATEGORIES
+        kv_on, kv_max, st = getattr(self, "kv_on", True), getattr(self, "kv_max", None), self.kv_stats
+        if not hasattr(self, "kv_requests"):   # unpickled from before the cap
+            self.kv_requests = sum(1 for e in self.kv if e.source == "kv")
         for rec in records:
             self.records += 1
+            cat = (rec.get("category") or rec.get("Category")) if isinstance(rec, dict) else None
+            if isinstance(cat, str) and cat.lower() in kv_cats:
+                if not kv_on:
+                    st["kv_skipped_off"] = st.get("kv_skipped_off", 0) + 1
+                    continue
+                k = record_to_kv(rec, st)
+                if k is not None:
+                    dup = "kv_duplicates" if k.source == "kv" else "activity_duplicates"
+                    if ("k", k.id) in self._seen:
+                        st[dup] = st.get(dup, 0) + 1
+                        continue
+                    note_last(st, k)   # each vault's newest request, over the cap too (kv_silence)
+                    if k.source == "kv" and kv_max is not None and self.kv_requests >= kv_max:
+                        st["kv_dropped"] = st.get("kv_dropped", 0) + 1   # over the cap: counted, not kept
+                    else:
+                        self._seen.add(("k", k.id))
+                        self.kv.append(k)
+                        self.kv_requests += k.source == "kv"
+                continue
             s = record_to_signin(rec, m)
             if s is not None:
                 if not s.id or ("s", s.category, s.id) not in self._seen:
@@ -58,25 +100,50 @@ class Records:
                 self._seen.add(("a", a.id))
                 self.audits.append(a)
 
-    def aggs(self, cfg: Config, prog: Progress | None = None) -> list[SessionAgg]:
+    @property
+    def kv_context(self) -> list:
+        """The Key Vault context records (parser.KvContext: Defender alerts, Service Health, Resource
+        Health, Policy), in time order; kept in kv_stats."""
+        from .parser import kv_context
+        return kv_context(getattr(self, "kv_stats", None))
+
+    def resolve_kv(self, cfg: Config, state=None) -> list:
+        """The run's Key Vault events with their callers resolved (keyvault.resolve): from the run's
+        sign-ins, then the baseline's app id map (``state``, when there is one)."""
+        kv = getattr(self, "kv", None) or []
+        if not kv or not getattr(cfg, "kv", True):
+            return []
+        from .keyvault import resolve_all
+        from .parser import apply_activity_bodies
+        prof = state.profiles if state is not None else None
+        if any(e.pending for e in kv):   # Start records seen after their result (any record order)
+            self.kv = kv = apply_activity_bodies(kv, self.kv_stats)
+        kv.sort(key=lambda e: (e.ts, e.id))
+        return resolve_all(kv, self.signins, prof.kv if prof is not None else None,
+                           prof.identities if prof is not None else ())
+
+    def aggs(self, cfg: Config, prog: Progress | None = None, state=None) -> list[SessionAgg]:
+        """``state``: the baseline the sessions will be scored against; its app id map resolves Key
+        Vault callers that did not sign in during the run."""
         prog = silent(prog)
         prog.step("sessionize", f"Cutting {len(self.signins):,} sign-ins into identity sessions")
         audits = sorted(self.audits, key=lambda a: (a.ts, a.id))
-        sessions = sessionize(self.signins, cfg)
+        kv = self.resolve_kv(cfg, state)
+        sessions = sessionize(self.signins, cfg, kv)
         prog.step("aggregate", f"Aggregating {len(sessions):,} sessions and joining {len(audits):,} audit events",
                   len(sessions))
-        aggs = to_aggs(sessions, cfg, audits)
+        aggs = to_aggs(sessions, cfg, audits, kv, state.profiles.kv if state is not None else None)
         aggs.sort(key=lambda s: (s.start, s.entity))
         prog.note(sessions=len(aggs), identities=len({a.entity for a in aggs}))
         return aggs
 
 
-def aggs_from_records(records: list[dict], cfg: Config) -> list[SessionAgg]:
-    """Diagnostic records (sign-ins and AuditLogs, any order) -> session aggregates, as the CLI
-    builds them from log files."""
+def aggs_from_records(records: list[dict], cfg: Config, state=None) -> list[SessionAgg]:
+    """Diagnostic records (sign-ins, AuditLogs and Key Vault, any order) -> session aggregates, as
+    the CLI builds them from log files."""
     r = Records()
     r.add(records)
-    return r.aggs(cfg)
+    return r.aggs(cfg, state=state)
 
 
 @dataclass
@@ -149,10 +216,19 @@ EMBED_BATCH = 500
 
 
 def _embed_into(store, emb, fps: list[Fingerprint], prog: Progress) -> None:
-    """Embed and store in batches, reporting after each (the rows are the same as in one go)."""
+    """Embed and store in batches, reporting after each (the rows are the same as in one go). A row
+    with Key Vault tokens also stores "kvr" (HashingEmbedder.kv_ratio): sessions without Key Vault
+    events are scored against it as if it had none (detect, kv_free)."""
+    ratio = getattr(emb, "kv_ratio", None)
     for i in range(0, len(fps), EMBED_BATCH):
         part = fps[i:i + EMBED_BATCH]
-        store.add(emb.embed(part), [_meta(fp) for fp in part])
+        meta = [_meta(fp) for fp in part]
+        if ratio is not None:
+            for m, fp in zip(meta, part):
+                r = ratio(fp)
+                if r is not None:
+                    m["kvr"] = r
+        store.add(emb.embed(part), meta)
         prog.tick(min(i + EMBED_BATCH, len(fps)))
 
 
@@ -164,6 +240,7 @@ def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "ha
     profiles = ProfileStore()
     prog.step("fingerprint", "Fingerprinting sessions against each identity's history", len(aggs))
     fps = fingerprint_in_order(aggs, profiles, cfg, prog)
+    profiles.kv_vectors = profiles.kv.history   # no Key Vault history: live Key Vault stays out of the vectors
     emb = get_embedder(embedder_name)
     store = make_store(emb.dim)
     prog.step("embed", f"Embedding fingerprints ({emb.dim}-dimension vectors)", len(fps))
@@ -220,13 +297,21 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
     V = state.embedder.embed(fps)
 
     prog.step("neighbours", f"Nearest baseline sessions ({len(state.store):,} vectors) for each session", len(fps))
+    # A session without Key Vault tokens is compared with each baseline row as if the row had none
+    # (meta "kvr", _embed_into): a run whose Key Vault records are missing (not streamed, ingestion
+    # lag, over the cap) or an identity's sign-in-only session then scores as it would against a
+    # baseline without Key Vault. Hashing embedder only (the text embedders have no tokens).
+    from .keyvault import is_kv_token
+    kv_free = [not any(is_kv_token(t) for t in fp.tokens) for fp in fps] \
+        if getattr(state.embedder, "kv_ratio", None) is not None else [False] * len(fps)
     # NumPy searches every row at once; the sparse store (Splunk) row by row, so it can report
     batch = not isinstance(V, vectors.SparseRows)
-    nn_any = state.store.search(V, k=5 if detail else 3) if batch else None
+    nn_any = state.store.search(V, k=5 if detail else 3, kv_free=kv_free) if batch else None
     results = []
     for i, fp in enumerate(fps):
-        nn = nn_any[i] if batch else state.store.search(take(V, i), k=5 if detail else 3)[0]
-        own = state.store.search(take(V, i), k=3 if detail else 1, only_entity=fp.entity)[0]
+        kf = [kv_free[i]]
+        nn = nn_any[i] if batch else state.store.search(take(V, i), k=5 if detail else 3, kv_free=kf)[0]
+        own = state.store.search(take(V, i), k=3 if detail else 1, only_entity=fp.entity, kv_free=kf)[0]
         results.append({
             "fp": fp,
             "session": aggs[i],
@@ -236,7 +321,7 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
             "types": [],
         })
         if detail:
-            other = state.store.search(take(V, i), k=3, exclude_entity=fp.entity)[0]
+            other = state.store.search(take(V, i), k=3, exclude_entity=fp.entity, kv_free=kf)[0]
             results[-1]["neighbours"] = {"any": _hits(nn), "same_identity": _hits(own), "other_identities": _hits(other)}
         prog.tick(i + 1)
 
@@ -249,6 +334,14 @@ def detect(aggs: list[SessionAgg], state: State, learn: bool = False, detail: bo
     for fp, r in zip(fps, results):
         if any(s.kind == "cisa_ioc" and s.severity >= 2 for s in fp.signals):
             r["types"].append("CISA")
+    # ---- KEYVAULT: a strong Key Vault signal (severity 3: bulk extraction, enumeration then
+    # extraction, first read of a critical object, grant then use, logging turned off, purge, ...;
+    # keyvault.signals) is an anomaly wherever the session scores. A workload's session holds a
+    # day of routine polling, so one burst of reads barely moves its vector. Sessions without Key
+    # Vault events never get a kv_ signal, so this changes nothing for them.
+    for fp, r in zip(fps, results):
+        if any(s.kind.startswith("kv_") and s.severity >= 3 for s in fp.signals):
+            r["types"].append("KEYVAULT")
 
     # ---- CLUSTER hunt: near-identical sessions from *different* identities.
     # One identity repeating itself is normal (a service principal's nightly

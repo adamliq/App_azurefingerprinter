@@ -1,0 +1,39 @@
+``` KV-026 Recovery-control changes | T1490 Inhibit System Recovery | severity high | hourly; 30-day look-back in the search ```
+index=azure sourcetype="mscs:azure:eventhub" (((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR ((Security OR Policy OR ResourceHealth) keyvault) OR (Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net")) OR (ServiceHealth ("Key Vault" OR keyvault))) category=Administrative "MICROSOFT.KEYVAULT/VAULTS/WRITE" earliest=-30d@d latest=now
+| rex field=_raw "\"(?:[^\"]*/objectidentifier|oid)\"\s*:\s*\"(?<caller_oid>[^\"]+)\""
+| rex field=_raw "\"(?:[^\"]*/upn|upn)\"\s*:\s*\"(?<caller_upn>[^\"@]+@[^\"]+)\""
+| rex field=_raw "\"appid\"\s*:\s*\"(?<caller_app>[^\"]+)\""
+| eval rid=lower(coalesce(resourceId, 'identity.authorization.scope')), op=lower(operationName),
+       rt=lower(resultType), sig=lower(replace(mvindex(split(resultSignature, "."), -1), "[\s_-]", ""))
+``` sig: "Failed.Conflict" -> conflict; a numeric signature is the status (parser._status) ```
+| rex field=rid "/providers/microsoft\.keyvault/(?:vaults|managedhsms)/(?<vault>[^/]+)"
+| eval principal=lower(coalesce(caller_oid, caller_app)), caller=lower(coalesce(caller_upn, caller_oid, caller_app)),
+       ip=if(match(callerIpAddress, "^[0-9.]+:[0-9]+$"), replace(callerIpAddress, ":[0-9]+$", ""), callerIpAddress),
+       uri=coalesce('properties.id', 'properties.requestUri'), client='properties.clientInfo',
+       status=coalesce(tonumber('properties.httpStatusCode'), tonumber('properties.statusCode'), if(match(sig, "^[1-5][0-9][0-9]$"), tonumber(sig), null()), case(sig="ok", 200, sig="success", 200, sig="succeeded", 200, sig="created", 201, sig="accepted", 202, sig="nocontent", 204, sig="badrequest", 400, sig="unauthorized", 401, sig="forbidden", 403, sig="notfound", 404, sig="conflict", 409, sig="toomanyrequests", 429, sig="throttled", 429, sig="internalservererror", 500, sig="serviceunavailable", 503))
+| rex field=uri "(?i)^https?://[^/]+/(?<obj_kind>secrets|keys|certificates)/(?<obj>[^/?#]+)"
+| eval obj_kind=lower(obj_kind), objkey=vault."/".obj_kind."/".obj,
+       cls=case(in(op, "certificateget", "keyget", "secretget"), "read", in(op, "certificatecontactsget", "certificategetdeleted", "certificateissuerget", "certificatependingget", "certificatepolicyget", "keygetdeleted", "keyrandom", "keyrotationpolicyget", "secretgetdeleted", "vaultget"), "meta", in(op, "certificateissuerslist", "certificatelist", "certificatelistdeleted", "certificatelistversions", "keylist", "keylistdeleted", "keylistversions", "secretlist", "secretlistdeleted", "secretlistversions"), "list", in(op, "keydecrypt", "keyencrypt", "keysign", "keyunwrap", "keyverify", "keywrap"), "crypto", in(op, "certificatecontactsdelete", "certificatecontactsset", "certificatecreate", "certificateenroll", "certificateimport", "certificateissuerdelete", "certificateissuerset", "certificateissuerupdate", "certificatependingdelete", "certificatependingmerge", "certificatependingupdate", "certificatepolicyset", "certificatepolicyupdate", "certificaterenew", "certificateupdate", "keycreate", "keyimport", "keyrotate", "keyrotateifdue", "keyrotationpolicyset", "keyupdate", "secretset", "secretupdate"), "write", in(op, "certificatebackup", "keybackup", "secretbackup", "securitydomaindownload"), "backup", in(op, "certificaterestore", "keyrestore", "secretrestore", "securitydomainupload"), "restore", in(op, "certificatedelete", "keydelete", "secretdelete"), "delete", in(op, "certificatepurge", "keypurge", "secretpurge"), "purge", in(op, "certificaterecover", "keyrecover", "secretrecover"), "recover", in(op, "roleassignmentcreate", "roleassignmentdelete", "roleassignmentget", "roleassignmentlist", "roledefinitiondelete", "roledefinitionget", "roledefinitionlist", "roledefinitionset", "securitydomainstatus", "vaultdelete", "vaultpatch", "vaultput", "vaultrecover"), "vault", in(op, "keyexport", "keyrelease"), "export", in(op, "authentication"), "auth", match(op, "eventgridnotification$"), "system", match(op, "purge$"), "purge", match(op, "recover$"), "recover", match(op, "backup$"), "backup", match(op, "restore$"), "restore", match(op, "delete$"), "delete", match(op, "list(deleted|versions)?$"), "list", match(op, "get(deleted)?$"), "meta", match(op, "(set|update|create|import)$"), "write", match(op, "(decrypt|unwrap|sign|encrypt|wrap|verify)$"), "crypto", true(), "other"),
+       outcome=case(match(lower(coalesce(resultDescription, "")), "client address is not authorized|forbiddenbyfirewall|not authorized and caller is not a trusted service|forbiddenbyconnection|public network access is disabled"), "firewall",
+                    status=401 OR op="authentication", "unauth",
+                    status=403 AND match(lower(coalesce(resultDescription, "")), "disabled"), "disabled",
+                    status=403, "denied", status=429, "throttled",
+                    status=404, "notfound", status>=200 AND status<400, "ok",
+                    isnull(status) AND in(coalesce(rt, ""), "success", "succeeded", ""), "ok", true(), "failed")
+| eval corr=lower(correlationId), body=coalesce('properties.requestbody', 'properties.responseBody')
+``` the request body is on the Start record, the response body on the result [unverified]: carry it to the result ```
+| eventstats values(body) as body by corr op rid
+| where NOT in(coalesce(rt, ""), "start", "started", "accept", "accepted") AND op="microsoft.keyvault/vaults/write"
+| eval body=mvindex(body, 0)
+| rex field=body "(?i)\"enableSoftDelete\"\s*:\s*\"?(?<soft>[^]\",}\s]+)"
+| rex field=body "(?i)\"enablePurgeProtection\"\s*:\s*\"?(?<purge>[^]\",}\s]+)"
+| rex field=body "(?i)\"softDeleteRetentionInDays\"\s*:\s*\"?(?<days>[^]\",}\s]+)"
+| eval soft=lower(soft), purge=lower(purge), days=tonumber(days)
+| sort 0 _time
+| streamstats current=f last(soft) as prev_soft last(purge) as prev_purge last(days) as prev_days by vault
+| eval change=mvappend(if(soft="false" AND isnotnull(prev_soft) AND prev_soft!="false", "soft delete off (was ".prev_soft.")", null()),
+                   if(purge="false" AND prev_purge="true", "attempt to turn purge protection off (".outcome."; once on it cannot be turned off)", null()),
+                   if(isnotnull(days) AND isnotnull(prev_days) AND days<prev_days, "soft-delete retention ".prev_days." -> ".days." days", null()))
+| where isnotnull(change)
+| where _time>=relative_time(now(), "-65m@m")
+| table _time caller principal ip vault change soft prev_soft purge prev_purge days prev_days

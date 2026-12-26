@@ -318,6 +318,16 @@ def records_from_body(body) -> list[dict]:
             return body["value"]
         return [body]
     if isinstance(body, list):
+        if any(isinstance(x, dict) and isinstance(x.get("records"), list) for x in body):
+            # an outer array of Event Hub bodies (exports, Stream Analytics): [{"records": [...],
+            # "EventProcessedUtcTime": ..., "PartitionId": ...}, ...]
+            out = []
+            for x in body:
+                if isinstance(x, dict) and isinstance(x.get("records"), list):
+                    out.extend(x["records"])
+                else:
+                    out.append(x)
+            return out
         return body
     return []
 
@@ -474,4 +484,1078 @@ def audits_from_records(records: Iterable[dict], cisa=True) -> list[AuditEvent]:
             seen.add(a.id)
         out.append(a)
     out.sort(key=lambda a: (a.ts, a.id))
+    return out
+
+
+# ------------------------------------------------------------------ Azure Key Vault
+
+_CLAIM_OID = ("oid", "http://schemas.microsoft.com/identity/claims/objectidentifier")
+_CLAIM_UPN = ("upn", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn", "unique_name",
+              "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name")
+_CLAIM_APPID = ("appid", "azp")
+_CLAIM_IDTYP = ("idtyp",)
+_SIGNATURE_STATUS = {"ok": 200, "success": 200, "succeeded": 200, "created": 201, "accepted": 202, "nocontent": 204,
+                     "badrequest": 400, "unauthorized": 401, "forbidden": 403, "notfound": 404,
+                     "conflict": 409, "toomanyrequests": 429, "throttled": 429, "internalservererror": 500,
+                     "serviceunavailable": 503}
+_FIREWALL = ("client address is not authorized", "forbiddenbyfirewall", "not authorized and caller is not a "
+             "trusted service", "forbiddenbyconnection", "public network access is disabled")
+KV_OBJECT_KINDS = ("secrets", "keys", "certificates")
+
+
+@dataclass(slots=True)
+class KvEvent:
+    """One Key Vault data-plane request (AuditEvent, source "kv") or one Key Vault relevant Azure
+    Activity Log change (source "activity"), attributed to the identity that made it.
+
+    Never stored: secret values (not in the logs anyway), request URIs and their query strings, key
+    material. The object name is kept as logged here; Config.kv_hash_names hashes it when the
+    session is aggregated, so aggregates, baselines and reports hold only the hash."""
+    ts: float
+    id: str                # de-duplication key (Event Hub delivers at least once)
+    source: str            # "kv" | "activity"
+    op: str                # operationName as logged (activity: lower case, "microsoft.keyvault/vaults/write")
+    cls: str               # kv: operation class (config.KV_OP_CLASSES); activity: change kind (keyvault.ACTIVITY_KINDS)
+    outcome: str           # ok | denied | firewall | unauth | throttled | notfound | failed
+    status: int            # HTTP status (0: not logged)
+    vault: str             # vault name, lower case ("hsm:<name>" for a Managed HSM); "" for a parent scope
+    sub: str = ""          # subscription id (lower case), from resourceId
+    rg: str = ""           # resource group (lower case), from resourceId
+    ip: str = ""           # callerIpAddress ("" when the log has none: Event Grid, some Activity records)
+    oid: str = ""          # caller object id (claim oid / objectidentifier)
+    upn: str = ""          # caller UPN (lower case)
+    appid: str = ""        # caller application (client) id
+    idtyp: str = ""        # claim idtyp ("app" | "user") when present
+    obj_kind: str = ""     # secrets | keys | certificates | ""
+    obj: str = ""          # object name (no version)
+    version: str = ""      # object version (first 12 characters), "" when the request named none
+    client: str = ""       # properties.clientInfo (at most 80 characters)
+    # Activity Log only
+    target: str = ""       # a grant's principal object id
+    target_type: str = ""  # User | ServicePrincipal | Group | ...
+    scope: str = ""        # role assignment scope: vault | resource_group | subscription
+    detail: tuple = ()     # what changed: ("secrets:get,list", "publicNetworkAccess=Enabled", ...)
+    target_entity: str = ""  # the grant's principal as an entraprint entity (keyvault.resolve)
+    pending: str = ""        # "<scope kind>|<pending key>": request body not seen yet (_pending_key)
+    targets: tuple = ()      # every principal the change names: ((oid, entity, perms or role), ...) (keyvault.resolve)
+    # filled in by keyvault.resolve (engine.Records.aggs)
+    entity: str = ""
+    kind: str = ""
+    display: str = ""
+
+    @property
+    def objkey(self) -> str:
+        """'<vault>/<kind>/<name>' (kind: secrets | keys | certificates), '' when no object."""
+        return f"{self.vault}/{self.obj_kind}/{self.obj}" if self.obj else ""
+
+
+def _ci(d: dict, *names):
+    """d[name] for the first of `names` present, matching keys case-insensitively (cheap: exact first)."""
+    if not isinstance(d, dict):
+        return None
+    for n in names:
+        if n in d:
+            return d[n]
+    low = {k.lower(): v for k, v in d.items() if isinstance(k, str)}
+    for n in names:
+        v = low.get(n.lower())
+        if v is not None:
+            return v
+    return None
+
+
+def _str(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, dict):  # Activity Log REST shape: {"value": ..., "localizedValue": ...}
+        v = v.get("value") or v.get("localizedValue") or ""
+    return str(v).strip()
+
+
+def _claims(rec: dict) -> tuple[str, str, str, str]:
+    """(oid, upn, appid, idtyp) of a record's identity.claim(s); "" for each claim absent."""
+    ident = _ci(rec, "identity")
+    if not isinstance(ident, dict):
+        return "", "", "", ""
+    c = _ci(ident, "claim", "claims")
+    if not isinstance(c, dict):
+        c = {}
+    oid = _str(_ci(c, *_CLAIM_OID)).lower()
+    upn = _str(_ci(c, *_CLAIM_UPN)).lower()
+    if upn and "@" not in upn:
+        upn = ""   # unique_name / name of an app token is not a UPN
+    appid = _str(_ci(c, *_CLAIM_APPID)).lower()
+    idtyp = _str(_ci(c, *_CLAIM_IDTYP)).lower()
+    if not (oid or upn or appid):  # the legacy Activity Log shape names the caller at the top level
+        caller = _str(_ci(rec, "caller"))
+        if "@" in caller:
+            upn = caller.lower()
+        elif re.fullmatch(r"[0-9a-fA-F-]{36}", caller):
+            oid = caller.lower()
+    return oid, upn, appid, idtyp
+
+
+_RID = re.compile(r"/subscriptions/([^/]+)(?:/resourcegroups/([^/]+))?", re.I)
+_MG = re.compile(r"/providers/microsoft\.management/managementgroups/([^/]+)", re.I)
+PARENT_SCOPES = ("resource_group", "subscription", "management_group")
+ROLE_KINDS = ("role_assignment", "role_removal")
+
+
+def _rid_parts(rid: str) -> tuple[str, str, str, str]:
+    """resourceId -> (subscription, resource group, vault, kind) all lower case; kind is "vault",
+    "hsm", "resource_group", "subscription", "management_group" (subscription "mg:<name>") or "".
+    A deleted vault (/locations/<region>/deletedVaults/<name>, its purge) names the vault."""
+    low = rid.lower()
+    m = _RID.search(low)
+    sub, rg = (m.group(1) or "", m.group(2) or "") if m else ("", "")
+    for marker, kind in (("/providers/microsoft.keyvault/vaults/", "vault"),
+                         ("/providers/microsoft.keyvault/managedhsms/", "hsm")):
+        i = low.find(marker)
+        if i >= 0:
+            name = low[i + len(marker):].split("/", 1)[0]
+            return sub, rg, (name if kind == "vault" else f"hsm:{name}"), kind
+    i = low.find("/providers/microsoft.keyvault/locations/")
+    if i >= 0:
+        parts = low[i:].split("/")   # ['', 'providers', 'microsoft.keyvault', 'locations', loc, kind, name, ...]
+        if len(parts) > 6 and parts[5] in ("deletedvaults", "deletedmanagedhsms") and parts[6]:
+            return sub, rg, (parts[6] if parts[5] == "deletedvaults" else f"hsm:{parts[6]}"), \
+                "vault" if parts[5] == "deletedvaults" else "hsm"
+    if not m:
+        g = _MG.search(low)
+        if g:
+            rest = low[g.end():]
+            if not rest.strip("/") or rest.startswith("/providers/microsoft.authorization/"):
+                return f"mg:{g.group(1)}", "", "", "management_group"
+    if m:
+        rest = low[m.end():]
+        if not rest.strip("/") or rest.startswith("/providers/microsoft.authorization/"):
+            return sub, rg, "", "resource_group" if rg else "subscription"
+    return sub, rg, "", ""
+
+
+def _status(code, signature: str, result_type: str) -> int:
+    try:
+        n = int(str(code).strip())
+        if 100 <= n <= 599:
+            return n
+    except (TypeError, ValueError):
+        pass
+    for s in (signature, result_type):
+        # "Failed.Conflict", "Succeeded.OK": the last part names the code
+        for part in ((s or "").lower(), (s or "").lower().rsplit(".", 1)[-1]):
+            part = re.sub(r"[\s_.-]", "", part)
+            if part.isdigit() and 100 <= int(part) <= 599:
+                return int(part)
+            if part in _SIGNATURE_STATUS:
+                return _SIGNATURE_STATUS[part]
+    return 0
+
+
+def _outcome(status: int, description: str, result_type: str, op_cls: str) -> str:
+    d = (description or "").lower()
+    if any(x in d for x in _FIREWALL):
+        return "firewall"
+    if status == 401 or op_cls == "auth":
+        return "unauth"
+    if status == 403:
+        # refused because the object is disabled ("Operation get is not allowed on a disabled
+        # secret"): an availability event (KV-017), not a permission refusal or probing
+        return "disabled" if "disabled" in d else "denied"
+    if status == 429:
+        return "throttled"
+    if status == 404:
+        return "notfound"
+    if 200 <= status < 400:
+        return "ok"
+    rt = (result_type or "").lower()
+    if not status and rt in ("success", "succeeded", ""):
+        return "ok"
+    return "failed"
+
+
+def kv_op_class(op: str) -> str:
+    """The class of an AuditEvent operationName (config.KV_OP_CLASSES), by suffix when not listed."""
+    from .config import KV_OP_CLASSES
+    lo = op.lower()
+    c = KV_OP_CLASSES.get(lo)
+    if c:
+        return c
+    if lo.endswith("eventgridnotification"):
+        return "system"
+    for suffix, cls in (("purge", "purge"), ("recover", "recover"), ("backup", "backup"), ("restore", "restore"),
+                        ("delete", "delete"), ("listdeleted", "list"), ("listversions", "list"), ("list", "list"),
+                        ("getdeleted", "meta"), ("get", "meta"), ("set", "write"), ("update", "write"),
+                        ("create", "write"), ("import", "write"), ("decrypt", "crypto"), ("unwrap", "crypto"),
+                        ("sign", "crypto"), ("encrypt", "crypto"), ("wrap", "crypto"), ("verify", "crypto")):
+        if lo.endswith(suffix):
+            return cls
+    return "other"
+
+
+def _kv_object(uri: str) -> tuple[str, str, str]:
+    """'https://v.vault.azure.net/secrets/name/version?x' -> ('secrets', 'name', 'version'[:12])."""
+    if not uri:
+        return "", "", ""
+    path = uri.split("://", 1)[-1].split("?", 1)[0].split("#", 1)[0].split("/")
+    if len(path) >= 3 and path[1].lower() in KV_OBJECT_KINDS and path[2]:
+        return path[1].lower(), path[2], (path[3][:12] if len(path) > 3 else "")
+    return "", "", ""
+
+
+def _kv_time(rec: dict) -> float | None:
+    return parse_time(_str(_ci(rec, "time", "TimeGenerated", "eventTimestamp")))
+
+
+def record_to_kv(rec: dict, stats: dict | None = None) -> KvEvent | None:
+    """A Key Vault AuditEvent record or a Key Vault relevant Azure Activity Log record -> KvEvent;
+    anything else -> None. A Key Vault context record (Security, ServiceHealth, ResourceHealth,
+    Policy: KvContext) is kept in ``stats`` (CONTEXT_KEY) and returns None. Every field is optional; keys are read case-insensitively; status codes
+    may be numbers or strings. ``stats`` (a dict) counts what was kept and what was rejected, cheap
+    rejects first."""
+    if not isinstance(rec, dict):
+        return None
+    from .config import ACTIVITY_CATEGORIES, KV_CATEGORIES, KV_CONTEXT_CATEGORIES
+    cat = _str(_ci(rec, "category", "Category")).lower()
+    if cat in KV_CATEGORIES:
+        return _kv_audit_event(rec, stats)
+    if cat in ACTIVITY_CATEGORIES:
+        return _activity_event(rec, stats)
+    if cat in KV_CONTEXT_CATEGORIES:
+        # Defender, Service Health, Resource Health, Policy: Key Vault context, kept in the parse
+        # counters (CONTEXT_KEY), never an event of an identity
+        c = record_to_kv_context(rec, stats)
+        if c is not None:
+            add_kv_context(stats, c)
+        return None
+    if stats is not None and cat in ("alert", "autoscale", "recommendation"):
+        stats["activity_rejected_category"] = stats.get("activity_rejected_category", 0) + 1
+    return None
+
+
+def _bump(stats, k: str, n: int = 1) -> None:
+    if stats is not None:
+        stats[k] = stats.get(k, 0) + n
+
+
+def _kv_audit_event(rec: dict, stats) -> KvEvent | None:
+    rid = _str(_ci(rec, "resourceId", "ResourceId"))
+    sub, rg, vault, rkind = _rid_parts(rid)
+    if rkind not in ("vault", "hsm"):
+        _bump(stats, "kv_rejected_resource")
+        return None
+    ts = _kv_time(rec)
+    if ts is None:
+        _bump(stats, "kv_bad_time")
+        return None
+    op = _str(_ci(rec, "operationName", "OperationName"))
+    cls = kv_op_class(op)
+    props = _ci(rec, "properties", "Properties")
+    props = props if isinstance(props, dict) else {}
+    rt = _str(_ci(rec, "resultType", "ResultType"))
+    sig = _str(_ci(rec, "resultSignature", "ResultSignature"))
+    status = _status(_ci(props, "httpStatusCode"), sig, rt)
+    outcome = _outcome(status, _str(_ci(rec, "resultDescription", "ResultDescription")), rt, cls)
+    oid, upn, appid, idtyp = _claims(rec)
+    okind, name, ver = _kv_object(_str(_ci(props, "id")))
+    if not name:  # Authentication records name the object only in the request URI (path kept, query dropped)
+        okind, name, ver = _kv_object(_str(_ci(props, "requestUri")))
+    ip = _str(_ci(rec, "callerIpAddress", "CallerIPAddress"))
+    if ip.count(":") == 1 and "." in ip:  # "1.2.3.4:5678"
+        ip = ip.split(":", 1)[0]
+    corr = _str(_ci(rec, "correlationId", "CorrelationId"))
+    client = _str(_ci(props, "clientInfo"))[:80]
+    eid = f"kv|{_str(_ci(rec, 'time'))}|{corr}|{op}|{okind}/{name}/{ver}|{ip}|{oid or appid}"
+    _bump(stats, "kv_events")
+    return KvEvent(ts=ts, id=eid, source="kv", op=op, cls=cls, outcome=outcome, status=status, vault=vault,
+                   sub=sub, rg=rg, ip=ip, oid=oid, upn=upn, appid=appid, idtyp=idtyp, obj_kind=okind, obj=name,
+                   version=ver, client=client)
+
+
+def _json_value(v, limit: int = 65536):
+    """requestbody / responseBody: a JSON string (or already an object) -> object, {} when not JSON."""
+    if isinstance(v, (dict, list)):
+        return v
+    if not isinstance(v, str) or not v.strip() or len(v) > limit:
+        return {}
+    try:
+        return json.loads(v)
+    except ValueError:
+        return {}
+
+
+def _lower_keys(o, depth: int = 0):
+    if depth > 8:
+        return o
+    if isinstance(o, dict):
+        return {str(k).lower(): _lower_keys(v, depth + 1) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_lower_keys(v, depth + 1) for v in o[:200]]
+    return o
+
+
+def _activity_kind(op: str, rkind: str) -> str | None:
+    """Activity Log operationName (lower case) -> change kind, None when not Key Vault relevant."""
+    if op.startswith("microsoft.keyvault/"):
+        if "/accesspolicies/" in op:
+            return "access_policy"
+        if "/privateendpointconnection" in op:
+            return "private_endpoint"
+        if op.endswith("/purge/action") or "deletedvaults/purge" in op:
+            return "vault_purge"
+        if op in ("microsoft.keyvault/vaults/write", "microsoft.keyvault/managedhsms/write"):
+            return "vault_write"
+        if op in ("microsoft.keyvault/vaults/delete", "microsoft.keyvault/managedhsms/delete"):
+            return "vault_delete"
+        if op.startswith(("microsoft.keyvault/vaults/secrets/", "microsoft.keyvault/vaults/keys/")):
+            return "object_write"   # a secret or key written through Azure Resource Manager
+        return "vault_other"
+    if op.startswith("microsoft.authorization/roleassignments/"):
+        if rkind in ("vault", "hsm", *PARENT_SCOPES):
+            return "role_assignment" if op.endswith("/write") else "role_removal" if op.endswith("/delete") else None
+        return None
+    if op.startswith("microsoft.insights/diagnosticsettings/") and rkind in ("vault", "hsm"):
+        return "diag_delete" if op.endswith("/delete") else "diag_write"
+    return None
+
+
+PENDING_KEY = "_activity_bodies"   # in the parse counters: Start-record request bodies awaiting their result
+PENDING_MAX = 5000
+
+
+def _pending_key(corr: str, op: str, rid: str) -> str:
+    """A Start record's request body waits for the result record of the SAME operation: one ARM or
+    Bicep deployment gives all its resource operations the deployment's correlation id, so the key
+    is the correlation id, the operation and the resource (case-insensitive)."""
+    return f"{corr.lower()}|{op.lower()}|{rid.lower()}"
+
+
+def kv_stats_view(stats: dict | None) -> dict:
+    """The parse counters without the parser's working state."""
+    return {k: v for k, v in sorted((stats or {}).items()) if not k.startswith("_")}
+
+
+def kv_activity_relevant(rec: dict) -> bool:
+    """An Activity Log record (any result type, Start included) of a change entraprint reads: Key
+    Vault resources, role assignments, diagnostic settings of a vault (the Event Hub sink keeps
+    these and drops the rest of the subscription's Activity Log)."""
+    op = _str(_ci(rec, "operationName", "OperationName")).lower()
+    rid = _str(_ci(rec, "resourceId", "ResourceId"))
+    if not rid:
+        ident = _ci(rec, "identity")
+        auth = _ci(ident, "authorization") if isinstance(ident, dict) else None
+        rid = _str(_ci(auth, "scope")) if isinstance(auth, dict) else ""
+    if not op:
+        return False
+    rkind = _rid_parts(rid)[3]
+    kind = _activity_kind(op, rkind)
+    if kind in ROLE_KINDS and rkind in PARENT_SCOPES:
+        # a parent-scope role assignment is relevant only with a Key Vault role; when this record
+        # carries no body (a result record without responseBody), it is kept: its Start record may
+        # name the role
+        props = _ci(rec, "properties", "Properties")
+        body = _record_body(props if isinstance(props, dict) else {})
+        if body:
+            return _activity_details(kind, rkind, rid, body, None) is not None
+    return kind is not None
+
+
+def _record_body(props: dict) -> dict:
+    """The change's body in one record: requestbody (the Start record), else responseBody (the
+    result record carries what was created: a role assignment's principal and role, a vault's full
+    properties [unverified: Microsoft's Activity Log schema]); {} when neither is JSON."""
+    for names in (("requestbody", "requestBody"), ("responseBody", "responsebody")):
+        b = _lower_keys(_json_value(_ci(props, *names)))
+        if isinstance(b, dict) and b:
+            return b
+    return {}
+
+
+def _activity_details(kind: str, rkind: str, rid: str, body: dict, stats, final: bool = True):
+    """(target, target_type, scope, detail) of an Activity Log change from its body; None for a
+    parent-scope (resource group, subscription, management group) role assignment or removal whose
+    role gives no Key Vault access, or whose role stays unknown (``final``: no body will follow)."""
+    target = target_type = scope = ""
+    detail: list[str] = []
+    if kind in ROLE_KINDS:
+        p = body.get("properties") if isinstance(body.get("properties"), dict) else body
+        target = _str(p.get("principalid")).lower()
+        target_type = _str(p.get("principaltype"))
+        role = _str(p.get("roledefinitionid")).rsplit("/", 1)[-1].lower()
+        from .config import KV_ROLES
+        if rkind in PARENT_SCOPES and role not in KV_ROLES:
+            if role:
+                _bump(stats, "activity_rejected_role")   # a parent-scope role with no Key Vault access
+                return None
+            if final:
+                _bump(stats, "activity_rejected_unknown_role")   # no body names the role: not kept
+                return None
+        if role:
+            detail.append(f"role={KV_ROLES.get(role, role)}")
+        scope = "vault" if rkind in ("vault", "hsm") else rkind
+        if kind == "role_removal":
+            target = target_type = ""   # a removal grants nothing; its role is kept for the analyst
+    elif kind in ("access_policy", "vault_write"):
+        p = body.get("properties") if isinstance(body.get("properties"), dict) else {}
+        for ap in (p.get("accesspolicies") or [])[:20]:
+            if not isinstance(ap, dict):
+                continue
+            perms = ap.get("permissions") if isinstance(ap.get("permissions"), dict) else {}
+            granted = ";".join(f"{k}:{','.join(sorted(str(x).lower() for x in v))}"
+                               for k, v in sorted(perms.items()) if isinstance(v, list) and v)
+            if not target:
+                target = _str(ap.get("objectid")).lower()
+            detail.append(f"policy {_str(ap.get('objectid')).lower()}={granted or 'none'}")
+        if kind == "access_policy" and "/accesspolicies/remove" in rid.lower():
+            detail.append("remove")
+        for key, label in (("enablerbacauthorization", "enableRbacAuthorization"),
+                           ("publicnetworkaccess", "publicNetworkAccess"),
+                           ("enablesoftdelete", "enableSoftDelete"), ("enablepurgeprotection", "enablePurgeProtection"),
+                           ("softdeleteretentionindays", "softDeleteRetentionInDays")):
+            if key in p:
+                detail.append(f"{label}={p[key]}")
+        acls = p.get("networkacls") if isinstance(p.get("networkacls"), dict) else {}
+        if "defaultaction" in acls:
+            detail.append(f"networkAcls.defaultAction={acls['defaultaction']}")
+        if "bypass" in acls:
+            detail.append(f"networkAcls.bypass={acls['bypass']}")
+        rules = [str((r or {}).get("value", "")) for r in (acls.get("iprules") or []) if isinstance(r, dict)]
+        if rules:
+            detail.append(f"networkAcls.ipRules={','.join(rules[:8])}")
+    elif kind == "diag_write":
+        logs = body.get("properties", {}).get("logs") if isinstance(body.get("properties"), dict) else None
+        if isinstance(logs, list):
+            on = sorted({_str(x.get("category") or x.get("categorygroup")) for x in logs
+                         if isinstance(x, dict) and str(x.get("enabled")).strip().lower() == "true"})
+            off = sorted({_str(x.get("category") or x.get("categorygroup")) for x in logs
+                          if isinstance(x, dict) and str(x.get("enabled")).strip().lower() != "true"} - {""})
+            detail.append(f"logs={','.join(on) or 'none'}")
+            if off:
+                detail.append(f"logs_off={','.join(off)}")
+        dest = [k for k in ("eventhubauthorizationruleid", "workspaceid", "storageaccountid", "marketplacepartnerid")
+                if isinstance(body.get("properties"), dict) and body["properties"].get(k)]
+        if dest:
+            detail.append(f"destinations={','.join(dest)}")
+    if kind in ("diag_write", "diag_delete"):
+        name = rid.rstrip("/").rsplit("/", 1)[-1].lower()
+        if name:
+            detail.insert(0, f"setting={name}")
+    return target, target_type, scope, detail
+
+
+def apply_activity_bodies(events: list, stats: dict | None) -> list:
+    """Request bodies of Start records that arrived after their result record (any order of
+    records, e.g. Splunk's newest first): fill in the change's details; drop a parent-scope role
+    assignment that turns out to give no Key Vault access. Returns the events kept."""
+    pend = (stats or {}).get(PENDING_KEY) or {}
+    out = []
+    for e in events:
+        if e.source == "activity" and e.pending:
+            rkind, key = e.pending.split("|", 1)
+            rid = key.split("|", 2)[2]
+            e.pending = ""
+            rb = pend.pop(key, None)
+            got = _activity_details(e.cls, rkind, rid, _lower_keys(_json_value(rb)) if rb else {}, stats)
+            if got is None:   # counted as kept when parsed; not kept after all
+                if stats is not None:
+                    stats["activity_events"] = stats.get("activity_events", 1) - 1
+                continue
+            if rb:
+                e.target, e.target_type, e.scope, d = got
+                e.detail = tuple(d[:12])
+        out.append(e)
+    return out
+
+
+def _activity_event(rec: dict, stats) -> KvEvent | None:
+    op = _str(_ci(rec, "operationName", "OperationName")).lower()
+    if not op:
+        _bump(stats, "activity_rejected_operation")
+        return None
+    rid = _str(_ci(rec, "resourceId", "ResourceId"))
+    props = _ci(rec, "properties", "Properties")
+    props = props if isinstance(props, dict) else {}
+    ident = _ci(rec, "identity")
+    auth = _ci(ident, "authorization") if isinstance(ident, dict) else None
+    if not rid and isinstance(auth, dict):
+        rid = _str(_ci(auth, "scope"))
+    sub, rg, vault, rkind = _rid_parts(rid)
+    kind = _activity_kind(op, rkind)
+    if kind is None:
+        _bump(stats, "activity_rejected_operation")
+        return None
+    rt = _str(_ci(rec, "resultType", "ResultType"))
+    corr = _str(_ci(rec, "correlationId", "CorrelationId"))
+    if rt.lower() in ("start", "started", "accept", "accepted", "begin", "inprogress"):
+        _bump(stats, "activity_intermediate")   # the same change logs Success / Failure later
+        # The request body is on the Start record [unverified: Microsoft's Activity Log schema]:
+        # keep it, bounded, for the result record with the same correlation id
+        rb = _ci(props, "requestbody", "requestBody")
+        if rb and corr and stats is not None:
+            pend = stats.setdefault(PENDING_KEY, {})
+            if len(pend) >= PENDING_MAX:
+                pend.pop(next(iter(pend)))
+                _bump(stats, "activity_body_evicted")
+            pend[_pending_key(corr, op, rid)] = rb
+        return None
+    ts = _kv_time(rec)
+    if ts is None:
+        _bump(stats, "activity_bad_time")
+        return None
+    sig = _str(_ci(rec, "resultSignature", "ResultSignature"))
+    status = _status(_ci(props, "statusCode", "httpStatusCode"), sig, rt)
+    outcome = "ok" if rt.lower() in ("success", "succeeded") or (200 <= status < 300) else \
+        _outcome(status, _str(_ci(props, "statusMessage", "message")), rt, "")
+    if outcome == "ok" and rt.lower() in ("failure", "failed"):
+        outcome = "failed"
+    oid, upn, appid, idtyp = _claims(rec)
+    rb = _ci(props, "requestbody", "requestBody")
+    if not rb and corr and stats is not None:
+        rb = stats.get(PENDING_KEY, {}).pop(_pending_key(corr, op, rid), None)
+    body = _lower_keys(_json_value(rb)) if rb else {}
+    if not body:   # no Start record (yet): the result record's responseBody [unverified]
+        body = _record_body({"responseBody": _ci(props, "responseBody", "responsebody")})
+        rb = rb or (body or None)
+    # without a body now, the Start record may still come (Splunk returns newest first): a
+    # parent-scope role assignment is judged once it has (apply_activity_bodies)
+    got = _activity_details(kind, rkind, rid, body, stats, final=bool(body) or not corr)
+    if got is None:
+        return None
+    target, target_type, scope, detail = got
+    if vault:   # the vault's region, for Service Health events that name a region: a vault definition's
+        # location wins; else the first Activity Log location seen for the vault
+        defined = region_norm(body.get("location")) if isinstance(body, dict) and rkind in ("vault", "hsm") else ""
+        _note_region(stats, vault, defined or region_norm(_ci(rec, "location", "Location")), override=bool(defined))
+    ip = _str(_ci(rec, "callerIpAddress", "CallerIPAddress"))
+    eid = f"act|{_str(_ci(rec, 'time'))}|{corr}|{op}|{rid.lower()}|{rt.lower()}"
+    _bump(stats, "activity_events")
+    ev = KvEvent(ts=ts, id=eid, source="activity", op=op, cls=kind, outcome=outcome, status=status, vault=vault,
+                 sub=sub, rg=rg, ip=ip, oid=oid, upn=upn, appid=appid, idtyp=idtyp, target=target,
+                 target_type=target_type, scope=scope, detail=tuple(detail[:12]))
+    if not rb and corr:
+        # its Start record may come later (Splunk returns newest first): apply_activity_bodies
+        ev.pending = f"{rkind}|{_pending_key(corr, op, rid)}"
+    return ev
+
+
+# ------------------------------------------------------------------ Key Vault context (Activity Log)
+# Microsoft Defender alerts (Security), Service Health, Resource Health and Azure Policy records that
+# concern Key Vault. They are context, never activity of an identity: they join no session, add no
+# signal and never make a session anomalous (kvreport.py shows them, explains a vault's silence with
+# a health event and reports recovery-control policy findings). Kept in the parse counters under
+# CONTEXT_KEY (bounded, de-duplicated), so every path that carries kv_stats (engine.Records, the CLI,
+# collected datasets, enrich.Context) carries them too.
+CONTEXT_KEY = "_kv_context"
+REGIONS_KEY = "_kv_regions"     # vault -> Azure region (normalised "australiaeast"), from records that name it
+CONTEXT_MAX = 2500             # all kinds together (the sum of CONTEXT_KIND_MAX)
+# each kind is capped on its own, so a flood of one (policy evaluations, alerts) never pushes out the
+# health events that explain a silence at the end of the run; health and Defender keep the newest
+CONTEXT_KIND_MAX = {"defender": 500, "service_health": 500, "resource_health": 500, "policy": 1000}
+_CONTEXT_N = "_kv_context_n"   # kind -> records kept (working state, beside CONTEXT_KEY)
+REGIONS_MAX = 20000
+CONTEXT_KINDS = ("defender", "service_health", "resource_health", "policy")
+_HEALTH_BAD = ("unavailable", "degraded", "down")
+_HEALTH_RESOLVED = ("resolved", "complete", "completed", "mitigated", "closed", "rca")
+# Service Health incidentType (or eventType) of an outage: advisories (ActionRequired, Informational,
+# Security, HealthAdvisory, SecurityAdvisory) never explain a silence; Maintenance only inside a known
+# impact window (impactStartTime and impactMitigationTime)
+_HEALTH_INCIDENT = ("incident", "serviceissue")
+_HEALTH_MAINTENANCE = ("maintenance", "plannedmaintenance")
+# Key Vault named as a service: "Key Vault", "KeyVault" (the tokens the entraprint_kv macro selects)
+_KEYVAULT_NAMED = re.compile(r"(?<![a-z0-9])key\s*vault(?![a-z0-9])", re.I)
+# a Service Health incident about latency or performance only: it cannot explain zero requests
+_HEALTH_LATENCY = re.compile(r"latenc|slow|performance", re.I)
+_HEALTH_OUTAGE = re.compile(r"unavailab|outage|fail|error|connectivity|unable|timeout|time out|down\b|"
+                            r"inaccessib|unreachab|availability", re.I)
+# a policy definition about recovery controls (KV-026): soft delete, purge or deletion protection,
+# matched on the definition only (its name, display name or id), never on the assignment's name
+_RECOVERY_POLICY = re.compile(r"soft[\s_-]*delete|purge[\s_-]*protection|deletion[\s_-]*protection|recoverable", re.I)
+# built-in definition ids: "Key vaults should have soft delete enabled", "Key vaults should have
+# deletion protection enabled" [unverified against the current built-in list]
+_RECOVERY_POLICY_IDS = ("1e66c121-a66a-4b1f-9b83-0fd99bf0fc2d", "0b60c0b2-2dc2-4e1c-b5c9-abbed971de53")
+_DEFENDER_CLOSED = ("resolved", "dismissed")
+_IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_TEXT_MAX = 300
+
+
+@dataclass(slots=True)
+class KvContext:
+    """One Key Vault context record of the Azure Activity Log (kind: defender | service_health |
+    resource_health | policy)."""
+    ts: float
+    id: str
+    kind: str
+    op: str = ""             # operationName, lower case
+    vault: str = ""          # the vault it concerns ("" for a regional Service Health event)
+    sub: str = ""
+    rg: str = ""
+    regions: tuple = ()      # normalised Azure regions ("australiaeast"): the vault's, or those a health event names
+    title: str = ""          # alertDisplayName / health title / policy definition
+    status: str = ""         # health: current status or stage; defender: resultType (Active, Resolved); policy: complianceState
+    previous: str = ""       # Resource Health previousHealthStatus
+    severity: str = ""       # Defender severity, Activity Log level otherwise
+    text: str = ""           # description / communication / details (bounded)
+    alert_type: str = ""     # Defender alertType
+    compromised: str = ""    # Defender compromisedEntity
+    ips: tuple = ()          # Defender: attacker / client IPs named by the alert [unverified field names]
+    principals: tuple = ()   # Defender: principals (UPN, object id) named by the alert [unverified field names]
+    policy: str = ""         # policy definition name / display name
+    assignment: str = ""     # policy assignment (its last path segment)
+    recovery: bool = False   # policy about soft delete / purge protection / retention (KV-026)
+    tracking: str = ""       # Service Health trackingId
+    start: float = 0.0       # health: impactStartTime when given, else ts; defender: when the alert was raised
+    end: float = 0.0         # health: impactMitigationTime when given [unverified], else 0 (open)
+    itype: str = ""          # Service Health incidentType (or eventType): Incident, Maintenance, ActionRequired ...
+    impact_known: bool = False   # Service Health: impactStartTime given
+
+    @property
+    def bad(self) -> bool:
+        """A health record that reports Key Vault degraded or unavailable (not a recovery)."""
+        st = self.status.lower()
+        if self.kind == "resource_health":
+            return any(x in st for x in _HEALTH_BAD)
+        if self.kind == "service_health":
+            if any(x in st for x in _HEALTH_RESOLVED):
+                return False
+            it = re.sub(r"[\s_-]", "", self.itype.lower())
+            if it in _HEALTH_INCIDENT:
+                return True
+            # planned maintenance: only with its impact window (health_for checks the window)
+            return it in _HEALTH_MAINTENANCE and self.impact_known and bool(self.end)
+        return False
+
+    @property
+    def resolved(self) -> bool:
+        """A Service Health record that closes its trackingId (stage Resolved, Mitigated, RCA ...)."""
+        return self.kind == "service_health" and any(x in self.status.lower() for x in _HEALTH_RESOLVED)
+
+    @property
+    def latency_only(self) -> bool:
+        """A Service Health incident about latency or performance only (no availability terms): it
+        cannot explain a vault with zero requests."""
+        s = f"{self.title} {self.text}"
+        return self.kind == "service_health" and bool(_HEALTH_LATENCY.search(s)) and not _HEALTH_OUTAGE.search(s)
+
+    @property
+    def dismissed(self) -> bool:
+        """A Defender alert dismissed (a false positive): listed, never linked to sessions."""
+        return self.kind == "defender" and "dismiss" in self.status.lower()
+
+    @property
+    def closed(self) -> bool:
+        """A Defender alert resolved or dismissed."""
+        return self.kind == "defender" and any(x in self.status.lower() for x in _DEFENDER_CLOSED)
+
+    @property
+    def recovered(self) -> bool:
+        """A Resource Health record of a vault that is available again after being degraded or unavailable."""
+        return (self.kind == "resource_health" and not self.bad
+                and any(x in self.previous.lower() for x in _HEALTH_BAD))
+
+    def to_dict(self) -> dict:
+        d = {"kind": self.kind, "ts": self.ts, "op": self.op, "vault": self.vault, "subscription": self.sub,
+             "resource_group": self.rg, "regions": list(self.regions), "title": self.title, "status": self.status,
+             "severity": self.severity, "text": self.text}
+        if self.kind == "defender":
+            d.update(alert_type=self.alert_type, compromised=self.compromised, ips=list(self.ips),
+                     principals=list(self.principals), closed=self.closed, start=self.start)
+        elif self.kind == "policy":
+            d.update(policy=self.policy, assignment=self.assignment, recovery=self.recovery)
+        else:
+            d.update(previous=self.previous, tracking=self.tracking, start=self.start, end=self.end or None,
+                     bad=self.bad, recovered=self.recovered)
+            if self.kind == "service_health":
+                d.update(incident_type=self.itype, latency_only=self.latency_only)
+        return d
+
+
+def region_norm(s) -> str:
+    """'Australia East' -> 'australiaeast'; '' for none or 'global'."""
+    r = re.sub(r"[\s_-]", "", _str(s).lower())
+    return "" if r in ("", "global") else r
+
+
+def _props_of(rec: dict) -> dict:
+    """properties as a dict: a dict, or a JSON string (some exports serialise it)."""
+    p = _ci(rec, "properties", "Properties")
+    if isinstance(p, str):
+        p = _json_value(p)
+    return p if isinstance(p, dict) else {}
+
+
+def _as_obj(v):
+    """A nested value that may be a JSON string (impactedServices, extendedProperties, policies)."""
+    return _json_value(v) if isinstance(v, str) else v
+
+
+def _note_region(stats, vault: str, region: str, override: bool = False) -> None:
+    """Remember a vault's region: the first one seen, unless ``override`` (a vault definition's location)."""
+    if stats is None or not vault or not region:
+        return
+    regs = stats.setdefault(REGIONS_KEY, {})
+    if vault in regs:
+        if override:
+            regs[vault] = region
+    elif len(regs) < REGIONS_MAX:
+        regs[vault] = region
+
+
+def kv_regions(stats: dict | None) -> dict:
+    """vault -> region known from the run's records (Activity Log location, a vault definition's location)."""
+    return dict((stats or {}).get(REGIONS_KEY) or {})
+
+
+def _ctx_vault(rec: dict, props: dict) -> tuple[str, str, str, str, str]:
+    """(sub, rg, vault, rkind, rid) of a context record: the resourceId, else properties.resourceId."""
+    rid = _str(_ci(rec, "resourceId", "ResourceId")) or _str(_ci(props, "resourceId", "resourceUri"))
+    sub, rg, vault, rkind = _rid_parts(rid)
+    return sub, rg, vault, rkind, rid
+
+
+def _vault_named(s: str) -> str:
+    """A vault named by a Defender compromisedEntity: a vault resource id or a vault URL, else ''."""
+    low = (s or "").strip().lower()
+    if "/providers/microsoft.keyvault/" in low:
+        return _rid_parts(low)[2]
+    m = re.match(r"(?:https?://)?([a-z0-9-]{3,24})\.(?:vault\.azure\.net|managedhsm\.azure\.net)", low)
+    if m:
+        return m.group(1) if ".vault." in low else f"hsm:{m.group(1)}"
+    return ""
+
+
+def _defender_entities(props: dict) -> tuple[tuple, tuple]:
+    """(IPs, principals) a Defender alert names [unverified: Microsoft documents no fixed field names
+    for the Activity Log export; read from properties, properties.extendedProperties and the
+    entities list by key name]."""
+    ips: list[str] = []
+    who: list[str] = []
+
+    def add_ip(v) -> None:
+        for m in _IPV4.findall(_str(v)):
+            if m not in ips and all(0 <= int(x) <= 255 for x in m.split(".")):
+                ips.append(m)
+
+    def add_who(v) -> None:
+        s = _str(v).lower()
+        if s and len(s) <= 256 and s not in who and (("@" in s and " " not in s)
+                                                    or re.fullmatch(r"[0-9a-f-]{36}", s)):
+            who.append(s)
+
+    def scan(d: dict) -> None:
+        for k, v in d.items():
+            if not isinstance(k, str) or isinstance(v, (dict, list)):
+                continue
+            kl = re.sub(r"[\s_.-]", "", k.lower())
+            if "ipaddress" in kl or kl.endswith(("ip", "ips", "ipaddr")):   # "Client IP address", attackerIp
+                add_ip(v)
+            elif any(x in kl for x in ("upn", "userprincipalname", "principalname", "objectid", "aaduserid",
+                                       "principalid", "username", "user", "account")):
+                add_who(v)
+
+    scan(props)
+    ext = _as_obj(_ci(props, "extendedProperties", "ExtendedProperties"))
+    if isinstance(ext, dict):
+        scan(ext)
+    ents = _as_obj(_ci(props, "entities", "Entities"))
+    for e in ents if isinstance(ents, list) else ():
+        if not isinstance(e, dict):
+            continue
+        typ = _str(_ci(e, "type", "Type")).lower()
+        if typ == "ip":
+            add_ip(_ci(e, "address", "Address"))
+        elif typ == "account":
+            name, suffix = _str(_ci(e, "name", "Name")), _str(_ci(e, "upnSuffix", "UPNSuffix"))
+            if name and suffix:
+                add_who(f"{name}@{suffix}")
+            add_who(_ci(e, "aadUserId", "AadUserId"))
+            add_who(_ci(e, "objectId", "ObjectId"))
+    return tuple(ips[:8]), tuple(who[:8])
+
+
+def _health_services(props: dict) -> tuple[bool, list[str]]:
+    """(Key Vault named, regions) of a Service Health record: properties.service / region, and
+    properties.impactedServices (a JSON string: [{"ServiceName", "ImpactedRegions": [{"RegionName"}]}],
+    [unverified] shape)."""
+    names = [_str(_ci(props, "service", "serviceName"))]
+    regions = [region_norm(r) for r in re.split(r"[,;]", _str(_ci(props, "region", "regionName")))]
+    imp = _as_obj(_ci(props, "impactedServices", "ImpactedServices"))
+    kv_regions_: list[str] = []
+    for s in imp if isinstance(imp, list) else ():
+        if not isinstance(s, dict):
+            continue
+        n = _str(_ci(s, "ServiceName", "serviceName", "name"))
+        names.append(n)
+        if _KEYVAULT_NAMED.search(n):
+            for r in _ci(s, "ImpactedRegions", "impactedRegions") or []:
+                if isinstance(r, dict):
+                    kv_regions_.append(region_norm(_ci(r, "RegionName", "regionName", "name")))
+                else:
+                    kv_regions_.append(region_norm(r))
+    title = _str(_ci(props, "title", "defaultLanguageTitle"))
+    named = any(_KEYVAULT_NAMED.search(n) for n in names if n) or bool(_KEYVAULT_NAMED.search(title))
+    regs = [r for r in kv_regions_ + regions if r]
+    return named, list(dict.fromkeys(regs))
+
+
+def kv_context_kind(rec: dict) -> str | None:
+    """The context kind of an Activity Log record by its category, None when it is not one."""
+    from .config import KV_CONTEXT_CATEGORIES
+    cat = _str(_ci(rec, "category", "Category")).lower()
+    if cat not in KV_CONTEXT_CATEGORIES:
+        return None
+    return {"security": "defender", "servicehealth": "service_health", "resourcehealth": "resource_health",
+            "policy": "policy"}[cat]
+
+
+def record_to_kv_context(rec: dict, stats: dict | None = None) -> KvContext | None:
+    """A Security, ServiceHealth, ResourceHealth or Policy record that concerns Key Vault -> KvContext;
+    anything else -> None, counted (``context_rejected_<kind>``). Keys are read case-insensitively,
+    properties may be a dict or a JSON string, the time is ``time`` / ``eventTimestamp``."""
+    if not isinstance(rec, dict):
+        return None
+    kind = kv_context_kind(rec)
+    if kind is None:
+        return None
+    props = _props_of(rec)
+    op = _str(_ci(rec, "operationName", "OperationName")).lower()
+    sub, rg, vault, rkind, rid = _ctx_vault(rec, props)
+    loc = region_norm(_ci(rec, "location", "Location"))
+    rt = _str(_ci(rec, "resultType", "ResultType"))
+    level = _str(_ci(rec, "level", "Level"))
+    c = KvContext(ts=0.0, id="", kind=kind, op=op, sub=sub, rg=rg, severity=level)
+    if kind == "defender":
+        atype = _str(_ci(props, "alertType", "AlertType"))
+        comp = _str(_ci(props, "compromisedEntity", "CompromisedEntity"))
+        named = _vault_named(comp) or _vault_named(rid)
+        is_kv = (rkind in ("vault", "hsm") or atype.lower().startswith(("keyvault.", "kv_"))
+                 or bool(named))
+        if not is_kv:
+            _bump(stats, "context_rejected_defender")
+            return None
+        c.vault = vault or named or (comp.lower() if atype.lower().startswith(("keyvault.", "kv_"))
+                                      and re.fullmatch(r"[A-Za-z0-9-]{3,24}", comp or "") else "")
+        c.title = _str(_ci(props, "alertDisplayName", "alertName", "title"))[:200]
+        c.alert_type, c.compromised = atype[:120], comp[:200]
+        c.severity = _str(_ci(props, "severity", "Severity")) or level
+        c.status = rt or _str(_ci(props, "status", "Status"))
+        if not c.status or c.status.lower() in ("succeeded", "success", "updated"):
+            c.status = {"resolve": "Resolved", "dismiss": "Dismissed", "activate": "Active"}.get(
+                op.rsplit("/", 2)[-2] if op.count("/") >= 2 else "", c.status)
+        c.start = parse_time(_str(_ci(props, "startTimeUtc", "StartTimeUtc", "startTime"))) or 0.0
+        c.end = parse_time(_str(_ci(props, "endTimeUtc", "EndTimeUtc", "endTime"))) or 0.0
+        c.text = _str(_ci(props, "description", "Description"))[:_TEXT_MAX]
+        c.ips, c.principals = _defender_entities(props)
+        if comp and "@" in comp and comp.lower() not in c.principals:
+            c.principals = (comp.lower(), *c.principals)[:8]
+    elif kind == "resource_health":
+        rtype = _str(_ci(props, "resourceType", "ResourceType")).lower()
+        if rkind not in ("vault", "hsm") and not (rtype.startswith("microsoft.keyvault/") and vault):
+            _bump(stats, "context_rejected_resource_health")
+            return None
+        c.vault = vault
+        c.title = _str(_ci(props, "title"))[:200]
+        c.status = _str(_ci(props, "currentHealthStatus", "availabilityState")) or rt
+        c.previous = _str(_ci(props, "previousHealthStatus"))
+        c.text = _str(_ci(props, "details", "summary", "cause"))[:_TEXT_MAX]
+    elif kind == "service_health":
+        named, regs = _health_services(props)
+        if not named:
+            _bump(stats, "context_rejected_service_health")
+            return None
+        c.regions = tuple(regs[:16])
+        c.title = _str(_ci(props, "title", "defaultLanguageTitle"))[:200]
+        c.status = _str(_ci(props, "stage", "status")) or rt
+        c.text = _str(_ci(props, "communication", "defaultLanguageContent"))[:_TEXT_MAX]
+        c.tracking = _str(_ci(props, "trackingId", "TrackingId"))[:64]
+        c.itype = _str(_ci(props, "incidentType", "IncidentType", "eventType", "EventType"))[:40]
+        c.start = parse_time(_str(_ci(props, "impactStartTime"))) or 0.0
+        c.impact_known = bool(c.start)
+        c.end = parse_time(_str(_ci(props, "impactMitigationTime"))) or 0.0
+    else:   # policy
+        rtype = _str(_ci(props, "resourceType")).lower()
+        if rkind not in ("vault", "hsm") and not (rtype.startswith("microsoft.keyvault/") and vault):
+            _bump(stats, "context_rejected_policy")
+            return None
+        defs, assigns = [], []
+        pol = _as_obj(_ci(props, "policies", "Policies"))   # [{policyDefinitionName, ...}] [unverified]
+        for p in pol if isinstance(pol, list) else ():
+            if isinstance(p, dict):
+                defs.append(_str(_ci(p, "policyDefinitionDisplayName", "policyDefinitionName",
+                                     "policyDefinitionReferenceId")))
+                assigns.append(_str(_ci(p, "policyAssignmentName", "policyAssignmentId")))
+        name = _str(_ci(props, "policyDefinitionDisplayName", "policyDefinitionName")) or next((d for d in defs if d), "")
+        if not name:
+            name = _str(_ci(props, "policyDefinitionId")).rstrip("/").rsplit("/", 1)[-1]
+        state = _str(_ci(props, "complianceState", "ComplianceState"))
+        if not state:   # an audit or deny evaluation is logged for a non-compliant resource [unverified]
+            state = "NonCompliant" if op.endswith(("/audit/action", "/deny/action", "/auditifnotexists/action")) else ""
+        if state.lower().replace(" ", "").replace("-", "") != "noncompliant":
+            _bump(stats, "context_policy_compliant")
+            return None
+        c.vault = vault
+        c.policy = name[:200]
+        c.title = name[:200]
+        c.status = "NonCompliant"
+        c.assignment = (_str(_ci(props, "policyAssignmentId", "policyAssignmentName"))
+                        or next((x for x in assigns if x), "")).rstrip("/").rsplit("/", 1)[-1][:120]
+        def_ids = [_str(_ci(props, "policyDefinitionId", "policyDefinitionName")).lower()]
+        def_ids += [_str(_ci(p, "policyDefinitionName", "policyDefinitionId")).lower()
+                    for p in (pol if isinstance(pol, list) else ()) if isinstance(p, dict)]
+        c.recovery = bool(_RECOVERY_POLICY.search(" ".join([name, *defs]))
+                          or any(i.rstrip("/").rsplit("/", 1)[-1] in _RECOVERY_POLICY_IDS for i in def_ids if i))
+        c.text = (("deny: " if op.endswith("/deny/action") else "") + ", ".join(d for d in defs if d and d != name))[:_TEXT_MAX]
+    ts = _kv_time(rec)
+    if ts is None:
+        _bump(stats, "context_bad_time")
+        return None
+    c.ts = ts
+    c.start = c.start or ts
+    if c.vault and not c.regions and loc:
+        c.regions = (loc,)
+    if c.vault and loc and kind == "resource_health":
+        # a vault's region comes from its own resource's records (Administrative, Resource Health), never
+        # from a Defender alert's location (Microsoft.Security/locations/...) or a policy evaluation
+        _note_region(stats, c.vault, loc)
+    corr = _str(_ci(rec, "correlationId", "CorrelationId"))
+    if kind == "defender":
+        # one alert's activate, resolve and dismiss records are one entry (the newest status is kept)
+        aid = _str(_ci(props, "alertId", "AlertId", "systemAlertId", "SystemAlertId", "alertName"))
+        key = aid.lower() or (f"{corr}|{c.alert_type.lower()}|{c.vault}" if corr else "")
+        c.start = c.start or ts
+        if key:
+            c.id = f"ctx|defender|{key}"
+            return c
+    if kind == "policy":
+        # repeated evaluations of one definition on one vault are one entry (the newest is kept)
+        c.id = f"ctx|policy|{c.vault}|{rid.lower()}|{c.policy.lower()}|{c.assignment.lower()}"
+        return c
+    c.id = f"ctx|{kind}|{_str(_ci(rec, 'time', 'eventTimestamp'))}|{corr}|{op}|{rid.lower()}|{c.title}|{c.status}"
+    return c
+
+
+def _ctx_insert(stats: dict, c: KvContext) -> str:
+    """Keep one context record: 'new', 'dup' (already kept; a newer record of the same alert or policy
+    result replaces it), 'dropped' (over its kind's cap) or 'evicted' (kept, older ones of its kind
+    dropped: the count is added to ``context_dropped``)."""
+    keep = stats.setdefault(CONTEXT_KEY, {})
+    n = stats.setdefault(_CONTEXT_N, {})
+    old = keep.get(c.id)
+    if old is not None:
+        if c.ts > old.ts:   # the newest status of an alert / the newest evaluation of a policy result
+            if c.kind == "defender":
+                c.start = min(c.start or c.ts, old.start or old.ts)
+            keep[c.id] = c
+        return "dup"
+    cap = CONTEXT_KIND_MAX.get(c.kind, 500)
+    got = "new"
+    if n.get(c.kind, 0) >= cap:
+        if c.kind == "policy":
+            _bump(stats, "context_dropped")
+            return "dropped"
+        # health and Defender keep the newest: evict the oldest tenth of the kind (amortised)
+        mine = sorted((x for x in keep.values() if x.kind == c.kind), key=lambda x: (x.ts, x.id))
+        if c.ts <= mine[0].ts:
+            _bump(stats, "context_dropped")
+            return "dropped"
+        out = mine[:max(1, cap // 10)]
+        for x in out:
+            del keep[x.id]
+        n[c.kind] -= len(out)
+        _bump(stats, "context_dropped", len(out))
+        got = "evicted"
+    keep[c.id] = c
+    n[c.kind] = n.get(c.kind, 0) + 1
+    return got
+
+
+def add_kv_context(stats: dict | None, c: KvContext) -> bool:
+    """Keep a context record in the parse counters (de-duplicated, each kind capped: CONTEXT_KIND_MAX;
+    over the cap, health and Defender records evict the oldest of their kind, policy results are
+    dropped; either way counted as ``context_dropped``). Returns whether it was new."""
+    if stats is None:
+        return False
+    got = _ctx_insert(stats, c)
+    if got == "dup":
+        _bump(stats, "context_duplicates")
+        return False
+    if got == "dropped":
+        return False
+    _bump(stats, "context_events")
+    _bump(stats, f"context_{c.kind}")
+    return True
+
+
+def kv_context(stats: dict | None) -> list:
+    """The run's Key Vault context records (KvContext), in time order."""
+    return sorted(((stats or {}).get(CONTEXT_KEY) or {}).values(), key=lambda c: (c.ts, c.id))
+
+
+def kv_context_relevant(rec: dict) -> bool:
+    """A Security, ServiceHealth, ResourceHealth or Policy record entraprint keeps (the Event Hub sink)."""
+    return record_to_kv_context(rec, None) is not None
+
+
+def merge_kv_stats(dst: dict, src: dict) -> dict:
+    """Fold one set of parse counters into another (counts add; each vault's last request and region,
+    and the context records, merge)."""
+    for k, v in (src or {}).items():
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, int):
+            dst[k] = dst.get(k, 0) + v
+        elif k == LAST_KEY:
+            last = dst.setdefault(k, {})
+            for vault, t in v.items():
+                last[vault] = max(last.get(vault, 0.0), t)
+        elif k == REGIONS_KEY:
+            regs = dst.setdefault(k, {})
+            for vault, r in v.items():
+                if vault in regs or len(regs) < REGIONS_MAX:
+                    regs[vault] = r
+        elif k == CONTEXT_KEY:   # the counts that go with them are added as ints above
+            for c in sorted(v.values(), key=lambda x: (x.ts, x.id)):
+                _ctx_insert(dst, c)   # over a kind's cap: counted as context_dropped
+    return dst
+
+
+LAST_KEY = "_kv_last"   # in the parse counters: vault -> its newest data-plane request, kept or over the cap
+
+
+def note_last(stats: dict | None, ev: KvEvent) -> None:
+    """Remember a vault's newest data-plane request, BEFORE the cap (Config.kv_max_events) drops it: a
+    capped busy vault must not look silent (kvreport, kv_silence). Bounded by the vaults."""
+    if stats is None or ev.source != "kv" or not ev.vault or ev.cls == "system":
+        return
+    last = stats.setdefault(LAST_KEY, {})
+    if ev.ts > last.get(ev.vault, 0.0) and (ev.vault in last or len(last) < 20000):
+        last[ev.vault] = ev.ts
+
+
+def read_kv(paths: Iterable[str | Path], stats: dict | None = None, max_requests: int | None = None) -> list[KvEvent]:
+    """Key Vault AuditEvent and Activity Log records from the same captures, de-duplicated, in time order."""
+    return kv_from_records(iter_records(paths), stats, max_requests)
+
+
+def kv_from_records(records: Iterable[dict], stats: dict | None = None, max_requests: int | None = None) -> list[KvEvent]:
+    """``max_requests`` (Config.kv_max_events): data-plane requests kept at most, the rest counted in
+    stats["kv_dropped"] (Activity Log changes are few and always kept), as engine.Records does."""
+    stats = {} if stats is None else stats
+    seen: set[str] = set()
+    out = []
+    n = 0
+    for rec in records:
+        k = record_to_kv(rec, stats)
+        if k is None:
+            continue
+        if k.id in seen:
+            _bump(stats, "kv_duplicates")
+            continue
+        note_last(stats, k)
+        if k.source == "kv" and max_requests is not None and n >= max_requests:
+            _bump(stats, "kv_dropped")   # over the cap: counted, not kept
+            continue
+        seen.add(k.id)
+        n += k.source == "kv"
+        out.append(k)
+    out = apply_activity_bodies(out, stats)
+    out.sort(key=lambda e: (e.ts, e.id))
     return out

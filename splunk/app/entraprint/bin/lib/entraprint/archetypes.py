@@ -111,8 +111,10 @@ CLIENT_LABELS = {"clientSecret": "client secret", "clientAssertion": "certificat
 AUTH_LABELS = {"multiFactorAuthentication": "MFA", "singleFactorAuthentication": "single factor"}
 _WORDS = {"ip": "IP", "ca": "CA", "mfa": "MFA", "ioc": "IOC", "cisa": "CISA", "ropc": "ROPC", "asn": "ASN"}
 # the order of a label's parts after the identity kind
-_ORDER = ("guest", "external", "agent", "sig", "proto", "client", "net", "asn", "app", "res", "os", "auth",
-          "err", "failed", "country")
+_ORDER = ("guest", "external", "agent", "sig", "proto", "client", "net", "asn", "app", "res", "kvop", "kvvault",
+          "os", "auth", "err", "failed", "country")
+KV_OPS_MAX = 2      # Key Vault operation classes and vaults per session's readable features
+KV_VAULTS_MAX = 2
 
 
 def thresholds(cfg: Config) -> dict:
@@ -157,6 +159,15 @@ def session_features(fp, cfg: Config | None = None) -> list[str]:
         out.append("external")
     if f.get("failures") and not f.get("successes"):
         out.append("failed")
+    # Azure Key Vault (keyvault.features): only for a session with Key Vault events, so the
+    # features of every other session are unchanged
+    kv = f.get("keyvault")
+    if kv:
+        ops = sorted((kv.get("ops") or {}).items(), key=lambda t: (-t[1], t[0]))
+        out += [f"kvop:{c}" for c, _ in ops[:KV_OPS_MAX]]
+        out += [f"kvvault:{v}" for v in list(kv.get("vaults") or ())[:KV_VAULTS_MAX]]
+        if kv.get("changes"):
+            out.append("kvop:change")
     return list(dict.fromkeys(out))
 
 
@@ -188,6 +199,10 @@ def feature_label(key: str) -> str:
         return f"AI agent ({v})"
     if cat == "country":
         return f"country {v}"
+    if cat == "kvop":
+        return "Key Vault change (Activity Log)" if v == "change" else f"Key Vault {v}"
+    if cat == "kvvault":
+        return f"vault {v}"
     if cat == "proto":
         return {"ropc": "ROPC", "deviceCode": "device code"}.get(v, v)
     if key == "guest":
@@ -205,7 +220,8 @@ def _cat(key: str) -> str:
 
 def make_label(feats: dict, size: int, kinds: dict, gdf: dict, gn: int) -> tuple[str, list[str]]:
     """(label, the feature keys it names): the main identity kind, then up to LABEL_FEATURES
-    features held by at least half of the members, most distinctive first (df/size x
+    features held by at least half of the members (Key Vault operations and vaults: by all of them),
+    most distinctive first (df/size x
     log(1 + baseline sessions / baseline df)), shown in a fixed category order."""
     size = max(1, size)
     kind = max(kinds.items(), key=lambda kv: (kv[1], kv[0]))[0] if kinds else None
@@ -215,6 +231,10 @@ def make_label(feats: dict, size: int, kinds: dict, gdf: dict, gn: int) -> tuple
     scored = []
     for k, df in feats.items():
         if _cat(k) == "kind" or df / size < 0.5:
+            continue
+        # Key Vault operations and vaults name an archetype only when every member has them, so
+        # the label of an archetype with members without Key Vault is what it was without it
+        if _cat(k) in ("kvop", "kvvault") and df < size:
             continue
         idf = math.log(1 + max(gn, size) / max(1, gdf.get(k, df)))
         scored.append((-(df / size) * idf, k))
@@ -459,7 +479,7 @@ def _patterns_for(model: dict, aggs_by_id: dict, fps_by_id: dict, state) -> None
     if not aggs_by_id:
         return
     try:
-        from .patterns import Matcher, build_view, load_library
+        from .patterns import Matcher, build_view, kv_profile, load_library
         defs = load_library(state.cfg)
     except Exception:  # a broken pattern file must not lose the baseline
         return
@@ -474,7 +494,8 @@ def _patterns_for(model: dict, aggs_by_id: dict, fps_by_id: dict, state) -> None
                 continue
             sigs = [{"kind": s.kind, "severity": s.severity} for s in fp.signals]
             prof = profiles.get(agg.entity) if profiles is not None else None
-            ms = m.match(build_view(agg, state.cfg, prof, sigs, bool(agg.audits)))
+            ms = m.match(build_view(agg, state.cfg, prof, sigs, bool(agg.audits),
+                                    kv_prof=kv_profile(state, agg.entity) if getattr(agg, "kv", None) else None))
             if ms:
                 v = votes.setdefault(ms[0].id, [ms[0], 0, 0.0])
                 v[1] += 1

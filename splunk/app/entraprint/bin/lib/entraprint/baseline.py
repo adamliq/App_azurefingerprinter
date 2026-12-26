@@ -59,6 +59,11 @@ class ProfileStore:
         self.asn_identities: dict[str, set[str]] = defaultdict(set)  # asn -> identities
         self.app_identities: dict[str, set[str]] = defaultdict(set)  # app id -> identities (successful)
         self.window_start: float | None = None  # first session the store has seen
+        from .keyvault import KvStore
+        self.kv = KvStore()   # Key Vault history and the app id map (keyvault.py)
+        # Key Vault tokens in the session vectors (fingerprint.py): on while a baseline is built;
+        # off for a built or loaded baseline with no Key Vault history (its vectors have none)
+        self.kv_vectors = True
 
     def established(self, ts: float, warmup_days: float) -> bool:
         """True once the store has `warmup_days` of history before `ts`. Until then, an identity or
@@ -68,6 +73,10 @@ class ProfileStore:
     def update(self, agg: SessionAgg) -> None:
         if self.window_start is None or agg.start < self.window_start:
             self.window_start = agg.start
+        if agg.kind in ("sp", "mi"):
+            self.kv.learn_ids(agg)
+        if getattr(agg, "kv", None):
+            self.kv.update(agg)
         h = self.identities[agg.entity]
         h.sessions += 1
         h.first_seen = h.first_seen or agg.start
@@ -132,6 +141,12 @@ class ProfileStore:
             "app_identities": {k: sorted(v) for k, v in self.app_identities.items()},
             "window_start": self.window_start,
         }
+        if not self.kv.empty():
+            data["kv"] = self.kv.to_dict()
+        # set by build_baseline only (never by learning): a baseline built without Key Vault records
+        # keeps vectors without Key Vault, and no usable Key Vault history, until it is rebuilt,
+        # however many Key Vault sessions --learn folds into it (keyvault.history)
+        data["kv_vectors"] = bool(self.kv_vectors)
         path.write_text(json.dumps(data))
 
     @classmethod
@@ -147,4 +162,7 @@ class ProfileStore:
         for k, v in data.get("app_identities", {}).items():
             ps.app_identities[k] = set(v)
         ps.window_start = data.get("window_start")
+        from .keyvault import KvStore
+        ps.kv = KvStore.from_dict(data.get("kv"))  # a baseline from before Key Vault support has none
+        ps.kv_vectors = bool(data.get("kv_vectors", ps.kv.history))
         return ps
