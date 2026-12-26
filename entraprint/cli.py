@@ -132,7 +132,8 @@ def _load_aggs(paths: list[str], cfg: Config, records: dict | None = None, state
             for k, v in kv_stats.items():
                 if isinstance(v, int):
                     st[k] = st.get(k, 0) + v
-        aggs.extend(to_aggs(sessionize(signins, cfg, kv), cfg, audits, kv))
+        aggs.extend(to_aggs(sessionize(signins, cfg, kv), cfg, audits, kv,
+                            state.profiles.kv if state is not None else None))
     aggs.sort(key=lambda s: (s.start, s.entity))
     return aggs
 

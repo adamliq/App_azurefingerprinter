@@ -68,7 +68,7 @@ The demo files hold Event Hub message bodies (`{"records": [...]}`) in exactly t
 sign-in samples in [`tests/fixtures/`](tests/fixtures/), including a few redelivered messages.
 The demo's AuditLogs records use the same envelope as the AuditLogs sample there, but simpler
 targets (a real record often has `displayName: null` and names things in `modifiedProperties`).
-Expected result after `tune --apply` (148 live sessions, 80 flagged, no ordinary session
+Expected result after `tune --apply` (149 live sessions, 80 flagged, no ordinary session
 flagged; one line per finding kind, signals trimmed):
 
 ```
@@ -389,8 +389,8 @@ with a confidence (low, medium, high) and the evidence lines (`because`, `agains
 The heuristic analyst names the top attack pattern and adds its ATT&CK techniques; it does not
 change the risk score. On the demo tenant the planted scenarios get their own pattern (Ruby:
 device-code phishing; Mia and the MeetingMind app: consent phishing; the 12 residential sources:
-spray over residential proxies). 67 of the 80 anomalies match an attack or abuse pattern, and 64
-of the 68 sessions nobody flagged match a benign one.
+spray over residential proxies). 67 of the 80 anomalies match an attack or abuse pattern, and 65
+of the 69 sessions nobody flagged match a benign one.
 
 ```bash
 entraprint patterns list                         # the library, with ATT&CK and catalogue ids
@@ -643,8 +643,8 @@ section "Splunk ES context" of DESIGN.md has the design.
 
 The identity graph's filters work in two modes. **Hide** (the default) draws and lays out only
 the matching sessions. **Dim** draws the whole scope and greys what the filter does not match, so
-nothing moves; the status line above the graph says "Highlighting 172 of 317 nodes and 378 of 738
-links · 57 of 131 sessions match" (on the demo with *Likely malicious*). A session matches the
+nothing moves; the status line above the graph says "Highlighting 172 of 318 nodes and 378 of 741
+links · 57 of 132 sessions match" (on the demo with *Likely malicious*). A session matches the
 filter; its identity and the IPs and apps it used light up with it.
 
 Presets set one part of the filter and leave the rest: **Likely malicious** and **Suspicious or
@@ -751,7 +751,10 @@ Entraprint reads Key Vault activity as activity of an identity. A Key Vault requ
 (`AuditEvent`) or a Key Vault change in the Azure Activity Log starts or extends its caller's
 session under the same idle-gap rules as a sign-in, so a session can hold sign-ins, AuditLogs
 changes and Key Vault requests, or Key Vault requests alone (a token issued earlier). Sessions
-without Key Vault events are fingerprinted exactly as before: same vector, score and verdict.
+without Key Vault events are fingerprinted exactly as before: same fingerprint, signals, vector,
+types and verdict. What is computed over all sessions can differ: archetypes, neighbour lists
+(and what follows from them), and the few sign-in-only sessions that a Key Vault event now joins
+to a session of the same identity.
 
 **What to collect.** Send these to the event hub entraprint reads (or to the same Splunk index):
 
@@ -780,8 +783,9 @@ secret value is ever stored. Object names are kept as names unless `kv_hash_name
 **Who called.** The caller's claims are resolved in this order: an object id (long or short claim)
 that the run's or the baseline's sign-ins know (a user, a service principal, a managed identity);
 the UPN; the app id, through a map learned from service principal and managed identity sign-ins
-and kept in the baseline; an app-only token's object id as `sp:<oid>`; otherwise a stable
-`kvcaller:<oid or appid>`. Requests with no identity (the 401 `Authentication` records) belong to
+and kept in the baseline, but only when the token has no object id (in a delegated token the app
+id is the client application, not the caller); an app-only token's object id as `sp:<oid>`;
+otherwise a stable `kvcaller:<oid or appid>`. Requests with no identity (the 401 `Authentication` records) belong to
 no one: the run's Key Vault block counts them per IP. The Key Vault SDKs send one unauthenticated
 request before each authenticated one (the bearer challenge), so a 401 from an address that also
 authenticates is not counted as probing.
@@ -807,6 +811,22 @@ last use, operation classes, largest bursts, crypto keys, clients, IPs, hours):
 A severity-3 Key Vault signal makes the session a **KEYVAULT** anomaly wherever it scores (a
 workload's session holds a day of routine polling, so one burst barely moves its vector). An
 identity's first sessions are learning: no "never did this" signals, and doubled pace thresholds.
+A principal the baseline never saw at all (no sign-in, no Key Vault history: a new or stolen
+service principal) is not spared: `kv_first_critical` is severity 3 for it, and `kv_new_vault`
+says it is a principal nobody saw.
+
+Changes are judged as changes, not as the fields a request carries. An infrastructure-as-code
+apply re-sends the whole vault definition every time, so the baseline remembers per vault the last
+configuration fields, access policies and role holders (`KvStore.config`), and
+`kv_rbac_model_change`, `kv_network_weakened` and `kv_recover_ctrl` fire on a transition (RBAC
+flipped, public access or the firewall's default action opened, a new broad IP rule, retention
+cut); with no remembered value they are severity 1 (2 for an open network) and say "previous value
+unknown". Only new or extended access is a grant: a re-applied access policy or role assignment
+is not, and a grantee that already used the vault makes `kv_grant_then_use` informational.
+`kv_access_grant` is severity 3 only on evidence that the principal is new (created in the run's
+AuditLogs, or first seen less than 7 days ago) or for a grant to oneself; a group or a principal
+entraprint does not know is severity 2. A purge in a vault where the identity routinely deletes
+and purges (ephemeral environments) is severity 1 or 2; a first purge, or a denied one, stays 3.
 The texts say what the records cannot: a `KeyGet` returns public key material, not the key; a
 certificate get is not private-key theft (its backing secret is, if the key is exportable); a
 backup is a protected blob; purge protection cannot be turned off once on.
@@ -821,9 +841,16 @@ sessions, silence), per principal, the Activity Log changes with their sessions,
 probing per IP, findings (`kv_silence`: a busy vault with no request for `kv_silence_gap` 3 h at
 the end of the run while its callers keep signing in; `kv_logging_disabled`; `kv_unauth_probing`;
 `kv_unapproved_caller`), what is not covered, the parse counters and the caps. Every anomaly with
-Key Vault events carries its compact Key Vault aggregate (`keyvault`). The CLI prints a summary. A
-baseline built before Key Vault support has no Key Vault history: novelty and silence are then
-suppressed and the run says "the baseline has no Key Vault history: rebuild it".
+Key Vault events carries its compact Key Vault aggregate (`keyvault`). The CLI prints a summary.
+
+**Upgrading.** A baseline built before Key Vault support (or without the Key Vault records) has
+no Key Vault history. Until it is rebuilt: novelty and silence are suppressed; Key Vault stays out
+of the session vectors (no `kv:` or `kv_*` signal tokens, so a workload's Key Vault polling does
+not make every one of its sessions an outlier); pace signals that compare with the identity's
+own history (`kv_bulk_read`, `kv_enum_then_read`, `kv_cross_vault`, `kv_delete_burst`) are capped
+at severity 2; and the sessions and the run say "the baseline has no Key Vault history: rebuild
+it". What needs no history (logging turned off, grants, denied then success, purges) still
+fires. Rebuild the baseline (`entraprint baseline`) with the Key Vault records to get all of it.
 
 On the demo tenant the planted Key Vault attacks are: Jane's stolen token listing and reading 25
 secrets in four minutes; a web app's managed identity reading a vault it never used; an access

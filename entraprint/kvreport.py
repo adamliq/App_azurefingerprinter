@@ -203,7 +203,8 @@ def build(report: dict, ctx) -> dict | None:
         row = {"ts": e.ts, "kind": e.cls, "what": ACTIVITY_KINDS.get(e.cls, e.cls), "op": e.op, "vault": e.vault,
                "subscription": e.sub, "resource_group": e.rg, "scope": e.scope, "outcome": e.outcome,
                "actor": e.entity or e.oid or e.appid or "?", "actor_display": e.display, "ip": e.ip,
-               "target": e.target_entity or e.target, "detail": list(e.detail), "session_id": sid,
+               "target": e.target_entity or e.target, "targets": [t[1] or t[0] for t in e.targets],
+               "detail": list(e.detail), "session_id": sid,
                "anomalous": sid in by_sid if sid else False}
         chg_rows.append(row)
         if e.vault and e.vault in vaults:

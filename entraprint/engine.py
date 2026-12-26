@@ -19,17 +19,18 @@ from .store import NumpyStore
 from .vectors import SparseStore, load_store, make_store, np, percentile, take
 
 
-def to_aggs(sessions: list[Session], cfg: Config, audits=None, kv=None) -> list[SessionAgg]:
+def to_aggs(sessions: list[Session], cfg: Config, audits=None, kv=None, kv_store=None) -> list[SessionAgg]:
     """Aggregate sessions; AuditLogs events (parser.read_audits), if given, join the session of
     the identity that made each change. ``kv`` (the run's resolved Key Vault events) links grants
-    to their first use (keyvault.link_grants)."""
+    to their first use (keyvault.link_grants); ``kv_store`` is the baseline's KvStore (which
+    grants are re-applies, which grantees already used the vault), None while building one."""
     aggs = [aggregate(s, cfg) for s in sessions]
     if audits:
         attach_audits(aggs, audits, cfg)
         link_targets(aggs, audits, cfg)
     if kv and getattr(cfg, "kv", True):
         from .keyvault import link_grants
-        link_grants(aggs, kv, cfg)
+        link_grants(aggs, kv, cfg, kv_store, audits)
     aggs = drop_typos(aggs, cfg) if cfg.sources else aggs
     mark_spray(aggs, cfg)
     return aggs
@@ -104,7 +105,7 @@ class Records:
         sessions = sessionize(self.signins, cfg, kv)
         prog.step("aggregate", f"Aggregating {len(sessions):,} sessions and joining {len(audits):,} audit events",
                   len(sessions))
-        aggs = to_aggs(sessions, cfg, audits, kv)
+        aggs = to_aggs(sessions, cfg, audits, kv, state.profiles.kv if state is not None else None)
         aggs.sort(key=lambda s: (s.start, s.entity))
         prog.note(sessions=len(aggs), identities=len({a.entity for a in aggs}))
         return aggs
@@ -203,6 +204,7 @@ def build_baseline(aggs: list[SessionAgg], cfg: Config, embedder_name: str = "ha
     profiles = ProfileStore()
     prog.step("fingerprint", "Fingerprinting sessions against each identity's history", len(aggs))
     fps = fingerprint_in_order(aggs, profiles, cfg, prog)
+    profiles.kv_vectors = profiles.kv.history   # no Key Vault history: live Key Vault stays out of the vectors
     emb = get_embedder(embedder_name)
     store = make_store(emb.dim)
     prog.step("embed", f"Embedding fingerprints ({emb.dim}-dimension vectors)", len(fps))

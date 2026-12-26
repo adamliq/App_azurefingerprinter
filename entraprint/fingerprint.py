@@ -658,9 +658,12 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     # Weighted bag of generalised tokens. Signal tokens dominate - this is the
     # token-space equivalent of PLoB's "front-loading".
     tokens: dict[str, float] = defaultdict(float)
+    kv_vec = bool(agg.kv) and getattr(profiles, "kv_vectors", True)
     for sig in signals:
         if _weak_cisa(sig):
             continue  # a weak CISA match (a listed address alone) never moves a session on its own
+        if agg.kv and not kv_vec and sig.kind.startswith("kv_"):
+            continue  # an old baseline has no Key Vault history: Key Vault stays out of the vector
         w = SEVERITY_WEIGHT[sig.severity]
         tokens[f"sig:{sig.kind}"] += w
         tokens[f"pillar:{sig.pillar}"] += w / 2
@@ -703,7 +706,9 @@ def fingerprint_agg(agg: SessionAgg, profiles: ProfileStore, cfg: Config) -> Fin
     tokens[f"b:ips:{_bucket(len(ip_ok))}"] += 1
     tokens[f"b:res:{_bucket(len(res_count))}"] += 1
     tokens[f"b:interactive:{_bucket(interactive)}"] += 0.5
-    if agg.kv:
+    if kv_vec:
+        # an old baseline (no Key Vault history) has no session with these tokens: they would make
+        # every Key Vault session an outlier, so they are left out until the baseline is rebuilt
         keyvault.tokens(agg, tokens)
 
     return Fingerprint(

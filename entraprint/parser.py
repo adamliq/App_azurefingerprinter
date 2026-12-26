@@ -536,7 +536,8 @@ class KvEvent:
     scope: str = ""        # role assignment scope: vault | resource_group | subscription
     detail: tuple = ()     # what changed: ("secrets:get,list", "publicNetworkAccess=Enabled", ...)
     target_entity: str = ""  # the grant's principal as an entraprint entity (keyvault.resolve)
-    pending: str = ""        # "<correlationId>|<scope kind>|<resourceId>": request body not seen yet
+    pending: str = ""        # "<scope kind>|<pending key>": request body not seen yet (_pending_key)
+    targets: tuple = ()      # every principal the change names: ((oid, entity, perms or role), ...) (keyvault.resolve)
     # filled in by keyvault.resolve (engine.Records.aggs)
     entity: str = ""
     kind: str = ""
@@ -794,6 +795,13 @@ PENDING_KEY = "_activity_bodies"   # in the parse counters: Start-record request
 PENDING_MAX = 5000
 
 
+def _pending_key(corr: str, op: str, rid: str) -> str:
+    """A Start record's request body waits for the result record of the SAME operation: one ARM or
+    Bicep deployment gives all its resource operations the deployment's correlation id, so the key
+    is the correlation id, the operation and the resource (case-insensitive)."""
+    return f"{corr.lower()}|{op.lower()}|{rid.lower()}"
+
+
 def kv_stats_view(stats: dict | None) -> dict:
     """The parse counters without the parser's working state."""
     return {k: v for k, v in sorted((stats or {}).items()) if not k.startswith("_")}
@@ -883,9 +891,10 @@ def apply_activity_bodies(events: list, stats: dict | None) -> list:
     out = []
     for e in events:
         if e.source == "activity" and e.pending:
-            corr, rkind, rid = e.pending.split("|", 2)
+            rkind, key = e.pending.split("|", 1)
+            rid = key.split("|", 2)[2]
             e.pending = ""
-            rb = pend.pop(corr, None)
+            rb = pend.pop(key, None)
             if rb:
                 got = _activity_details(e.cls, rkind, rid, _lower_keys(_json_value(rb)), stats)
                 if got is None:   # counted as kept when parsed; not kept after all
@@ -926,7 +935,7 @@ def _activity_event(rec: dict, stats) -> KvEvent | None:
             if len(pend) >= PENDING_MAX:
                 pend.pop(next(iter(pend)))
                 _bump(stats, "activity_body_evicted")
-            pend[corr] = rb
+            pend[_pending_key(corr, op, rid)] = rb
         return None
     ts = _kv_time(rec)
     if ts is None:
@@ -941,7 +950,7 @@ def _activity_event(rec: dict, stats) -> KvEvent | None:
     oid, upn, appid, idtyp = _claims(rec)
     rb = _ci(props, "requestbody", "requestBody")
     if not rb and corr and stats is not None:
-        rb = stats.get(PENDING_KEY, {}).pop(corr, None)
+        rb = stats.get(PENDING_KEY, {}).pop(_pending_key(corr, op, rid), None)
     got = _activity_details(kind, rkind, rid, _lower_keys(_json_value(rb)), stats)
     if got is None:
         return None
@@ -954,7 +963,7 @@ def _activity_event(rec: dict, stats) -> KvEvent | None:
                  target_type=target_type, scope=scope, detail=tuple(detail[:12]))
     if not rb and corr:
         # its Start record may come later (Splunk returns newest first): apply_activity_bodies
-        ev.pending = f"{corr}|{rkind}|{rid}"
+        ev.pending = f"{rkind}|{_pending_key(corr, op, rid)}"
     return ev
 
 

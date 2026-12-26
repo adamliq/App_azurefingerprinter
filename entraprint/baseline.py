@@ -61,6 +61,9 @@ class ProfileStore:
         self.window_start: float | None = None  # first session the store has seen
         from .keyvault import KvStore
         self.kv = KvStore()   # Key Vault history and the app id map (keyvault.py)
+        # Key Vault tokens in the session vectors (fingerprint.py): on while a baseline is built;
+        # off for a built or loaded baseline with no Key Vault history (its vectors have none)
+        self.kv_vectors = True
 
     def established(self, ts: float, warmup_days: float) -> bool:
         """True once the store has `warmup_days` of history before `ts`. Until then, an identity or
@@ -157,4 +160,5 @@ class ProfileStore:
         ps.window_start = data.get("window_start")
         from .keyvault import KvStore
         ps.kv = KvStore.from_dict(data.get("kv"))  # a baseline from before Key Vault support has none
+        ps.kv_vectors = ps.kv.history
         return ps

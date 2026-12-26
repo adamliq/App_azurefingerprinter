@@ -45,6 +45,14 @@ WORKLOADS_MAX = 20000        # app id map entries (service principals, managed i
 IDENTITIES_MAX = 20000       # identities with a Key Vault profile
 VAULTS_MAX = 5000
 KNOWN_IPS_MAX = 20000        # authenticated Key Vault caller IPs (tenant-wide)
+ID_VAULTS_MAX = 500          # vaults remembered per identity (oldest last use evicted)
+ID_VOPS_MAX = 2000           # "<vault>|<class>" pairs remembered per identity (oldest evicted)
+ID_CRYPTO_KEYS_MAX = 500     # keys used for crypto remembered per identity (oldest last use evicted)
+USERS_MAX = 50000            # user object id -> entity (grant targets who did not sign in during the run)
+CONFIG_MAX = 5000            # vaults and scopes whose configuration and grants are remembered
+CONFIG_PRINCIPALS_MAX = 1024 # access policies / role holders per vault or scope (Azure's own limit is 1024)
+CONFIG_FIELDS = ("enableRbacAuthorization", "publicNetworkAccess", "networkAcls.defaultAction",
+                 "networkAcls.ipRules", "enableSoftDelete", "enablePurgeProtection", "softDeleteRetentionInDays")
 
 DATA_CLASSES = ("read", "list", "crypto", "write", "backup", "restore", "delete", "purge", "recover", "meta")
 USE_CLASSES = ("read", "list", "crypto", "backup", "write")   # what "grant then use" counts as use
@@ -146,6 +154,8 @@ class IdMap:
                     m.oids.setdefault(ent[3:].lower(), (ent, kind, display))
                 if appid:
                     m.appids.setdefault(appid, (ent, kind, display))
+            for oid, (ent, display) in store.users.items():
+                m.oids.setdefault(oid, (ent, "user", display))
         for ent in entities:   # sp:<id> entities the baseline knows (ProfileStore.identities)
             if ent.startswith("sp:"):
                 m.oids.setdefault(ent[3:].lower(), (ent, "sp", ent))
@@ -170,14 +180,23 @@ class IdMap:
 
 
 def resolve(ev, ids: IdMap) -> None:
-    """Set ev.entity / kind / display (and target_entity for a grant). Order: object id known to the
-    run or the baseline; UPN; app id map; an app-only token's object id as sp:<oid>; otherwise a
-    stable kvcaller:<oid or appid>. No claims at all: entity "" (vault-level, kvreport.py)."""
+    """Set ev.entity / kind / display (and target_entity / targets for a grant). Order:
+
+    1. object id known to the run's sign-ins or the baseline (users, service principals, managed
+       identities);
+    2. UPN (a user);
+    3. the app id map, ONLY when the token carries no object id (a true app-id-only record): in a
+       delegated token the app id is the client application, so an unknown object id with an app id
+       that maps to a known service principal is by construction another principal;
+    4. an app-only token's (idtyp=app) unknown object id: sp:<oid>;
+    5. otherwise a stable kvcaller:<oid or appid>.
+
+    No claims at all: entity "" (vault-level, kvreport.py)."""
     if ev.oid and ev.oid in ids.oids:
         ev.entity, ev.kind, ev.display = ids.oids[ev.oid]
     elif ev.upn:
         ev.entity, ev.kind, ev.display = ev.upn, "user", ids.displays.get(ev.upn, ev.upn)
-    elif ev.appid and ev.appid in ids.appids:
+    elif not ev.oid and ev.appid and ev.appid in ids.appids:
         ev.entity, ev.kind, ev.display = ids.appids[ev.appid]
     elif ev.oid and ev.idtyp == "app":
         ev.entity, ev.kind, ev.display = f"sp:{ev.oid}", "sp", ev.oid
@@ -188,6 +207,14 @@ def resolve(ev, ids: IdMap) -> None:
         ev.entity, ev.kind, ev.display = "", "", ""
     if ev.target:
         ev.target_entity = ids.by_oid(ev.target, ev.target_type)[0]
+    if ev.source == "activity":
+        tg = []
+        for oid, perms in _policies(ev.detail).items():
+            tg.append((oid, ids.by_oid(oid)[0], perms))
+        if ev.cls == "role_assignment" and ev.target:
+            role = next((d[5:] for d in ev.detail if d.startswith("role=")), "")
+            tg.append((ev.target, ev.target_entity, f"role={role}" if role else "role"))
+        ev.targets = tuple(tg[:20])
 
 
 def resolve_all(events, signins=(), store=None, entities=()) -> list:
@@ -198,6 +225,26 @@ def resolve_all(events, signins=(), store=None, entities=()) -> list:
 
 
 # ------------------------------------------------------------------ session aggregate
+
+def _policies(detail) -> dict[str, str]:
+    """Access policies named in a change's detail ("policy <oid>=<kind>:<perm,...>;...") -> {oid: perms}."""
+    out = {}
+    for d in detail or ():
+        if d.startswith("policy "):
+            oid, _, perms = d[7:].partition("=")
+            if oid:
+                out[oid] = perms
+    return out
+
+
+def _perm_set(perms: str) -> set[str]:
+    """'keys:get;secrets:get,list' -> {'keys:get', 'secrets:get', 'secrets:list'}."""
+    out = set()
+    for part in (perms or "").split(";"):
+        k, _, v = part.partition(":")
+        out |= {f"{k}:{x}" for x in v.split(",") if x and x != "none"}
+    return out
+
 
 def _objkey(ev, hashed: bool) -> tuple[str, str]:
     """(key, shown name) of the event's object; hashed names when Config.kv_hash_names."""
@@ -227,13 +274,14 @@ def aggregate_kv(events, cfg: Config) -> dict:
     changes: list[dict] = []
     fw_ips: set[str] = set()
     restores = recovers = system = 0
+    oids = sorted({e.oid for e in evs if e.oid})[:4]   # the caller's object id(s): KvStore.users
     for e in evs:
         if e.source == "activity":
             if len(changes) < CHANGES_MAX:
                 changes.append({"ts": e.ts, "kind": e.cls, "op": e.op, "vault": e.vault, "sub": e.sub, "rg": e.rg,
                                 "scope": e.scope, "outcome": e.outcome, "target": e.target,
                                 "target_entity": e.target_entity, "target_type": e.target_type,
-                                "detail": list(e.detail), "ip": e.ip})
+                                "targets": [list(t) for t in e.targets], "detail": list(e.detail), "ip": e.ip})
             else:
                 dropped["changes"] += 1
             if e.ip:
@@ -309,7 +357,7 @@ def aggregate_kv(events, cfg: Config) -> dict:
         if e.cls == "vault" and e.op.lower() == "vaultdelete":
             changes.append({"ts": e.ts, "kind": "vault_delete", "op": e.op, "vault": e.vault, "sub": e.sub,
                             "rg": e.rg, "scope": "vault", "outcome": e.outcome, "target": "", "target_entity": "",
-                            "target_type": "", "detail": ["data plane"], "ip": e.ip})
+                            "target_type": "", "targets": [], "detail": ["data plane"], "ip": e.ip})
     for e in evs:   # purge attempts count whatever their outcome ("successful or denied")
         if e.source == "kv" and e.cls == "purge":
             purges.append({"obj": _objkey(e, hashed)[1] or e.vault, "vault": e.vault, "outcome": e.outcome,
@@ -346,42 +394,132 @@ def aggregate_kv(events, cfg: Config) -> dict:
         "hours": sorted(hours),
         "changes": sorted(changes, key=lambda c: c["ts"]),
         "granted_before": [],
+        "oids": oids,
     }
     if dropped:
         out["dropped"] = dict(dropped)
     return out
 
 
-def link_grants(aggs, events, cfg: Config) -> None:
+def config_key(vault: str, scope: str, sub: str, rg: str) -> str:
+    """Where KvStore.config keeps a change's vault or parent scope: the vault name, or
+    "<scope>:<sub>/<rg>" for a role assignment at a resource group or subscription."""
+    return vault or f"{scope or '?'}:{sub}/{rg}"
+
+
+def grant_targets(kind: str, key: str, detail, targets, store: "KvStore | None") -> list[dict]:
+    """The principals a change grants Key Vault access to, each {"oid", "entity", "perms", "state"}:
+
+    * "new": the vault's remembered access policies (KvStore.config) are complete (learned from a
+      full vault definition) and have none for it;
+    * "extended": it had some, the change adds permissions;
+    * "unchanged": a re-apply of what it already had (infrastructure as code): not a grant;
+    * "unknown": nothing remembered for it (an old baseline, a vault first seen, a role holder or
+      a policy of a vault whose full policy set was never seen).
+
+    A full vault definition (``vault_write``, an ARM/Bicep/Terraform PUT carries every access policy)
+    with no remembered policies is not counted as a grant at all ("unknown"; callers skip it): only
+    access policy and role assignment operations are grants in their own right."""
+    if kind not in GRANT_KINDS or "remove" in (detail or ()):
+        return []
+    vc = store.config.get(key) if store is not None else None
+    out = []
+    for t in targets or ():
+        oid, ent, perms = (list(t) + ["", "", ""])[:3]
+        if not oid:
+            continue
+        role = perms.startswith("role")
+        known = (vc or {}).get("roles" if role else "policies")
+        # an absent principal is "new" only when the vault's whole policy set is known (from a full
+        # vault definition); policies learned one add at a time say nothing about the others
+        full = bool((vc or {}).get("full")) and not role
+        if known is None:
+            state = "unknown"
+        else:
+            prev = known.get(oid)
+            if prev is None:
+                state = "new" if full else "unknown"
+            elif role:
+                state = "unchanged" if perms in prev else "extended"
+            else:
+                state = "extended" if _perm_set(perms) - _perm_set(prev) else "unchanged"
+        out.append({"oid": oid, "entity": ent, "perms": perms, "state": state})
+    return out
+
+
+GRANT_CREATE_ACTIVITIES = ("add service principal", "add user", "add application", "add managed identity")
+
+
+def link_grants(aggs, events, cfg: Config, store: "KvStore | None" = None, audits=None) -> None:
     """An access-policy or role grant to a principal, then that principal's first data-plane use
     (read, list, crypto, backup, write) within Config.kv_grant_window: the grantee's session gets
     kv["granted_before"] (signal kv_grant_then_use). Correlated on the principal's object id and
-    time; on the vault too when the grant names one."""
-    grants = [e for e in events if e.source == "activity" and e.cls in GRANT_KINDS and e.outcome == "ok"
-              and e.target_entity and "remove" not in e.detail]
+    time; on the vault too when the grant names one.
+
+    Only real grants count (``grant_targets``: new or extended access; a re-apply of the same
+    access policy or role assignment by infrastructure as code is not one). A grantee that had
+    already used that vault (the baseline's KvStore, or earlier in this run) is marked ``prior``:
+    the signal is then informational. ``store`` is the baseline's KvStore (None while building it).
+
+    Also marks each change whose principal was created in the run's AuditLogs before it (``audits``:
+    "Add service principal", "Add user", ...) with "created": positive evidence of a fresh principal
+    (kv_access_grant)."""
+    created: dict[str, float] = {}
+    for a in audits or ():
+        if str(a.activity).lower() in GRANT_CREATE_ACTIVITIES and a.result in ("success", ""):
+            for k in a.target_keys:
+                created[k.lower()] = min(created.get(k.lower(), a.ts), a.ts)
+    disp = {a.entity: a.display for a in aggs}
+    if created:
+        for a in aggs:
+            for c in (a.kv or {}).get("changes", ()):
+                for oid, ent, _ in c.get("targets", ()):
+                    keys = {ent.lower(), f"sp:{oid}".lower(), f"app:{disp.get(ent, '').lower()}"}
+                    if any(created.get(k, c["ts"] + 1) <= c["ts"] for k in keys):
+                        c["created"] = sorted(set(c.get("created", [])) | {ent})
+    grants = []
+    for e in events:
+        if e.source != "activity" or e.cls not in GRANT_KINDS or e.outcome != "ok":
+            continue
+        key = config_key(e.vault, e.scope, e.sub, e.rg)
+        for g in grant_targets(e.cls, key, e.detail, e.targets, store):
+            if g["entity"] and (g["state"] in ("new", "extended") or (g["state"] == "unknown" and e.cls != "vault_write")):
+                grants.append((e, g))
     if not grants:
         return
     uses: dict[str, list] = defaultdict(list)
     for e in events:
         if e.source == "kv" and e.entity and e.outcome == "ok" and e.cls in USE_CLASSES:
             uses[e.entity].append(e)
+    for v in uses.values():
+        v.sort(key=lambda u: u.ts)
     by_entity: dict[str, list] = defaultdict(list)
     for a in aggs:
         if a.kv:
             by_entity[a.entity].append(a)
-    for g in grants:
-        first = next((u for u in sorted(uses.get(g.target_entity, ()), key=lambda u: u.ts)
-                      if g.ts <= u.ts <= g.ts + cfg.kv_grant_window and (not g.vault or u.vault == g.vault)), None)
+    for e, g in grants:
+        ent = g["entity"]
+        first = next((u for u in uses.get(ent, ())
+                      if e.ts <= u.ts <= e.ts + cfg.kv_grant_window and (not e.vault or u.vault == e.vault)), None)
         if first is None:
             continue
-        for a in by_entity.get(g.target_entity, ()):
+        p = store.identities.get(ent) if store is not None else None
+        prior = bool(p and first.vault in p["vaults"]) or \
+            any(u.ts < e.ts and u.vault == first.vault for u in uses.get(ent, ()))
+        if prior and g["state"] == "unknown":
+            continue   # most likely a re-applied grant (no remembered policies to diff) to a principal using the vault
+        for a in by_entity.get(ent, ()):
             if a.start <= first.ts <= a.end + 1:
-                item = {"ts": g.ts, "kind": g.cls, "by": g.display or g.entity or "?", "by_entity": g.entity,
-                        "vault": g.vault, "scope": g.scope, "detail": list(g.detail)[:4], "first_use": first.ts,
-                        "use_op": first.op, "self": g.entity == g.target_entity}
+                item = {"ts": e.ts, "kind": e.cls, "by": e.display or e.entity or "?", "by_entity": e.entity,
+                        "vault": e.vault, "scope": e.scope, "detail": list(e.detail)[:4], "first_use": first.ts,
+                        "use_op": first.op, "self": e.entity == ent, "state": g["state"], "prior": prior}
                 if item not in a.kv["granted_before"]:
                     a.kv["granted_before"].append(item)
                 break
+    for a in by_entity.values():
+        for x in a:
+            # the strongest first: a grant to a principal that never used the vault
+            x.kv["granted_before"].sort(key=lambda i: (i.get("prior", False), i["ts"]))
 
 
 # ------------------------------------------------------------------ baseline profiles
@@ -406,6 +544,11 @@ class KvStore:
         self.vaults: dict[str, dict] = {}
         self.workloads: dict[str, list] = {}     # sp:<id> -> [kind, display, appid]
         self.ips: dict[str, float] = {}          # authenticated caller IP -> last seen
+        self.users: dict[str, list] = {}         # user object id -> [entity, display] (grant targets)
+        # per vault (or parent scope, config_key): the last seen configuration fields, access
+        # policies {oid: perms} and role holders {oid: [role, ...]}: what a vault write or a grant
+        # CHANGES (a Terraform/ARM apply re-sends the whole definition every time)
+        self.config: dict[str, dict] = {}
         self.dropped: Counter = Counter()
 
     # the app id map: learned from every workload session (sign-ins), Key Vault or not
@@ -429,6 +572,13 @@ class KvStore:
         if agg.entity not in self.identities and len(self.identities) >= IDENTITIES_MAX:
             self.dropped["identities"] += 1
             return
+        if agg.kind == "user":
+            for oid in kv.get("oids", ()):
+                if oid in self.users or len(self.users) < USERS_MAX:
+                    self.users[oid] = [agg.entity, agg.display]
+                else:
+                    self.dropped["users"] += 1
+        self.learn_config(kv["changes"])
         p = self.identities.setdefault(agg.entity, _new_identity())
         p["sessions"] += 1
         p["first"] = p["first"] or kv["first"]
@@ -437,11 +587,18 @@ class KvStore:
             p["ops"][c] = p["ops"].get(c, 0) + n
         for vname, v in kv["vaults"].items():
             if v["ok"] and vname:
+                p["vaults"].pop(vname, None)   # newest last: eviction takes the least recently used
                 p["vaults"][vname] = kv["last"]
             for c in v["ops"]:
                 vc = f"{vname}|{c}"
                 if v["ok"] and vc not in p["vops"]:
                     p["vops"].append(vc)
+        while len(p["vaults"]) > ID_VAULTS_MAX:
+            del p["vaults"][next(iter(p["vaults"]))]
+            self.dropped["identity_vaults"] += 1
+        if len(p["vops"]) > ID_VOPS_MAX:
+            self.dropped["identity_vops"] += len(p["vops"]) - ID_VOPS_MAX
+            del p["vops"][:len(p["vops"]) - ID_VOPS_MAX]
         for key, o in kv["objects"].items():
             if not o["ok"]:
                 continue
@@ -455,7 +612,10 @@ class KvStore:
         crypto_n = sum(sum(x.values()) for x in kv["crypto"].values())
         p["crypto_max"] = max(p["crypto_max"], crypto_n)
         for key, x in kv["crypto"].items():
-            p["crypto_keys"][key] = sorted(set(p["crypto_keys"].get(key, [])) | set(x))
+            p["crypto_keys"][key] = sorted(set(p["crypto_keys"].pop(key, [])) | set(x))   # newest last
+        while len(p["crypto_keys"]) > ID_CRYPTO_KEYS_MAX:
+            del p["crypto_keys"][next(iter(p["crypto_keys"]))]
+            self.dropped["identity_crypto_keys"] += 1
         p["breadth"] = max(p["breadth"], kv["read_burst"])
         p["list_read"] = max(p["list_read"], kv["list_then_read"])
         p["max_vaults"] = max(p["max_vaults"], kv["vault_burst"])
@@ -506,6 +666,46 @@ class KvStore:
                 if o["name"] not in certs and len(certs) < VAULT_CERTS_MAX:
                     certs.append(o["name"])
 
+    def learn_config(self, changes) -> None:
+        """Remember what successful Activity Log changes set: configuration fields of a vault write,
+        access policies (add merges, remove drops, a full vault definition replaces), role holders."""
+        for c in changes or ():
+            if c.get("outcome") != "ok" or c["kind"] not in ("vault_write", "access_policy", "role_assignment"):
+                continue
+            key = config_key(c["vault"], c.get("scope", ""), c.get("sub", ""), c.get("rg", ""))
+            if key not in self.config and len(self.config) >= CONFIG_MAX:
+                self.dropped["config"] += 1
+                continue
+            vc = self.config.setdefault(key, {})
+            detail = c.get("detail") or ()
+            if c["kind"] == "role_assignment":
+                roles = vc.setdefault("roles", {})
+                for oid, _ent, perms in c.get("targets", ()):
+                    if oid not in roles and len(roles) >= CONFIG_PRINCIPALS_MAX:
+                        self.dropped["config_principals"] += 1
+                        continue
+                    if perms not in roles.setdefault(oid, []):
+                        roles[oid].append(perms)
+                continue
+            pols = _policies(detail)
+            if c["kind"] == "vault_write":
+                for d in detail:
+                    k, _, v = d.partition("=")
+                    if k in CONFIG_FIELDS:
+                        vc.setdefault("fields", {})[k] = v
+                if pols:
+                    vc["policies"], vc["full"] = {}, True   # a vault PUT carries every access policy
+            cur = vc.setdefault("policies", {}) if pols or c["kind"] == "access_policy" else None
+            if cur is None:
+                continue
+            for oid, perms in pols.items():
+                if "remove" in detail:
+                    cur.pop(oid, None)
+                elif oid in cur or len(cur) < CONFIG_PRINCIPALS_MAX:
+                    cur[oid] = ";".join(sorted(_perm_set(cur.get(oid, "")) | _perm_set(perms))) or perms
+                else:
+                    self.dropped["config_principals"] += 1
+
     def vault_rate(self, vault: str) -> tuple[float, float]:
         """(share of the baseline's hours the vault had requests in, requests per active hour); (0, 0)
         when unknown. An always-polled vault is near (1, n); a nightly job's vault near (0.04, n)."""
@@ -518,7 +718,7 @@ class KvStore:
     def to_dict(self) -> dict:
         return {"v": KV_VERSION, "history": self.history, "first": self.first, "last": self.last,
                 "identities": self.identities, "vaults": self.vaults, "workloads": self.workloads,
-                "ips": self.ips, "dropped": dict(self.dropped)}
+                "ips": self.ips, "users": self.users, "config": self.config, "dropped": dict(self.dropped)}
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "KvStore":
@@ -531,11 +731,13 @@ class KvStore:
         s.vaults = d.get("vaults") or {}
         s.workloads = d.get("workloads") or {}
         s.ips = d.get("ips") or {}
+        s.users = d.get("users") or {}
+        s.config = d.get("config") or {}
         s.dropped = Counter(d.get("dropped") or {})
         return s
 
     def empty(self) -> bool:
-        return not (self.history or self.workloads)
+        return not (self.history or self.workloads or self.users or self.config)
 
 
 # ------------------------------------------------------------------ signals
@@ -549,36 +751,124 @@ def _approved(cfg: Config, vault: str, agg) -> bool:
         any(e.app_id.lower() in allowed for e in agg.edges if e.app_id)
 
 
-def _weakening(detail) -> list[str]:
-    out = []
-    for d in detail:
-        k, _, v = d.partition("=")
-        lv = str(v).lower()
-        if k == "publicNetworkAccess" and lv == "enabled":
-            out.append("public network access enabled")
-        elif k == "networkAcls.defaultAction" and lv == "allow":
-            out.append("firewall default action Allow")
-        elif k == "networkAcls.ipRules" and any(r.endswith(("/0", "/1", "/2", "/4", "/8")) or r == "0.0.0.0"
-                                                 for r in lv.split(",")):
-            out.append(f"broad IP rule ({v})")
-    return out
+def _grant_signal(g, c, kind, where, agg, profiles, routine, cfg):
+    """kv_access_grant for one principal of a change (grant_targets), or None.
+
+    Severity 3 only on positive evidence: a grant to the caller itself, or to a principal created
+    in the run's AuditLogs before it (link_grants marks c["created"]) or first seen by the baseline
+    less than 7 days earlier. A group or a principal entraprint cannot resolve (access policies carry
+    no principal type; groups are the usual way to grant) is severity 2; a known principal 2 (1 when
+    the caller makes such changes routinely); a re-apply of what it already had 1."""
+    if g["state"] == "unchanged" and kind == "vault_write":
+        return None   # one of the access policies a full vault definition re-sends
+    if g["state"] == "unknown" and kind == "vault_write":
+        return ("structure", "kv_access_grant", 1,
+                f"Key Vault access policies in a full vault definition on {where} (previous policies unknown: "
+                f"not counted as a grant)", [g["entity"] or g["oid"]], ["unknown"], [])
+    tgt = g["entity"] or g["oid"]
+    selfg = tgt == agg.entity
+    tprof = profiles.get(tgt) if tgt else None
+    created = tgt in (c.get("created") or ())
+    # first seen less than 7 days ago, and after the baseline's warm-up (before it, "first seen"
+    # is only when the baseline window began)
+    young = tprof is not None and tprof.first_seen and 0 <= agg.start - tprof.first_seen < 7 * 86400 \
+        and profiles.established(tprof.first_seen, cfg.warmup_days)
+    unresolved = tgt.startswith("kvcaller:") or not g["entity"]
+    group = (c.get("target_type") or "").lower() == "group" and kind == "role_assignment"
+    perms = g["perms"] or ""
+    if g["state"] == "unchanged":
+        sev, why, tag = 1, " (re-applied: it already had this access)", "reapply"
+    elif selfg:
+        sev, why, tag = 3, "", "self"
+    elif created or young:
+        sev, why, tag = 3, (" (a principal created in this run)" if created else
+                            " (a principal first seen less than 7 days ago)"), "new_principal"
+    elif group or unresolved:
+        sev, why, tag = 2, " (a group or a principal entraprint does not know)", "group_or_unknown"
+    else:
+        sev, why, tag = (1 if kind in routine else 2), "", "grant"
+    if g["state"] == "unknown" and sev > 1:
+        why += " (previous access unknown)"
+    return ("structure", "kv_access_grant", sev,
+            f"Key Vault access granted on {where} to {'itself' if selfg else tgt or '?'}{why}"
+            + (f": {perms}" if perms else ""), [tgt] if tgt else [], [tag], [])
 
 
-def _recovery(detail) -> list[str]:
+def _config_signals(now: dict, prev: dict, where: str) -> list[tuple]:
+    """Vault write: signal what CHANGED against the last remembered configuration (KvStore.config),
+    not what the body carries (an infrastructure-as-code apply re-sends every field). A field with no
+    remembered value gets severity 1 (2 for an open network) and "previous value unknown"."""
     out = []
-    for d in detail:
-        k, _, v = d.partition("=")
-        lv = str(v).lower()
-        if k == "enableSoftDelete" and lv == "false":
-            out.append("soft delete disabled")
-        elif k == "enablePurgeProtection" and lv == "false":
-            out.append("purge protection off (it cannot be turned off once on: an attempt, or a vault without it)")
-        elif k == "softDeleteRetentionInDays":
-            try:
-                if int(v) < 90:
-                    out.append(f"soft-delete retention {v} days")
-            except ValueError:
-                pass
+    unk = " (previous value unknown)"
+    v = now.get("enableRbacAuthorization")
+    if v is not None:
+        pv = prev.get("enableRbacAuthorization")
+        if pv is None:
+            out.append(("structure", "kv_rbac_model_change", 1,
+                        f"Key Vault access-control model on {where}: enableRbacAuthorization={v}{unk}", [where],
+                        ["unknown"], []))
+        elif str(pv).lower() != str(v).lower():
+            out.append(("structure", "kv_rbac_model_change", 3,
+                        f"Key Vault access-control model changed on {where} (enableRbacAuthorization {pv} -> {v}): "
+                        f"check the effective permissions after the change", [where], [], []))
+    weak, weak_unk = [], []
+
+    def _w(label, known_before, is_weak_before):
+        (weak_unk if not known_before else weak if not is_weak_before else []).append(label)
+
+    pna = str(now.get("publicNetworkAccess", "")).lower()
+    if pna == "enabled":
+        pv = prev.get("publicNetworkAccess")
+        _w("public network access enabled", pv is not None, str(pv).lower() == "enabled")
+    da = str(now.get("networkAcls.defaultAction", "")).lower()
+    if da == "allow":
+        pv = prev.get("networkAcls.defaultAction")
+        _w("firewall default action Allow", pv is not None, str(pv).lower() == "allow")
+    rules = [r for r in str(now.get("networkAcls.ipRules", "")).lower().split(",") if r]
+    broad = [r for r in rules if r.endswith(("/0", "/1", "/2", "/4", "/8")) or r == "0.0.0.0"]
+    if broad:
+        pv = prev.get("networkAcls.ipRules")
+        before = set(str(pv).lower().split(",")) if pv is not None else set()
+        new_b = [r for r in broad if r not in before]
+        if new_b:
+            _w(f"broad IP rule ({','.join(new_b)})", pv is not None, False)
+    if weak:
+        out.append(("structure", "kv_network_weakened", 3,
+                    f"Key Vault network controls weakened on {where}: {_short(weak, 3)}", weak, [], []))
+    elif weak_unk:
+        out.append(("structure", "kv_network_weakened", 2,
+                    f"Key Vault network controls open on {where}: {_short(weak_unk, 3)}{unk}", weak_unk,
+                    ["unknown"], []))
+    rec, rec_unk = [], []
+    sd = str(now.get("enableSoftDelete", "")).lower()
+    if sd == "false":
+        pv = prev.get("enableSoftDelete")
+        (rec_unk if pv is None else rec if str(pv).lower() != "false" else []).append("soft delete disabled")
+    pp = str(now.get("enablePurgeProtection", "")).lower()
+    if pp == "false":
+        pv = prev.get("enablePurgeProtection")
+        if pv is None:
+            rec_unk.append("purge protection off (a vault without it)")
+        elif str(pv).lower() == "true":
+            rec.append("purge protection turned off: an attempt (it cannot be disabled once enabled)")
+    r = now.get("softDeleteRetentionInDays")
+    if r is not None:
+        try:
+            days = int(r)
+            pv = prev.get("softDeleteRetentionInDays")
+            if pv is None:
+                if days < 90:
+                    rec_unk.append(f"soft-delete retention {days} days")
+            elif days < int(pv):
+                rec.append(f"soft-delete retention reduced {pv} -> {days} days")
+        except ValueError:
+            pass
+    if rec:
+        out.append(("structure", "kv_recover_ctrl", 2,
+                    f"Key Vault recovery controls weakened on {where}: {_short(rec, 2)}", rec, [], []))
+    elif rec_unk:
+        out.append(("structure", "kv_recover_ctrl", 1,
+                    f"Key Vault recovery controls on {where}: {_short(rec_unk, 2)}{unk}", rec_unk, ["unknown"], []))
     return out
 
 
@@ -600,38 +890,55 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
     # sign-in novelty (fingerprint.py, has_history): no "never did this" signals, and the pace
     # thresholds that compare with its own history are doubled (a new pipeline's first run)
     learning = not known and not ent_hist
+    # a principal the baseline never saw at all (no sign-in profile, no Key Vault profile): a new or
+    # stolen service principal with no sign-in in the window is exactly what first-time critical
+    # access (KV-005) and a new identity reading a vault (KV-028) are about, so it is NOT spared
+    # the "first use" signals; only the pace thresholds are doubled (a new pipeline's first run)
+    # (only once both the baseline and its Key Vault history are established: before that, a
+    # principal new to the store most likely existed before the baseline window, as for sign-ins)
+    warm = cfg.warmup_days * 86400
+    unknown_principal = not known and prof is None and profiles.established(agg.start, cfg.warmup_days) \
+        and store.first is not None and agg.start - store.first >= warm
     lf = 2 if learning else 1
     if not hist:
         notes.append(NO_HISTORY_NOTE)
     objs = kv["objects"]
     ok_objs = {k: o for k, o in objs.items() if o["ok"]}
     read_objs = {k: o for k, o in ok_objs.items() if o["ops"].get("read")}
+    # what a read can export: a secret (a certificate's backing secret included). KeyGet returns the
+    # public key only and CertificateGet the public certificate: neither is key export
+    secret_reads = {k: o for k, o in read_objs.items() if o["kind"] == "secrets"}
+    # an old baseline (no Key Vault history) cannot say what this identity's normal pace is:
+    # pace signals relative to it are capped at 2 and say so
+    rel_cap = 3 if hist else 2
+    rel_note = "" if hist else " (the baseline has no Key Vault history: rebuild it)"
 
     # ---- pace: bulk extraction, enumeration then extraction, cross-vault breadth, deletes, flooding
     usual = p["breadth"] if p else 0
     if kv["read_burst"] >= cfg.kv_bulk_distinct * lf and kv["read_burst"] > usual * 1.5:
-        out.append(("pace", "kv_bulk_read", 3,
+        out.append(("pace", "kv_bulk_read", rel_cap,
                     f"Key Vault bulk secret read: {kv['read_burst']} distinct secrets within "
-                    f"{cfg.kv_bulk_window / 60:.0f} min" + (f" (this identity's most was {usual})" if p else ""),
-                    [], ["bulk"], []))
+                    f"{cfg.kv_bulk_window / 60:.0f} min" + (f" (this identity's most was {usual})" if p else "")
+                    + rel_note, [], ["bulk"], []))
     usual_lr = p["list_read"] if p else 0
     if kv["list_then_read"] >= cfg.kv_enum_reads * lf and kv["list_then_read"] > usual_lr * 1.5:
-        out.append(("pace", "kv_enum_then_read", 3,
+        out.append(("pace", "kv_enum_then_read", rel_cap,
                     f"Key Vault enumeration then extraction: a list followed by reads of {kv['list_then_read']} "
                     f"distinct secrets within {cfg.kv_enum_window / 60:.0f} min"
-                    + (f" (this identity's most was {usual_lr})" if p else ""), [], ["enum"], []))
+                    + (f" (this identity's most was {usual_lr})" if p else "") + rel_note, [], ["enum"], []))
     vb = kv["vault_burst"]
     if vb >= cfg.kv_cross_vaults and vb > (p["max_vaults"] if p else 0):
         vs = [v for v in kv["vaults"] if v and not _approved(cfg, v, agg)]
         if len(vs) >= cfg.kv_cross_vaults:
             reads_n = sum(1 for o in read_objs.values())
-            out.append(("pace", "kv_cross_vault", 3 if reads_n else 2,
+            out.append(("pace", "kv_cross_vault", min(rel_cap, 3 if reads_n else 2),
                         f"Key Vault access across {vb} vaults within {cfg.kv_cross_window / 60:.0f} min: "
-                        f"{_short(vs)}", vs, [], []))
+                        f"{_short(vs)}" + rel_note, vs, [], []))
     if kv["delete_burst"] >= cfg.kv_delete_min and kv["delete_burst"] > (p["deletes"] if p else 0):
-        out.append(("pace", "kv_delete_burst", 3,
+        out.append(("pace", "kv_delete_burst", rel_cap,
                     f"Key Vault delete burst: {kv['delete_burst']} objects deleted within "
-                    f"{cfg.kv_delete_window / 60:.0f} min ({_short(kv['deletes'], 3)})", kv["deletes"], ["burst"], []))
+                    f"{cfg.kv_delete_window / 60:.0f} min ({_short(kv['deletes'], 3)})" + rel_note,
+                    kv["deletes"], ["burst"], []))
     elif kv["deletes"] and hist and not learning and not (p and p["ops"].get("delete")):
         out.append(("pace", "kv_delete_burst", 2,
                     f"Key Vault objects deleted by an identity that never deleted any: {_short(kv['deletes'], 3)}",
@@ -643,12 +950,19 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
                     [], ["vault"], []))
     if kv["purges"]:
         ok = [x for x in kv["purges"] if x["outcome"] == "ok"]
-        routine = p is not None and p["purged"]
-        out.append(("pace", "kv_purge", 2 if routine and not kv["deletes"] else 3,
+        # routine: this identity purged in these same vaults before (ephemeral environments torn
+        # down by Terraform or CI every run), deleting no more than it used to; a denied purge by
+        # an identity that never purged, or a first purge in a vault, stays severity 3
+        pvaults = {x["vault"] for x in kv["purges"]}
+        routine = p is not None and p["purged"] and all(f"{v}|purge" in p["vops"] for v in pvaults) \
+            and kv["delete_burst"] <= max(p["deletes"], 1) * 1.5 and len(kv["deletes"]) <= max(p["deletes"], 1) * 1.5
+        sev = (1 if ok or not kv["deletes"] else 2) if routine else 3
+        out.append(("pace", "kv_purge", sev,
                     f"Key Vault purge {'of' if ok else 'attempted on'} {_short([x['obj'] for x in kv['purges']], 3)}"
                     + (" (succeeded: permanent)" if ok else f" ({kv['purges'][0]['outcome']}: purge protection or "
                                                              f"permissions stopped it)")
-                    + (" after deleting them" if kv["deletes"] else ""),
+                    + (" after deleting them" if kv["deletes"] else "")
+                    + (" - this identity purges in this vault routinely" if routine else ""),
                     [x["obj"] for x in kv["purges"]], ["ok" if ok else "denied"], []))
     throttled = kv["outcomes"].get("throttled", 0)
     big = p is not None and p["max_events"] and kv["events"] >= cfg.kv_crypto_factor * p["max_events"] \
@@ -677,10 +991,17 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
                     + (", then access succeeded from another address" if after else ""), kv["firewall_ips"], [], []))
 
     # ---- novelty against the identity's Key Vault history
+    if hist and unknown_principal:
+        used = sorted(v for v, x in kv["vaults"].items() if v and x["ok"] and not _approved(cfg, v, agg))
+        if used:
+            out.append(("novelty", "kv_new_vault", 2,
+                        f"Key Vault used by a principal the baseline never saw (no sign-in, no Key Vault history): "
+                        f"{_short(used, 3)}" + (f" ({len(secret_reads)} secrets read)" if secret_reads else ""),
+                        used, ["first", "new_principal"], []))
     if hist and not learning:
         if not known:
             used = sorted(v for v, x in kv["vaults"].items() if v and x["ok"])
-            if used:
+            if used and not unknown_principal:
                 out.append(("novelty", "kv_new_vault", 3 if read_objs else 2,
                             f"First Key Vault use by this identity: {_short(used, 3)}"
                             + (f" ({len(read_objs)} objects read)" if read_objs else ""), used, ["first"], []))
@@ -721,15 +1042,6 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
             if new_ips and kv["outcomes"].get("ok"):
                 out.append(("novelty", "kv_from_new_ip", 1,
                             f"Key Vault calls from IPs this identity never used: {_short(new_ips, 3)}", new_ips, [], []))
-        # first-time critical access (also for an identity with no Key Vault history)
-        horizon = agg.start - cfg.kv_first_critical_days * 86400
-        crit = [k for k, o in read_objs.items() if o["crit"]
-                and not (p and k in p["objects"] and p["objects"][k][1] >= horizon and p["objects"][k][2])]
-        if crit:
-            names = [read_objs[k]["name"] for k in crit]
-            out.append(("novelty", "kv_first_critical", 3,
-                        f"Critical Key Vault object read for the first time in {cfg.kv_first_critical_days:.0f} days "
-                        f"by this identity: {_short(names, 3)}", names, [], []))
         # the backing secret of a certificate: its private key, if the certificate is exportable
         certs = {(o["vault"], o["name"]) for o in objs.values() if o["kind"] == "certificates"}
         for vname, vp in store.vaults.items():
@@ -779,7 +1091,41 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
                         f"Key Vault backup by an identity that never made one: "
                         f"{_short([b['op'] + ' ' + b['obj'] for b in kv['backups']], 3)} (a protected blob: movement "
                         f"of protected material, not plaintext extraction)", [], [], []))
-    elif learning and hist:
+    if hist:
+        # first-time critical access, whatever the identity's history (a principal new to the
+        # baseline included: "even a single successful read"). Secrets only: a KeyGet or
+        # CertificateGet of a critical object is reported at severity 1 with what it does not mean
+        horizon = agg.start - cfg.kv_first_critical_days * 86400
+
+        def _fresh(k):
+            return not (p and k in p["objects"] and p["objects"][k][1] >= horizon and p["objects"][k][2])
+
+        crit = [k for k, o in secret_reads.items() if o["crit"] and _fresh(k)]
+        if crit:
+            names = [secret_reads[k]["name"] for k in crit]
+            out.append(("novelty", "kv_first_critical", 3,
+                        f"Critical Key Vault secret read for the first time in {cfg.kv_first_critical_days:.0f} days "
+                        f"by this identity" + (" (a principal the baseline never saw)" if unknown_principal else "")
+                        + f": {_short(names, 3)}", names, ["secret"], []))
+        crit_meta = [k for k, o in read_objs.items() if o["crit"] and o["kind"] != "secrets" and _fresh(k)
+                     and not (p and k in p["crypto_keys"])]   # a signer fetching its own key's public part
+        if crit_meta and (not learning or unknown_principal):
+            names = [read_objs[k]["name"] for k in crit_meta]
+            out.append(("novelty", "kv_first_critical", 1,
+                        f"Critical Key Vault key or certificate fetched for the first time by this identity: "
+                        f"{_short(names, 3)} (KeyGet returns the public key only and CertificateGet the public "
+                        f"certificate: not key export; the private key of an exportable certificate is its backing "
+                        f"secret)", names, ["public"], []))
+        # the first crypto use of a critical key by a caller that never used it
+        crit_keys = [k for k in kv["crypto"] if objs.get(k, {}).get("crit")
+                     and not (p and k in p["crypto_keys"])]
+        if crit_keys and (not learning or unknown_principal) and \
+                not any(x[1] == "kv_crypto_unusual" and x[2] == 3 for x in out):
+            out = [x for x in out if not (x[1] == "kv_crypto_unusual" and "new_key" in x[5])]
+            out.append(("structure", "kv_crypto_unusual", 3,
+                        f"Critical Key Vault key used for crypto by a caller that never used it: "
+                        f"{_short([k.rsplit('/', 1)[-1] for k in crit_keys], 3)}", crit_keys, ["critical"], []))
+    if learning and hist:
         crypto_n = sum(sum(x.values()) for x in kv["crypto"].values())
         if crypto_n >= 2 * cfg.kv_crypto_min * cfg.kv_crypto_factor:
             out.append(("pace", "kv_crypto_unusual", 2,
@@ -793,32 +1139,16 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
             continue
         where = c["vault"] or (f"resource group {c['rg']}" if c["rg"] else f"subscription {c['sub']}")
         kind = c["kind"]
-        if kind in GRANT_KINDS and (c["target_entity"] or any(d.startswith("policy ") for d in c["detail"])):
-            tgt = c["target_entity"] or c["target"]
-            selfg = tgt == agg.entity
-            tprof = profiles.get(tgt) if tgt else None
-            fresh = tgt and (tprof is None or (tprof.first_seen and agg.start - tprof.first_seen < 7 * 86400))
-            sev = 3 if selfg or fresh else (1 if kind in routine else 2)
-            perms = [d for d in c["detail"] if d.startswith(("policy ", "role="))]
-            out.append(("structure", "kv_access_grant", sev,
-                        f"Key Vault access granted on {where} to {'itself' if selfg else tgt or '?'}"
-                        + (" (a principal with little or no history)" if fresh and not selfg else "")
-                        + (f": {_short(perms, 2)}" if perms else ""), [tgt] if tgt else [],
-                        ["self" if selfg else "new_principal" if fresh else "grant"], []))
-        if kind in ("vault_write", "access_policy"):
-            if any(d.startswith("enableRbacAuthorization=") for d in c["detail"]):
-                v = next(d for d in c["detail"] if d.startswith("enableRbacAuthorization="))
-                out.append(("structure", "kv_rbac_model_change", 3,
-                            f"Key Vault access-control model changed on {where} ({v}): check the effective "
-                            f"permissions after the change", [where], [], []))
-            weak = _weakening(c["detail"])
-            if weak:
-                out.append(("structure", "kv_network_weakened", 3,
-                            f"Key Vault network controls weakened on {where}: {_short(weak, 3)}", weak, [], []))
-            rec = _recovery(c["detail"])
-            if rec:
-                out.append(("structure", "kv_recover_ctrl", 2,
-                            f"Key Vault recovery controls on {where}: {_short(rec, 2)}", rec, [], []))
+        key = config_key(c["vault"], c.get("scope", ""), c.get("sub", ""), c.get("rg", ""))
+        if kind in GRANT_KINDS:
+            for g in grant_targets(kind, key, c["detail"], c.get("targets", ()), store):
+                sig = _grant_signal(g, c, kind, where, agg, profiles, routine, cfg)
+                if sig:
+                    out.append(sig)
+        if kind == "vault_write":
+            prev = (store.config.get(key) or {}).get("fields") or {}
+            now = {k: v for k, _, v in (d.partition("=") for d in c["detail"]) if k in CONFIG_FIELDS}
+            out.extend(_config_signals(now, prev, where))
         elif kind == "private_endpoint":
             out.append(("structure", "kv_private_endpoint_change", 1 if kind in routine else 2,
                         f"Key Vault private endpoint connection changed on {where} ({c['op'].rsplit('/', 1)[-1]})",
@@ -844,10 +1174,13 @@ def signals(agg, profiles, cfg: Config, prof=None) -> tuple[list[tuple], list[st
     if kv["granted_before"]:
         g = kv["granted_before"][0]
         mins = max(0.0, (g["first_use"] - g["ts"]) / 60)
-        out.append(("structure", "kv_grant_then_use", 3,
+        prior = g.get("prior", False)
+        out.append(("structure", "kv_grant_then_use", 1 if prior else 3,
                     f"Key Vault access granted by {'itself' if g['self'] else g['by']} on "
                     f"{g['vault'] or g['scope'] or '?'} ({ACTIVITY_KINDS.get(g['kind'], g['kind'])}), then used "
-                    f"{mins:.0f} min later ({g['use_op']})", [x["by"] for x in kv["granted_before"]], [], []))
+                    f"{mins:.0f} min later ({g['use_op']})"
+                    + (": it had used this vault before (a re-applied or widened grant)" if prior else ""),
+                    [x["by"] for x in kv["granted_before"]], ["prior"] if prior else [], []))
     if not hist:
         # without history only what needs none: pace, outcomes, changes and grants
         out = [s for s in out if s[1] not in ("kv_new_vault", "kv_new_object", "kv_coverage_growth", "kv_first_critical")]

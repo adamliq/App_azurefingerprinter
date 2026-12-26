@@ -249,10 +249,12 @@ def _kv_rows(rep):
 
 
 def _find(rep, display, sig=None):
-    for r, a in _kv_rows(rep):
-        if r["display"] == display and (sig is None or any(s["kind"] == sig for s in r["signals"])):
-            return r, a
-    raise AssertionError(f"no Key Vault session of {display} with {sig}")
+    """The identity's Key Vault session with that signal, an anomalous one first."""
+    hits = [(r, a) for r, a in _kv_rows(rep)
+            if r["display"] == display and (sig is None or any(s["kind"] == sig for s in r["signals"]))]
+    if not hits:
+        raise AssertionError(f"no Key Vault session of {display} with {sig}")
+    return next(((r, a) for r, a in hits if a is not None), hits[0])
 
 
 @pytest.mark.parametrize("who,sig", [
@@ -326,7 +328,7 @@ def test_baseline_learns_kv_profiles(tenant, tmp_path):
 
 def test_non_kv_sessions_are_unchanged(tenant):
     """The same sign-ins and audit records with and without the Key Vault records: every session
-    without Key Vault events has the same fingerprint, signals, vector, score and verdict."""
+    without Key Vault events has the same fingerprint, signals, vector, types and verdict."""
     base, live, (_, aggs_kv, rep_kv) = tenant
     _, aggs0, rep0 = _run(_split(base, False), _split(live, False))
     with_kv = {a.session_id for a in aggs_kv if a.kv}
@@ -352,6 +354,19 @@ def test_non_kv_sessions_are_unchanged(tenant):
         same += 1
     assert same > 100
     assert "keyvault" not in rep0["blocks"]
+    # By design a Key Vault event extends its identity's session, so a few sign-in-only sessions of
+    # the run without Key Vault records are absorbed into a Key Vault session: each must be covered
+    # by a session of the same identity that has Key Vault events. (Archetypes, neighbour lists and
+    # what follows from them are context computed over all sessions, Key Vault ones included: they
+    # can differ and are not part of this invariant; README "Azure Key Vault".)
+    kv_by_entity = {}
+    for a in aggs_kv:
+        if a.kv:
+            kv_by_entity.setdefault(a.entity, []).append(a)
+    absorbed = [x for sid, x in r0.items() if sid not in rk]
+    for x in absorbed:
+        assert any(a.start <= x["start"] and x["end"] <= a.end for a in kv_by_entity.get(x["entity"], ())), x["session_id"]
+    assert len(absorbed) < 10
 
 
 def test_kv_switch_off_equals_no_kv_records(tenant):
@@ -375,7 +390,9 @@ def test_synth_without_kv_is_the_old_tenant(tmp_path):
 
 def test_old_baseline_without_kv_history(tenant, tmp_path):
     base, live, _ = tenant
-    _, aggs, rep = _run(list(iter_records([base])), list(iter_records([live])), old_state=True, tmp=tmp_path)
+    # a baseline built before Key Vault support: from the sign-ins and audit records only, saved
+    # without "kv" in profiles.json; the live day has the Key Vault records
+    _, aggs, rep = _run(_split(base, False), list(iter_records([live])), old_state=True, tmp=tmp_path)
     b = rep["blocks"]["keyvault"]
     assert not b["history"] and NO_HISTORY_NOTE in b["notes"][0]
     assert not any(f["kind"] == "kv_silence" for f in b["findings"])
@@ -386,6 +403,17 @@ def test_old_baseline_without_kv_history(tenant, tmp_path):
     # what needs no history still fires: bulk extraction, logging off, grant then use
     kinds = {s["kind"] for r, _ in _kv_rows(rep) for s in r["signals"]}
     assert {"kv_bulk_read", "kv_logging_disabled", "kv_grant_then_use"} <= kinds
+    # Key Vault stays out of the vectors until the baseline is rebuilt, and pace relative to an
+    # identity's (unknown) history is capped at 2: the routine workloads are not flagged
+    quiet = {"svc-orders-api", "svc-secret-rotator", "svc-release-pipeline", "svc-finance-etl", "mi-batch-legacy",
+             "svc-codesign"}
+    for r, a in _kv_rows(rep):
+        if r["display"] in quiet and not any(s["kind"] in ("kv_new_vault", "kv_denied_then_success")
+                                             for s in r["signals"]):
+            assert a is None, (r["display"], [(s["kind"], s["severity"]) for s in r["signals"]])
+        for s in r["signals"]:
+            if s["kind"] in ("kv_bulk_read", "kv_enum_then_read", "kv_cross_vault"):
+                assert s["severity"] <= 2 and "rebuild" in s["text"]
 
 
 def test_hashed_names_and_critical_before_hashing():
@@ -411,7 +439,13 @@ def test_kv_only_session_and_text():
     assert a.entity == "kvcaller:oid-1" and not a.edges and a.kv["events"] == 4
     fp = fingerprint_agg(a, build_baseline([], Config()).profiles, Config())
     assert "no sign-in in the session" in fp.text and "Key Vault: 4 requests" in fp.text
-    assert "kv" in fp.tokens and fp.features["keyvault"]["notes"] == [NO_HISTORY_NOTE]
+    # no Key Vault history in the baseline: Key Vault stays out of the vector (an old baseline has
+    # no session with these tokens), and the features say why
+    assert "kv" not in fp.tokens and not any(k.startswith(("kv:", "sig:kv_")) for k in fp.tokens)
+    assert fp.features["keyvault"]["notes"] == [NO_HISTORY_NOTE]
+    prof = build_baseline([], Config()).profiles
+    prof.kv_vectors = True   # a baseline with Key Vault history
+    assert "kv" in fingerprint_agg(a, prof, Config()).tokens
     d = a.to_dict()
     assert d["kv"]["events"] == 4
 
@@ -451,3 +485,243 @@ def test_activity_body_joins_in_any_order():
         assert [e.cls for e in evs] == ["access_policy"] and evs[0].target == "new-sp"
         assert "policy new-sp=secrets:get" in evs[0].detail and not evs[0].pending
         assert r.kv_stats["activity_events"] == 1 and r.kv_stats["activity_rejected_role"] == 1
+
+
+# ------------------------------------------------------------------ review fixes
+
+def _shift(rec: dict, t: str, corr: str) -> dict:
+    x = json.loads(json.dumps(rec))
+    x["time"], x["correlationId"] = t, corr
+    return x
+
+
+def _signals_of(rep, entity_part):
+    an = {x["session_id"]: x for x in rep["anomalies"]}
+    return [(r, an.get(r["session_id"])) for r in rep["results"] if entity_part in r["entity"]]
+
+
+def test_reapplied_grant_before_a_poll_is_not_grant_then_use(tenant):
+    """The live day re-applies kv-crm's access policy and role assignment ten minutes before
+    svc-crm-sync's poll (synth_kv): the same access it has had for weeks, so no grant, no "grant then
+    use", no anomaly. A re-apply to a principal that already uses another vault (no remembered
+    policies there) is not one either."""
+    base, live, (_, _, rep) = tenant
+    for r, a in _kv_rows(rep):
+        kinds = {s["kind"]: s["severity"] for s in r["signals"]}
+        if r["display"] == "svc-crm-sync":
+            assert "kv_grant_then_use" not in kinds
+        if r["display"] == "Cloud Operations" and "kv-crm" in json.dumps(r.get("keyvault")):
+            assert kinds.get("kv_access_grant") == 1 and a is None
+    # the reviewer's case: the routine kv-crm policy re-targeted to mi-batch-legacy on kv-legacy,
+    # four minutes before one of its polls
+    recs = [r for r in iter_records([base]) if r.get("category") == "Administrative"
+            and "ACCESSPOLICIES" in r["operationName"] and "KV-CRM" in r["resourceId"]][:2]
+    mi = "8293a4b5-c6d7-48e9-f0a1-b2c3d4e5f607"
+    extra = [json.loads(json.dumps(_shift(r, t, "re-1")).replace("KV-CRM", "KV-LEGACY").replace("kv-crm", "kv-legacy")
+                        .replace("b5c6d7e8-f9a0-4b12-c3d4-e5f60718293a", mi))
+             for r, t in zip(recs, ("2026-12-14T22:00:00.0000000Z", "2026-12-14T22:00:01.0000000Z"))]
+    _, _, rep2 = _run(list(iter_records([base])), list(iter_records([live])) + extra)
+    for r, a in _signals_of(rep2, mi):
+        assert not any(s["kind"] == "kv_grant_then_use" and s["severity"] == 3 for s in r["signals"])
+        assert a is None or "KEYVAULT" not in a["types"]
+
+
+def _vault_put(t, corr, body):
+    return _activity("Microsoft.KeyVault/vaults/write", RID.lower(), body, corr=corr, t=t)
+
+
+def _full_body(rbac=False, pna="Enabled", action="Allow", days=7, pol=("mi-web",)):
+    return {"location": "australiaeast", "properties": {
+        "enableRbacAuthorization": rbac, "enableSoftDelete": True, "softDeleteRetentionInDays": days,
+        "publicNetworkAccess": pna, "networkAcls": {"defaultAction": action, "bypass": "AzureServices"},
+        "accessPolicies": [{"objectId": o, "permissions": {"secrets": ["get", "list"]}} for o in pol]}}
+
+
+def _kv_signals(base_recs, live_recs):
+    b = Records()
+    b.add(base_recs)
+    state = build_baseline(b.aggs(Config()), Config())
+    lv = Records()
+    lv.add(live_recs)
+    aggs = lv.aggs(state.cfg, state=state)
+    out = {}
+    for a in aggs:
+        if a.kv:
+            fp = fingerprint_agg(a, state.profiles, state.cfg)
+            out.setdefault(a.entity, []).extend((s.kind, s.severity, s.text) for s in fp.signals if s.kind.startswith("kv_"))
+    return out, state
+
+
+def test_vault_write_signals_transitions_not_presence():
+    """An infrastructure-as-code apply re-sends the whole vault definition: an unchanged apply raises
+    nothing above severity 1; a real change (RBAC flipped, network opened, retention cut, a new access
+    policy) is signalled as a change."""
+    base = [r for d in range(1, 8) for r in _vault_put(f"2026-12-0{d}T10:00:00Z", f"b{d}", _full_body(pna="Disabled",
+                                                                                                        action="Deny", days=90))]
+    same, _ = _kv_signals(base, _vault_put("2026-12-09T10:00:00Z", "l1", _full_body(pna="Disabled", action="Deny", days=90)))
+    assert all(sev <= 1 for sigs in same.values() for _, sev, _ in sigs), same
+    assert not any(k == "kv_access_grant" and sev > 1 for sigs in same.values() for k, sev, _ in sigs)
+    changed, state = _kv_signals(base, _vault_put("2026-12-09T10:00:00Z", "l2",
+                                                  _full_body(rbac=True, pna="Enabled", action="Allow", days=7,
+                                                             pol=("mi-web", "new-sp"))))
+    assert state.profiles.kv.config["kv-one"]["fields"]["publicNetworkAccess"] == "Disabled"
+    kinds = {k: sev for sigs in changed.values() for k, sev, _ in sigs}
+    assert kinds["kv_rbac_model_change"] == 3 and kinds["kv_network_weakened"] == 3 and kinds["kv_recover_ctrl"] == 2
+    grants = [t for sigs in changed.values() for k, _, t in sigs if k == "kv_access_grant"]
+    assert len(grants) == 1 and "new-sp" in grants[0]   # only the new policy is a grant
+    # no history of the vault: an open network is reported as such, at most severity 2
+    unknown, _ = _kv_signals([], _vault_put("2026-12-09T10:00:00Z", "l3", _full_body()))
+    assert all(sev <= 2 for sigs in unknown.values() for _, sev, _ in sigs)
+
+
+def test_shared_correlation_deployment_bodies_stay_with_their_operation():
+    """An ARM/Bicep deployment gives every resource operation the same correlation id: each Start
+    record's body must join its own operation's result, in either record order."""
+    v = "/subscriptions/1111/resourcegroups/rg-a/providers/microsoft.keyvault/vaults/kv-one"
+    ident = {"claims": {OID: "deployer", "appid": "app", "idtyp": "app"}}
+
+    def rec(op, rid, rt, t, body=None):
+        p = {} if rt == "Start" else {"statusCode": "OK"}
+        if body is not None:
+            p["requestbody"] = json.dumps(body)
+        return {"time": t, "resourceId": rid, "operationName": op, "category": "Administrative", "resultType": rt,
+                "correlationId": "DEPLOY-1", "identity": ident, "properties": p}
+
+    weak = {"properties": {"publicNetworkAccess": "Enabled", "networkAcls": {"defaultAction": "Allow"}}}
+    diag = {"properties": {"workspaceId": "/x/ws", "logs": [{"category": "AuditEvent", "enabled": True}]}}
+    role = {"properties": {"roleDefinitionId": "/x/4633458b-17de-408a-b874-0445c86b69e6", "principalId": "NEWP",
+                           "principalType": "ServicePrincipal"}}
+    ra = v + "/providers/microsoft.authorization/roleassignments/r1"
+    ds = v + "/providers/microsoft.insights/diagnosticsettings/d1"
+    recs = [rec("Microsoft.KeyVault/vaults/write", v, "Start", "2026-12-01T10:00:00Z", weak),
+            rec("Microsoft.Authorization/roleAssignments/write", ra, "Start", "2026-12-01T10:00:01Z", role),
+            rec("Microsoft.Insights/diagnosticSettings/write", ds, "Start", "2026-12-01T10:00:02Z", diag),
+            rec("Microsoft.KeyVault/vaults/write", v, "Success", "2026-12-01T10:00:05Z"),
+            rec("Microsoft.Authorization/roleAssignments/write", ra, "Success", "2026-12-01T10:00:06Z"),
+            rec("Microsoft.Insights/diagnosticSettings/write", ds, "Success", "2026-12-01T10:00:07Z")]
+    for order in (recs, list(reversed(recs))):
+        evs = {e.cls: e for e in kv_from_records(order)}
+        assert set(evs) == {"vault_write", "role_assignment", "diag_write"}
+        assert "publicNetworkAccess=Enabled" in evs["vault_write"].detail
+        assert evs["role_assignment"].target == "newp" and "role=Key Vault Secrets User" in evs["role_assignment"].detail
+        assert "logs=AuditEvent" in evs["diag_write"].detail and not any(e.pending for e in evs.values())
+
+
+def test_new_principal_reading_a_critical_secret(tenant):
+    """A service principal the baseline never saw (no sign-in in the window: a new or stolen one)
+    reads one critical secret: severity 3, a KEYVAULT anomaly (catalogue KV-005 / KV-028)."""
+    base, live, _ = tenant
+    tmpl = next(r for r in iter_records([live]) if r.get("category") == "AuditEvent" and r["operationName"] == "SecretGet"
+                and r.get("identity", {}).get("claim"))
+    x = _shift(tmpl, "2026-12-15T02:10:10.0000000Z", "new-1")
+    x["resourceId"] = x["resourceId"].rsplit("/", 1)[0] + "/KV-APP-PROD"
+    x["identity"] = {"claim": {OID: "99999999-0000-4000-8000-000000000001", "appid": "99999999-aaaa", "idtyp": "app"}}
+    x["callerIpAddress"] = "198.51.100.9"
+    x["properties"]["id"] = "https://kv-app-prod.vault.azure.net/secrets/prod-db-password/abcdef"
+    _, _, rep = _run(list(iter_records([base])), list(iter_records([live])) + [x])
+    ((r, a),) = _signals_of(rep, "99999999-0000")
+    sev = {s["kind"]: s["severity"] for s in r["signals"]}
+    assert sev["kv_first_critical"] == 3 and a is not None and "KEYVAULT" in a["types"]
+
+
+def test_keyget_of_a_critical_key_is_not_key_export(tenant):
+    """KeyGet returns the public key only: never severity 3. The signer fetching its own key raises nothing."""
+    base, live, _ = tenant
+    sign = next(r for r in iter_records([live]) if r.get("category") == "AuditEvent" and r["operationName"] == "KeySign")
+    x = _shift(sign, "2026-12-14T22:01:45.0000000Z", "kg-1")
+    x["operationName"] = "KeyGet"
+    y = _shift(x, "2026-12-15T04:00:00.0000000Z", "kg-2")   # a user who never touched the key
+    y["identity"] = {"claim": {OID: "11111111-2222-4333-8444-555555555555",
+                               "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "someone@example.com"}}
+    _, _, rep = _run(list(iter_records([base])), list(iter_records([live])) + [x, y])
+    for r, a in _kv_rows(rep):
+        for s in r["signals"]:
+            if s["kind"] == "kv_first_critical" and "release-signing-key" in s["text"]:
+                assert s["severity"] == 1 and "public key" in s["text"]
+        if r["display"] == "svc-codesign":
+            assert not any(s["kind"] == "kv_first_critical" for s in r["signals"])
+    who = [r for r, _ in _signals_of(rep, "someone@example.com")]
+    assert any(s["kind"] == "kv_first_critical" and s["severity"] == 1 for r in who for s in r["signals"])
+
+
+def test_group_or_unknown_grant_target_is_not_fresh(tenant):
+    base, live, _ = tenant
+    recs = [r for r in iter_records([base]) if r.get("category") == "Administrative"
+            and "ACCESSPOLICIES" in r["operationName"] and "KV-CRM" in r["resourceId"]][:2]
+    grp = "77777777-1111-4222-8333-444444444444"
+    extra = [json.loads(json.dumps(_shift(r, t, "grp-1")).replace("b5c6d7e8-f9a0-4b12-c3d4-e5f60718293a", grp))
+             for r, t in zip(recs, ("2026-12-15T00:45:00.0000000Z", "2026-12-15T00:45:01.0000000Z"))]
+    _, _, rep = _run(list(iter_records([base])), list(iter_records([live])) + extra)
+    grants = [s for r, _ in _kv_rows(rep) for s in r["signals"] if s["kind"] == "kv_access_grant" and grp in s["text"]]
+    assert grants and all(s["severity"] == 2 and "group or a principal" in s["text"] for s in grants)
+    # the planted grant to a service principal created in the run's AuditLogs stays severity 3
+    assert any(s["severity"] == 3 and "created in this run" in s["text"]
+               for r, _ in _kv_rows(rep) for s in r["signals"] if s["kind"] == "kv_access_grant")
+
+
+def _ci_night(d):
+    def rec(op, name, t):
+        return {"time": t, "category": "AuditEvent", "resourceId": RID.replace("KV-ONE", "KV-CI"), "operationName": op,
+                "resultType": "Success", "resultSignature": "OK", "callerIpAddress": "20.1.1.1",
+                "correlationId": f"{op}{name}{t}", "identity": {"claim": {OID: "cicd-oid", "appid": "cicd-app",
+                                                                           "idtyp": "app"}},
+                "properties": {"id": f"https://kv-ci.vault.azure.net/secrets/{name}", "httpStatusCode": 200,
+                               "clientInfo": "terraform/1.9"}}
+    out = []
+    for i, n in enumerate("abcd"):
+        out += [rec("SecretSet", n, f"2026-12-{d:02d}T02:00:{i:02d}Z"), rec("SecretGet", n, f"2026-12-{d:02d}T02:01:{i:02d}Z")]
+    for i, n in enumerate("abcd"):
+        out += [rec("SecretDelete", n, f"2026-12-{d:02d}T03:00:{i:02d}Z"),
+                rec("SecretPurge", n, f"2026-12-{d:02d}T03:00:{i + 30:02d}Z")]
+    return out
+
+
+def test_routine_purge_of_an_ephemeral_environment():
+    """A CI principal that deletes and purges the same vault's secrets every night: not severity 3.
+    The same purge in a vault it never purged in is."""
+    base = [r for d in range(1, 15) for r in _ci_night(d)]
+    sigs, _ = _kv_signals(base, _ci_night(15))
+    assert max(sev for k, sev, _ in sigs["sp:cicd-oid"] if k == "kv_purge") <= 2
+    other = [json.loads(json.dumps(r).replace("KV-CI", "KV-OTHER").replace("kv-ci.", "kv-other.")) for r in _ci_night(15)]
+    sigs, _ = _kv_signals(base, other)
+    assert max(sev for k, sev, _ in sigs["sp:cicd-oid"] if k == "kv_purge") == 3
+
+
+def test_resolution_order_delegated_token_is_not_the_app():
+    """An unknown user object id with an app id that maps to a known service principal is a user
+    acting through that app, not the service principal."""
+    store = KvStore()
+    store.workloads["sp:11111111-sp"] = ["sp", "svc-webapp", "app-shared"]
+    ev = record_to_kv(_rec(identity={"claim": {OID: "aaaaaaaa-user", "appid": "app-shared", "idtyp": "user"}}))
+    app_only = record_to_kv(_rec(identity={"claim": {"appid": "app-shared"}}))
+    app_tok = record_to_kv(_rec(identity={"claim": {OID: "bbbb-app", "appid": "app-shared", "idtyp": "app"}}))
+    resolve_all([ev, app_only, app_tok], store=store)
+    assert ev.entity == "kvcaller:aaaaaaaa-user"
+    assert app_only.entity == "sp:11111111-sp"
+    assert app_tok.entity == "sp:bbbb-app"
+
+
+def test_identity_profile_caps():
+    from types import SimpleNamespace
+
+    from entraprint import keyvault as K
+    from entraprint.aggregate import SessionAgg
+    store = KvStore()
+    old = (K.ID_VAULTS_MAX, K.ID_CRYPTO_KEYS_MAX, K.ID_VOPS_MAX)
+    K.ID_VAULTS_MAX, K.ID_CRYPTO_KEYS_MAX, K.ID_VOPS_MAX = 3, 3, 4
+    try:
+        for i in range(6):
+            evs = [record_to_kv(_rec(op="KeySign", t=f"2026-12-01T10:0{i}:00Z",
+                                     resourceId=RID.replace("KV-ONE", f"KV-{i}"),
+                                     uri=f"https://kv-{i}.vault.azure.net/keys/k{i}/v1"))]
+            resolve_all(evs)
+            kv = K.aggregate_kv(evs, Config())
+            agg = SessionAgg(session_id=f"s{i}", entity="kvcaller:oid-1", display="x", kind="sp", start=evs[0].ts,
+                             end=evs[0].ts, events=0, truncated=0, kv=kv)
+            store.update(agg)
+        p = store.identities["kvcaller:oid-1"]
+        assert list(p["vaults"]) == ["kv-3", "kv-4", "kv-5"] and len(p["crypto_keys"]) == 3 and len(p["vops"]) == 4
+        assert store.dropped["identity_vaults"] == 3 and store.dropped["identity_crypto_keys"] == 3
+        assert SimpleNamespace  # noqa
+    finally:
+        K.ID_VAULTS_MAX, K.ID_CRYPTO_KEYS_MAX, K.ID_VOPS_MAX = old

@@ -1110,7 +1110,7 @@ def test_demo_site_in_the_repo_is_current(tmp_path):
     data = json.loads((tmp_path / "demo" / "data.json").read_text())
     run = data["run"][0]
     sess = [r for r in data["run"][1:] if not r["session_id"].startswith("_x:")]  # "_x:" rows: report blocks
-    assert "session_id" not in run and run["sessions"] == len(sess) == 148
+    assert "session_id" not in run and run["sessions"] == len(sess) == 149
     assert run["anomalies"] == sum(1 for r in sess if r["types"]) == 80
     assert data["info"]["sessions"] == len(data["sessions"]) == 835 and all(s["text"] for s in data["sessions"])
     assert data["tune"]["suggested_outlier_threshold"] == run["thresholds"]["outlier"]
@@ -2465,7 +2465,7 @@ def test_cli_ui_report_is_the_pages_report_json(demo_data, tmp_path):
     doc = load_report(ui)
     assert (doc["format"], doc["version"], doc["engine"], doc["exported_by"]) == ("entraprint-run", 1, __version__, "cli")
     meta, results = doc["run"]["meta"], doc["run"]["results"]
-    assert meta["baseline"] == "state" and meta["sessions"] == len(results) == 148 and meta["engine"] == __version__
+    assert meta["baseline"] == "state" and meta["sessions"] == len(results) == 149 and meta["engine"] == __version__
     assert meta["records"] > 1000 and meta["source"]["files"] == ["live.jsonl"]
     flagged = [r for r in results if r["types"]]
     assert len(flagged) == meta["anomalies"] == len(json.loads(rep.read_text())["anomalies"])
@@ -2489,7 +2489,7 @@ def test_cli_ui_report_is_the_pages_report_json(demo_data, tmp_path):
                 f"const d = parseReport(readFileSync({json.dumps(str(ui))}, 'utf8'), 'run.json');"
                 f"console.log(rowsFromReport(d).length);")
         out = subprocess.run([node, "--input-type=module", "-e", code], capture_output=True, text=True, check=True)
-        assert int(out.stdout.strip()) == 1 + len(doc["run"]["blocks"]) + 148
+        assert int(out.stdout.strip()) == 1 + len(doc["run"]["blocks"]) + 149
     # every block arrives whole, also those uidata.block_rows cut into parts (Threat IPs, patterns)
     assert all(isinstance(v, dict) for v in doc["run"]["blocks"].values()) and {"ips", "patterns", "cisa"} <= set(doc["run"]["blocks"])
     # over the page's limit: the CLI drops vectors (non-anomalous sessions first) so the file still
@@ -3165,7 +3165,7 @@ def test_malformed_ids_do_not_fail_the_ui_report(tmp_path, monkeypatch):
 
 def test_readme_demo_numbers_are_current(tmp_path):
     """README's Quick start and Known patterns quote the demo (seed 7, baseline, tune --apply,
-    detect --ui-report): 148 sessions, 80 flagged; N of the anomalies match an attack or abuse
+    detect --ui-report): 149 sessions, 80 flagged; N of the anomalies match an attack or abuse
     pattern and M of the unflagged sessions a benign one. Keep the text in step with the engine."""
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     base, live = generate(tmp_path, seed=7)

@@ -451,6 +451,20 @@ def live_attacks(w, kw: KvWriter, day: datetime, users: dict) -> None:
                  obj=("secrets", rng.choice(["admin", "password", "db", "prod", "api-key", "secret", "backup"])),
                  description="AKV10000: Request is missing a Bearer or PoP token.")
         t += rng.uniform(0.5, 3)
+    # (routine, last so the scenarios above keep their random draws) infrastructure as code re-applies
+    # kv-crm's access policy and role assignment ten minutes before svc-crm-sync's 11:00 poll: the
+    # same access it has had for weeks, so neither a grant nor "grant then use"
+    t = (day + timedelta(hours=10, minutes=45)).timestamp()
+    _ops_sign_in(w, ops, t)
+    kw.activity(t + 300, "Microsoft.KeyVault/vaults/accessPolicies/write", _rid("kv-crm").lower() + "/accesspolicies/add",
+                who=ops, ip=ops.kv_ip, body={"properties": {"accessPolicies": [
+                    {"tenantId": "tenat123456789", "objectId": CRM["id"], "permissions": {"secrets": ["get"]}}]}})
+    kw.activity(t + 360, "Microsoft.Authorization/roleAssignments/write",
+                _rid("kv-crm").lower() + "/providers/microsoft.authorization/roleassignments/" + kw._uuid(),
+                who=ops, ip=ops.kv_ip, status="Created", body={"properties": {
+                    "roleDefinitionId": f"/subscriptions/{SUB}/providers/Microsoft.Authorization/roleDefinitions/"
+                                        "4633458b-17de-408a-b874-0445c86b69e6",
+                    "principalId": CRM["id"], "principalType": "ServicePrincipal"}})
 
 
 def generate_kv(seed: int, day0: datetime, days: int, users: dict, wb_cls) -> tuple:

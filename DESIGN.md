@@ -1986,19 +1986,33 @@ thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
    service principals and managed identities by `servicePrincipalId`) -> that entity; the UPN ->
    the user; the app id -> the service principal or managed identity, through a bounded app id map
    (`KvStore.workloads`, 20,000 entries) learned from every workload session of the baseline
-   (`ProfileStore.update` -> `KvStore.learn_ids`) and saved with it; an app-only token's object id
+   (`ProfileStore.update` -> `KvStore.learn_ids`) and saved with it, **only when the token has no
+   object id**: in a delegated token the app id is the client application, so an unknown object
+   id with an app id that maps to a known service principal is by construction another principal
+   (the service principal's own object id would be known); an app-only token's object id
    (`idtyp=app`) -> `sp:<oid>`; otherwise `kvcaller:<oid or appid>` (stable across runs). An access
-   policy's or role assignment's principal resolves the same way (`target_entity`; a
-   `ServicePrincipal` principal type gives `sp:<oid>`).
+   policy's or role assignment's principal resolves the same way (`target_entity`, and `targets`
+   for every policy of a change; a `ServicePrincipal` principal type gives `sp:<oid>`). Users'
+   object ids are also remembered from their Key Vault sessions (`KvStore.users`, 50,000), so a
+   grant to a baseline user who did not sign in during the run still resolves.
 3. **Invariance.** `SessionAgg.kv` is `{}` without Key Vault events and is left out of
    `to_dict()`; `keyvault.signals`, `tokens`, `text` and `features` run only when it is set. A
    session without Key Vault events therefore has the same fingerprint text, tokens, vector,
-   signals and verdict as before (`test_non_kv_sessions_are_unchanged`: the same sign-ins and
-   audit records with and without the Key Vault records; the nearest-neighbour score may move only
-   when the nearest baseline session itself holds Key Vault activity). `cfg.kv=False` gives the
-   report of a run without Key Vault records. An old baseline has no Key Vault history
-   (`profiles.json` without `"kv"`): history-based novelty and silence are suppressed and the
-   session's features, text and the block say "the baseline has no Key Vault history: rebuild it".
+   signals, types and verdict as before (`test_non_kv_sessions_are_unchanged`: the same sign-ins
+   and audit records with and without the Key Vault records). What is computed over all sessions
+   is NOT invariant: archetypes are built with the Key Vault sessions (ids, labels and
+   assignments of other sessions can change), neighbour lists and the nearest-neighbour score can
+   change when the nearest baseline session holds Key Vault activity, and a sign-in-only session
+   of the run without Key Vault records can be absorbed into a Key Vault session of the same
+   identity (by design: decision 1; the test checks each one is). `cfg.kv=False` gives the report
+   of a run without Key Vault records. An old baseline has no Key Vault history (`profiles.json`
+   without `"kv"`, or `history` false): history-based novelty and silence are suppressed; the
+   `kv:` tokens and the `kv_*` signal tokens are left out of the vector (the baseline has no
+   session with them, so every Key Vault session would otherwise be an outlier); pace signals
+   relative to the identity's history are capped at severity 2; and the session's features, text
+   and the block say "the baseline has no Key Vault history: rebuild it". The first Key Vault
+   session of a baseline being built is fingerprinted before the store has history, so it too
+   lacks the Key Vault tokens.
 4. **Baseline profiles** (`KvStore`, `ProfileStore.kv`, `profiles.json` under `"kv"`, updated on
    `build_baseline`, `extend_baseline` and `--learn` through `ProfileStore.update`): per identity
    the vaults (last use), objects (first use, last use, read; at most 1,000, the least recently
@@ -2007,8 +2021,15 @@ thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
    deletes, whether it ever purged, clients, Key Vault IPs (64), hours and Activity Log change
    kinds; per vault its callers, events, active hours (for silence), first and last use,
    certificates (for backing-secret reads), subscription and resource group; the tenant's
-   authenticated Key Vault IPs (for the bearer-challenge rule). Every cap counts what it dropped.
-   Low and slow is objects first read within `kv_coverage_days`.
+   authenticated Key Vault IPs (for the bearer-challenge rule). Per identity, vaults (500), crypto
+   keys (500) and `vault|class` pairs (2,000) are capped too, least recently used evicted. Every
+   cap counts what it dropped (`KvStore.dropped`). Eviction forgets: an evicted object, vault or
+   key read again later is "new" for `kv_new_object`, `kv_coverage_growth`, `kv_new_vault` and
+   `kv_crypto_unusual` (only identities past the caps are affected). Per vault or parent scope
+   (`KvStore.config`, 5,000; 1,024 principals each) the last seen configuration fields of a vault
+   write, the access policies (an add merges, a remove drops, a full vault definition replaces and
+   marks the set complete) and the role holders, so that changes are judged as transitions
+   (below). Low and slow is objects first read within `kv_coverage_days`.
 5. **Configuration** (`Config`, defaults from the document): `kv` (on), `kv_bulk_distinct` 20 /
    `kv_bulk_window` 300 s, `kv_enum_reads` 10 / `kv_enum_window` 600 s, `kv_grant_window` 1800 s,
    `kv_denied_min` 5 / `kv_denied_window` 900 s, `kv_cross_vaults` 3 / `kv_cross_window` 900 s,
@@ -2040,8 +2061,35 @@ thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
    anomaly type **KEYVAULT** (`engine.detect`, like CISA): a workload's session holds a day of
    routine polling, so one burst of reads barely moves its vector. An identity's first sessions
    (no sign-in history, no Key Vault profile) are learning: no "never did this" signals and
-   doubled pace thresholds, as sign-in novelty waits for `min_history`. Rows that need sources
-   entraprint lacks are "not covered" in `catalogue.KV_COVERAGE` and the block's `not_covered`.
+   doubled pace thresholds, as sign-in novelty waits for `min_history`. A principal the baseline
+   never saw (no sign-in profile and no Key Vault profile) is not spared the first-use signals:
+   `kv_first_critical` (severity 3) and `kv_new_vault` ("a principal the baseline never saw")
+   cover KV-005 and KV-028. Rows that need sources entraprint lacks are "not covered" in
+   `catalogue.KV_COVERAGE` and the block's `not_covered`.
+
+   Control-plane changes are transitions, not presence (an ARM/Bicep/Terraform apply re-sends the
+   whole definition): `kv_rbac_model_change` (3) when `enableRbacAuthorization` flips,
+   `kv_network_weakened` (3) for Disabled -> Enabled, Deny -> Allow or a new broad IP rule,
+   `kv_recover_ctrl` (2) for soft delete turned off, purge protection true -> false (an attempt)
+   or retention reduced; with no remembered value 1 (2 for an open network) and "previous value
+   unknown". `keyvault.grant_targets` classes each principal of an access policy, role assignment
+   or vault write as new, extended, unchanged (a re-apply: not a grant) or unknown (no remembered
+   policies; an absent principal is "new" only when the vault's full policy set is known from a
+   vault definition, and a vault write with unknown policies is never counted as a grant).
+   `kv_access_grant` is 3 for a grant to oneself or to a principal with positive evidence of being
+   new (created in the run's AuditLogs before the grant: `link_grants` marks the change
+   `created`; or first seen by the baseline less than 7 days earlier), 2 for a group or a
+   principal entraprint cannot resolve, 2 (1 when the caller routinely makes such changes) for a
+   known principal, 1 for a re-apply. `kv_grant_then_use` is 3 only when the grantee had never
+   used that vault (the baseline's profile or earlier in the run); otherwise 1, and a grant whose
+   state is unknown to a grantee already using the vault (a likely re-apply) is not linked.
+   `kv_purge` is 1 or 2 when the identity purged in the same vaults before and deletes no more
+   than its usual (ephemeral environments); 3 for a first purge, a purge in a new vault, or a
+   denied purge by a non-maintenance identity. `kv_first_critical` is about secrets (a
+   certificate's backing secret included); a first `KeyGet` or `CertificateGet` of a critical
+   object is severity 1 with what it does not mean (nothing at all for a caller that already uses
+   the key for crypto), and the first crypto use of a critical key by a new caller is
+   `kv_crypto_unusual` 3.
 8. **Interpretation in severity and text** (`config.KV_CLASS_NOTES`, the signal texts, the
    analyst's `CONTEXT["KEYVAULT"]`): a `KeyGet` is never treated as a key export (reads of keys
    are not counted as secret reads; crypto is its own class); a certificate get is not private-key
@@ -2059,7 +2107,8 @@ class KvEvent:            # parser.py; source "kv" (AuditEvent) or "activity" (A
     sub: str = ""; rg: str = ""; ip: str = ""; oid: str = ""; upn: str = ""; appid: str = ""; idtyp: str = ""
     obj_kind: str = ""; obj: str = ""; version: str = ""; client: str = ""   # version: 12 chars
     target: str = ""; target_type: str = ""; scope: str = ""; detail: tuple = ()
-    target_entity: str = ""; entity: str = ""; kind: str = ""; display: str = ""
+    target_entity: str = ""; pending: str = ""; targets: tuple = ()   # ((oid, entity, perms), ...)
+    entity: str = ""; kind: str = ""; display: str = ""
 ```
 
 * `record_to_kv(rec, stats)`: routing by `category` (`AuditEvent`; `Administrative` and the legacy
@@ -2069,7 +2118,9 @@ class KvEvent:            # parser.py; source "kv" (AuditEvent) or "activity" (A
   to it, and never to the sign-in or audit parsers (so the CISA matcher never sees them).
 * Activity Log: the result record (`Success`/`Failure`) is kept, the `Start`/`Accept` record is
   not; its `properties.requestbody` (a JSON string) is held, bounded (5,000), under the
-  correlation id (`stats["_activity_bodies"]`, hidden by `kv_stats_view`). A result record parsed
+  correlation id, the operation name and the resource id (`parser._pending_key`: an ARM or Bicep
+  deployment gives every resource operation the deployment's correlation id)
+  (`stats["_activity_bodies"]`, hidden by `kv_stats_view`). A result record parsed
   first is marked `pending` and gets its details in `parser.apply_activity_bodies`
   (`kv_from_records`, `Records.resolve_kv`), so any record order works (Splunk returns newest first).
   **[unverified]**: that the body is on the Start record and the shape of `requestbody` for
@@ -2083,8 +2134,10 @@ class KvEvent:            # parser.py; source "kv" (AuditEvent) or "activity" (A
   class, outcomes, by_op, vaults (n, ok, sub, rg, ops, active hour buckets), objects (300; vault,
   kind, name, ops, ok, bad, first, crit), secrets_read, read_burst, list_then_read, lists,
   vault_burst, denied_then_ok, denied_objects, crypto per key, deletes, delete_burst, purges,
-  writes, backups, restores, recovers, firewall_ips, ips (16), clients, hours, changes (50),
-  granted_before (`keyvault.link_grants`), dropped.
+  writes, backups, restores, recovers, firewall_ips, ips (16), clients, hours, changes (50; each
+  with `targets` and, when its principal was created in the run, `created`), granted_before
+  (`keyvault.link_grants`; each with `state` and `prior`), oids (the caller's object ids, 4),
+  dropped.
 * Report block `keyvault` (`kvreport.py`, POST step after `ipstats`; `version`, `available`,
   `history`, `baseline`, `window`, `totals`, `findings` (kind, severity, text, catalogue,
   technique, vault / ip / session_id), `vaults`, `principals`, `changes`, `probing`, `notes`,
