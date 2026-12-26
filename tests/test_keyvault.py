@@ -1119,7 +1119,7 @@ def test_context_records_parse_in_any_shape():
          "properties": {"title": "Storage incident", "impactedServices": json.dumps([
              {"ServiceName": "Key Vault", "ImpactedRegions": [{"RegionName": "West Europe"}, {"RegionName": "North Europe"}]},
              {"ServiceName": "Storage", "ImpactedRegions": [{"RegionName": "East US"}]}]),
-             "stage": "Active", "impactStartTime": "2026-12-01T09:30:00Z"}},
+             "stage": "Active", "incidentType": "Incident", "impactStartTime": "2026-12-01T09:30:00Z"}},
         {"time": "2026-12-01T10:10:00Z", "category": "Security", "resourceId": "/subscriptions/1111",
          "properties": {"alertDisplayName": "Access from a TOR exit node", "alertType": "KV_TORAccess",
                         "compromisedEntity": "https://kv-two.vault.azure.net/",
@@ -1225,11 +1225,12 @@ def test_service_health_in_the_vaults_region_explains_silence(tenant):
     base, live, (state, _, _) = tenant
     recs = [r for r in iter_records([live]) if not (r.get("category") == "ResourceHealth")]
     gap = max(r["time"] for r in recs if r.get("category") == "AuditEvent" and "KV-REPORTS" in r["resourceId"])
-    t = gap[:11] + "08:00:00Z"   # in the gap (16:30 local is 05:30 UTC)
+    t = gap[:11] + "07:00:00Z"   # in the gap (16:30 local is 05:30 UTC)
     incident = {"time": t, "category": "ServiceHealth", "resourceId": "/subscriptions/6b1f3e2a-7c4d-4e5f-9a8b-1c2d3e4f5a6b",
                 "operationName": "Microsoft.ServiceHealth/incident/action", "resultType": "Active",
-                "properties": {"title": "Azure Key Vault - Degraded performance in Australia East", "service": "Key Vault",
-                               "region": "Australia East", "incidentType": "Incident", "trackingId": "KV-AUE-1"}}
+                "properties": {"title": "Azure Key Vault - Connectivity failures in Australia East", "service": "Key Vault",
+                               "region": "Australia East", "incidentType": "Incident", "trackingId": "KV-AUE-1",
+                               "impactStartTime": gap[:11] + "05:40:00Z"}}
 
     def silence(extra):
         live_ = Records()
@@ -1248,10 +1249,28 @@ def test_service_health_in_the_vaults_region_explains_silence(tenant):
                               "previousHealthStatus": "Available"}}
     known = silence([incident, located])
     assert known["severity"] == 1 and known["health"]["kind"] == "service_health"
-    assert "Degraded performance in Australia East" in known["text"]
+    assert "Connectivity failures in Australia East" in known["text"]
     elsewhere = json.loads(json.dumps(incident))
     elsewhere["properties"]["region"] = "West Europe"
     assert silence([elsewhere, located])["severity"] == 2
+
+    def variant(**props):
+        x = json.loads(json.dumps(incident))
+        x["properties"].update(props)
+        return x
+    # the samples' incident is about latency: named, never used to explain zero requests
+    slow = silence([variant(title="Azure Key Vault - Degraded performance in Australia East",
+                            communication="customers may experience elevated latency"), located])
+    assert slow["severity"] == 2 and "health" not in slow and "latency, not unavailability" in slow["text"]
+    # an advisory (TLS retirement, ActionRequired) is no outage: not even named
+    adv = silence([variant(title="Action required: Azure Key Vault TLS 1.0/1.1 retirement", incidentType="ActionRequired"),
+                   located])
+    assert adv["severity"] == 2 and "health" not in adv and "TLS" not in adv["text"]
+    # resolved half an hour into the gap (a Resolved record of the same trackingId): does not cover the silence
+    done = variant(stage="Resolved")
+    done["time"] = gap[:11] + "06:10:00Z"
+    early = silence([incident, done, located])
+    assert early["severity"] == 2 and "health" not in early and "does not cover the silence" in early["text"]
 
 
 def test_policy_recovery_finding(tenant):
@@ -1278,7 +1297,8 @@ def test_defender_alert_on_the_vault_and_matching_sessions(tenant):
     assert d["vault"] == "kv-finance" and d["alert_type"] == "KeyVault.SuspiciousAccess" and d["ips"] == ["192.0.2.77"]
     assert d["principals"] == ["jane.citizen@contoso.com.au"] and d["sessions"]
     v = {x["vault"]: x for x in b["vaults"]}
-    assert v["kv-finance"]["defender"][0]["title"].startswith("Suspicious access") and v["kv-finance"]["region"] == "australiaeast"
+    # the alert's location is Defender's, not the vault's: it names no region (parser._note_region)
+    assert v["kv-finance"]["defender"][0]["title"].startswith("Suspicious access") and v["kv-finance"]["region"] == ""
     rows = [x for x in rep["results"] if x.get("kv_defender")]
     assert rows and {x["display"] for x in rows} == {"Jane Citizen"}
     assert {x["session_id"] for x in rows} == set(d["sessions"])
@@ -1292,21 +1312,210 @@ def test_defender_alert_on_the_vault_and_matching_sessions(tenant):
     jane = next(a for a in aggs if a.display == "Jane Citizen")
     assert session_match(jane, set(), {"jane.citizen@contoso.com.au"}).startswith("principal")
     assert session_match(jane, {"203.0.113.250"}, {"someone@else"}) == ""
+    # every linked session overlaps the alert's time (two hours either side)
+    st = {a.session_id: a for a in aggs}
+    assert all(st[s].start <= d["ts"] + 7200 and st[s].end >= d["ts"] - 7200 for s in d["sessions"])
 
 
 def test_health_for_windows():
-    from entraprint.kvreport import health_for
+    """A health event explains a silence only when its outage window covers the gap: Service Health
+    incidents (not advisories) per trackingId until Resolved or impactMitigationTime, Resource Health
+    from Unavailable to the next Available record of the vault."""
+    from entraprint.kvreport import health_for, health_windows
     from entraprint.parser import KvContext
-    rh = KvContext(ts=1000.0, id="a", kind="resource_health", vault="v", status="Unavailable")
-    back = KvContext(ts=5000.0, id="b", kind="resource_health", vault="v", status="Available", previous="Unavailable")
-    old = KvContext(ts=-30000.0, id="c", kind="resource_health", vault="v", status="Unavailable")
-    sh = KvContext(ts=2000.0, id="d", kind="service_health", regions=("australiaeast",), status="Active", sub="s1")
-    done = KvContext(ts=2000.0, id="e", kind="service_health", regions=("australiaeast",), status="Resolved")
-    assert health_for([rh], "v", "", "", 1500.0, 9000.0)[0] is rh            # reported up to an hour before
-    assert health_for([rh], "w", "", "", 1500.0, 9000.0)[0] is None          # another vault
-    assert health_for([back], "v", "", "", 1500.0, 9000.0)[0] is back        # available again after the gap began
-    assert health_for([old], "v", "", "", 1500.0, 9000.0)[0] is None         # too old
-    assert health_for([sh], "v", "s1", "australiaeast", 1500.0, 9000.0)[0] is sh
-    assert health_for([sh], "v", "s2", "australiaeast", 1500.0, 9000.0)[0] is None   # another subscription
-    assert health_for([sh], "v", "s1", "", 1500.0, 9000.0) == (None, sh)       # region unknown: named, not used
-    assert health_for([done], "v", "", "australiaeast", 1500.0, 9000.0)[0] is None   # resolved
+    H = 3600.0
+    last, end = 10 * H, 29 * H   # a 19 h silence
+
+    def rh(ts, status, previous="", vault="v"):
+        return KvContext(ts=ts, id=f"rh{ts}{status}", kind="resource_health", vault=vault, status=status,
+                         previous=previous)
+
+    def sh(ts, status="Active", itype="Incident", tracking="T1", sub="s1", start=0.0, stop=0.0, title="Outage"):
+        return KvContext(ts=ts, id=f"sh{ts}{status}{tracking}", kind="service_health", regions=("australiaeast",),
+                         status=status, itype=itype, tracking=tracking, sub=sub, start=start or ts, end=stop,
+                         impact_known=bool(start), title=title)
+
+    down = rh(last + 120, "Unavailable", "Available")
+    assert health_for([down], "v", "", "", last, end)[0] is down                       # open to the end
+    assert health_for([down], "w", "", "", last, end)[0] is None                       # another vault
+    assert health_for([rh(last - 0.5 * H, "Unavailable")], "v", "", "", last, end)[0] is not None
+    assert health_for([rh(last - 3 * H, "Unavailable")], "v", "", "", last, end)[0] is None   # served requests for 3 h
+    # an outage that recovered before the last request explains nothing after it
+    got = health_for([rh(last - 0.8 * H, "Unavailable"), rh(last - 0.6 * H, "Available", "Unavailable")],
+                     "v", "", "", last, end)
+    assert got == (None, None)
+    # available again 9 minutes into a 19 h silence: the rest of the silence is not explained
+    back = rh(last + 540, "Available", "Unavailable")
+    best, note = health_for([back], "v", "", "", last, end)
+    assert best is None and note[0] is back and "does not cover" in note[1]
+    # unavailable for most of the gap, available again near the end: explained
+    assert health_for([down, rh(end - 0.5 * H, "Available", "Unavailable")], "v", "", "", last, end)[0] is down
+    # Service Health: an incident in the vault's region and subscription
+    inc = sh(last + 600)
+    assert health_for([inc], "v", "s1", "australiaeast", last, end)[0] is inc
+    assert health_for([inc], "v", "s2", "australiaeast", last, end)[0] is None          # another subscription
+    assert health_for([inc], "v", "s1", "", last, end) == (None, (inc, "the vault's region is unknown"))
+    # its Resolved record (same trackingId) closes the window; a lone Resolved record is no outage
+    res = sh(last + 0.5 * H, status="Resolved")
+    assert health_for([inc, res], "v", "s1", "australiaeast", last, end)[0] is None
+    assert health_for([res], "v", "s1", "australiaeast", last, end) == (None, None)
+    assert [(w[0], w[1]) for w in health_windows([inc, res])] == [(inc.ts, res.ts)]
+    # impactMitigationTime ends it too
+    assert health_for([sh(last + 600, stop=last + H)], "v", "s1", "australiaeast", last, end)[0] is None
+    # a resolved incident of another trackingId does not close this one
+    assert health_for([inc, sh(last + H, status="Resolved", tracking="T2")], "v", "s1", "australiaeast", last, end)[0] is inc
+    # advisories never explain a silence; planned maintenance only with its window
+    for itype in ("ActionRequired", "Informational", "Security", "HealthAdvisory", "SecurityAdvisory"):
+        assert health_for([sh(last + 600, itype=itype)], "v", "s1", "australiaeast", last, end) == (None, None), itype
+    assert health_for([sh(last + 600, itype="Maintenance")], "v", "s1", "australiaeast", last, end) == (None, None)
+    mnt = sh(last - 600, itype="Maintenance", start=last - 300, stop=end + H)
+    assert health_for([mnt], "v", "s1", "australiaeast", last, end)[0] is mnt
+    # latency only: named, not used
+    slow = sh(last + 600, title="Key Vault - elevated latency")
+    assert health_for([slow], "v", "s1", "australiaeast", last, end) == (None, (slow, "it reports latency, not unavailability"))
+    # an incident that began long after the silence began: named, not used
+    late = sh(last + 12 * H)
+    assert health_for([late], "v", "s1", "australiaeast", last, end)[1][0] is late
+
+
+def test_defender_alert_on_a_shared_address_links_only_nearby_key_vault_callers(tenant):
+    """An alert naming a shared egress address (NAT) links only the sessions that made Key Vault requests
+    to its vault from that address around the alert's time, not every identity behind the address."""
+    base, live, (state, aggs, _) = tenant
+    from collections import defaultdict
+    from entraprint.parser import parse_time
+    by_ip = defaultdict(set)
+    for a in aggs:
+        for ip in (a.ip_detail or {}):
+            by_ip[ip].add(a.entity)
+    ip, ents = max(by_ip.items(), key=lambda kv: len(kv[1]))
+    assert len(ents) > 5
+    recs = list(iter_records([live]))
+    vrid = next(r["resourceId"] for r in recs if r.get("category") == "AuditEvent" and "KV-FINANCE" in r["resourceId"])
+    tmax = max(r["time"] for r in recs if r.get("category") == "AuditEvent")
+    alert = {"time": tmax, "category": "Security", "resourceId": vrid, "location": "australiaeast",
+             "operationName": "Microsoft.Security/locations/alerts/activate/action", "resultType": "Active",
+             "properties": {"alertDisplayName": "Access from a suspicious IP", "alertType": "KeyVault.SuspiciousAccess",
+                            "compromisedEntity": "kv-finance", "extendedProperties": {"Client IP address": ip}}}
+    _, aggs2, rep = _run(list(iter_records([base])), recs + [alert])
+    d = next(x for x in rep["blocks"]["keyvault"]["defender"] if x["ips"] == [ip])
+    st = {a.session_id: a for a in aggs2}
+    at = parse_time(tmax)
+    for sid in d["sessions"]:
+        a = st[sid]
+        assert a.start <= at + 7200 and a.end >= at - 7200
+        assert ip in (a.kv or {}).get("ips", {}) and "kv-finance" in (a.kv or {}).get("vaults", {})
+    assert len({st[s].entity for s in d["sessions"]}) < len(ents)
+
+
+def test_defender_alert_lifecycle_is_one_entry():
+    """An alert's activate, resolve and dismiss records are one entry with the newest status; a
+    dismissed alert is listed, never linked to a session."""
+    from entraprint.parser import kv_context
+
+    def rec(t, verb, rt):
+        return {"time": t, "category": "Security", "resourceId": RID, "correlationId": "c-1",
+                "operationName": f"Microsoft.Security/locations/alerts/{verb}/action", "resultType": rt,
+                "properties": {"alertType": "KV_TORAccess", "alertDisplayName": "TOR", "compromisedEntity": "kv-one"}}
+    stats: dict = {}
+    for r in (rec("2026-12-01T10:00:00Z", "activate", "Active"), rec("2026-12-01T11:00:00Z", "resolve", "Resolved"),
+              rec("2026-12-01T12:00:00Z", "dismiss", "Succeeded")):
+        assert record_to_kv(r, stats) is None
+    got = kv_context(stats)
+    assert len(got) == 1 and stats["context_defender"] == 1 and stats["context_duplicates"] == 2
+    c = got[0]
+    assert c.status == "Dismissed" and c.dismissed and c.closed and c.start < c.ts
+
+
+def test_vault_region_is_not_learned_from_defender_or_policy():
+    from entraprint.parser import kv_regions
+    write = {"time": "2026-12-01T09:00:00Z", "category": "Administrative", "resourceId": RID, "location": "australiaeast",
+             "operationName": "Microsoft.KeyVault/vaults/write", "resultType": "Success", "correlationId": "w1",
+             "identity": {"claims": {"http://schemas.microsoft.com/identity/claims/objectidentifier":
+                                     "11111111-1111-1111-1111-111111111111"}}}
+    alert = {"time": "2026-12-01T10:00:00Z", "category": "Security", "resourceId": RID, "location": "centralus",
+             "properties": {"alertType": "KeyVault.SuspiciousAccess", "compromisedEntity": "kv-one"}}
+    pol = {"time": "2026-12-01T10:00:00Z", "category": "Policy", "resourceId": RID, "location": "westeurope",
+           "properties": {"complianceState": "NonCompliant", "policyDefinitionName": "x"}}
+    stats: dict = {}
+    record_to_kv(alert, stats)
+    record_to_kv(pol, stats)
+    assert kv_regions(stats) == {}
+    record_to_kv(write, stats)
+    record_to_kv(alert, stats)
+    assert kv_regions(stats) == {"kv-one": "australiaeast"}
+
+
+def test_context_caps_per_kind_keep_the_late_health_event():
+    """A flood of policy results (or alerts) never pushes out the health event that explains a silence
+    at the end of the run; health and Defender keep the newest; merging counts what it drops."""
+    from entraprint.parser import CONTEXT_KIND_MAX, kv_context, merge_kv_stats
+    stats: dict = {}
+    for i in range(CONTEXT_KIND_MAX["policy"] + 200):
+        record_to_kv({"time": "2026-12-01T01:00:00Z", "category": "Policy", "resourceId": RID,
+                      "properties": {"complianceState": "NonCompliant", "policyDefinitionName": f"def-{i}"}}, stats)
+    # repeated evaluations of one definition are one entry
+    for h in range(5):
+        record_to_kv({"time": f"2026-12-01T0{h}:30:00Z", "category": "Policy", "resourceId": RID,
+                      "properties": {"complianceState": "NonCompliant", "policyDefinitionName": "def-0"}}, stats)
+    record_to_kv({"time": "2026-12-01T23:00:00Z", "category": "ResourceHealth", "resourceId": RID,
+                  "properties": {"currentHealthStatus": "Unavailable"}}, stats)
+    kinds = [c.kind for c in kv_context(stats)]
+    assert kinds.count("resource_health") == 1 and kinds.count("policy") == CONTEXT_KIND_MAX["policy"]
+    assert stats["context_dropped"] == 200
+    # health floods keep the newest
+    st2: dict = {}
+    n = CONTEXT_KIND_MAX["resource_health"] + 50
+    for i in range(n):
+        record_to_kv({"time": f"2026-12-01T{i // 60 % 24:02d}:{i % 60:02d}:00Z", "eventTimestamp": "",
+                      "category": "ResourceHealth", "resourceId": RID, "correlationId": f"c{i}",
+                      "properties": {"currentHealthStatus": "Unavailable", "title": f"t{i}"}}, st2)
+    kept = [c for c in kv_context(st2)]
+    assert len(kept) <= CONTEXT_KIND_MAX["resource_health"] and kept[-1].title == f"t{n - 1}"
+    assert st2["context_dropped"] == n - len(kept)
+    # merging two full sets drops (and counts) the overflow
+    other: dict = {}
+    for i in range(300):
+        record_to_kv({"time": "2026-12-01T02:00:00Z", "category": "Policy", "resourceId": RID,
+                      "properties": {"complianceState": "NonCompliant", "policyDefinitionName": f"other-{i}"}}, other)
+    merged = merge_kv_stats(merge_kv_stats({}, stats), other)
+    assert len([c for c in kv_context(merged) if c.kind == "policy"]) == CONTEXT_KIND_MAX["policy"]
+    assert merged["context_dropped"] == 200 + 300
+
+
+def test_policy_recovery_is_judged_on_the_definition_only():
+    from entraprint.parser import kv_context
+
+    def one(defname, assignment, def_id=""):
+        stats: dict = {}
+        props = {"complianceState": "NonCompliant", "policyDefinitionName": defname,
+                 "policyAssignmentId": f"/subscriptions/1/providers/Microsoft.Authorization/policyAssignments/{assignment}"}
+        if def_id:
+            props["policyDefinitionId"] = f"/providers/Microsoft.Authorization/policyDefinitions/{def_id}"
+        record_to_kv({"time": "2026-12-01T01:00:00Z", "category": "Policy", "resourceId": RID, "properties": props}, stats)
+        return kv_context(stats)[0].recovery
+    assert not one("Azure Key Vault should disable public network access", "Backup-and-Recovery-Baseline")
+    assert not one("Resource logs in Key Vault should be enabled", "log-retention-365")
+    assert one("Key vaults should have soft delete enabled", "kv-baseline")
+    assert one("Key vaults should have deletion protection enabled", "x")
+    assert one("Azure Key Vault Managed HSM should have purge protection enabled", "x")
+    assert one("", "x", "0b60c0b2-2dc2-4e1c-b5c9-abbed971de53")
+
+
+def test_health_context_never_downgrades_a_severity_3_silence(tenant):
+    """kv-legacy's silence follows a diagnostic-settings change: a Resource Health event for it is
+    named as context, never a downgrade, and the text never says the platform explains it."""
+    base, live, (_, _, rep0) = tenant
+    recs = list(iter_records([live]))
+    rid = next(r["resourceId"] for r in recs if r.get("category") == "AuditEvent" and "KV-LEGACY" in r["resourceId"])
+    last = max(r["time"] for r in recs if r.get("category") == "AuditEvent" and "KV-LEGACY" in r["resourceId"])
+    rh = {"time": last, "category": "ResourceHealth", "resourceId": rid,
+          "properties": {"title": "Degraded", "currentHealthStatus": "Degraded"}}
+    _, _, rep = _run(list(iter_records([base])), recs + [rh])
+
+    def sil(r):
+        return next(f for f in r["blocks"]["keyvault"]["findings"] if f["kind"] == "kv_silence" and f["vault"] == "kv-legacy")
+    s0, s = sil(rep0), sil(rep)
+    assert s0["severity"] == s["severity"] == 3
+    assert "health" not in s and s["health_context"]["kind"] == "resource_health"
+    assert "not telemetry loss" not in s["text"] and "Azure also reported" in s["text"]

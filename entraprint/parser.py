@@ -732,9 +732,9 @@ def record_to_kv(rec: dict, stats: dict | None = None) -> KvEvent | None:
     return None
 
 
-def _bump(stats, k: str) -> None:
+def _bump(stats, k: str, n: int = 1) -> None:
     if stats is not None:
-        stats[k] = stats.get(k, 0) + 1
+        stats[k] = stats.get(k, 0) + n
 
 
 def _kv_audit_event(rec: dict, stats) -> KvEvent | None:
@@ -1021,9 +1021,10 @@ def _activity_event(rec: dict, stats) -> KvEvent | None:
     if got is None:
         return None
     target, target_type, scope, detail = got
-    if vault:   # the vault's region, for Service Health events that name a region
-        _note_region(stats, vault, region_norm(_ci(rec, "location", "Location"))
-                     or (region_norm(body.get("location")) if isinstance(body, dict) else ""))
+    if vault:   # the vault's region, for Service Health events that name a region: a vault definition's
+        # location wins; else the first Activity Log location seen for the vault
+        defined = region_norm(body.get("location")) if isinstance(body, dict) and rkind in ("vault", "hsm") else ""
+        _note_region(stats, vault, defined or region_norm(_ci(rec, "location", "Location")), override=bool(defined))
     ip = _str(_ci(rec, "callerIpAddress", "CallerIPAddress"))
     eid = f"act|{_str(_ci(rec, 'time'))}|{corr}|{op}|{rid.lower()}|{rt.lower()}"
     _bump(stats, "activity_events")
@@ -1045,13 +1046,33 @@ def _activity_event(rec: dict, stats) -> KvEvent | None:
 # collected datasets, enrich.Context) carries them too.
 CONTEXT_KEY = "_kv_context"
 REGIONS_KEY = "_kv_regions"     # vault -> Azure region (normalised "australiaeast"), from records that name it
-CONTEXT_MAX = 2000
+CONTEXT_MAX = 2500             # all kinds together (the sum of CONTEXT_KIND_MAX)
+# each kind is capped on its own, so a flood of one (policy evaluations, alerts) never pushes out the
+# health events that explain a silence at the end of the run; health and Defender keep the newest
+CONTEXT_KIND_MAX = {"defender": 500, "service_health": 500, "resource_health": 500, "policy": 1000}
+_CONTEXT_N = "_kv_context_n"   # kind -> records kept (working state, beside CONTEXT_KEY)
 REGIONS_MAX = 20000
 CONTEXT_KINDS = ("defender", "service_health", "resource_health", "policy")
 _HEALTH_BAD = ("unavailable", "degraded", "down")
 _HEALTH_RESOLVED = ("resolved", "complete", "completed", "mitigated", "closed", "rca")
-# a policy definition about recovery controls (KV-026): soft delete, purge protection, retention
-_RECOVERY_POLICY = re.compile(r"soft[\s_-]*delete|purge|deletion[\s_-]*protection|recover|retention", re.I)
+# Service Health incidentType (or eventType) of an outage: advisories (ActionRequired, Informational,
+# Security, HealthAdvisory, SecurityAdvisory) never explain a silence; Maintenance only inside a known
+# impact window (impactStartTime and impactMitigationTime)
+_HEALTH_INCIDENT = ("incident", "serviceissue")
+_HEALTH_MAINTENANCE = ("maintenance", "plannedmaintenance")
+# Key Vault named as a service: "Key Vault", "KeyVault" (the tokens the entraprint_kv macro selects)
+_KEYVAULT_NAMED = re.compile(r"(?<![a-z0-9])key\s*vault(?![a-z0-9])", re.I)
+# a Service Health incident about latency or performance only: it cannot explain zero requests
+_HEALTH_LATENCY = re.compile(r"latenc|slow|performance", re.I)
+_HEALTH_OUTAGE = re.compile(r"unavailab|outage|fail|error|connectivity|unable|timeout|time out|down\b|"
+                            r"inaccessib|unreachab|availability", re.I)
+# a policy definition about recovery controls (KV-026): soft delete, purge or deletion protection,
+# matched on the definition only (its name, display name or id), never on the assignment's name
+_RECOVERY_POLICY = re.compile(r"soft[\s_-]*delete|purge[\s_-]*protection|deletion[\s_-]*protection|recoverable", re.I)
+# built-in definition ids: "Key vaults should have soft delete enabled", "Key vaults should have
+# deletion protection enabled" [unverified against the current built-in list]
+_RECOVERY_POLICY_IDS = ("1e66c121-a66a-4b1f-9b83-0fd99bf0fc2d", "0b60c0b2-2dc2-4e1c-b5c9-abbed971de53")
+_DEFENDER_CLOSED = ("resolved", "dismissed")
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _TEXT_MAX = 300
 
@@ -1081,8 +1102,10 @@ class KvContext:
     assignment: str = ""     # policy assignment (its last path segment)
     recovery: bool = False   # policy about soft delete / purge protection / retention (KV-026)
     tracking: str = ""       # Service Health trackingId
-    start: float = 0.0       # health: impactStartTime when given, else ts
+    start: float = 0.0       # health: impactStartTime when given, else ts; defender: when the alert was raised
     end: float = 0.0         # health: impactMitigationTime when given [unverified], else 0 (open)
+    itype: str = ""          # Service Health incidentType (or eventType): Incident, Maintenance, ActionRequired ...
+    impact_known: bool = False   # Service Health: impactStartTime given
 
     @property
     def bad(self) -> bool:
@@ -1091,8 +1114,36 @@ class KvContext:
         if self.kind == "resource_health":
             return any(x in st for x in _HEALTH_BAD)
         if self.kind == "service_health":
-            return not any(x in st for x in _HEALTH_RESOLVED)
+            if any(x in st for x in _HEALTH_RESOLVED):
+                return False
+            it = re.sub(r"[\s_-]", "", self.itype.lower())
+            if it in _HEALTH_INCIDENT:
+                return True
+            # planned maintenance: only with its impact window (health_for checks the window)
+            return it in _HEALTH_MAINTENANCE and self.impact_known and bool(self.end)
         return False
+
+    @property
+    def resolved(self) -> bool:
+        """A Service Health record that closes its trackingId (stage Resolved, Mitigated, RCA ...)."""
+        return self.kind == "service_health" and any(x in self.status.lower() for x in _HEALTH_RESOLVED)
+
+    @property
+    def latency_only(self) -> bool:
+        """A Service Health incident about latency or performance only (no availability terms): it
+        cannot explain a vault with zero requests."""
+        s = f"{self.title} {self.text}"
+        return self.kind == "service_health" and bool(_HEALTH_LATENCY.search(s)) and not _HEALTH_OUTAGE.search(s)
+
+    @property
+    def dismissed(self) -> bool:
+        """A Defender alert dismissed (a false positive): listed, never linked to sessions."""
+        return self.kind == "defender" and "dismiss" in self.status.lower()
+
+    @property
+    def closed(self) -> bool:
+        """A Defender alert resolved or dismissed."""
+        return self.kind == "defender" and any(x in self.status.lower() for x in _DEFENDER_CLOSED)
 
     @property
     def recovered(self) -> bool:
@@ -1106,12 +1157,14 @@ class KvContext:
              "severity": self.severity, "text": self.text}
         if self.kind == "defender":
             d.update(alert_type=self.alert_type, compromised=self.compromised, ips=list(self.ips),
-                     principals=list(self.principals))
+                     principals=list(self.principals), closed=self.closed, start=self.start)
         elif self.kind == "policy":
             d.update(policy=self.policy, assignment=self.assignment, recovery=self.recovery)
         else:
             d.update(previous=self.previous, tracking=self.tracking, start=self.start, end=self.end or None,
                      bad=self.bad, recovered=self.recovered)
+            if self.kind == "service_health":
+                d.update(incident_type=self.itype, latency_only=self.latency_only)
         return d
 
 
@@ -1134,11 +1187,15 @@ def _as_obj(v):
     return _json_value(v) if isinstance(v, str) else v
 
 
-def _note_region(stats, vault: str, region: str) -> None:
+def _note_region(stats, vault: str, region: str, override: bool = False) -> None:
+    """Remember a vault's region: the first one seen, unless ``override`` (a vault definition's location)."""
     if stats is None or not vault or not region:
         return
     regs = stats.setdefault(REGIONS_KEY, {})
-    if vault in regs or len(regs) < REGIONS_MAX:
+    if vault in regs:
+        if override:
+            regs[vault] = region
+    elif len(regs) < REGIONS_MAX:
         regs[vault] = region
 
 
@@ -1227,14 +1284,14 @@ def _health_services(props: dict) -> tuple[bool, list[str]]:
             continue
         n = _str(_ci(s, "ServiceName", "serviceName", "name"))
         names.append(n)
-        if "keyvault" in n.lower().replace(" ", ""):
+        if _KEYVAULT_NAMED.search(n):
             for r in _ci(s, "ImpactedRegions", "impactedRegions") or []:
                 if isinstance(r, dict):
                     kv_regions_.append(region_norm(_ci(r, "RegionName", "regionName", "name")))
                 else:
                     kv_regions_.append(region_norm(r))
-    title = _str(_ci(props, "title", "defaultLanguageTitle")).lower().replace(" ", "")
-    named = any("keyvault" in n.lower().replace(" ", "") for n in names if n) or "keyvault" in title
+    title = _str(_ci(props, "title", "defaultLanguageTitle"))
+    named = any(_KEYVAULT_NAMED.search(n) for n in names if n) or bool(_KEYVAULT_NAMED.search(title))
     regs = [r for r in kv_regions_ + regions if r]
     return named, list(dict.fromkeys(regs))
 
@@ -1279,7 +1336,12 @@ def record_to_kv_context(rec: dict, stats: dict | None = None) -> KvContext | No
         c.title = _str(_ci(props, "alertDisplayName", "alertName", "title"))[:200]
         c.alert_type, c.compromised = atype[:120], comp[:200]
         c.severity = _str(_ci(props, "severity", "Severity")) or level
-        c.status = rt or _str(_ci(props, "status"))
+        c.status = rt or _str(_ci(props, "status", "Status"))
+        if not c.status or c.status.lower() in ("succeeded", "success", "updated"):
+            c.status = {"resolve": "Resolved", "dismiss": "Dismissed", "activate": "Active"}.get(
+                op.rsplit("/", 2)[-2] if op.count("/") >= 2 else "", c.status)
+        c.start = parse_time(_str(_ci(props, "startTimeUtc", "StartTimeUtc", "startTime"))) or 0.0
+        c.end = parse_time(_str(_ci(props, "endTimeUtc", "EndTimeUtc", "endTime"))) or 0.0
         c.text = _str(_ci(props, "description", "Description"))[:_TEXT_MAX]
         c.ips, c.principals = _defender_entities(props)
         if comp and "@" in comp and comp.lower() not in c.principals:
@@ -1304,7 +1366,9 @@ def record_to_kv_context(rec: dict, stats: dict | None = None) -> KvContext | No
         c.status = _str(_ci(props, "stage", "status")) or rt
         c.text = _str(_ci(props, "communication", "defaultLanguageContent"))[:_TEXT_MAX]
         c.tracking = _str(_ci(props, "trackingId", "TrackingId"))[:64]
+        c.itype = _str(_ci(props, "incidentType", "IncidentType", "eventType", "EventType"))[:40]
         c.start = parse_time(_str(_ci(props, "impactStartTime"))) or 0.0
+        c.impact_known = bool(c.start)
         c.end = parse_time(_str(_ci(props, "impactMitigationTime"))) or 0.0
     else:   # policy
         rtype = _str(_ci(props, "resourceType")).lower()
@@ -1333,7 +1397,11 @@ def record_to_kv_context(rec: dict, stats: dict | None = None) -> KvContext | No
         c.status = "NonCompliant"
         c.assignment = (_str(_ci(props, "policyAssignmentId", "policyAssignmentName"))
                         or next((x for x in assigns if x), "")).rstrip("/").rsplit("/", 1)[-1][:120]
-        c.recovery = bool(_RECOVERY_POLICY.search(" ".join([name, c.assignment, *defs])))
+        def_ids = [_str(_ci(props, "policyDefinitionId", "policyDefinitionName")).lower()]
+        def_ids += [_str(_ci(p, "policyDefinitionName", "policyDefinitionId")).lower()
+                    for p in (pol if isinstance(pol, list) else ()) if isinstance(p, dict)]
+        c.recovery = bool(_RECOVERY_POLICY.search(" ".join([name, *defs]))
+                          or any(i.rstrip("/").rsplit("/", 1)[-1] in _RECOVERY_POLICY_IDS for i in def_ids if i))
         c.text = (("deny: " if op.endswith("/deny/action") else "") + ", ".join(d for d in defs if d and d != name))[:_TEXT_MAX]
     ts = _kv_time(rec)
     if ts is None:
@@ -1343,26 +1411,74 @@ def record_to_kv_context(rec: dict, stats: dict | None = None) -> KvContext | No
     c.start = c.start or ts
     if c.vault and not c.regions and loc:
         c.regions = (loc,)
-    if c.vault and loc:
+    if c.vault and loc and kind == "resource_health":
+        # a vault's region comes from its own resource's records (Administrative, Resource Health), never
+        # from a Defender alert's location (Microsoft.Security/locations/...) or a policy evaluation
         _note_region(stats, c.vault, loc)
     corr = _str(_ci(rec, "correlationId", "CorrelationId"))
+    if kind == "defender":
+        # one alert's activate, resolve and dismiss records are one entry (the newest status is kept)
+        aid = _str(_ci(props, "alertId", "AlertId", "systemAlertId", "SystemAlertId", "alertName"))
+        key = aid.lower() or (f"{corr}|{c.alert_type.lower()}|{c.vault}" if corr else "")
+        c.start = c.start or ts
+        if key:
+            c.id = f"ctx|defender|{key}"
+            return c
+    if kind == "policy":
+        # repeated evaluations of one definition on one vault are one entry (the newest is kept)
+        c.id = f"ctx|policy|{c.vault}|{rid.lower()}|{c.policy.lower()}|{c.assignment.lower()}"
+        return c
     c.id = f"ctx|{kind}|{_str(_ci(rec, 'time', 'eventTimestamp'))}|{corr}|{op}|{rid.lower()}|{c.title}|{c.status}"
     return c
 
 
+def _ctx_insert(stats: dict, c: KvContext) -> str:
+    """Keep one context record: 'new', 'dup' (already kept; a newer record of the same alert or policy
+    result replaces it), 'dropped' (over its kind's cap) or 'evicted' (kept, older ones of its kind
+    dropped: the count is added to ``context_dropped``)."""
+    keep = stats.setdefault(CONTEXT_KEY, {})
+    n = stats.setdefault(_CONTEXT_N, {})
+    old = keep.get(c.id)
+    if old is not None:
+        if c.ts > old.ts:   # the newest status of an alert / the newest evaluation of a policy result
+            if c.kind == "defender":
+                c.start = min(c.start or c.ts, old.start or old.ts)
+            keep[c.id] = c
+        return "dup"
+    cap = CONTEXT_KIND_MAX.get(c.kind, 500)
+    got = "new"
+    if n.get(c.kind, 0) >= cap:
+        if c.kind == "policy":
+            _bump(stats, "context_dropped")
+            return "dropped"
+        # health and Defender keep the newest: evict the oldest tenth of the kind (amortised)
+        mine = sorted((x for x in keep.values() if x.kind == c.kind), key=lambda x: (x.ts, x.id))
+        if c.ts <= mine[0].ts:
+            _bump(stats, "context_dropped")
+            return "dropped"
+        out = mine[:max(1, cap // 10)]
+        for x in out:
+            del keep[x.id]
+        n[c.kind] -= len(out)
+        _bump(stats, "context_dropped", len(out))
+        got = "evicted"
+    keep[c.id] = c
+    n[c.kind] = n.get(c.kind, 0) + 1
+    return got
+
+
 def add_kv_context(stats: dict | None, c: KvContext) -> bool:
-    """Keep a context record in the parse counters (de-duplicated, at most CONTEXT_MAX: the rest are
-    counted as ``context_dropped``). Returns whether it was new."""
+    """Keep a context record in the parse counters (de-duplicated, each kind capped: CONTEXT_KIND_MAX;
+    over the cap, health and Defender records evict the oldest of their kind, policy results are
+    dropped; either way counted as ``context_dropped``). Returns whether it was new."""
     if stats is None:
         return False
-    keep = stats.setdefault(CONTEXT_KEY, {})
-    if c.id in keep:
+    got = _ctx_insert(stats, c)
+    if got == "dup":
         _bump(stats, "context_duplicates")
         return False
-    if len(keep) >= CONTEXT_MAX:
-        _bump(stats, "context_dropped")
+    if got == "dropped":
         return False
-    keep[c.id] = c
     _bump(stats, "context_events")
     _bump(stats, f"context_{c.kind}")
     return True
@@ -1396,10 +1512,8 @@ def merge_kv_stats(dst: dict, src: dict) -> dict:
                 if vault in regs or len(regs) < REGIONS_MAX:
                     regs[vault] = r
         elif k == CONTEXT_KEY:   # the counts that go with them are added as ints above
-            keep = dst.setdefault(k, {})
-            for cid, c in v.items():
-                if cid not in keep and len(keep) < CONTEXT_MAX:
-                    keep[cid] = c
+            for c in sorted(v.values(), key=lambda x: (x.ts, x.id)):
+                _ctx_insert(dst, c)   # over a kind's cap: counted as context_dropped
     return dst
 
 

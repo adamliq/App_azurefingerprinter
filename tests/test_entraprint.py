@@ -3303,12 +3303,17 @@ def _spl_terms_match(expr: str, raw: str) -> bool:
     toks = re.findall(r'\(|\)|"[^"]*"|[^\s()"]+', expr)
     words = re.findall(r"[a-z0-9]+", raw.lower())
     seen = set(words)
+    # the indexed terms a trailing wildcard looks up: the minor segments and the whole tokens between
+    # major breakers (KV_TORAccess is one token, kv_toraccess)
+    majors = {m for m in re.split(r"[\s\"'(),;{}\[\]<>|!&=]+", raw.lower()) if m} | seen
     pos = [0]
 
     def term(t):
         if t.startswith('"'):
             ph = re.findall(r"[a-z0-9]+", t.lower())
             return any(words[i:i + len(ph)] == ph for i in range(len(words)))
+        if t.endswith("*"):
+            return any(m.startswith(t[:-1].lower()) for m in majors)
         return t.lower() in seen
 
     def expr_or():
@@ -3352,6 +3357,25 @@ def test_kv_macro_terms_select_what_the_engine_keeps(tmp_path):
             except ValueError:
                 continue
             recs.extend(records_from_body(rec) if isinstance(rec, (dict, list)) and "records" in str(rec)[:20] else [rec])
+    # the shapes the parser keeps that name no keyvault token in the resourceId (test_keyvault's
+    # test_context_records_parse_in_any_shape and the review's)
+    extra = [
+        {"time": "2026-12-01T10:10:00Z", "category": "Security", "resourceId": "/subscriptions/1111",
+         "properties": {"alertType": "KV_TORAccess", "compromisedEntity": "https://kv-two.vault.azure.net/"}},
+        {"time": "2026-12-01T10:10:00Z", "category": "Security", "resourceId": "/subscriptions/1111",
+         "properties": {"alertType": "KV_AccountVolumeAnomaly", "compromisedEntity": "kv-two"}},
+        {"time": "2026-12-01T10:10:00Z", "category": "Security", "resourceId": "/subscriptions/1111",
+         "properties": {"alertType": "Unknown", "compromisedEntity": "https://hsm-one.managedhsm.azure.net"}},
+        {"time": "2026-12-01T10:05:00Z", "category": "ServiceHealth", "resourceId": "/subscriptions/1111",
+         "properties": {"title": "Storage incident", "incidentType": "Incident", "impactedServices": json.dumps(
+             [{"ServiceName": "KeyVault", "ImpactedRegions": [{"RegionName": "West Europe"}]}])}},
+        {"time": "2026-12-01T10:05:00Z", "category": "ServiceHealth", "resourceId": "/subscriptions/1111",
+         "properties": {"title": "Azure KeyVault - degraded", "incidentType": "Incident"}},
+    ]
+    recs.extend(extra)
+    for r in extra:
+        st: dict = {}
+        assert record_to_kv(r, st) is None and st.get(CONTEXT_KEY), r
     base, live = generate(tmp_path, seed=7)
     recs.extend(iter_records([live]))
     kept = dropped = ctx_dropped = 0
@@ -3440,7 +3464,9 @@ def test_splunk_app_kv_macros(tmp_path):
     from entraprint.spl_kv import KV_TERMS
     assert macros[KV_MACRO]["definition"] == f'index=kvidx sourcetype="mscs:azure:eventhub" {KV_TERMS}'
     # the macro also selects the Key Vault context of the Activity Log, each category with its own term
-    assert '((Security OR Policy OR ResourceHealth) keyvault)' in KV_TERMS and '(ServiceHealth "Key Vault")' in KV_TERMS
+    assert '((Security OR Policy OR ResourceHealth) keyvault)' in KV_TERMS
+    assert '(Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net"))' in KV_TERMS
+    assert '(ServiceHealth ("Key Vault" OR keyvault))' in KV_TERMS
     assert macros[DATA_MACRO]["definition"] == f"(`{MACRO}`) OR (`{KV_MACRO}`)"
     conf = _read_conf((root / "default" / "savedsearches.conf").read_text())
     for name in ("entraprint engine - Anomaly detection", "entraprint engine - Baseline"):

@@ -176,12 +176,12 @@ const sessionWho = (sid, names) => { const e = String(sid).replace(/@\d{8}T\d{6}
 const sevWord = (s) => String(s || "").toLowerCase() || "–";
 
 /** Microsoft Defender alerts on a vault (block ``defender`` or a vault row's): time, vault, alert, the sessions it names. */
-function DefenderTable({ rows, onVault, onOpen, names, testid }) {
+function DefenderTable({ rows, onVault, onOpen, names, testid, canOpen = () => true }) {
   return <table class="fp-table fp-small" data-testid={testid}>
     <thead><tr><th>Time (UTC)</th>{onVault && <th>Vault</th>}<th>Alert</th><th>Severity</th><th>Names</th>{onOpen && <th>Sessions</th>}</tr></thead>
     <tbody>{rows.map((d, i) => <tr key={i} data-testid="kv-defender-row">
       <td>{fmtTime(d.ts).slice(5, 16)}</td>
-      {onVault && <td>{d.vault ? <button class="fp-link" type="button" onClick={() => onVault(d.vault)}>{d.vault}</button> : <span class="fp-muted">–</span>}</td>}
+      {onVault && <td>{d.vault ? <VaultLink vault={d.vault} onVault={canOpen(d.vault) ? onVault : null} /> : <span class="fp-muted">–</span>}</td>}
       <td><b>{d.title || d.alert_type}</b><div class="fp-muted">{d.alert_type}{d.status ? ` · ${d.status}` : ""}</div>{d.text ? <div class="fp-muted" title={d.text}>{String(d.text).slice(0, 140)}</div> : null}</td>
       <td>{sevWord(d.severity)}</td>
       <td class="fp-mono" style={{ wordBreak: "break-all" }}>{[...(d.ips || []), ...(d.principals || [])].join(", ") || <span class="fp-muted">–</span>}</td>
@@ -192,32 +192,41 @@ function DefenderTable({ rows, onVault, onOpen, names, testid }) {
 }
 
 /** Azure Policy non-compliance of vaults (block ``policy``): recovery-control definitions are the kv_policy_recovery finding. */
-function PolicyTable({ rows, onVault, testid }) {
+function PolicyTable({ rows, onVault, testid, canOpen = () => true }) {
   return <table class="fp-table fp-small" data-testid={testid}>
     <thead><tr><th>Time (UTC)</th>{onVault && <th>Vault</th>}<th>Policy definition</th><th>Assignment</th><th>State</th></tr></thead>
     <tbody>{rows.map((p, i) => <tr key={i} data-testid="kv-policy-row">
       <td>{fmtTime(p.ts).slice(5, 16)}</td>
-      {onVault && <td>{p.vault ? <button class="fp-link" type="button" onClick={() => onVault(p.vault)}>{p.vault}</button> : "–"}</td>}
+      {onVault && <td>{p.vault ? <VaultLink vault={p.vault} onVault={canOpen(p.vault) ? onVault : null} /> : "–"}</td>}
       <td>{p.policy || p.title}{p.recovery ? <> <span class="fp-tag kv-flag-policy" title="soft delete, purge protection or retention: catalogue KV-026">recovery control</span></> : null}</td>
       <td class="fp-muted">{p.assignment || "–"}</td><td>{p.status || "NonCompliant"}</td>
     </tr>)}</tbody>
   </table>;
 }
 
+/** A vault name: a link that opens its drawer when the block has a row for it (``onVault`` is null otherwise). */
+function VaultLink({ vault, onVault }) {
+  return onVault ? <button class="fp-link" type="button" onClick={() => onVault(vault)}>{vault}</button> : <span>{vault}</span>;
+}
+
 /** The Activity Log context cards of the tab: Defender alerts, Azure Policy findings, health events (none for an older block). */
-function ContextCards({ block, onVault, onOpen, names }) {
+function ContextCards({ block, onVault: openVault, onOpen, names }) {
   const c = kvContext(block);
+  // a context record can name a vault with no row in the block (no request or change in the run): a plain name
+  const rows = new Set((block.vaults || []).map((v) => v.vault));
+  const canOpen = (v) => rows.has(v);
+  const explains = (h) => c.explained.filter((f) => f.health?.ts === h.ts && f.health?.title === h.title);
   return <>
-    {c.defender.length > 0 && <Card title={`Microsoft Defender alerts (${fmtNum(c.defender.length)})`} sub="Defender for Key Vault alerts from the Activity Log's Security category: context on the vault and on the sessions whose principal or address the alert names. They change no verdict.">
-      <DefenderTable rows={c.defender} onVault={onVault} onOpen={onOpen} names={names} testid="kv-defender" />
+    {c.defender.length > 0 && <Card title={`Microsoft Defender alerts (${fmtNum(c.defender.length)})`} sub="Defender for Key Vault alerts from the Activity Log's Security category: context on the vault and on the sessions near the alert’s time whose principal it names, or that called the vault from an address it names. They change no verdict.">
+      <DefenderTable rows={c.defender} onVault={openVault} canOpen={canOpen} onOpen={onOpen} names={names} testid="kv-defender" />
     </Card>}
     {c.policy.length > 0 && <Card title={`Azure Policy findings (${fmtNum(c.policy.length)})`} sub="Vaults Azure Policy reports non-compliant. A soft delete or purge protection definition is a recovery-control finding (low severity, KV-026): a deleted or purged object may not be recoverable.">
-      <PolicyTable rows={c.policy} onVault={onVault} testid="kv-policy" />
+      <PolicyTable rows={c.policy} onVault={openVault} canOpen={canOpen} testid="kv-policy" />
     </Card>}
-    {c.health.length > 0 && <Card title={`Azure health events (${fmtNum(c.health.length)})`} sub="Service Health and Resource Health events about Key Vault. One that reports a vault (or its region) degraded or unavailable during a silence explains it: the silence finding is downgraded and names it.">
+    {c.health.length > 0 && <Card title={`Azure health events (${fmtNum(c.health.length)})`} sub="Service Health and Resource Health events about Key Vault. An outage of a vault (or of Key Vault in its region) that covers a silence explains it: the silence finding is downgraded and names it. Advisories and latency-only incidents explain nothing.">
       <ul class="fp-kv-changes" data-testid="kv-health">{c.health.map((h, i) => <li key={i}><span class="fp-muted">{fmtTime(h.ts).slice(5, 16)}</span> {healthText(h)}
-        {h.vault ? <> · <button class="fp-link" type="button" onClick={() => onVault(h.vault)}>{h.vault}</button></> : null}
-        {c.explained.some((f) => f.health?.ts === h.ts && f.health?.title === h.title) ? <b> · explains {c.explained.filter((f) => f.health?.ts === h.ts).map((f) => f.vault).join(", ")}'s silence</b> : null}</li>)}</ul>
+        {h.vault ? <> · <VaultLink vault={h.vault} onVault={canOpen(h.vault) ? openVault : null} /></> : null}
+        {explains(h).length ? <b> · explains {explains(h).map((f) => f.vault).join(", ")}'s silence</b> : null}</li>)}</ul>
     </Card>}
   </>;
 }

@@ -283,6 +283,10 @@ test("Key Vault context: Defender alerts, health events and policy findings; an 
   const fl = (name) => vaultFlags(b2, b2.vaults.find((v) => v.vault === name));
   assert.ok(fl("kv-legacy").silent && fl("kv-legacy").explained && fl("kv-legacy").unhealthy);
   assert.equal(fl("kv-finance").defender, 1);
+  // the engine's verdict on a health record wins over its status: an advisory (bad: false) is not unhealthy
+  const adv = { kind: "service_health", ts: 2, title: "Action required: TLS retirement", status: "Active", regions: ["australiaeast"], bad: false };
+  const b3 = { ...b2, vaults: b2.vaults.map((v) => (v.vault === "kv-app" ? { ...v, health: [adv] } : v)) };
+  assert.ok(!vaultFlags(b3, b3.vaults.find((v) => v.vault === "kv-app")).unhealthy);
   assert.ok(fl("kv-app").recovery && fl("kv-app").policy === 1);
   assert.deepEqual(filterVaults(b2, { flag: "context" }).map((v) => v.vault), ["kv-legacy", "kv-finance", "kv-app"]);
   assert.equal(vaultContext(b2.vaults[1]).region, "australiaeast");

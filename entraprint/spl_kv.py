@@ -9,9 +9,9 @@ Conventions (as spl.py's, plus)
   ``AuditEvent`` records name ``MICROSOFT.KEYVAULT`` in their resourceId, and the Activity Log
   records entraprint reads are ``Administrative`` ones about Key Vault resources, role assignments
   or a vault's diagnostic settings. The engine also reads the Activity Log's Key Vault context
-  (``Security``, ``Policy``, ``ResourceHealth`` records naming ``keyvault``, and ``ServiceHealth``
-  records naming "Key Vault"), so the macro selects those too; the searches test ``category`` and
-  never read them.
+  (``Security``, ``Policy``, ``ResourceHealth`` records naming ``keyvault``, ``Security`` records
+  with a ``KV_`` alert type or a vault URL, and ``ServiceHealth`` records naming "Key Vault" or
+  ``KeyVault``), so the macro selects those too; the searches test ``category`` and never read them.
 * Who: ``principal`` is the caller's object id, else its application id (app-id-only claims), lower
   case; ``caller`` adds the UPN for people. The claim keys come in a long form
   (``http://schemas.microsoft.com/identity/claims/objectidentifier``) and a short one (``oid``),
@@ -42,10 +42,14 @@ from .parser import _FIREWALL, _SIGNATURE_STATUS
 
 # One parenthesised group (the searches append terms to it). The Key Vault context of the Activity Log
 # (Defender alerts, Resource Health, Policy) names Microsoft.KeyVault in its resourceId or KeyVault in
-# its alertType (the token "keyvault"); a Service Health event names the service "Key Vault" (two
-# tokens): each category is ANDed with its own term, so the macro stays a lexicon lookup.
+# its alertType (the token "keyvault"); a Defender for Key Vault alert may instead have a KV_ alertType
+# (KV_TORAccess) or name the vault by its URL (vault.azure.net) in compromisedEntity; a Service Health
+# event names the service "Key Vault" (two tokens) or KeyVault: each category is ANDed with its own
+# terms, so the macro stays a lexicon lookup (KV_* is a prefix lookup, within Security only).
 KV_TERMS = ('(((AuditEvent OR Administrative) (keyvault OR roleassignments)) OR '
-            '((Security OR Policy OR ResourceHealth) keyvault) OR (ServiceHealth "Key Vault"))')
+            '((Security OR Policy OR ResourceHealth) keyvault) OR '
+            '(Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net")) OR '
+            '(ServiceHealth ("Key Vault" OR keyvault)))')
 RECENT = '"-65m@m"'
 LOOKBACK = "-30d@d"
 PRIOR = "-8d@d"   # prior use of a vault before a grant (TUNE: longer for rarely used vaults)

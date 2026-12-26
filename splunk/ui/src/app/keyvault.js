@@ -116,7 +116,9 @@ export function vaultFlags(block, v) {
     silent: !!v.silence, explained: !!v.silence?.health, loggingDisabled: fs.some((f) => f.kind === "kv_logging_disabled"), loggingChanged: logChange,
     newVault: !!v.new_vault, unauth: v.unauthenticated || 0, unapproved: fs.some((f) => f.kind === "kv_unapproved_caller"),
     defender: c.defender.length, policy: c.policy.length, recovery: c.policy.some((p) => p.recovery) || fs.some((f) => f.kind === "kv_policy_recovery"),
-    unhealthy: c.health.some((h) => h.kind === "resource_health" ? /unavailable|degraded/i.test(h.status || "") : !/resolved|complete/i.test(h.status || "")),
+    // the engine's verdict when it gave one (an advisory or a resolved incident is not unhealthy); older blocks: by status
+    unhealthy: c.health.some((h) => (typeof h.bad === "boolean" ? h.bad
+      : h.kind === "resource_health" ? /unavailable|degraded/i.test(h.status || "") : !/resolved|complete/i.test(h.status || ""))),
   };
 }
 

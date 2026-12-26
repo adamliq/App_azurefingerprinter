@@ -277,8 +277,8 @@ def build(report: dict, ctx) -> dict | None:
     # ---- context (parser.KvContext): Defender alerts, health events, policy results; never a verdict
     ctx_rows = kv_context(ctx.kv_stats)
     vault_region = kv_regions(ctx.kv_stats)
-    for c in ctx_rows:
-        if c.vault and c.regions and c.kind != "service_health":
+    for c in ctx_rows:   # a vault's own Resource Health record names its region (never a Defender alert's)
+        if c.vault and c.regions and c.kind == "resource_health":
             vault_region.setdefault(c.vault, c.regions[0])
     health_rows = [c for c in ctx_rows if c.kind in ("service_health", "resource_health")]
 
@@ -312,22 +312,26 @@ def build(report: dict, ctx) -> dict | None:
                     f"about {expected:.0f} requests)"
                     + (f" while {len(still)} of its usual callers kept signing in" if still else "")
                     + (f", after its diagnostic settings were changed" if logchg else ""))
-            h, region_unknown = health_for(health_rows, vname, vp.get("sub", ""), vault_region.get(vname, ""),
-                                           last, run_hi)
+            h, note = health_for(health_rows, vname, vp.get("sub", ""), vault_region.get(vname, ""), last, run_hi)
             f = {"kind": "kv_silence", "vault": vname, "ts": last}
-            if h is not None:
-                # Azure itself reported Key Vault degraded or unavailable for this vault (or in its region)
-                # during the gap: the silence is explained, not raised (a logging change keeps it at 2;
-                # its kv_logging_disabled finding is a recorded change and is never downgraded)
-                sev = 2 if logchg else 1
+            if h is not None and sev < 3:
+                # Azure itself reported Key Vault unavailable for this vault (or in its region) for most of the
+                # gap: the silence is explained, not raised
+                sev = 1
                 sil["health"] = f["health"] = health_ref(h)
                 text += (f": Azure reported {health_label(h)}, so the platform, not telemetry loss, likely explains "
                          f"it (downgraded)")
+            elif h is not None:
+                # a recorded diagnostic-settings change, or usual callers still signing in: the silence keeps its
+                # severity and the health event is named as context only
+                sil["health_context"] = f["health_context"] = health_ref(h)
+                text += (f": telemetry loss or logging redirected? Azure also reported {health_label(h)} (context: not "
+                         f"used to downgrade, since "
+                         + ("its diagnostic settings were changed)" if logchg else "its callers kept signing in)"))
             else:
                 text += ": telemetry loss or logging redirected?"
-                if region_unknown is not None:
-                    text += (f" (Azure reported {health_label(region_unknown)}, but the vault's region is unknown: "
-                             f"not used to explain the silence)")
+                if note is not None:
+                    text += f" (Azure reported {health_label(note[0])}, but {note[1]}: not used to explain the silence)"
             f.update(severity=sev, text=text)
             r = vault_row(vname, vp.get("sub", ""), vp.get("rg", ""))
             if r is not None:
@@ -382,24 +386,21 @@ def build(report: dict, ctx) -> dict | None:
     defender = [c for c in ctx_rows if c.kind == "defender"]
     sess_defender: dict[str, list] = {}
     def_rows = []
+    index = SessionIndex(ctx.aggs) if any((c.ips or c.principals) and not c.dismissed for c in defender) else None
     for c in defender:
         row = defender_row(c)
-        if c.ips or c.principals:
-            ips, who = set(c.ips), set(c.principals)
-            for a in ctx.aggs:
-                why = session_match(a, ips, who)
-                if not why:
-                    continue
+        if index is not None and (c.ips or c.principals) and not c.dismissed:
+            for a, why in index.match(c):
                 if len(row["sessions"]) < DEFENDER_SESSIONS_MAX:
                     row["sessions"].append(a.session_id)
                 lst = sess_defender.setdefault(a.session_id, [])
                 if len(lst) < SESSION_DEFENDER_MAX:
                     lst.append({k: row[k] for k in ("ts", "vault", "title", "alert_type", "severity", "status")}
                                | {"match": why})
-        if len(def_rows) < CONTEXT_ROWS_MAX:
-            def_rows.append(row)
-        else:
-            caps["defender"] += 1
+        def_rows.append(row)
+    if len(def_rows) > CONTEXT_ROWS_MAX:   # the newest are listed
+        caps["defender"] += len(def_rows) - CONTEXT_ROWS_MAX
+        def_rows = def_rows[-CONTEXT_ROWS_MAX:]
     ctx.data["kv_defender_sessions"] = sess_defender
     for c in ctx_rows:
         r = vaults.get(c.vault) if c.vault else None
@@ -477,7 +478,7 @@ def build(report: dict, ctx) -> dict | None:
         "vaults": vrows, "principals": prows, "changes": chg_rows, "probing": probes,
         "defender": def_rows,
         "health": [c.to_dict() for c in health_rows[-CONTEXT_ROWS_MAX:]],
-        "policy": [c.to_dict() for c in ctx_rows if c.kind == "policy"][:CONTEXT_ROWS_MAX],
+        "policy": [c.to_dict() for c in ctx_rows if c.kind == "policy"][-CONTEXT_ROWS_MAX:],
         "notes": notes, "not_covered": NOT_COVERED,
         "coverage": coverage_rows(report, findings),
         "parse": kv_stats_view(ctx.kv_stats),
@@ -503,33 +504,87 @@ def health_ref(c) -> dict:
             "vault": c.vault, "tracking": c.tracking, "text": health_label(c)}
 
 
-def health_for(rows: list, vault: str, sub: str, region: str, last: float, end: float):
-    """(the health event that explains a vault's silence from ``last`` to ``end``, a regional event that
-    would have if the vault's region were known). Explains: a Resource Health record of that vault
-    reporting it degraded or unavailable (or available again after that) in the gap, or a Service Health
-    event naming Key Vault in the vault's region (and subscription, when both are known) whose impact
-    overlaps the gap. Events reported more than HEALTH_LOOKBACK_S before the last request are too old."""
-    best = unknown = None
+HEALTH_SLACK_S = 3600          # the outage may start or end this long (or a quarter of the gap) inside the silence
+
+
+def health_windows(rows: list) -> list:
+    """The outages the run's health records report: [(start, end or inf, representative record)].
+    Service Health records are grouped by trackingId: the window starts at the earliest impact start
+    of its incident records and ends at the impactMitigationTime, else at its first Resolved (Mitigated,
+    RCA) record, else stays open. Resource Health records are walked per vault: Unavailable or Degraded
+    opens a window and the next Available record closes it (an Available-again record with no opening
+    record in the run closes a window of unknown start, None)."""
+    inf = float("inf")
+    out = []
+    groups: dict[str, list] = defaultdict(list)
+    per_vault: dict[str, list] = defaultdict(list)
     for c in rows:
-        if c.ts > end or c.ts < last - HEALTH_LOOKBACK_S:
+        if c.kind == "service_health":
+            groups[c.tracking or c.id].append(c)
+        elif c.kind == "resource_health" and c.vault:
+            per_vault[c.vault].append(c)
+    for g in groups.values():
+        g.sort(key=lambda c: (c.ts, c.id))
+        bad = [c for c in g if c.bad]
+        if not bad:
             continue
+        start = min(c.start or c.ts for c in bad)
+        ends = [c.end for c in g if c.end]
+        resolved = [c.ts for c in g if c.resolved and c.ts >= start]
+        end = max(ends) if ends else (resolved[0] if resolved else inf)
+        out.append((start, end, bad[0]))
+    for v in per_vault.values():
+        v.sort(key=lambda c: (c.ts, c.id))
+        open_ = None
+        for c in v:
+            if c.bad:
+                open_ = open_ or c
+            elif open_ is not None:
+                out.append((open_.ts, c.ts, open_))
+                open_ = None
+            elif c.recovered:
+                out.append((None, c.ts, c))
+        if open_ is not None:
+            out.append((open_.ts, inf, open_))
+    return out
+
+
+def health_for(rows: list, vault: str, sub: str, region: str, last: float, end: float):
+    """(the health event that explains a vault's silence from ``last`` to ``end``, a note (event, why
+    not) for one that concerns the vault but does not explain it). Explains: a Resource Health window
+    of that vault, or a Service Health incident naming Key Vault in the vault's region (and
+    subscription, when both are known), that covers the gap: it starts no later than an hour (or a
+    quarter of the gap) after the last request, and not more than an hour (Resource Health) or
+    HEALTH_LOOKBACK_S (Service Health) before it, and lasts until an hour (or a quarter of the gap)
+    before the end. A latency-only incident is named, never used; with the vault's region unknown, a
+    regional incident is named, not used."""
+    gap = max(end - last, 0.0)
+    slack = max(HEALTH_SLACK_S, 0.25 * gap)
+    best = note = None
+    for start, stop, c in health_windows(rows):
         if c.kind == "resource_health":
             if c.vault != vault:
                 continue
-            if (c.bad and c.ts >= last - 3600) or (c.recovered and c.ts > last):
-                best = best or c
-        elif c.bad:
-            if c.end and c.end < last:
-                continue
-            if c.start > end:
-                continue
+            early = last - 3600
+        else:
             if sub and c.sub and c.sub != sub:
                 continue
-            if region and region in c.regions:
-                best = best or c
-            elif not region and c.regions:
-                unknown = unknown or c
-    return best, (None if best is not None else unknown)
+            if not c.regions or (region and region not in c.regions):
+                continue
+            early = last - HEALTH_LOOKBACK_S
+        if stop < last or (start is not None and start > end):
+            continue   # no overlap with the silence
+        if c.kind == "service_health" and not region:
+            note = note or (c, "the vault's region is unknown")
+            continue
+        if c.kind == "service_health" and c.latency_only:
+            note = note or (c, "it reports latency, not unavailability")
+            continue
+        if (start is not None and (start > last + slack or start < early)) or stop < end - slack:
+            note = note or (c, "it does not cover the silence")
+            continue
+        best = best or c
+    return best, (None if best is not None else note)
 
 
 def defender_row(c) -> dict:
@@ -545,25 +600,78 @@ def vault_context_ref(c) -> dict:
     elif c.kind == "policy":
         d.update(policy=c.policy, recovery=c.recovery)
     else:
-        d.update(text=health_label(c), regions=list(c.regions))
+        d.update(text=health_label(c), regions=list(c.regions), bad=c.bad)
     return d
 
 
-def session_match(a, ips: set, who: set) -> str:
-    """Why a session matches a Defender alert ('ip 192.0.2.7', 'principal x@y'), '' when it does not."""
+DEFENDER_WINDOW_S = 2 * 3600   # a session matches a Defender alert when it overlaps the alert's time, this much either side
+
+
+class SessionIndex:
+    """The sessions by address and by principal, built once for all Defender alerts (no scan of every
+    session per alert)."""
+
+    def __init__(self, aggs):
+        self.by_ip: dict[str, list] = defaultdict(list)
+        self.by_who: dict[str, list] = defaultdict(list)
+        for a in aggs:
+            kv = getattr(a, "kv", None) or {}
+            for ip in kv.get("ips") or {}:   # an address matches only with Key Vault requests from it
+                self.by_ip[ip].append(a)
+            for w in session_principals(a):
+                self.by_who[w].append(a)
+
+    def match(self, c) -> list:
+        """[(session, why)] of a Defender alert, nearest in time first: sessions that overlap the alert's
+        time (DEFENDER_WINDOW_S either side of its start and end) whose principal the alert names, or
+        that made Key Vault requests to the alert's vault from an address the alert names. A session
+        that only shares the address (NAT, a shared egress) is not linked."""
+        t0 = (c.start or c.ts) - DEFENDER_WINDOW_S
+        t1 = max(c.end or c.ts, c.ts) + DEFENDER_WINDOW_S
+        hits: dict[str, tuple] = {}
+
+        def near(a) -> bool:
+            return a.start <= t1 and a.end >= t0
+
+        for w in c.principals:
+            for a in self.by_who.get(w, ()):
+                if near(a) and a.session_id not in hits:
+                    hits[a.session_id] = (a, f"principal {w}")
+        for ip in c.ips:
+            for a in self.by_ip.get(ip, ()):
+                if a.session_id in hits or not near(a):
+                    continue
+                kv = getattr(a, "kv", None) or {}
+                if ip in (kv.get("ips") or {}) and (not c.vault or c.vault in (kv.get("vaults") or {})):
+                    hits[a.session_id] = (a, f"ip {ip}")
+        mid = c.ts
+        return sorted(hits.values(), key=lambda x: (0 if x[0].start <= mid <= x[0].end
+                                                    else min(abs(x[0].start - mid), abs(x[0].end - mid)),
+                                                    x[0].session_id))
+
+
+def session_principals(a) -> set:
     kv = getattr(a, "kv", None) or {}
-    if ips:
-        mine = set(getattr(a, "ip_detail", {}) or {}) | set(kv.get("ips") or {})
-        hit = sorted(ips & mine)
-        if hit:
-            return f"ip {hit[0]}"
+    mine = {str(a.entity).lower(), str(a.display).lower(), *(str(o).lower() for o in kv.get("oids") or ())}
+    if a.entity.startswith(("sp:", "kvcaller:")):
+        mine.add(a.entity.split(":", 1)[1].lower())
+    mine.discard("")
+    return mine
+
+
+def session_match(a, ips: set, who: set, vault: str = "") -> str:
+    """Why a session matches a Defender alert ('principal x@y', 'ip 192.0.2.7'), '' when it does not
+    (no time check: SessionIndex.match adds it). An address matches only when the session made Key
+    Vault requests from it (to ``vault`` when given)."""
+    kv = getattr(a, "kv", None) or {}
     if who:
-        mine = {str(a.entity).lower(), str(a.display).lower(), *(str(o).lower() for o in kv.get("oids") or ())}
-        if a.entity.startswith(("sp:", "kvcaller:")):
-            mine.add(a.entity.split(":", 1)[1].lower())
-        hit = sorted(who & mine)
+        hit = sorted(who & session_principals(a))
         if hit:
             return f"principal {hit[0]}"
+    if ips:
+        hit = sorted(ips & set(kv.get("ips") or {}))
+        if hit and (not vault or vault in (kv.get("vaults") or {})):
+            return f"ip {hit[0]}"
     return ""
 
 

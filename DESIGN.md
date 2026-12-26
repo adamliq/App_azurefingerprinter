@@ -605,7 +605,9 @@ installable app, `splunk/app/entraprint-<version>.spl`. It holds three things:
 * An `entraprint_base` macro in place of the index and sourcetype; `entraprint_kv` for the Key
   Vault records (same index by default, raw terms `spl_kv.KV_TERMS`: AuditEvent or Administrative
   with keyvault or roleassignments, the Key Vault context categories Security, Policy and
-  ResourceHealth with keyvault, ServiceHealth with "Key Vault"); `entraprint_data` = both, for the
+  ResourceHealth with keyvault, Security also with `KV_*` or a vault URL, ServiceHealth with "Key
+  Vault" or keyvault: what the parser keeps, checked by
+  `test_kv_macro_terms_select_what_the_engine_keeps`); `entraprint_data` = both, for the
   engine.
 * An overview dashboard.
 
@@ -2116,25 +2118,42 @@ thresholds), `docs/Azure-Key-Vault-EventHub-AuditEvent-Samples.md` and
 
 9. **Activity Log context is context** (`parser.KvContext`, `record_to_kv_context`; kvreport.py).
    `Security` (Defender alerts), `ServiceHealth`, `ResourceHealth` and `Policy` records
-   (`config.KV_CONTEXT_CATEGORIES`) that concern Key Vault are kept, bounded (`CONTEXT_MAX` 2,000,
-   de-duplicated, `context_dropped` beyond), in the parse counters under `parser.CONTEXT_KEY`: every
+   (`config.KV_CONTEXT_CATEGORIES`) that concern Key Vault are kept, bounded per kind
+   (`CONTEXT_KIND_MAX`: 500 Defender, 500 Service Health, 500 Resource Health, newest kept, so a
+   flood early in the run never pushes out the health event that explains a silence at its end;
+   1,000 policy results, one per vault, definition and assignment; `context_dropped` beyond, also
+   when `merge_kv_stats` drops one), de-duplicated (a Defender alert's activate, resolve and
+   dismiss records are one entry with the newest status), in the parse counters under `parser.CONTEXT_KEY`: every
    path that carries `kv_stats` (`engine.Records`, the CLI through `parser.merge_kv_stats`, collected
    datasets, `enrich.Context`) carries them without a new field to thread through, and
    `Records.kv_context` / `Context.kv_context` read them. They are never `KvEvent`s: no session,
    no signal, no token, no type, no verdict (`test_context_records_alone_never_make_sessions_or_anomalies`
    compares the live day with and without them). What they do: a Defender alert is listed and put
-   on its vault and on the sessions whose principal or address it names (`kv_defender`, display
-   only; the analyst runs before the POST steps and does not read it); a health event that reports
-   Key Vault degraded or unavailable for the vault, or in its region and subscription, during a
-   silence (`kvreport.health_for`: Resource Health of the vault reported from an hour before the
-   last request, or a recovery after it; Service Health whose impact overlaps the gap, reported at
-   most `HEALTH_LOOKBACK_S` 6 h before it) downgrades `kv_silence` to 1 (2 after a logging change)
-   with its name, because the platform, not telemetry loss, explains it; `kv_logging_disabled` is
-   a recorded change and keeps its severity. A vault's region is learned from the Activity Log's
-   `location` (not `global`) and a vault definition's `location` (`parser.REGIONS_KEY`); with it
-   unknown, a regional event is named and not used. A NonCompliant policy on a vault is listed, and
-   a recovery-control definition (soft delete, purge or deletion protection, retention) is the
-   finding `kv_policy_recovery` (severity 1, KV-026). Rejected: making a Defender alert a signal
+   on its vault and on the sessions it names (`kv_defender`, display only; the analyst runs before
+   the POST steps and does not read it): `kvreport.SessionIndex`, built once, links a session that
+   overlaps the alert's time (`DEFENDER_WINDOW_S` 2 h either side) and whose principal the alert
+   names or that made Key Vault requests to the alert's vault from an address it names; a session
+   that only shares the address (NAT) is not linked, nor any to a dismissed alert. A health event
+   explains a silence only when Azure reports an outage that covers it (`kvreport.health_windows`,
+   `health_for`): a Service Health `Incident` (or `ServiceIssue`; `Maintenance` only with its impact
+   window; advisories never) grouped by `trackingId`, from its impact start to its Resolved record
+   or `impactMitigationTime`; a Resource Health window of the vault from Unavailable or Degraded to
+   its next Available record. It covers the gap when it starts no later than an hour (or a quarter
+   of the gap) after the last request, not more than an hour (Resource Health) or
+   `HEALTH_LOOKBACK_S` 6 h (Service Health) before it, and lasts until an hour (or a quarter of the
+   gap) before the end. Then a severity-2 `kv_silence` drops to 1 with its name, because the
+   platform, not telemetry loss, explains it. A severity-3 silence (callers still signing in, or a
+   diagnostic-settings change, which may be a redirect that only this finding reports) is never
+   downgraded: the event is named as context (`health_context`). An incident about latency only,
+   one that does not cover the gap, or one in a region when the vault's region is unknown is named
+   in the text and not used. `kv_logging_disabled` is a recorded change and keeps its severity. A
+   vault's region (`parser.REGIONS_KEY`) is its definition's `location`, else the first
+   Administrative or Resource Health `location` (not `global`) of the vault; a Defender alert's
+   location is Defender's (`Microsoft.Security/locations/...`) and a policy evaluation's is not the
+   vault's, so neither is used. A NonCompliant policy on a vault is listed, and a recovery-control
+   definition (soft delete, purge or deletion protection, judged on the definition's name or
+   built-in id, never on the assignment's name) is the finding `kv_policy_recovery` (severity 1,
+   KV-026). Rejected: making a Defender alert a signal
    (it would make a session anomalous on someone else's verdict, and its field names are
    [unverified]); suppressing a silence on any Service Health event of the subscription (regions
    matter: a Key Vault incident in Southeast Asia says nothing about a vault in Australia East).
@@ -2149,12 +2168,16 @@ class KvContext:          # parser.py; kind: defender | service_health | resourc
     alert_type: str = ""; compromised: str = ""; ips: tuple = (); principals: tuple = ()      # Defender
     policy: str = ""; assignment: str = ""; recovery: bool = False                            # Policy
     tracking: str = ""; start: float = 0.0; end: float = 0.0                                  # health
-    # .bad: degraded / unavailable (health); .recovered: Resource Health available again after it
+    itype: str = ""; impact_known: bool = False               # Service Health incidentType, impactStartTime given
+    # .bad: an outage (Resource Health unavailable / degraded; a Service Health Incident not resolved);
+    # .resolved: a Service Health record closing its trackingId; .latency_only; .recovered: Resource
+    # Health available again; .closed / .dismissed: a Defender alert resolved or dismissed
 ```
 
 * Context records **[unverified]**: the `extendedProperties` and `entities` field names of a
   Defender alert (only `alertDisplayName`, `alertType`, `severity`, `description` and
-  `compromisedEntity` are in the supplied sample), the `KV_` alertType prefix, Service Health's
+  `compromisedEntity` are in the supplied sample) and its `alertId` / `startTimeUtc` /
+  `endTimeUtc`, the `KV_` alertType prefix, the built-in recovery policy definition ids, Service Health's
   `impactedServices` JSON string and `stage` / `impactStartTime` / `impactMitigationTime`, a
   Policy record's `policies` JSON string, and that an `audit` / `deny` evaluation without a
   `complianceState` means non-compliance. Counters: `context_events`, `context_<kind>`,
@@ -2163,7 +2186,8 @@ class KvContext:          # parser.py; kind: defender | service_health | resourc
 * Block additions (kvreport.py): `defender` (each with the `sessions` it names), `health`,
   `policy` (at most `CONTEXT_ROWS_MAX` 100 each), `totals.defender` / `health` / `policy`; per vault
   `region`, `defender`, `health` (its own and its region's Service Health events), `policy` (at most
-  5 each); `silence.health` and the finding's `health` when explained; per session row
+  5 each); `silence.health` and the finding's `health` when explained (`health_context` when named
+  on a severity-3 silence); the newest records of each list are kept; per session row
   `kv_defender` (at most 5: `{ts, vault, title, alert_type, severity, status, match}`).
 
 ```python

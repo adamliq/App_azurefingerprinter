@@ -879,7 +879,7 @@ per vault (subscription and resource group, callers, operations by class and out
 sessions, silence), per principal, the Activity Log changes with their sessions, unauthenticated
 probing per IP, findings (`kv_silence`: a busy vault with no request for `kv_silence_gap` 3 h at
 the end of the run, severity 2, or 3 while its callers keep signing in or after its logging
-changed, downgraded when an Azure health event explains it; the end is the last Key Vault record
+changed; a severity-2 silence is downgraded to 1 when an Azure outage covers it; the end is the last Key Vault record
 read, also one over the `kv_max_events` cap, which is counted as `kv_dropped` and noted;
 `kv_logging_disabled`; `kv_unauth_probing`; `kv_unapproved_caller`; `kv_logging_disabled` when a
 diagnostic setting turns the Key Vault logs off, not when it changes metrics only or other
@@ -892,30 +892,47 @@ compact Key Vault aggregate (`keyvault`), and every session a Defender alert nam
 
 **Key Vault context from the Activity Log.** Four more Activity Log categories are read as
 *context*: they join no session, add no signal, change no vector, type or verdict, and alone never
-make anything anomalous (`parser.KvContext`, kept bounded, at most 2,000, in the parse counters and
-on `enrich.Context.kv_context`). Keys are read in any letter case, `properties` as an object or a
+make anything anomalous (`parser.KvContext`, kept in the parse counters and on
+`enrich.Context.kv_context`, bounded per kind: 500 Defender alerts, 500 Service Health and 500
+Resource Health records, keeping the newest, so a flood early in the run never pushes out the
+health event that explains a silence at its end; 1,000 policy results, one per vault, definition
+and assignment, the newest evaluation kept; the rest counted as `context_dropped`). Keys are read in any letter case, `properties` as an object or a
 JSON string, the time from `time` or `eventTimestamp`.
 
 * **Microsoft Defender alerts** (`Security`, `Microsoft.Security/locations/alerts/activate/action`):
   kept when the resource is a vault, the `alertType` starts with `KeyVault.` or `KV_`
-  **[unverified]**, or `compromisedEntity` names a vault (a resource id or a vault URL). The block
-  lists them (`defender`), each vault row and drawer shows its own, and a session whose principal
-  or address the alert names gets them as `kv_defender` (the session panel's Key Vault section says
-  which). The addresses and principals are read by key name from `properties`,
+  **[unverified]**, or `compromisedEntity` names a vault (a resource id or a vault URL). One
+  alert's activate, resolve and dismiss records are one entry with the newest status (keyed by its
+  alert id, else correlation id, alert type and vault). The block lists them (`defender`), each
+  vault row and drawer shows its own, and a session gets them as `kv_defender` (the session panel's
+  Key Vault section says why) when it overlaps the alert's time (two hours either side) and either
+  its principal is one the alert names or it made Key Vault requests to the alert's vault from an
+  address the alert names. A session that only shares the address (NAT, a shared egress) is not
+  linked, nor is any session to a dismissed alert. The addresses and principals are read by key name from `properties`,
   `properties.extendedProperties` and an `entities` list **[unverified]**: Microsoft documents no
   fixed field names for the export.
 * **Service Health and Resource Health** (`ServiceHealth`: `properties.service` or
   `impactedServices` naming Key Vault, with its regions **[unverified]** shape; `ResourceHealth` of a
-  vault: `currentHealthStatus`, `previousHealthStatus`). When Azure reports Key Vault degraded or
-  unavailable for that vault, or in the vault's region (and subscription), during a silence, the
-  `kv_silence` finding is downgraded (severity 1, 2 after a logging change) and names the event; a
-  vault's region comes from records that name it (an Activity Log `location` other than `global`, a
-  vault definition's `location`). With the region unknown the event is named but not used.
-  `kv_logging_disabled` is a recorded change and is never downgraded.
+  vault: `currentHealthStatus`, `previousHealthStatus`). Only an outage counts: a Service Health
+  `incidentType` (or `eventType`) `Incident` or `ServiceIssue` until its `Resolved` (Mitigated,
+  RCA) record of the same `trackingId` or its `impactMitigationTime`; `Maintenance` only with its
+  impact window; advisories (`ActionRequired`, `Informational`, `Security`) never. A Resource Health
+  window runs from an `Unavailable` or `Degraded` record of the vault to its next `Available` one.
+  The outage explains a silence when it covers the gap (it starts no later than an hour, or a
+  quarter of the gap, after the vault's last request, and lasts until an hour, or a quarter of the
+  gap, before the end) in that vault, or in the vault's region (and subscription). A severity-2
+  `kv_silence` finding is then downgraded to 1 and names the event. A severity-3 one (callers still
+  signing in, or a diagnostic-settings change) keeps its severity and names the event as context
+  (`health_context`) only. An incident about latency or performance only, one that does not cover
+  the gap, or one in a region when the vault's region is unknown is named in the text, not used. A
+  vault's region comes from its own records: a vault definition's `location` first, else the first
+  Administrative or Resource Health `location` other than `global` (never a Defender alert's or a
+  policy evaluation's). `kv_logging_disabled` is a recorded change and is never downgraded.
 * **Azure Policy** (`Policy`, a vault's `complianceState` `NonCompliant`, or an `audit` / `deny`
   evaluation **[unverified]** that it means non-compliance; `policyDefinitionName` or the
   `policies` JSON string **[unverified]**): listed in the block (`policy`) and on the vault; a
-  definition about soft delete, purge (deletion) protection or retention is the run finding
+  definition about soft delete, purge or deletion protection (by its name or display name, or the
+  built-in definition id **[unverified]**; never by the assignment's name) is the run finding
   `kv_policy_recovery` (severity 1, KV-026). Compliant results are counted, not kept.
 
 **On the page.** The **Key Vault** tab (after Campaigns) has tiles (vaults, principals, reads,
@@ -1057,10 +1074,12 @@ Splunk Add-on for Microsoft Cloud Services indexes them with an *Azure Event Hub
 
 **Collection stays cheap.** `entraprint_kv` is `index=... sourcetype=... (((AuditEvent OR
 Administrative) (keyvault OR roleassignments)) OR ((Security OR Policy OR ResourceHealth) keyvault)
-OR (ServiceHealth "Key Vault"))`: raw terms that the index's lexicon answers before a record is read
-(`keyvault` is a segment of `MICROSOFT.KEYVAULT` in every Key Vault resource id and operation, and
-of a Defender for Key Vault `alertType`; `roleassignments` keeps role assignments made at a parent
-scope, which may hold a Key Vault role; a Service Health event names the service "Key Vault"). Each
+OR (Security (KV_* OR "vault.azure.net" OR "managedhsm.azure.net")) OR (ServiceHealth ("Key Vault"
+OR keyvault)))`: raw terms that the index's lexicon answers before a record is read (`keyvault` is
+a segment of `MICROSOFT.KEYVAULT` in every Key Vault resource id and operation, and of a
+`KeyVault.` alert type; a Defender alert whose resource is not the vault has a `KV_` alert type or
+names the vault's URL; `roleassignments` keeps role assignments made at a parent scope, which may
+hold a Key Vault role; a Service Health event names the service "Key Vault" or KeyVault). Each
 context category is ANDed with its own term, so a busy subscription's other Security, Policy and
 health records are not read. Other Activity Log records are not read by the Key Vault alerts, and
 the alerts never read the context records. The engine
