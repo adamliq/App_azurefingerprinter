@@ -599,9 +599,12 @@ and higher `[kv]`/`[spath]` limits).
 
 **Splunk app.** `entraprint splunk-app` (`splunk_app.py`) packages the same searches as an
 installable app, `splunk/app/entraprint-<version>.spl`. It holds three things:
-* 120 alerts, disabled by default. Each runs hourly, with the minutes spread over the hour, and
-  triggers on rows, at the catalogue's severity.
-* An `entraprint_base` macro in place of the index and sourcetype.
+* 120 alerts, and one per Azure Key Vault behaviour SPL can express (`spl_kv.py`), disabled by
+  default. Each runs hourly, with the minutes spread over the hour, and triggers on rows, at the
+  catalogue's severity (Key Vault: up to critical, `alert.severity` 6).
+* An `entraprint_base` macro in place of the index and sourcetype; `entraprint_kv` for the Key
+  Vault records (same index by default, raw terms `(AuditEvent OR Administrative) (keyvault OR
+  roleassignments)`); `entraprint_data` = both, for the engine.
 * An overview dashboard.
 
 It also runs entraprint's own detection: the two custom search commands of the next part.
@@ -2151,9 +2154,21 @@ class KvEvent:            # parser.py; source "kv" (AuditEvent) or "activity" (A
   Key Vault" below. They read `SessionAgg.kv`, the `kv_*` signal kinds (`catalogue.KV_SIGNAL_IDS`),
   `report["blocks"]["keyvault"]` and `Context.kv` (every event, callers resolved).
 * **Splunk**: `Records` parses Key Vault records collected by `entraprintcollect` (datasets keep
-  `kv` and `kv_stats`; older datasets load with none); the collection search and the `entraprint_base`
-  macro must add `category IN (AuditEvent, Administrative)`; no SPL detection or command option
-  is added yet. `splunk_app.ENGINE_MODULES` ships `keyvault` and `kvreport`.
+  `kv` and `kv_stats`; older datasets load with none). The engine's searches and the page read
+  `entraprint_data` = (`entraprint_base`) OR (`entraprint_kv`). `entraprint_base` is index and
+  sourcetype only, so with everything in one index it already returns the Key Vault records (the
+  raw terms then help only the alerts); `entraprint_kv` can point at an index of its own, which
+  `entraprint_data` adds. Memory is bounded: `Records` keeps at most `Config.kv_max_events` data-plane
+  requests (the rest counted as `kv_stats["kv_dropped"]`, with a summary warning; Activity Log
+  changes, few, are always kept), and with `Config.kv` off (`entraprintstate action=set kv=f`,
+  read from the named baseline by detect, ipscan and collect; Build keeps it) skips Key Vault
+  records unparsed (`kv_skipped_off`). Progress lines and `entraprintcollect` report `kv_events` /
+  `kv_changes` / `kv_dropped` (`datasets.kv_counts`: what `Records` kept, per source, duplicates
+  never kept, the same numbers as the dataset summary). The SPL detections are `spl_kv.py` (`KvBuilder`): claims by
+  `rex` on `_raw` (claim key names vary), outcome and class `case()`s generated from `parser` and
+  `config.KV_OP_CLASSES`, so the searches and the engine agree; config values only reach the
+  search through `lit()` (quotes and backslashes escaped) or as numbers. Ids SPL cannot express
+  are `catalogue.KV_NO_SPL`. `splunk_app.ENGINE_MODULES` ships `keyvault` and `kvreport`.
 * **The page**: the block arrives as the `_x:keyvault` row (`uidata.block_rows`), the session
   aggregate as `keyvault` on result rows. A Key Vault tab is not built yet.
 

@@ -810,3 +810,18 @@ test("crosslinks: a campaign's classes, an archetype's campaigns, IPs' campaigns
   const c = G.filterCounts(results.map((r) => ({ ...r, kind: "user", edges: [] })));
   assert.deepEqual([c.campaigns, c.patternMatched], [2, 1]);
 });
+
+import { DEFAULT_SETTINGS, migratePrefs } from "../src/app/engine.js";
+
+test("base search: entraprint_data (Entra ID and Key Vault); the old default moves to it, a custom one stays", () => {
+  assert.equal(DEFAULT_SETTINGS.baseSearch, "`entraprint_data`");
+  assert.equal(migratePrefs({ baseSearch: "`entraprint_base`", baseline: "b1" }).baseSearch, "`entraprint_data`");
+  assert.equal(migratePrefs({ baseSearch: "`entraprint_base`", baseline: "b1" }).baseline, "b1");
+  assert.equal(migratePrefs({ baseSearch: "index=entra sourcetype=x" }).baseSearch, "index=entra sourcetype=x");
+  assert.equal(migratePrefs({}).baseSearch, "`entraprint_data`");
+  assert.equal(migratePrefs(null).detectLatest, "now");
+  // once: a page that saved its migrated preferences, then chose `entraprint_base` on purpose, keeps it
+  const once = migratePrefs({ baseSearch: "`entraprint_base`" });
+  assert.equal(once.prefsVersion, 2);
+  assert.equal(migratePrefs({ ...once, baseSearch: "`entraprint_base`" }).baseSearch, "`entraprint_base`");
+});

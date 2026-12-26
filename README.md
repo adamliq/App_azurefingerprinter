@@ -273,7 +273,9 @@ None of them is flagged.
     Its source is [`splunk/ui/`](splunk/ui/README.md);
   * a search box in the page's header and an IP scan of up to 16 addresses and ranges (see
     [Search box and IP scan over ranges](#search-box-and-ip-scan-over-ranges));
-  * an `entraprint_base` macro for your index and sourcetype;
+  * an `entraprint_base` macro for your index and sourcetype, an `entraprint_kv` macro for the
+    Azure Key Vault records, and `entraprint_data` (both) for the engine
+    ([Key Vault in Splunk](#key-vault-in-splunk));
   * an overview dashboard;
   * **Splunk ES context** (off by default): what Enterprise Security knows about the run's IPs
     and users (notables, the risk index, threat matches, the `ip_intel` lookup), in the page;
@@ -940,9 +942,71 @@ Not covered without other sources: a secret's use after the read (KV-029: the de
 authentication logs), application failures after a change (application telemetry), latency and
 service-side metrics (Azure Monitor metrics), certificate exportability, criticality and approved
 callers beyond `kv_critical` / `kv_approved` (an inventory), effective permissions after an
-access-model change (configuration snapshots), and Microsoft Defender for Key Vault alerts. The
-Splunk searches and the page's Key Vault tab are later work: the engine and the report block are
-in place.
+access-model change (configuration snapshots), and Microsoft Defender for Key Vault alerts.
+
+#### Key Vault in Splunk
+
+**Getting the records into Splunk.** The diagnostic settings above stream to an event hub; the
+Splunk Add-on for Microsoft Cloud Services indexes them with an *Azure Event Hub* input
+(sourcetype `mscs:azure:eventhub`, one record per event, as for the Entra ID logs):
+
+1. On each vault, or with the Azure Policy assignment above: category `AuditEvent` (or the
+   `audit` group) to the event hub. On each subscription, Activity Log export: category
+   `Administrative` to an event hub. Using the Entra ID event hub keeps one input; a separate hub
+   (or a consumer group of its own) keeps a noisy Activity Log from delaying sign-ins.
+2. One add-on input per event hub. With a separate input you can send Key Vault and Activity Log
+   records to their own index (say `azure_kv`) with their own retention; Activity Log volume from
+   busy subscriptions is mostly not Key Vault and is cheap to keep short.
+3. Point the app's `entraprint_kv` macro there (*Settings > Advanced search > Search macros*), or
+   build the app with `entraprint splunk-app --kv-index azure_kv [--kv-sourcetype ...]` (and the
+   plain searches with `entraprint spl --kv-index ...`). By default it is the `entraprint_base`
+   index and sourcetype.
+
+**Collection stays cheap.** `entraprint_kv` is `index=... sourcetype=... (AuditEvent OR
+Administrative) (keyvault OR roleassignments)`: raw terms that the index's lexicon answers before a
+record is read (`keyvault` is a segment of `MICROSOFT.KEYVAULT` in every Key Vault resource id and
+operation; `roleassignments` keeps role assignments made at a parent scope, which may hold a Key
+Vault role). Other Activity Log records are not read by the Key Vault alerts. The engine
+(`entraprintbaseline`, `entraprintdetect`, `entraprintcollect`, `entraprintipscan` and the page's
+Search Splunk) reads `entraprint_data` = `` (`entraprint_base`) OR (`entraprint_kv`) ``. Note that
+`entraprint_base` is the index and sourcetype only: with Key Vault and the Activity Log in the
+Entra ID index and sourcetype, it already returns those records, so `entraprint_data` reads the same
+records as before and the raw terms help the alerts, not the engine's searches. With Key Vault in
+an index of its own, `entraprint_data` adds that index's Key Vault records through the raw terms.
+The engine keeps only Key Vault relevant Activity Log records and counts the rest, and keeps at
+most `kv_max_events` (200,000) Key Vault requests per run, about 1 KB each once parsed: the rest
+are counted (`kv_dropped`) with a warning, so shorten the time range of a busy tenant's baseline.
+The progress lines (search.log, the page) and `entraprintcollect`'s row and summary show the Key
+Vault requests and Activity Log changes kept (`kv_events`, `kv_changes`, `kv_vaults`,
+`kv_dropped`).
+
+**Turning it off.** Run `| entraprintstate action=set kv=f`: the baseline's commands
+(`entraprintdetect`, `entraprintipscan`, `entraprintcollect` and the page's Build) then skip Key
+Vault records without parsing them (counted as `kv_skipped_off`), and a rebuild with the page's
+Build keeps the setting; `kv=t` turns it back on. With Key Vault in an index of its own, also set
+`entraprint_data` to `` `entraprint_base` `` so the search does not return those records at all;
+with everything in one index and sourcetype that edit changes nothing (`entraprint_base` already
+returns them), and `kv=f` is the off switch.
+
+**The searches.** `entraprint spl` and the app add a search for each Key Vault behaviour that SPL
+can express (28 of the 31; KV-017, KV-027 and KV-029 need what Splunk alone does not have, and
+[docs/CATALOGUE.md](docs/CATALOGUE.md) says why), as scheduled alerts shipped disabled like the
+others, with severities up to critical (`alert.severity` 6). They read the same fields as the
+engine: the caller's claims (long and short claim names, `claim` or `claims`), the vault from the
+resource id, the object from the request URI, the outcome from the status code and the firewall
+messages, and for Activity Log changes the request body of the `Start` record (its shape is
+[unverified] on real tenants, as for the engine). Thresholds are the engine's (`kv_bulk_distinct`,
+`kv_bulk_window`, `kv_enum_reads`, `kv_denied_min`, `kv_cross_vaults`, `kv_delete_min`,
+`kv_grant_window`, `kv_throttle_min`, `kv_unauth_min`, ...), written into the search when it is
+generated, as are `kv_critical` (as one case-insensitive regex) and `kv_approved`, quoted and
+escaped. Searches that judge "new" look back 30 days (8 for grant-then-use); the others look at the
+last 80 minutes and report what reached the threshold in the last hour. See
+[splunk/DETECTIONS.md](splunk/DETECTIONS.md) for each search, its false positives and triage.
+They have not yet been run on a real tenant's records, nor in Splunk: `splunk/docker/test_app.py
+--demo` has checks that KV-001, KV-004, KV-008, KV-011, KV-015, KV-024 and KV-025 find what the demo
+tenant planted (and that KV-001 reports no routine workload), but those checks have not been run
+yet. Config transitions (KV-012, KV-013, KV-026) are reported against the vault's previous write
+in the search's look-back only: a vault's first logged write there is not reported.
 
 ## Tests
 

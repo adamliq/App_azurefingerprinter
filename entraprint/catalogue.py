@@ -850,6 +850,16 @@ KV_SIGNAL_IDS: dict[str, tuple[str, ...]] = {
 SIGNAL_IDS.update({k: v for k, v in KV_SIGNAL_IDS.items()})
 
 
+# Key Vault behaviours without a Splunk search of their own (spl_kv.py has one for every other row), and why.
+KV_NO_SPL: dict[str, str] = {
+    "KV-017": "needs application telemetry to see the failures that follow; the engine's kv_delete_burst / "
+              "kv_tamper see the change (KV-024, KV-016 have searches)",
+    "KV-027": "the AuditLogs credential activity names the application object, not the service principal the "
+              "Key Vault records name; the engine joins them in the identity's session",
+    "KV-029": "needs the destinations' authentication logs",
+}
+
+
 def kv_coverage_markdown() -> str:
     """The Key Vault coverage table (appended to docs/CATALOGUE.md)."""
     n = {"yes": 0, "partial": 0, "no": 0}
@@ -859,11 +869,12 @@ def kv_coverage_markdown() -> str:
            "The 31 behaviours of *Azure Key Vault: attacks, behaviours and patterns to monitor* "
            "(docs/Azure-Key-Vault-Attacks-Behaviours-Patterns.md), from Key Vault `AuditEvent` records and the Azure "
            "Activity Log joined to the identities' sign-in sessions (README, \"Azure Key Vault\"). They are not among "
-           "the 120 scenarios above and have no Splunk search of their own yet.", "",
+           "the 120 scenarios above. Every row has a Splunk search of its own (`entraprint spl`, spl/KV-0NN.spl, "
+           "and the app's alerts), except " + ", ".join(KV_NO_SPL) + " (the Search column says why).", "",
            f"**{n['yes']} covered, {n['partial']} partly covered, {n['no']} not covered.**", "",
-           "| ID | Behaviour | Priority | Covered | How |", "|---|---|---|---|---|"]
+           "| ID | Behaviour | Priority | Covered | How | Search |", "|---|---|---|---|---|---|"]
     mark = {"yes": "yes", "partial": "partly", "no": "no"}
     for i, (title, prio) in KV_TITLES.items():
         st, how = KV_COVERAGE[i]
-        out.append(f"| {i} | {title} | {prio} | {mark[st]} | {how} |")
+        out.append(f"| {i} | {title} | {prio} | {mark[st]} | {how} | {('no: ' + KV_NO_SPL[i]) if i in KV_NO_SPL else 'yes'} |")
     return "\n".join(out) + "\n"

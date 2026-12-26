@@ -1,7 +1,7 @@
 """entraprint's own anomaly detection as Splunk custom search commands.
 
-    `entraprint_base` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
-    `entraprint_base` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
+    `entraprint_data` earliest=-30d@d latest=@d | fields _raw | entraprintbaseline
+    `entraprint_data` earliest=-25h@h latest=@h | fields _raw | entraprintdetect recent=3600
 
 Both are reporting commands: they run on the search head, collect every record the search
 returns, and then run the same pipeline as the CLI (sessionize -> fingerprint -> hashing
@@ -86,6 +86,9 @@ def records_from_events(events) -> tuple[list[dict], int]:
         else:
             skipped += 1
     return out, skipped
+
+
+kv_counts = datasets.kv_counts   # Key Vault counts for progress lines and rows (datasets.py)
 
 
 def save_state(state: State, d: Path) -> None:
@@ -236,16 +239,20 @@ class _Collecting(ReportingCommand):
 
     def reduce(self, events):
         if getattr(self, "_ep_records", None) is None:
-            self._ep_records, self._ep_skipped = Records(self.match_cisa()), 0
+            kc = self.kv_cfg()
+            self._ep_records = Records(self.match_cisa(), kv=getattr(kc, "kv", True),
+                                       kv_max=getattr(kc, "kv_max_events", None))
+            self._ep_skipped = 0
             # progress lines on stderr: Splunk copies them into the job's search.log as they come
             self.prog = progress_to_log(self.progress_op)
-            self.prog.step("read", "Reading and parsing the search's Entra ID records")
+            self.prog.step("read", "Reading and parsing the search's Entra ID and Key Vault records")
         # parse each chunk as it arrives: only the parsed sign-ins and audit events are kept
         records, skipped = records_from_events(events)
         self._ep_records.add(records)
         self._ep_skipped += skipped
         r = self._ep_records
-        self.prog.note(records=r.records, signins=len(r.signins), audits=len(r.audits), skipped=self._ep_skipped)
+        self.prog.note(records=r.records, signins=len(r.signins), audits=len(r.audits), skipped=self._ep_skipped,
+                       **kv_counts(r))
         self.prog.tick(r.records)
         if not self._finished:
             return
@@ -256,6 +263,12 @@ class _Collecting(ReportingCommand):
         """Match the CISA table while parsing (about 4x the parse time). On, except where the
         command reads a saved baseline that turned matching off (entraprintstate cisa=f)."""
         return True
+
+    def kv_cfg(self) -> Config:
+        """The settings that decide whether Key Vault records are kept while parsing (Config.kv,
+        Config.kv_max_events): a new baseline's defaults here; the named baseline's where the
+        command reads or rebuilds one (entraprintstate action=set kv=f then skips them unparsed)."""
+        return Config()
 
     def work(self, records: Records, skipped: int):  # pragma: no cover - overridden
         raise NotImplementedError
@@ -289,6 +302,7 @@ class EntraprintBaselineCommand(_Collecting):
                              f"check the entraprint_base macro")
         state = build_baseline(aggs, cfg, prog=self.prog)
         row = {"baseline": self.baseline, "records": records.records, "skipped": skipped, "sessions": len(aggs),
+               **kv_counts(records),
                "identities": len({a.entity for a in aggs}), "vectors": len(state.store),
                "first": _iso(aggs[0].start), "last": _iso(max(a.end for a in aggs))}
         if self.tune and len(state.store) >= 10:
@@ -344,6 +358,12 @@ class EntraprintDetectCommand(_Collecting):
             return bool(getattr(_baseline_cfg(self.baseline), "cisa", True))
         except Exception:  # a missing or unreadable baseline: work() reports it
             return True
+
+    def kv_cfg(self) -> Config:
+        try:
+            return _baseline_cfg(self.baseline)
+        except Exception:  # a missing or unreadable baseline: work() reports it
+            return Config()
 
     def work(self, records, skipped):
         d = state_dir(self.baseline)
@@ -406,6 +426,10 @@ class EntraprintCollectCommand(_Collecting):
     purpose = Option(require=True, validate=validators.Set(*datasets.PURPOSES))
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
 
+    # live data is scored with the baseline's settings, and a page Build keeps its kv setting: both
+    # purposes skip Key Vault records when the baseline has kv off
+    kv_cfg = EntraprintDetectCommand.kv_cfg
+
     def work(self, records, skipped):
         si = self.metadata.searchinfo
         source = {"kind": "splunk", "sid": getattr(si, "sid", None), "user": _user(self),
@@ -419,7 +443,9 @@ class EntraprintCollectCommand(_Collecting):
         summ["timing"] = self.prog.summary()
         _summary_path(p).write_text(json.dumps(summ))
         yield {"_time": source["at"], "purpose": self.purpose, "records": summ["records"], "sessions": summ["sessions"],
-               "identities": summ["identities"], "json": json.dumps(summ)}
+               "identities": summ["identities"], "kv_events": summ["kv_events"], "kv_changes": summ["kv_changes"],
+               "kv_dropped": summ["kv_dropped"],
+               "json": json.dumps(summ)}
 
 
 def _target(v: str) -> Target:
@@ -461,6 +487,7 @@ class EntraprintIpscanCommand(_Collecting):
     baseline = Option(require=False, default="default", validate=validators.Match("baseline", NAME.pattern))
 
     match_cisa = EntraprintDetectCommand.match_cisa
+    kv_cfg = EntraprintDetectCommand.kv_cfg
 
     def work(self, records, skipped):
         target = _target(self.ip)
@@ -560,7 +587,8 @@ class EntraprintStateCommand(GeneratingCommand):
     vector=<col:value,...>, with entity=, scope=any|only|exclude, min_score=, after=,
     before= (epoch seconds). set: outlier_threshold= and/or cluster_threshold= are written
     to the baseline (needs admin_all_objects); the scheduled alert then uses them. cisa=f|t
-    turns CISA rule indicator matching off or on for that baseline.
+    turns CISA rule indicator matching off or on for that baseline; kv=f|t stops or resumes reading
+    Azure Key Vault records (Config.kv; a rebuild with mode=replace keeps the setting).
 
     The page's second step works on what entraprintcollect kept for the user. dataset: one row
     per purpose collected. build: the baseline from purpose=baseline, mode=replace (tuned
@@ -598,6 +626,7 @@ class EntraprintStateCommand(GeneratingCommand):
     autotune = Option(require=False, default=True, validate=validators.Boolean())
     learn = Option(require=False, default=False, validate=validators.Boolean())
     cisa = Option(require=False, validate=validators.Boolean())
+    kv = Option(require=False, validate=validators.Boolean())
     threat_ips = Option(require=False)
 
     def _load(self) -> tuple[Path, State]:
@@ -731,7 +760,8 @@ class EntraprintStateCommand(GeneratingCommand):
         prog = progress_to_log("build")
         prog.step("load", "Loading the records collected by Search Splunk")
         records, skipped, source = datasets.load(_dataset_path(self, "baseline"))
-        prog.note(records=records.records, signins=len(records.signins), audits=len(records.audits))
+        prog.note(records=records.records, signins=len(records.signins), audits=len(records.audits),
+                  **kv_counts(records))
         d = state_dir(self.baseline)
         append = self.mode == "append" and (d / "config.json").exists()
         if append:
@@ -740,11 +770,12 @@ class EntraprintStateCommand(GeneratingCommand):
             before = len(state.store)
             added = extend_baseline(state, records.aggs(state.cfg, prog, state=state), prog)
         else:
-            aggs = records.aggs(Config(), prog)
+            cfg = Config(kv=_baseline_cfg(self.baseline).kv)   # a rebuild keeps action=set kv=f
+            aggs = records.aggs(cfg, prog)
             if not aggs:
                 raise ValueError(f"no Entra ID sign-ins in the {records.records} collected records: "
                                  f"check the entraprint_base macro and search Splunk again")
-            state, before = build_baseline(aggs, Config(), prog=prog), 0
+            state, before = build_baseline(aggs, cfg, prog=prog), 0
             added = len(state.store)
             if self.autotune and len(state.store) >= 10:
                 state.cfg.outlier_threshold = tune_state(state, prog=prog)["suggested_outlier_threshold"]
@@ -762,7 +793,8 @@ class EntraprintStateCommand(GeneratingCommand):
         prog = progress_to_log("detect")
         prog.step("load", "Loading the collected records and the baseline")
         records, skipped, source = datasets.load(_dataset_path(self, "live"))
-        prog.note(records=records.records, signins=len(records.signins), audits=len(records.audits))
+        prog.note(records=records.records, signins=len(records.signins), audits=len(records.audits),
+                  **kv_counts(records))
         d, state = self._load()
         saved = (state.cfg.outlier_threshold, state.cfg.cluster_threshold)
         if self.outlier_threshold is not None:
@@ -794,10 +826,12 @@ class EntraprintStateCommand(GeneratingCommand):
         yield from rows
 
     def _set(self):
-        if self.outlier_threshold is None and self.cluster_threshold is None and self.cisa is None:
-            raise ValueError("set needs outlier_threshold=, cluster_threshold= and/or cisa=")
+        if (self.outlier_threshold is None and self.cluster_threshold is None and self.cisa is None
+                and self.kv is None):
+            raise ValueError("set needs outlier_threshold=, cluster_threshold=, cisa= and/or kv=")
         if not _admin(self.service):
-            raise ValueError("changing a baseline's thresholds or CISA matching needs the admin_all_objects capability")
+            raise ValueError("changing a baseline's thresholds, CISA matching or Key Vault reading needs the "
+                             "admin_all_objects capability")
         d = state_dir(self.baseline)
         if not (d / "config.json").exists():
             raise ValueError(f"no entraprint baseline named {self.baseline!r}")
@@ -808,11 +842,14 @@ class EntraprintStateCommand(GeneratingCommand):
             conf["config"]["cluster_threshold"] = self.cluster_threshold
         if self.cisa is not None:   # CISA rule indicator matching (Config.cisa)
             conf["config"]["cisa"] = bool(self.cisa)
+        if self.kv is not None:     # read Azure Key Vault records (Config.kv)
+            conf["config"]["kv"] = bool(self.kv)
         tmp = d / f".config.json.{os.getpid()}"
         tmp.write_text(json.dumps(conf, indent=2))
         tmp.replace(d / "config.json")
         yield {"_time": time.time(), "baseline": self.baseline, "outlier_threshold": conf["config"]["outlier_threshold"],
-               "cluster_threshold": conf["config"]["cluster_threshold"], "cisa": conf["config"].get("cisa", True)}
+               "cluster_threshold": conf["config"]["cluster_threshold"], "cisa": conf["config"].get("cisa", True),
+               "kv": conf["config"].get("kv", True)}
 
 
 def main(command: str) -> None:  # pragma: no cover - run by Splunk

@@ -41,7 +41,7 @@ class Records:
     Log records, any order, in any number of batches) parsed as they arrive, so only the parsed
     sign-ins, audit events and Key Vault events are kept, not the JSON."""
 
-    def __init__(self, cisa=True) -> None:
+    def __init__(self, cisa=True, kv=True, kv_max=None) -> None:
         self.signins: list = []
         self.audits: list = []
         self.kv: list = []            # parser.KvEvent (keyvault.py); callers resolved by aggs()
@@ -49,6 +49,11 @@ class Records:
         self.records = 0
         self._seen: set = set()
         self.cisa = cisa              # match the CISA indicator table (cisa.py) while parsing
+        # Key Vault: False skips its records unparsed (Config.kv off); kv_max caps the data-plane
+        # requests kept (Config.kv_max_events: Key Vault is high volume), counted in kv_stats["kv_dropped"]
+        self.kv_on = bool(kv)
+        self.kv_max = kv_max
+        self.kv_requests = 0          # data-plane requests kept (len of the "kv" source in self.kv)
 
     def add(self, records) -> None:
         from .cisa import matcher
@@ -58,17 +63,27 @@ class Records:
         if not hasattr(self, "kv"):   # a Records unpickled from before Key Vault support
             self.kv, self.kv_stats = [], {}
         kv_cats = KV_CATEGORIES | ACTIVITY_CATEGORIES
+        kv_on, kv_max, st = getattr(self, "kv_on", True), getattr(self, "kv_max", None), self.kv_stats
+        if not hasattr(self, "kv_requests"):   # unpickled from before the cap
+            self.kv_requests = sum(1 for e in self.kv if e.source == "kv")
         for rec in records:
             self.records += 1
             cat = (rec.get("category") or rec.get("Category")) if isinstance(rec, dict) else None
             if isinstance(cat, str) and cat.lower() in kv_cats:
-                k = record_to_kv(rec, self.kv_stats)
+                if not kv_on:
+                    st["kv_skipped_off"] = st.get("kv_skipped_off", 0) + 1
+                    continue
+                k = record_to_kv(rec, st)
                 if k is not None:
+                    dup = "kv_duplicates" if k.source == "kv" else "activity_duplicates"
                     if ("k", k.id) in self._seen:
-                        self.kv_stats["kv_duplicates"] = self.kv_stats.get("kv_duplicates", 0) + 1
+                        st[dup] = st.get(dup, 0) + 1
+                    elif k.source == "kv" and kv_max is not None and self.kv_requests >= kv_max:
+                        st["kv_dropped"] = st.get("kv_dropped", 0) + 1   # over the cap: counted, not kept
                     else:
                         self._seen.add(("k", k.id))
                         self.kv.append(k)
+                        self.kv_requests += k.source == "kv"
                 continue
             s = record_to_signin(rec, m)
             if s is not None:

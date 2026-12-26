@@ -62,14 +62,14 @@ export function SettingsView() {
 
   const save = async () => {
     try {
-      await engine.call("setConfig", { settings: { baseline: baseline.trim(), baseSearch: baseSearch.trim() || "`entraprint_base`" } });
+      await engine.call("setConfig", { settings: { baseline: baseline.trim(), baseSearch: baseSearch.trim() || "`entraprint_data`" } });
     } catch (e) { toast(e.message, "error"); return; }
     try { await refresh(); toast("Saved (in this browser)"); } catch (e) { toast(e.message, "error"); }
   };
 
   return (
     <div class="fp-steps">
-      <Card title="Data source and baseline" sub="Page preferences, kept in this browser. The default base search is the entraprint_base macro, which you can redefine for every user in Settings → Advanced search → Search macros.">
+      <Card title="Data source and baseline" sub="Page preferences, kept in this browser. The default base search is the entraprint_data macro (entraprint_base, the Entra ID records, OR entraprint_kv, the Azure Key Vault records), which you can redefine for every user in Settings → Advanced search → Search macros.">
         <div class="fp-grid cols-2">
           <label class="fp-field">Baseline name
             <input list="ep-baselines" value={baseline} onInput={(e) => setBaseline(e.target.value)} spellcheck={false} />
@@ -78,7 +78,7 @@ export function SettingsView() {
           </label>
           <label class="fp-field">Base search
             <textarea rows="2" value={baseSearch} onInput={(e) => setBaseSearch(e.target.value)} spellcheck={false} />
-            <span class="fp-small" style={{ color: "var(--text-tertiary)" }}>Returns the Event Hub records (SignInLogs, ServicePrincipalSignInLogs, ManagedIdentitySignInLogs, AuditLogs) as JSON _raw.</span>
+            <span class="fp-small" style={{ color: "var(--text-tertiary)" }}>Returns the Event Hub records (SignInLogs, ServicePrincipalSignInLogs, ManagedIdentitySignInLogs, AuditLogs, and Key Vault AuditEvent and Activity Log Administrative records) as JSON _raw.</span>
           </label>
         </div>
         <div class="fp-row" style={{ marginTop: "10px" }}>

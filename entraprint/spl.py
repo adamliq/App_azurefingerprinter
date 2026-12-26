@@ -1,4 +1,5 @@
-"""Splunk searches (SPL) for the 120 scenarios of the Entra ID detection catalogue, generated from
+"""Splunk searches (SPL) for the 120 scenarios of the Entra ID detection catalogue (and, from spl_kv.py,
+the Azure Key Vault behaviours KV-0NN), generated from
 entraprint's own mapping (catalogue.py) and thresholds (Config), so the two stay in step.
 
 `entraprint spl --out DIR` writes one .spl file per catalogue id and DETECTIONS.md, which gives
@@ -20,7 +21,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from .catalogue import AUDIT_RULES, BULK_ACTIVITIES, COVERAGE, PRIVILEGED_ROLES, TITLES, VERIFY
+from .catalogue import AUDIT_RULES, BULK_ACTIVITIES, COVERAGE, KV_COVERAGE, KV_TITLES, PRIVILEGED_ROLES, TITLES, VERIFY
 from .config import HOSTING_ASNS, LEGACY_CLIENTS, Config
 
 LOOKBACK = "-30d@d"
@@ -37,13 +38,29 @@ HIGH_RISK_RISKS = "anonymized|malicious|unfamiliar|tokenIssuerAnomaly|anomalousT
 @dataclass
 class Detection:
     id: str
-    severity: str          # low | medium | high
+    severity: str          # low | medium | high | critical (Key Vault: the catalogue's Critical priority)
     mitre: str
     spl: str
     window: str
     false_positives: str
     investigate: str
     telemetry: str = ""
+
+
+def title(cid: str) -> str:
+    """The catalogue title of an Entra ID scenario (TITLES) or a Key Vault behaviour (KV_TITLES)."""
+    return TITLES[cid] if cid in TITLES else KV_TITLES[cid][0]
+
+
+def coverage(cid: str) -> tuple[str, str]:
+    return COVERAGE[cid] if cid in COVERAGE else KV_COVERAGE[cid]
+
+
+def kv_base(index: str = "azure", sourcetype: str = "mscs:azure:eventhub") -> str:
+    """The Key Vault records: index and sourcetype, then raw terms that select them cheaply
+    (spl_kv.KV_TERMS); the app's `entraprint_kv` macro has the same definition."""
+    from .spl_kv import KV_TERMS
+    return f'index={index} sourcetype="{sourcetype}" {KV_TERMS}'
 
 
 def _ip_test(x: str) -> str:
@@ -71,9 +88,10 @@ def _title(prefix: str) -> str:
 
 class Builder:
     def __init__(self, cfg: Config, index: str = "azure", sourcetype: str = "mscs:azure:eventhub",
-                 base: str | None = None):
+                 base: str | None = None, kv: str | None = None):
         self.cfg = cfg
         self.base = base or f'index={index} sourcetype="{sourcetype}"'
+        self.kv = kv or kv_base(index, sourcetype)
         self.hosting = _q(sorted(str(a) for a in {*HOSTING_ASNS, *cfg.hosting_asns}))
         self.legacy = _q(sorted(LEGACY_CLIENTS))
 
@@ -322,10 +340,13 @@ class Builder:
 
 
 def build(cfg: Config | None = None, index: str = "azure", sourcetype: str = "mscs:azure:eventhub",
-          base: str | None = None) -> list[Detection]:
-    """The 120 searches. `base` replaces `index=... sourcetype=...`, e.g. with a macro."""
+          base: str | None = None, kv: str | None = None, kv_index: str | None = None,
+          kv_sourcetype: str | None = None) -> list[Detection]:
+    """The 120 Entra ID searches, then the Key Vault ones (spl_kv.py). `base` replaces `index=...
+    sourcetype=...`, e.g. with a macro; `kv` replaces the Key Vault selection (`kv_base`), e.g. with
+    the `entraprint_kv` macro; kv_index / kv_sourcetype when Key Vault logs are indexed elsewhere."""
     cfg = cfg or Config()
-    b = Builder(cfg, index, sourcetype, base)
+    b = Builder(cfg, index, sourcetype, base, kv or kv_base(kv_index or index, kv_sourcetype or sourcetype))
     D: list[Detection] = []
 
     def add(cid, sev, mitre, spl, window="hourly, last 65 minutes", fp="", inv="", tel=""):
@@ -988,6 +1009,10 @@ def build(cfg: Config | None = None, index: str = "azure", sourcetype: str = "ms
         three_way("COR-020", ["Add app role assignment to service principal"], "COR-020"),
         LB, "Admins approving permissions while travelling.", "Remove the assignment; review the app's access since.")
     assert [d.id for d in D] == list(TITLES), "every catalogue id once, in catalogue order"
+    if getattr(cfg, "kv", True):
+        from .spl_kv import build_kv
+        for t in build_kv(cfg, b.kv, b.base, b.hosting, b.legacy, b.suspicious()):
+            D.append(Detection(*t))
     return D
 
 
@@ -1040,7 +1065,8 @@ def regex_literals(spl: str) -> list[tuple[str, str]]:
 
 
 def _telemetry(d: Detection) -> str:
-    cats = [c for c in ("AuditLogs", "NonInteractiveUserSignInLogs", "ServicePrincipalSignInLogs", "SignInLogs")
+    cats = [c for c in ("AuditLogs", "NonInteractiveUserSignInLogs", "ServicePrincipalSignInLogs", "SignInLogs",
+                        "ManagedIdentitySignInLogs", "AuditEvent", "Administrative")
             if f"category={c}" in d.spl]
     if "category=SignInLogs" in d.spl and "SignInLogs" not in cats:
         cats.append("SignInLogs")
@@ -1048,6 +1074,11 @@ def _telemetry(d: Detection) -> str:
     acts = sorted(set(__import__("re").findall(r'"((?:Add|Update|Delete|Set|Reset|Enable|Invite|Restore|Hard|Consent|'
                                                r'Register|User|Admin|Remove|Verify|Disable)[^"]*)"', d.spl)))
     out = f"Event Hub categories: {', '.join(sorted(set(cats)))}. Fields: {', '.join(f'`{f}`' for f in fields)}."
+    if d.id.startswith("KV-"):
+        acts = []
+        out += (" Caller: the identity claims (object id, UPN, application id), read from the raw record."
+                + (" Activity Log request bodies are read from the Start record [unverified: Microsoft's "
+                   "documented schema; no sample was supplied]." if "category=Administrative" in d.spl else ""))
     if acts:
         out += f" Activities: {'; '.join(acts)}."
     if d.id in VERIFY:
@@ -1057,15 +1088,22 @@ def _telemetry(d: Detection) -> str:
     return out
 
 
-def markdown(dets: list[Detection], cfg: Config, index: str, sourcetype: str) -> str:
-    out = ["# Entra ID detections for Splunk", "",
+def markdown(dets: list[Detection], cfg: Config, index: str, sourcetype: str, kv: str | None = None) -> str:
+    n_kv = sum(1 for d in dets if d.id.startswith("KV-"))
+    kv = kv or kv_base(index, sourcetype)
+    out = ["# Entra ID and Azure Key Vault detections for Splunk", "",
            "Generated by `entraprint spl` from entraprint's catalogue mapping (`entraprint/catalogue.py`) and "
-           "configuration, for the 120 scenarios of the *Microsoft Entra ID detection catalogue for Splunk*. "
-           "Each search is also in `spl/<ID>.spl`.", "",
+           "configuration, for the 120 scenarios of the *Microsoft Entra ID detection catalogue for Splunk*"
+           + (f" and {n_kv} of the 31 behaviours of *Azure Key Vault: attacks, behaviours and patterns to monitor*"
+              if n_kv else "") + ". Each search is also in `spl/<ID>.spl`.", "",
            "## Conventions", "",
            f"* **Data.** Event Hub diagnostic records indexed one record per event (`index={index} "
            f'sourcetype="{sourcetype}"`, the Splunk Add-on for Microsoft Cloud Services). Fields are the '
            "records' JSON paths. Regenerate with `--index` / `--sourcetype` for your environment.",
+           f"* **Key Vault data.** The KV searches read Key Vault `AuditEvent` records and Key Vault relevant Azure "
+           f"Activity Log records (`Administrative`) selected by raw terms (`{kv}`), then test `category`. "
+           "Regenerate with `--kv-index` / `--kv-sourcetype` when they are indexed elsewhere. They correlate by "
+           "principal object id, vault and time; an address alone is weak (shared NAT).",
            "* **Self-contained.** Every search normalises its own fields and sets its own time range, so it "
            "can be pasted into Search or saved and scheduled hourly as it is.",
            "* **Unusual = new for this identity.** Where entraprint judges a change or sign-in against the "
@@ -1077,43 +1115,67 @@ def markdown(dets: list[Detection], cfg: Config, index: str, sourcetype: str) ->
            f"link window {cfg.link_window / 3600:g} h, dormant {cfg.dormant_days:g} days, SP volume x{cfg.volume_factor:g} "
            f"(min {cfg.volume_min}), {len(HOSTING_ASNS) + len(cfg.hosting_asns)} hosting ASNs. "
            "`--break-glass`, `--privileged`, `--threat-ips` and `--hosting-asn` are written into SIN-005, "
-           "SIN-009, SIN-010 and the hosting checks.",
+           "SIN-009, SIN-010 and the hosting checks."
+           + (f" Key Vault: {cfg.kv_bulk_distinct} distinct secrets in {cfg.kv_bulk_window / 60:g} min, a list then "
+              f"{cfg.kv_enum_reads} distinct reads in {cfg.kv_enum_window / 60:g} min, grant then use within "
+              f"{cfg.kv_grant_window / 60:g} min, {cfg.kv_denied_min} denied then success in "
+              f"{cfg.kv_denied_window / 60:g} min, {cfg.kv_cross_vaults} vaults in {cfg.kv_cross_window / 60:g} min, "
+              f"first critical read in {cfg.kv_first_critical_days:g} days ({len(cfg.kv_critical)} `kv_critical` "
+              f"patterns), {cfg.kv_delete_min} deletes in {cfg.kv_delete_window / 60:g} min, any purge."
+              if n_kv else ""),
            "* **TUNE** comments mark lines that depend on your tenant.", "",
            "## Assurance", "",
            "These are detection hypotheses, like the catalogue's. The field paths are checked against the "
            "Event Hub samples in `tests/fixtures/` and entraprint's synthetic tenant, and every search is "
-           "checked for balanced quotes and brackets and for regexes that compile. All 120 have been run in "
+           "checked for balanced quotes and brackets and for regexes that compile. All 120 Entra ID searches "
+           "have been run in "
            "Splunk 10.6.2 against the demo tenant, as plain searches and as the scheduled alerts of the "
            "entraprint Splunk app (`entraprint splunk-app`; see `splunk/docker/`). They are still hypotheses for "
            "your tenant: validate each against your data before enabling it, starting with the activity names "
-           "marked for checking.", ""]
-    sev = {"high": "High", "medium": "Medium", "low": "Low"}
+           "marked for checking."
+           + (" The Key Vault searches are new in 0.7.0: they are built for the same checks (`splunk/docker/"
+              "test_app.py` expects several of them to fire on the demo tenant), but the AuditEvent shapes other than "
+              "VaultGet and every Activity Log request body are constructed from Microsoft's documentation, not "
+              "captured: check the field paths against your own records first." if n_kv else ""), ""]
+    sev = {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low"}
     for d in dets:
-        st, how = COVERAGE[d.id]
-        out += [f"## {d.id} {TITLES[d.id]}", "",
-                f"**Classification.** {d.mitre}. Severity: {sev[d.severity]}.", "",
+        st, how = coverage(d.id)
+        kvd = d.id.startswith("KV-")
+        out += [f"## {d.id} {title(d.id)}", "",
+                f"**Classification.** {d.mitre}. Severity: {sev[d.severity]}"
+                + (f" (catalogue priority {KV_TITLES[d.id][1]})" if kvd else "") + ".", "",
                 f"**Telemetry.** {_telemetry(d)}", "",
                 f"**Logic.** Schedule: {d.window}. entraprint equivalent: {how}.", "",
                 "```spl", d.spl, "```", "",
                 f"**Triage.** False positives: {d.false_positives} Investigation: {d.investigate}", "",
-                f"**Assurance.** Run in Splunk 10.6.2 against the demo tenant; field paths checked against sample events. "
-                f"entraprint coverage: {'yes' if st == 'yes' else 'partly'}.", ""]
+                ("**Assurance.** Field paths checked against the synthetic tenant's Key Vault records (constructed "
+                 "shapes, [unverified] for the Activity Log); not yet run in Splunk. "
+                 if kvd else
+                 "**Assurance.** Run in Splunk 10.6.2 against the demo tenant; field paths checked against sample events. ")
+                + f"entraprint coverage: {'yes' if st == 'yes' else 'partly'}.", ""]
+    if n_kv:
+        from .spl_kv import ENGINE_ONLY
+        out += ["## Key Vault behaviours without a search", "",
+                "| ID | Behaviour | Why |", "|---|---|---|"]
+        out += [f"| {i} | {KV_TITLES[i][0]} | {why} |" for i, why in ENGINE_ONLY.items()]
+        out.append("")
     return "\n".join(out)
 
 
 def write(out_dir, cfg: Config | None = None, index: str = "azure", sourcetype: str = "mscs:azure:eventhub",
-          only: str | None = None) -> list[Detection]:
+          only: str | None = None, kv_index: str | None = None, kv_sourcetype: str | None = None) -> list[Detection]:
     from pathlib import Path
     cfg = cfg or Config()
-    dets = build(cfg, index, sourcetype)
+    kv = kv_base(kv_index or index, kv_sourcetype or sourcetype)
+    dets = build(cfg, index, sourcetype, kv=kv)
     if only:
         dets = [d for d in dets if d.id.lower() == only.lower()]
     out = Path(out_dir)
     (out / "spl").mkdir(parents=True, exist_ok=True)
     for d in dets:
         (out / "spl" / f"{d.id}.spl").write_text(
-            f"``` {d.id} {TITLES[d.id]} | {d.mitre} | severity {d.severity} | {d.window} ```\n{d.spl}\n",
+            f"``` {d.id} {title(d.id)} | {d.mitre} | severity {d.severity} | {d.window} ```\n{d.spl}\n",
             encoding="utf-8")
     if not only:
-        (out / "DETECTIONS.md").write_text(markdown(dets, cfg, index, sourcetype), encoding="utf-8")
+        (out / "DETECTIONS.md").write_text(markdown(dets, cfg, index, sourcetype, kv), encoding="utf-8")
     return dets
