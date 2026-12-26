@@ -1,0 +1,436 @@
+# Azure Activity Log Samples (Event Hubs Format)
+
+This document provides **representative sample JSON payloads** for the **Azure Activity Log** as they appear when streamed to **Azure Event Hubs** (via diagnostic settings / log profiles).
+
+> **Notes**
+> - Activity Logs are **control-plane** events (create/update/delete resources, role assignments, etc.).
+> - They are different from resource **diagnostic logs** (e.g. Key Vault `AuditEvent`).
+> - When sent to Event Hubs, events are delivered as JSON with a top-level `"records"` array.
+> - Schema is documented here: [Azure Activity Log event schema](https://learn.microsoft.com/en-us/azure/azure-monitor/essentials/activity-log-schema)
+> - Official samples exist for Administrative category; others are realistic representations based on the documented schema.
+
+**Categories covered**
+- Administrative (most common)
+- Key Vault specific control-plane operations
+- Service Health / Resource Health (examples)
+- Security / Policy (examples)
+
+---
+
+## Common Event Hubs Structure
+
+```json
+{
+  "records": [
+    { /* individual Activity Log record */ }
+  ]
+}
+```
+
+Sometimes an outer array of such objects appears depending on the consumer.
+
+---
+
+## 1. Administrative Category – Key Vault Examples
+
+### Create / Update Key Vault (`Microsoft.KeyVault/vaults/write`)
+
+```json
+{
+  "time": "2024-11-12T14:22:11.1234567Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/mykeyvault",
+  "operationName": "Microsoft.KeyVault/vaults/write",
+  "category": "Administrative",
+  "resultType": "Success",
+  "resultSignature": "Succeeded.Created",
+  "durationMs": 2450,
+  "callerIpAddress": "20.45.67.89",
+  "correlationId": "11112222-3333-4444-5555-666677778888",
+  "identity": {
+    "authorization": {
+      "scope": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/mykeyvault",
+      "action": "Microsoft.KeyVault/vaults/write",
+      "evidence": {
+        "role": "Contributor",
+        "roleAssignmentScope": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1",
+        "roleAssignmentId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "roleDefinitionId": "b24988ac-6180-42a0-ab88-20f7382dd24c",
+        "principalId": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+        "principalType": "User"
+      }
+    },
+    "claims": {
+      "aud": "https://management.core.windows.net/",
+      "iss": "https://sts.windows.net/bbbbcccc-1111-dddd-2222-eeee3333ffff/",
+      "iat": "1731410000",
+      "nbf": "1731410000",
+      "exp": "1731413600",
+      "http://schemas.microsoft.com/identity/claims/objectidentifier": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+      "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "admin@contoso.com",
+      "appid": "00001111-aaaa-2222-bbbb-3333cccc4444",
+      "http://schemas.microsoft.com/identity/claims/identityprovider": "https://sts.windows.net/bbbbcccc-1111-dddd-2222-eeee3333ffff/",
+      "http://schemas.microsoft.com/claims/authnclassreference": "1"
+    }
+  },
+  "level": "Information",
+  "location": "australiaeast",
+  "properties": {
+    "statusCode": "Created",
+    "serviceRequestId": "50d5cddb-8ca0-47ad-9b80-6cde2207f97c",
+    "statusMessage": "{\"status\":\"Succeeded\"}"
+  }
+}
+```
+
+### Delete Key Vault (`Microsoft.KeyVault/vaults/delete`)
+
+```json
+{
+  "time": "2024-11-12T15:01:33.9876543Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/mykeyvault",
+  "operationName": "Microsoft.KeyVault/vaults/delete",
+  "category": "Administrative",
+  "resultType": "Success",
+  "resultSignature": "Succeeded",
+  "durationMs": 1820,
+  "callerIpAddress": "20.45.67.89",
+  "correlationId": "aaaa1111-bbbb-2222-cccc-3333dddd4444",
+  "identity": {
+    "authorization": {
+      "scope": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/mykeyvault",
+      "action": "Microsoft.KeyVault/vaults/delete",
+      "evidence": {
+        "role": "Owner",
+        "roleAssignmentScope": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1",
+        "principalId": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+        "principalType": "User"
+      }
+    },
+    "claims": {
+      "aud": "https://management.core.windows.net/",
+      "iss": "https://sts.windows.net/bbbbcccc-1111-dddd-2222-eeee3333ffff/",
+      "http://schemas.microsoft.com/identity/claims/objectidentifier": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+      "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "admin@contoso.com",
+      "appid": "00001111-aaaa-2222-bbbb-3333cccc4444"
+    }
+  },
+  "level": "Information",
+  "location": "australiaeast",
+  "properties": {
+    "statusCode": "OK",
+    "serviceRequestId": "abcdef12-3456-7890-abcd-ef1234567890"
+  }
+}
+```
+
+### Update Access Policy / RBAC change on Key Vault
+
+```json
+{
+  "time": "2024-11-12T16:10:22.5556667Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/mykeyvault",
+  "operationName": "Microsoft.KeyVault/vaults/write",
+  "category": "Administrative",
+  "resultType": "Success",
+  "resultSignature": "Succeeded",
+  "durationMs": 890,
+  "callerIpAddress": "20.45.67.89",
+  "correlationId": "eeee5555-ffff-6666-7777-88889999aaaa",
+  "identity": {
+    "authorization": {
+      "scope": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/mykeyvault",
+      "action": "Microsoft.KeyVault/vaults/write",
+      "evidence": {
+        "role": "Key Vault Administrator",
+        "principalId": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+        "principalType": "User"
+      }
+    },
+    "claims": {
+      "http://schemas.microsoft.com/identity/claims/objectidentifier": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+      "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "admin@contoso.com",
+      "appid": "00001111-aaaa-2222-bbbb-3333cccc4444"
+    }
+  },
+  "level": "Information",
+  "location": "australiaeast",
+  "properties": {
+    "statusCode": "OK",
+    "serviceRequestId": "11223344-5566-7788-99aa-bbccddeeff00"
+  }
+}
+```
+
+---
+
+## 2. General Administrative Examples
+
+### Create Network Security Group (classic official-style sample)
+
+```json
+{
+  "time": "2019-01-21T22:14:26.9792776Z",
+  "resourceId": "/subscriptions/s1/resourceGroups/MSSupportGroup/providers/Microsoft.Network/networkSecurityGroups/myNSG",
+  "operationName": "Microsoft.Network/networkSecurityGroups/write",
+  "category": "Administrative",
+  "resultType": "Success",
+  "resultSignature": "Succeeded.Created",
+  "durationMs": 2826,
+  "callerIpAddress": "111.111.111.11",
+  "correlationId": "c776f9f4-36e5-4e0e-809b-c9b3c3fb62a8",
+  "identity": {
+    "authorization": {
+      "scope": "/subscriptions/s1/resourceGroups/MSSupportGroup/providers/Microsoft.Network/networkSecurityGroups/myNSG",
+      "action": "Microsoft.Network/networkSecurityGroups/write",
+      "evidence": {
+        "role": "Contributor",
+        "roleAssignmentScope": "/subscriptions/s1",
+        "roleAssignmentId": "123abc2a6c314b0ab03a891259123abc",
+        "roleDefinitionId": "b24988ac-6180-42a0-ab88-20f7382dd24c",
+        "principalId": "abcdef038c6444c18f1c31311fabcdef",
+        "principalType": "User"
+      }
+    },
+    "claims": {
+      "aud": "https://management.core.windows.net/",
+      "iss": "https://sts.windows.net/bbbbcccc-1111-dddd-2222-eeee3333ffff/",
+      "iat": "1548110000",
+      "nbf": "1548110000",
+      "exp": "1548113600",
+      "http://schemas.microsoft.com/identity/claims/objectidentifier": "abcdef038c6444c18f1c31311fabcdef",
+      "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "user@contoso.com",
+      "appid": "11112222-bbbb-3333-cccc-4444dddd5555",
+      "appidacr": "2",
+      "http://schemas.microsoft.com/identity/claims/scope": "user_impersonation",
+      "http://schemas.microsoft.com/claims/authnclassreference": "1"
+    }
+  },
+  "level": "Information",
+  "location": "global",
+  "properties": {
+    "statusCode": "Created",
+    "serviceRequestId": "50d5cddb-8ca0-47ad-9b80-6cde2207f97c"
+  }
+}
+```
+
+### Role Assignment (RBAC)
+
+```json
+{
+  "time": "2024-11-12T17:30:00.1112223Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/providers/Microsoft.Authorization/roleAssignments/12345678-90ab-cdef-1234-567890abcdef",
+  "operationName": "Microsoft.Authorization/roleAssignments/write",
+  "category": "Administrative",
+  "resultType": "Success",
+  "resultSignature": "Succeeded",
+  "durationMs": 650,
+  "callerIpAddress": "20.45.67.89",
+  "correlationId": "bbbb2222-cccc-3333-dddd-4444eeee5555",
+  "identity": {
+    "authorization": {
+      "scope": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1",
+      "action": "Microsoft.Authorization/roleAssignments/write",
+      "evidence": {
+        "role": "User Access Administrator",
+        "principalId": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+        "principalType": "User"
+      }
+    },
+    "claims": {
+      "http://schemas.microsoft.com/identity/claims/objectidentifier": "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb",
+      "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "admin@contoso.com",
+      "appid": "00001111-aaaa-2222-bbbb-3333cccc4444"
+    }
+  },
+  "level": "Information",
+  "location": "global",
+  "properties": {
+    "statusCode": "Created",
+    "serviceRequestId": "99887766-5544-3322-1100-ffeeddccbbaa"
+  }
+}
+```
+
+### Failed Operation Example
+
+```json
+{
+  "time": "2024-11-12T18:00:00.4445556Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/restricted-vault",
+  "operationName": "Microsoft.KeyVault/vaults/write",
+  "category": "Administrative",
+  "resultType": "Failed",
+  "resultSignature": "Failed.Conflict",
+  "durationMs": 320,
+  "callerIpAddress": "203.0.113.50",
+  "correlationId": "cccc3333-dddd-4444-eeee-5555ffff6666",
+  "identity": {
+    "authorization": {
+      "scope": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/restricted-vault",
+      "action": "Microsoft.KeyVault/vaults/write",
+      "evidence": {
+        "role": "Reader",
+        "principalId": "cccccccc-dddd-eeee-ffff-aaaaaaaaaaaa",
+        "principalType": "User"
+      }
+    },
+    "claims": {
+      "http://schemas.microsoft.com/identity/claims/objectidentifier": "cccccccc-dddd-eeee-ffff-aaaaaaaaaaaa",
+      "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "limited@contoso.com",
+      "appid": "44445555-6666-7777-8888-9999aaaabbbb"
+    }
+  },
+  "level": "Error",
+  "location": "australiaeast",
+  "properties": {
+    "statusCode": "Conflict",
+    "statusMessage": "The resource already exists or the caller does not have sufficient permissions.",
+    "serviceRequestId": "deadbeef-1234-5678-90ab-cdef01234567"
+  }
+}
+```
+
+---
+
+## 3. Service Health / Resource Health Examples
+
+### Service Health Event
+
+```json
+{
+  "time": "2024-11-12T09:15:00.0000000Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1",
+  "operationName": "Microsoft.ResourceHealth/healthevent/action",
+  "category": "ServiceHealth",
+  "resultType": "Updated",
+  "resultSignature": "Updated",
+  "durationMs": 0,
+  "callerIpAddress": "",
+  "correlationId": "dddd4444-eeee-5555-ffff-666677778888",
+  "identity": {},
+  "level": "Warning",
+  "location": "global",
+  "properties": {
+    "title": "Azure Key Vault - Degraded performance in Australia East",
+    "service": "Key Vault",
+    "region": "Australia East",
+    "communication": "Starting at approximately 09:00 UTC, a subset of customers may experience elevated latency when accessing Key Vault in Australia East. Engineers are investigating.",
+    "incidentType": "Incident",
+    "trackingId": "KV-AUE-20241112"
+  }
+}
+```
+
+### Resource Health Event (Key Vault)
+
+```json
+{
+  "time": "2024-11-12T10:00:00.1234567Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/mykeyvault",
+  "operationName": "Microsoft.Resourcehealth/healthevent/Updated/action",
+  "category": "ResourceHealth",
+  "resultType": "Updated",
+  "level": "Information",
+  "correlationId": "eeee5555-ffff-6666-7777-88889999aaaa",
+  "properties": {
+    "title": "This key vault is available",
+    "details": "There are no known Azure platform problems affecting this key vault.",
+    "currentHealthStatus": "Available",
+    "previousHealthStatus": "Unavailable",
+    "type": "Downtime",
+    "cause": "PlatformInitiated"
+  }
+}
+```
+
+---
+
+## 4. Security Category Example (Alert)
+
+```json
+{
+  "time": "2024-11-12T11:45:00.7778889Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/mykeyvault",
+  "operationName": "Microsoft.Security/locations/alerts/activate/action",
+  "category": "Security",
+  "resultType": "Active",
+  "resultSignature": "Active",
+  "durationMs": 0,
+  "callerIpAddress": "",
+  "correlationId": "ffff6666-7777-8888-9999-aaaabbbbcccc",
+  "identity": {},
+  "level": "Warning",
+  "location": "australiaeast",
+  "properties": {
+    "alertDisplayName": "Suspicious access to Key Vault from unusual location",
+    "alertType": "KeyVault.SuspiciousAccess",
+    "severity": "Medium",
+    "description": "A principal accessed secrets from an IP address not previously seen.",
+    "compromisedEntity": "mykeyvault",
+    "remediationSteps": "Review the caller identity and IP address. Consider enabling firewall or private endpoints."
+  }
+}
+```
+
+---
+
+## 5. Policy Category Example
+
+```json
+{
+  "time": "2024-11-12T12:20:00.9990000Z",
+  "resourceId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/RG-001/providers/Microsoft.KeyVault/vaults/mykeyvault",
+  "operationName": "Microsoft.Authorization/policies/audit/action",
+  "category": "Policy",
+  "resultType": "Succeeded",
+  "resultSignature": "Succeeded",
+  "durationMs": 15,
+  "callerIpAddress": "",
+  "correlationId": "00001111-2222-3333-4444-555566667777",
+  "identity": {},
+  "level": "Information",
+  "location": "global",
+  "properties": {
+    "policyDefinitionId": "/providers/Microsoft.Authorization/policyDefinitions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1",
+    "policyAssignmentId": "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/providers/Microsoft.Authorization/policyAssignments/KeyVault-SoftDelete",
+    "policyDefinitionName": "Key vaults should have soft delete enabled",
+    "complianceState": "NonCompliant",
+    "resourceType": "Microsoft.KeyVault/vaults"
+  }
+}
+```
+
+---
+
+## Key Fields Summary (Event Hubs / Storage schema)
+
+| Field              | Description                                      |
+|--------------------|--------------------------------------------------|
+| `time`             | UTC timestamp of the event                       |
+| `resourceId`       | Full ARM resource ID affected                    |
+| `operationName`    | e.g. `Microsoft.KeyVault/vaults/write`           |
+| `category`         | Administrative, ServiceHealth, Security, Policy… |
+| `resultType`       | Success, Failed, Started, Active, Updated…       |
+| `resultSignature`  | More detailed status                             |
+| `durationMs`       | Operation duration                               |
+| `callerIpAddress`  | Client IP (when available)                       |
+| `correlationId`    | Groups related events                            |
+| `identity`         | Authorization + claims (who did it)              |
+| `level`            | Information, Warning, Error, Critical            |
+| `location`         | Region or "global"                               |
+| `properties`       | Operation-specific details                       |
+
+---
+
+## Useful Filters for SIEM / Analytics
+
+- **Key Vault control plane**: `operationName startswith "Microsoft.KeyVault/"`
+- **Failed operations**: `resultType == "Failed"`
+- **RBAC changes**: `operationName contains "roleAssignments"`
+- **High severity**: `level in ("Warning", "Error", "Critical")`
+- **Specific caller**: filter on `identity.claims` or `callerIpAddress`
+
+---
+
+Generated December 2026 – for reference and testing Event Hubs consumers / SIEM pipelines.
